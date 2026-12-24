@@ -147,6 +147,18 @@ class DiskActSpill:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def remove_stale_act_spills(out_path: Path) -> None:
+    """Delete activation spills in ``out_path`` whose process is gone."""
+    from fitq.convert.runtime.ux import _is_pid_live_owner
+
+    for stale_sp in out_path.glob(".act_spill_*"):
+        if not stale_sp.is_dir():
+            continue
+        tail = stale_sp.name[len(".act_spill_"):]
+        if tail.isdigit() and not _is_pid_live_owner(int(tail)):
+            shutil.rmtree(stale_sp, ignore_errors=True)
+
+
 def _resolve_vram_and_unified(
     dev: torch.device,
     *,
@@ -431,8 +443,13 @@ def build_chunk_ckpt_signature(
     unit_uids: list[str],
     has_head: bool,
     emit_hout_sig: dict[str, Any] | None = None,
+    split_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Immutable run signature verified strictly before resuming any per-chunk checkpoint."""
+    """Immutable run signature verified strictly before resuming any per-chunk checkpoint.
+
+    ``split_meta`` (runs on several machines): model and text are identified by content instead of by path, so that
+    another machine can resume, and the batch sizes must be those of the finished chunks.
+    """
     sig: dict[str, Any] = {
         "schema": CHUNK_CKPT_SCHEMA,
         "model": str(model_path.resolve()),
@@ -458,6 +475,11 @@ def build_chunk_ckpt_signature(
     }
     if emit_hout_sig is not None:
         sig["emit_hout"] = emit_hout_sig
+    if split_meta is not None:
+        del sig["model"], sig["text_path"]
+        sig.update({k: v for k, v in split_meta.items() if k != "shards_here"})
+        if emit_hout_sig is not None:
+            sig["emit_hout"] = {k: v for k, v in emit_hout_sig.items() if k != "out_dir"}
     return sig
 
 

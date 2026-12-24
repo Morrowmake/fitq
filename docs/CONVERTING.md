@@ -293,6 +293,21 @@ Every layer and stage saves atomically into `<out>.work`. If you stop a run manu
 - **Re-run the exact same `fitq convert` command.** Completed stages and layers are verified by cryptographic signature and skipped automatically.
 - **Safety guard:** If you change a quantization option, bit budget, or calibration text while pointing at an existing `<out>.work`, FITQ refuses loudly instead of mixing incompatible partial layers. Use a fresh `--work` / `--out` path if you intentionally change settings.
 
+### Sensitivity on several machines (manual)
+The rows of the sensitivity stage can be divided among machines without a shared disk. Start each shard with its own `--out` folder, copy the folders to one machine and merge them there:
+
+```bash
+# machine A (and the same with 1/2 on machine B)
+python -m fitq.budget.fisher_sens --model MODEL --text WORK/calib --out s0 --shard 0/2 --shards-here 1
+# afterwards, on one of them
+python -m fitq.budget.fisher_sens --merge s0 s1 --out WORK/sensitivity
+```
+
+- `--shards-here K` is the number of shards that run on one machine and share its memory. Without it, memory is divided by all shards. Pass the same `K` everywhere; with `K > 1`, give the shards of one machine folders under a common parent that other machines don't use.
+- The merge refuses shards with another model, other rows, or other batch and chunk sizes, because batch sizes change the numbers. The start line of each shard prints its sizes. If machines differ, set `FITQ_FISHER_BWD_BS`, `FITQ_FISHER_FWD_BS` and `--max-host-ram` (looped models also `FITQ_QBG_STREAM_BATCH`) to the same values everywhere.
+- Looped models use `fitq.budget.looped_hybrid_sens` with the same options. If the merging machine keeps the model at another path than shard 0 did, add `--model MODEL` to `--merge`.
+- Tested with tiny models on CPU only, not yet with a full-size model.
+
 ---
 
 ## 5. Calibration Text — Formats & Best Practices

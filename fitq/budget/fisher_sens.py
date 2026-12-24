@@ -56,6 +56,8 @@ from fitq.budget.probe_math import (
     width_order_for,
 )
 from fitq.budget.sens_io import AutoSensitivityError
+from fitq.budget.shard_split import resolve_shards_here, run_identity, shard_lengths
+from fitq.budget.shard_split import shard_whole_batch_positions as _shard_whole_batch_positions
 from fitq.convert.runtime.compat import restore_fp32_state, save_fp32_state, set_ieee_fp32
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.text.kl_mask import summarize_kl_mask
@@ -517,6 +519,7 @@ from fitq.budget.sens_chunk import (
     fisher_standin_cache_budget_bytes as _fisher_standin_cache_budget_bytes,
     load_chunk_ckpt as _load_chunk_ckpt,
     remove_chunk_ckpt as _remove_chunk_ckpt,
+    remove_stale_act_spills as _remove_stale_act_spills,
     save_chunk_ckpt as _save_chunk_ckpt,
     should_stage_g_cur_on_cpu as _should_stage_g_cur_on_cpu,
 )
@@ -845,24 +848,6 @@ def _det_scatter_add_2d_f64(
     return out
 
 
-def _shard_whole_batch_positions(
-    total_rows: int, sh_idx: int, sh_num: int, batch_block: int
-) -> list[int]:
-    """Assign rows to shard ``sh_idx / sh_num`` in contiguous whole micro-batch blocks.
-
-    Keeping micro-batches intact guarantees identical sibling rows, padding lengths,
-    and ``F.grouped_mm`` shapes across 1, 2, 4, and 8 GPUs while remaining domain- and
-    length-balanced over the stratified input order.
-    """
-    if sh_num <= 1:
-        return list(range(total_rows))
-    blk = max(1, int(batch_block))
-    if total_rows >= sh_num * blk:
-        blocks = [list(range(b0, min(total_rows, b0 + blk))) for b0 in range(0, total_rows, blk)]
-        return [r for block in blocks[sh_idx::sh_num] for r in block]
-    return list(range(sh_idx, total_rows, sh_num))
-
-
 @torch.no_grad()
 def _accumulate_free_routing_energy(
     ex_mod: nn.Module,
@@ -978,6 +963,7 @@ def run_fisher_sensitivity(
     eb_k0: float = DEFAULT_EB_K0,
     seed: int = 0,
     shard: str | None = None,
+    shards_here: int | None = None,
     offload_experts: str = "auto",
     offload_expert_chunk: int | None = None,
     expert_source: str = "auto",
@@ -1017,6 +1003,9 @@ def run_fisher_sensitivity(
 
     model_path, text_path, out_path = Path(model_dir), Path(text_dir), Path(out_dir)
     sh_idx, sh_num = parse_shard_spec(shard)
+    # Rows are divided among all shards, memory only among those on this machine.
+    sh_here = resolve_shards_here(shards_here, sh_num)
+    here_idx = sh_idx % sh_here
     info = inspect_model(model_path, model_settings=model_settings, fmt="2.0-dev")
     units_meta: list[AllocUnit] = list(info["units"])
     head_unit: AllocUnit | None = info.get("lm_head_unit")
@@ -1083,13 +1072,14 @@ def run_fisher_sensitivity(
     # Shard in whole max(fwd_bs, bwd_bs) blocks so multi-GPU runs execute identical forward AND backward micro-batches.
     hw_bwd_bs = choose_fisher_bwd_bs(
         dev=dev, S=S, huge_layer_vram=huge_layer_vram,
-        max_layer_bytes=max_layer_bf16_b, sh_num=sh_num,
+        max_layer_bytes=max_layer_bf16_b, sh_num=sh_here,
     )
     shard_block = choose_fisher_shard_block(
         B_all=B_all, hw_bwd_bs=hw_bwd_bs, huge_layer_vram=huge_layer_vram, is_moe=is_moe,
-        sh_num=sh_num, offload_experts=offload_experts, dev=dev, fwd_bs_fn=_choose_fisher_fwd_bs,
+        sh_num=sh_here, offload_experts=offload_experts, dev=dev, fwd_bs_fn=_choose_fisher_fwd_bs,
     )
     my_pos = _shard_whole_batch_positions(B_all, sh_idx, sh_num, shard_block)
+    shard_meta = run_identity(model_path, ids_all, km_all, vm_all, shards_here=sh_here) if sh_num > 1 else {}
     ids = ids_all[my_pos].contiguous()
     row_domains = [domains_all[i] for i in my_pos]
     row_session_ids = [row_session_ids_all[i] for i in my_pos]
@@ -1157,7 +1147,7 @@ def run_fisher_sensitivity(
                 )
             # Multi-GPU sharded MoE sensitivity: share ONE read-only CPU expert store (W and stand-in q_t)
             # across all shards via SharedExpertStore so N GPUs hold 1x expert RAM instead of Nx.
-            if is_moe and sh_num > 1 and str(eff_offload_experts) != "never" and hasattr(arch, "configure_shared_experts"):
+            if is_moe and sh_here > 1 and str(eff_offload_experts) != "never" and hasattr(arch, "configure_shared_experts"):
                 from fitq.convert.shared_experts import SharedExpertPrepopulator, attach_peer_shared_experts
 
                 est_layer_b = int(max(1, max_layer_bf16_b) * (1 if dtype == torch.bfloat16 else 2))
@@ -1167,7 +1157,7 @@ def run_fisher_sensitivity(
                     sig_seed=f"fisher_sens:{model_path.resolve()}:{dtype}:{seed}:{rot_in_max}:{','.join(specs)}",
                     est_layer_bytes=est_layer_b,
                 )
-                if sh_idx == 0 and shared_expert_store is not None:
+                if here_idx == 0 and shared_expert_store is not None:
                     shx_prepop = SharedExpertPrepopulator(arch, shared_expert_store, est_layer_bytes=est_layer_b)
             arch.expert_taps_alloc = False
             if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
@@ -1216,47 +1206,52 @@ def run_fisher_sensitivity(
             elem_b = 2 if dtype == torch.bfloat16 else 4
             hw_bwd_bs = choose_fisher_bwd_bs(
                 dev=dev, S=S, huge_layer_vram=huge_layer_vram, carry_w=carry_w,
-                max_layer_bytes=max_layer_bf16_b, sh_num=sh_num,
-            )
-            chunk_rows, bwd_bs = _choose_fisher_chunk_and_batch(
-                B=B, S=S, A=A, n_probes=n_probes, carry_w=carry_w, saved_w=saved_w,
-                compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
-                dev=dev, sh_num=sh_num, max_host_ram_bytes=eff_max_host_ram, target_bwd_bs=hw_bwd_bs,
+                max_layer_bytes=max_layer_bf16_b, sh_num=sh_here,
             )
             spill_parent = out_path if out_path.is_dir() else out_path.parent
             spill_parent.mkdir(parents=True, exist_ok=True)
-            use_act_spill, spill_chunk_rows = _should_spill_fisher_acts(
-                B=B, S=S, A=A, n_probes=n_probes, carry_w=carry_w, saved_w=saved_w,
-                compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
-                dev=dev, sh_num=sh_num, ram_chunk_rows=chunk_rows, bwd_bs=bwd_bs,
-                spill_parent=spill_parent, max_host_ram_bytes=eff_max_host_ram, max_layer_bytes=max_layer_bf16_b,
-            )
-            if use_act_spill:
-                chunk_rows = spill_chunk_rows
-                bwd_bs = max(1, min(chunk_rows, hw_bwd_bs))
-                if chunk_rows > bwd_bs:
-                    chunk_rows = max(bwd_bs, (chunk_rows // bwd_bs) * bwd_bs)
-                from fitq.convert.runtime.ux import _is_pid_live_owner
 
-                for stale_sp in out_path.glob(".act_spill_*"):
-                    if not stale_sp.is_dir():
-                        continue
-                    tail = stale_sp.name[len(".act_spill_"):]
-                    if tail.isdigit() and not _is_pid_live_owner(int(tail)):
-                        shutil.rmtree(stale_sp, ignore_errors=True)
-            g_cur_cpu = _should_stage_g_cur_on_cpu(
-                dev=dev, chunk_rows=chunk_rows, S=S, n_probes=n_probes, carry_w=carry_w,
-                elem_b=elem_b, huge_layer_vram=huge_layer_vram,
-                max_host_ram_bytes=eff_max_host_ram, sh_num=sh_num,
-            )
-            fwd_bs = _choose_fisher_fwd_bs(
-                chunk_rows=chunk_rows,
-                bwd_bs=bwd_bs,
-                huge_layer_vram=huge_layer_vram,
-                is_offloaded=bool(shared_expert_store is not None or str(eff_offload_experts) == "always"),
-                dev=dev,
-            )
-            chunk_rows, fwd_bs = align_chunk_and_fwd_bs(chunk_rows, bwd_bs, fwd_bs, shard_block)
+            def _sizes(n_rows: int) -> tuple[int, int, int, bool, bool]:
+                """``(chunk_rows, fwd_bs, bwd_bs, use_act_spill, g_cur_cpu)`` of a shard of ``n_rows`` rows here."""
+                dims = dict(
+                    B=n_rows, S=S, A=A, n_probes=n_probes, carry_w=carry_w, saved_w=saved_w,
+                    compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
+                    dev=dev, sh_num=sh_here, max_host_ram_bytes=eff_max_host_ram,
+                )
+                chunk_rows, bwd_bs = _choose_fisher_chunk_and_batch(**dims, target_bwd_bs=hw_bwd_bs)
+                use_act_spill, spill_chunk_rows = _should_spill_fisher_acts(
+                    **dims, ram_chunk_rows=chunk_rows, bwd_bs=bwd_bs,
+                    spill_parent=spill_parent, max_layer_bytes=max_layer_bf16_b,
+                )
+                if use_act_spill:
+                    chunk_rows = spill_chunk_rows
+                    bwd_bs = max(1, min(chunk_rows, hw_bwd_bs))
+                    if chunk_rows > bwd_bs:
+                        chunk_rows = max(bwd_bs, (chunk_rows // bwd_bs) * bwd_bs)
+                g_cur_cpu = _should_stage_g_cur_on_cpu(
+                    dev=dev, chunk_rows=chunk_rows, S=S, n_probes=n_probes, carry_w=carry_w,
+                    elem_b=elem_b, huge_layer_vram=huge_layer_vram,
+                    max_host_ram_bytes=eff_max_host_ram, sh_num=sh_here,
+                )
+                fwd_bs = _choose_fisher_fwd_bs(
+                    chunk_rows=chunk_rows, bwd_bs=bwd_bs, huge_layer_vram=huge_layer_vram,
+                    is_offloaded=bool(shared_expert_store is not None or str(eff_offload_experts) == "always"),
+                    dev=dev,
+                )
+                chunk_rows, fwd_bs = align_chunk_and_fwd_bs(chunk_rows, bwd_bs, fwd_bs, shard_block)
+                return chunk_rows, fwd_bs, bwd_bs, use_act_spill, g_cur_cpu
+
+            chunk_rows, fwd_bs, bwd_bs, use_act_spill, g_cur_cpu = _sizes(B)
+            if sh_num > 1:
+                # What this machine would give every shard length of the run: the merge compares it between shards.
+                by_rows = {str(n): list(_sizes(n)[:3]) for n in shard_lengths(B_all, sh_num, shard_block) if n != B}
+                shard_meta["batch_sizes"] = {
+                    "shard_block": shard_block, "dtype": str(dtype), "rot_in_max": rot_in_max,
+                    "offload_expert_chunk": offload_expert_chunk,
+                    "chunk_fwd_bwd_by_rows": {**by_rows, str(B): [chunk_rows, fwd_bs, bwd_bs]},
+                }
+            if use_act_spill:
+                _remove_stale_act_spills(out_path)
             act_spill = _DiskActSpill(out_path / f".act_spill_{os.getpid()}") if use_act_spill else None
 
             ckpt_on = _chunk_ckpt_enabled() and (hout_acc is None or hout_acc.persist_carry)
@@ -1267,6 +1262,7 @@ def run_fisher_sensitivity(
                 dtype=dtype, n_layers=n_layers, n_experts=n_experts, domains=domains, my_pos=my_pos,
                 unit_uids=[u.uid for u in units_meta], has_head=bool(head_unit is not None),
                 emit_hout_sig=(hout_acc.ckpt_signature() if hout_acc is not None else None),
+                split_meta=(shard_meta if sh_here < sh_num else None),
             )
             done_rows = 0
             if ckpt_on:
@@ -1286,7 +1282,7 @@ def run_fisher_sensitivity(
                     exp_hits_dom_acc = resumed_ckpt["exp_hits_dom_acc"]
                     if hout_acc is not None:
                         hout_acc.restore_from_ckpt(done_rows, resumed_ckpt.get("extra"))
-                    if sh_idx == 0 or sh_num <= 1:
+                    if here_idx == 0:
                         print(f"[fitq fisher_sens] resumed mid-shard checkpoint: done_rows={done_rows}/{B}", flush=True)
 
             chunk_starts = list(range(done_rows, B, chunk_rows))
@@ -1296,17 +1292,17 @@ def run_fisher_sensitivity(
                 remaining_bwd_visits[l_s] += n_chunks
             standin_cache_cpu: dict[int, dict[tuple[str, int, str], torch.Tensor]] = {}
             res_host_b = (
-                (int(n_probes) * int(chunk_rows) * int(S) * int(carry_w) * int(elem_b) * max(1, int(sh_num)))
+                (int(n_probes) * int(chunk_rows) * int(S) * int(carry_w) * int(elem_b) * sh_here)
                 if g_cur_cpu else 0
             ) + (2 * int(max_layer_bf16_b) if shared_expert_store is not None else 0)
             max_standin_cache_bytes = _fisher_standin_cache_budget_bytes(
-                sh_num, max_host_ram_bytes=eff_max_host_ram, reserved_host_bytes=res_host_b,
+                sh_here, max_host_ram_bytes=eff_max_host_ram, reserved_host_bytes=res_host_b,
                 n_chunks=n_chunks, is_looped=is_looped, huge_layer_vram=huge_layer_vram,
             )
             w_dn_col_cache: dict[int, torch.Tensor] = {}
             t_run0 = time.monotonic()
             sh_lbl = f"shard {sh_idx + 1}/{sh_num}" if sh_num > 1 else "single"
-            if sh_idx == 0 or sh_num <= 1:
+            if here_idx == 0:
                 print(
                     f"[fitq fisher_sens] {sh_lbl} start: {B} rows x {S} tok, {n_chunks} chunks "
                     f"(chunk_rows={chunk_rows}, fwd_bs={fwd_bs}, bwd_bs={bwd_bs}, A={A}, P={n_probes}, "
@@ -1319,7 +1315,7 @@ def run_fisher_sensitivity(
             sched_layers = list(dict.fromkeys(l_i for l_i, _ in sched))
             ple_mode, ple_budget_b = choose_fisher_ple_hoist(
                 arch, sched_layers, n_rem_rows=max(0, B - done_rows), seq_len=S, elem_b=elem_b,
-                dev=dev, sh_num=sh_num, max_host_ram_bytes=eff_max_host_ram,
+                dev=dev, sh_num=sh_here, max_host_ram_bytes=eff_max_host_ram,
             )
             if ple_mode == "shard" and done_rows < B:
                 shard_ple_stack.enter_context(ple_ctx(arch, sched_layers, ids[done_rows:B], max_bytes=ple_budget_b))
@@ -1451,8 +1447,8 @@ def run_fisher_sensitivity(
                             standin_cache_cpu=standin_cache_cpu,
                             remaining_visits_after=remaining_bwd_visits[l_i],
                             max_cache_bytes=max_standin_cache_bytes,
-                            sh_idx=sh_idx,
-                            sh_num=sh_num,
+                            sh_idx=here_idx,
+                            sh_num=sh_here,
                         )
                         dense_mod_map, expert_units = _map_linear_modules_to_units(lmod, params_by_uid, unit_by_uid)
                         if hout_acc is not None:
@@ -1747,7 +1743,7 @@ def run_fisher_sensitivity(
                 if hout_acc is not None:
                     hout_acc.commit_chunk_after_ckpt()
                 t_c1 = time.monotonic()
-                if sh_idx == 0 or sh_num <= 1:
+                if here_idx == 0:
                     print(
                         f"[fitq fisher_sens] {sh_lbl} chunk {chunk_idx + 1}/{n_chunks} "
                         f"(rows {c0}..{c1}/{B}, Sc={Sc}): fwd={t_fwd_end - t_c0:.1f}s "
@@ -1811,6 +1807,7 @@ def run_fisher_sensitivity(
             "model": str(model_path),
             "shard": int(sh_idx),
             "num_shards": int(sh_num),
+            **shard_meta,
             "rows": int(B),
             "seq_len": int(S),
             "probes": int(n_probes),
@@ -1923,6 +1920,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--eb-k0", type=float, default=DEFAULT_EB_K0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--shard", default=None, metavar="I/N")
+    p.add_argument("--shards-here", type=int, default=None, metavar="K",
+                   help="Shards that run on this machine and share its memory (default: all N; pass the same K on every machine)")
     p.add_argument("--merge", nargs="+", default=None, metavar="SHARD")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"])
     p.add_argument("--offload-expert-chunk", type=int, default=None)
@@ -2018,13 +2017,15 @@ def main(argv: list[str] | None = None) -> int:
         if not a.model or not a.text:
             raise FisherSensitivityError("--model and --text are required unless --merge is given")
         if a.gpus and not a.shard:
+            if a.shards_here is not None:
+                raise FisherSensitivityError("--shards-here needs --shard I/N")
             return _run_multigpu_cli(a)
         max_host_ram_b = _parse_max_host_ram_arg(a.max_host_ram)
         res = run_fisher_sensitivity(
             a.model, a.text, a.out, device=a.device, model_settings=a.model_settings, max_rows=a.max_rows,
             max_tokens=a.max_tokens, n_probes=a.probes, ref_spec=a.ref_spec, multi_specs=a.multi_specs,
             within_layer_mode=a.within_layer_mode, expert_accum_mode=a.expert_accum, eb_k0=a.eb_k0, seed=a.seed,
-            shard=a.shard, offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
+            shard=a.shard, shards_here=a.shards_here, offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
         )

@@ -363,3 +363,73 @@ def check_cuda_preflight(
         run_nvcc_header_probe(comp_path, inc_dirs)
 
     return collect_toolchain_metadata(cuda_home_path=ch)
+
+
+THP_ENABLED_PATH = "/sys/kernel/mm/transparent_hugepage/enabled"
+THP_DEFRAG_PATH = "/sys/kernel/mm/transparent_hugepage/defrag"
+
+_THP_ENABLED_VALUES = frozenset({"", "1", "true", "yes", "on"})
+
+# defrag modes whose reclaim path does synchronous (direct) compaction in the allocation fault
+# path — the stall-capable ones. "defer" and "never" keep compaction out of the fault path;
+# "defer+madvise" still direct-compacts MADV_HUGEPAGE-marked regions, which is exactly what
+# numpy creates when the hugepage env is enabled.
+_THP_DEFRAG_DIRECT = ("always", "madvise", "defer+madvise")
+
+
+def _thp_mode(path: str) -> str | None:
+    """Bracketed active-mode token from a THP sysfs file, or None when missing/unreadable/unparsable."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for tok in text.split():
+        if tok.startswith("[") and tok.endswith("]"):
+            return tok[1:-1]
+    return None
+
+
+def check_thp_advisory(
+    *,
+    enabled_path: str = THP_ENABLED_PATH,
+    defrag_path: str = THP_DEFRAG_PATH,
+    env: dict | None = None,
+) -> list[str]:
+    """Advisory (never raises) transparent-hugepage warnings for long conversions; empty where THP is not a hazard.
+
+    Reads the host THP state (``/sys/kernel/mm/transparent_hugepage/enabled``; missing or unreadable — e.g.
+    non-Linux or a container without the sysfs file — means no advice). Direct-compaction stalls are
+    governed jointly by ``enabled`` and ``defrag``, so ``defrag`` gates the warnings:
+      - ``[always]``: host-level THP policy. The ``NUMPY_MADVISE_HUGEPAGE=0`` mitigation cannot help under
+        this policy; the fix is host-level (madvise/never). Warned only when ``defrag`` permits direct
+        compaction (``always``/``madvise``/``defer+madvise``) or ``defrag`` is unreadable.
+      - ``[madvise]`` with numpy hugepage MADV enabled (``NUMPY_MADVISE_HUGEPAGE`` unset or truthy): large
+        numpy allocations fault huge pages and can stall on direct memory compaction; advise the env=0
+        mitigation. Same ``defrag`` gate.
+      - ``[never]``, a mitigated env value, an unrecognized env value, or a ``defrag`` of ``defer``/
+        ``never``: silent (an advisory must not nag; deferred/absent direct compaction does not stall the
+        faulting allocation).
+    """
+    src = os.environ if env is None else env
+    mode = _thp_mode(enabled_path)
+    if mode is None:
+        return []
+    defrag = _thp_mode(defrag_path)
+    if defrag is not None and defrag not in _THP_DEFRAG_DIRECT:
+        return []
+    suffix = f" (defrag is '{defrag}')" if defrag is not None else ""
+    if mode == "always":
+        return [
+            "transparent_hugepage is '[always]': hugepage faults can stall on direct memory compaction and "
+            "NUMPY_MADVISE_HUGEPAGE=0 cannot help under this policy; consider 'madvise' or 'never' at the "
+            "host level" + suffix
+        ]
+    if mode == "madvise":
+        raw = str(src.get("NUMPY_MADVISE_HUGEPAGE", "")).strip().lower()
+        if raw in _THP_ENABLED_VALUES:
+            return [
+                "transparent_hugepage is '[madvise]' with numpy hugepage MADV enabled: large numpy "
+                "allocations can stall on direct memory compaction; set NUMPY_MADVISE_HUGEPAGE=0 to keep "
+                "hugepages off numpy allocations" + suffix
+            ]
+    return []
