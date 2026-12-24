@@ -1112,3 +1112,73 @@ def test_template_with_enable_thinking_gets_no_effort():
     tok = _EffortOnlyTok()
     tok.chat_template = "{%- if enable_thinking %}" + _EffortOnlyTok.chat_template
     assert "reasoning_effort:high" in ingest._render_chat_messages([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}], tok)
+
+
+def test_effort_only_generalizes_to_none_low_strength_and_off_alias():
+    from fitq.text.stream import extract_thinking_controls
+
+    plain = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    reasoned = [plain[0], {"role": "assistant", "content": "hello", "reasoning_content": "step"}]
+
+    # 1. Inkling-2 style: double-quoted "none" in effort_map, strict ValueError on unknown effort, default 0.9.
+    class _InklingTok:
+        chat_template = '{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "high": 0.9} -%}{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}'
+        _map = {"none": 0, "minimal": 0.1, "low": 0.2, "high": 0.9}
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_effort=None, **ignored) -> str:
+            if reasoning_effort is not None and reasoning_effort not in self._map:
+                raise ValueError(f"Unknown reasoning_effort: {reasoning_effort}")
+            eff = self._map[reasoning_effort] if reasoning_effort is not None else 0.9
+            return f"<sys>effort:{eff}</sys><user>{msgs[0]['content']}</user><asst>{msgs[-1]['content']}</asst>"
+
+    ink = _InklingTok()
+    assert ingest._render_record_text({"messages": plain}, ink).startswith("<sys>effort:0</sys>")
+    assert ingest._render_record_text({"messages": reasoned}, ink).startswith("<sys>effort:0.9</sys>")
+    # Generic self_calib off alias translates cleanly to "none" instead of crashing.
+    assert ingest._render_record_text({"messages": plain, "reasoning_effort": "off"}, ink).startswith("<sys>effort:0</sys>")
+    # Explicit valid effort wins; explicit invalid effort still raises ValueError.
+    assert ingest._render_chat_messages(plain, ink, reasoning_effort="high").startswith("<sys>effort:0.9</sys>")
+    with pytest.raises(ValueError, match="Unknown reasoning_effort"):
+        ingest._render_chat_messages(plain, ink, reasoning_effort="bogus")
+
+    # 2. GLM / Mistral-Large-4 / Muse-Spark style: no explicit off value, defaults to max, lowest is 'low'.
+    class _GlmTok:
+        chat_template = "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_effort=None, **ignored) -> str:
+            eff = reasoning_effort if reasoning_effort in ("low", "high") else "max"
+            return f"<sys>effort:{eff}</sys>{msgs[-1]['content']}"
+
+    glm = _GlmTok()
+    assert ingest._render_record_text({"messages": plain}, glm).startswith("<sys>effort:low</sys>")
+    assert ingest._render_record_text({"messages": reasoned}, glm).startswith("<sys>effort:max</sys>")
+
+    # 3. Muse-Glimmer style: uses reasoning_strength instead of reasoning_effort.
+    class _StrengthTok:
+        chat_template = "{%- set s = reasoning_strength if reasoning_strength in ['low', 'medium', 'high', 'xhigh'] else 'high' -%}"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_strength="high", **ignored) -> str:
+            return f"<sys>strength:{reasoning_strength}</sys>{msgs[-1]['content']}"
+
+    st_tok = _StrengthTok()
+    assert ingest._render_record_text({"messages": plain}, st_tok).startswith("<sys>strength:low</sys>")
+    assert ingest._render_record_text({"messages": reasoned}, st_tok).startswith("<sys>strength:high</sys>")
+
+    # 4. Template with thinking_mode is NOT treated as effort-only.
+    tm_tok = _GlmTok()
+    tm_tok.chat_template = "{%- set thinking_mode = 'thinking' -%}" + _GlmTok.chat_template
+    assert ingest._render_record_text({"messages": plain}, tm_tok).startswith("<sys>effort:max</sys>")
+
+    # 5. Auto-inferred ValueError falls back cleanly instead of crashing.
+    class _RejectLowTok:
+        chat_template = "{# note: 'low' is mentioned in comment #}{%- set x = reasoning_effort|default('high') -%}"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_effort=None, **ignored) -> str:
+            if reasoning_effort == "low":
+                raise ValueError("low not supported")
+            return f"<sys>effort:{reasoning_effort or 'high'}</sys>{msgs[-1]['content']}"
+
+    assert ingest._render_record_text({"messages": plain}, _RejectLowTok()).startswith("<sys>effort:high</sys>")
+
+    # 6. stream.extract_thinking_controls recognizes no_think as enable_thinking=False.
+    assert extract_thinking_controls({"reasoning_effort": "no_think"}) == ("no_think", None, False)

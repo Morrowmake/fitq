@@ -185,12 +185,31 @@ def parse_text_specs(specs: str | list[str] | tuple[str, ...]) -> list[tuple[str
 _CHAT_TEMPLATE_TOOLS_FALLBACKS: int = 0
 
 
-def _effort_only_template(tok: Any) -> bool:
-    """True for a chat template that ignores ``enable_thinking`` and turns reasoning off with
-    ``reasoning_effort="no_think"`` (Hy4-flash): without it, a chat without reasoning is rendered as a
-    ``high`` request that was answered with an empty reasoning part."""
+_EFFORT_OFF_ALIASES = frozenset({"off", "none", "disabled", "no_think"})
+_EFFORT_OFF_CANDIDATES = ("no_think", "none", "off", "disabled", "minimal", "low")
+
+
+def _effort_only_off_kwarg(tok: Any) -> tuple[str, str] | None:
+    """Return ``(kwarg_name, off_or_min_value)`` for templates that ignore ``enable_thinking`` and
+    control reasoning only via ``reasoning_effort`` or ``reasoning_strength`` (e.g. Hy4 ``no_think``,
+    Inkling-2 ``none``, GLM / Mistral-Large-4 / Muse ``low``).
+
+    Returns ``None`` when the template already handles ``enable_thinking`` or ``thinking_mode``, or
+    when no recognized off / lowest-effort literal appears in the template source.
+    """
     t = getattr(tok, "chat_template", None)
-    return isinstance(t, str) and "enable_thinking" not in t and "reasoning_effort" in t and "'no_think'" in t
+    if not isinstance(t, str) or "enable_thinking" in t or "thinking_mode" in t:
+        return None
+    if "reasoning_effort" in t:
+        kw = "reasoning_effort"
+    elif "reasoning_strength" in t:
+        kw = "reasoning_strength"
+    else:
+        return None
+    for val in _EFFORT_OFF_CANDIDATES:
+        if f"'{val}'" in t or f'"{val}"' in t:
+            return kw, val
+    return None
 
 
 def _apply_chat_template_safe(
@@ -214,15 +233,31 @@ def _apply_chat_template_safe(
         return None
     norm = _merge_leading_system_messages(msgs)
     has_tools = isinstance(tools, list) and len(tools) > 0
-    extra_rc: dict[str, Any] = {}
-    if reasoning_effort is None and not enable_thinking and _effort_only_template(tok):
-        reasoning_effort = "no_think"
+    explicit_rc: dict[str, Any] = {}
+    inferred_rc: dict[str, Any] = {}
     if reasoning_effort is not None:
-        extra_rc["reasoning_effort"] = str(reasoning_effort)
+        re_str = str(reasoning_effort)
+        tmpl_s = str(getattr(tok, "chat_template", "") or "")
+        if (
+            re_str.strip().lower() in _EFFORT_OFF_ALIASES
+            and f"'{re_str}'" not in tmpl_s
+            and f'"{re_str}"' not in tmpl_s
+        ):
+            inferred = _effort_only_off_kwarg(tok)
+            if inferred is not None:
+                inferred_rc[inferred[0]] = inferred[1]
+            else:
+                explicit_rc["reasoning_effort"] = re_str
+        else:
+            explicit_rc["reasoning_effort"] = re_str
+    elif not enable_thinking:
+        inferred = _effort_only_off_kwarg(tok)
+        if inferred is not None:
+            inferred_rc[inferred[0]] = inferred[1]
     if preserve_thinking is not None:
-        extra_rc["preserve_thinking"] = bool(preserve_thinking)
+        explicit_rc["preserve_thinking"] = bool(preserve_thinking)
 
-    def _try_call(**kwargs: Any) -> tuple[bool, str | None, BaseException | None]:
+    def _try_call(*, strict_value_err: bool = False, **kwargs: Any) -> tuple[bool, str | None, BaseException | None]:
         try:
             rendered = tok.apply_chat_template(
                 norm, tokenize=False, add_generation_prompt=add_generation_prompt, **kwargs,
@@ -230,21 +265,27 @@ def _apply_chat_template_safe(
             if isinstance(rendered, str) and rendered.strip():
                 return True, rendered, None
             return True, None, None
-        except ValueError:
-            if extra_rc:
+        except ValueError as exc:
+            if strict_value_err:
                 raise
-            return False, None, None
+            return False, None, exc
         except Exception as exc:
             return False, None, exc
 
     def _call_with_rc(base_kw: dict[str, Any]) -> tuple[bool, str | None, BaseException | None]:
-        if extra_rc:
-            ok, rendered, exc = _try_call(**base_kw, **extra_rc)
+        if inferred_rc:
+            ok, rendered, exc = _try_call(strict_value_err=False, **base_kw, **explicit_rc, **inferred_rc)
+            if ok:
+                return True, rendered, None
+            if not isinstance(exc, (TypeError, ValueError)):
+                return False, None, exc
+        if explicit_rc:
+            ok, rendered, exc = _try_call(strict_value_err=True, **base_kw, **explicit_rc)
             if ok:
                 return True, rendered, None
             if not isinstance(exc, TypeError):
                 return False, None, exc
-        return _try_call(**base_kw)
+        return _try_call(strict_value_err=False, **base_kw)
 
     if has_tools:
         ok, rendered, exc = _call_with_rc({"enable_thinking": enable_thinking, "tools": tools})
