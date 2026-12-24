@@ -766,6 +766,7 @@ class CaptureShardCoordinator:
         self.enabled, self.shard_root = a.capture_shards > 1, tdir / "capshard"
         self._active_accum_dirs: set[Path] = set()
         self.last_stream_receipts: dict | None = None
+        self.last_capture_slice_secs: dict[int, float] = {}
 
     @staticmethod
     def _drop_accum_dir(d: Path) -> None:
@@ -1284,8 +1285,12 @@ class CaptureShardCoordinator:
                          f"of {sum(p['pool_calls'] for p in parts)}"
                          + (f"; {freed / 1e9:.2f} GB of surplus shards deleted" if freed else ""))
             by: dict[str, list[str]] = {}
+            per_pid_sec: dict[int, float] = {}
             for p in parts:
                 by.setdefault(f"{p['by']}:{p['pid']}", []).append(f"{p['slice']}:{p['sec']:.0f}s")
+                pid_i = int(p.get("pid") or 0)
+                per_pid_sec[pid_i] = per_pid_sec.get(pid_i, 0.0) + max(0.0, float(p.get("sec") or 0.0))
+            self.last_capture_slice_secs = per_pid_sec
             self.log(f"layer {l}: captured in {self.a.capture_shards} slices in {t1 - t0:.0f}s, merged in {time.time() - t1:.1f}s "
                      f"({'; '.join(f'{k} {v}' for k, v in by.items())})")
             from fitq.convert.runtime.stream_budget import build_capshard_stream_receipts
