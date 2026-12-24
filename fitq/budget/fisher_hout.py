@@ -729,6 +729,26 @@ def _merge_one_layer_file(
     return fname, sha
 
 
+def _resolve_merge_workers(procs: int | None, n_jobs: int, sample_bytes: int = 0) -> int:
+    """Choose CPU- and RAM-safe thread count for merging packed ``H_out`` layer files."""
+    if procs is not None:
+        return min(max(1, int(procs)), max(1, int(n_jobs)))
+    try:
+        n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    except OSError:
+        n_cpu = os.cpu_count() or 1
+    cap = min(12, max(1, int(n_cpu)))
+    if sample_bytes > 0:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+        if avail is not None and int(avail) > 0:
+            # Each worker holds ~3x layer bytes transiently (acc + raw read buffer + decoded shard).
+            per_w = max(1, int(sample_bytes) * 3)
+            cap = min(cap, max(1, int((int(avail) * 0.25) // per_w)))
+    return min(cap, max(1, int(n_jobs)))
+
+
 def merge_fisher_hout_shards(
     shard_inputs: list[str | Path],
     out_dir: Path | str,
@@ -793,8 +813,13 @@ def merge_fisher_hout_shards(
     active_dirs = [d for d, _ in non_empty]
     jobs = [(fn, [m["files"][fn] for _, m in non_empty]) for fn in fnames]
 
-    eff_workers = min(4, max(1, os.cpu_count() or 1)) if procs is None else max(1, int(procs))
-    max_workers = min(eff_workers, max(1, len(jobs)))
+    sample_bytes = 0
+    if jobs:
+        try:
+            sample_bytes = int((active_dirs[0] / jobs[0][0]).stat().st_size)
+        except OSError:
+            sample_bytes = 0
+    max_workers = _resolve_merge_workers(procs, len(jobs), sample_bytes=sample_bytes)
     merged_files: dict[str, str] = {}
     if max_workers <= 1:
         for fn, shas in jobs:
@@ -882,10 +907,11 @@ def merge_fisher_hout_shards(
 
 
 def add_fisher_hout_cli_args(parser: argparse.ArgumentParser) -> None:
-    """Register ``--emit-hout`` / ``--hout-sums`` / ``--hout-width-map`` on ``fisher_sens`` CLI."""
+    """Register ``--emit-hout`` / ``--hout-sums`` / ``--hout-width-map`` / ``--prune-hout-shards`` on ``fisher_sens`` CLI."""
     parser.add_argument("--emit-hout", default=None, metavar="DIR", help="Emit fused H_out matrices into DIR during backward")
     parser.add_argument("--hout-sums", default=DEFAULT_HOUT_SUMS, choices=list(SUM_MODES), help="Fused H_out Gram arithmetic")
     parser.add_argument("--hout-width-map", default=None, metavar="FILE", help="Optional width-map JSON to skip exact/plain8 H_out")
+    parser.add_argument("--prune-hout-shards", action="store_true", help="Unlink per-shard H_out layer files after atomic fsynced merge")
 
 
 def configure_multigpu_hout(a: argparse.Namespace, shards: list[dict], merge_argv: list[str]) -> None:
@@ -899,4 +925,4 @@ def configure_multigpu_hout(a: argparse.Namespace, shards: list[dict], merge_arg
         extra += ["--hout-width-map", str(a.hout_width_map)]
     for sh in shards:
         sh["argv"] = [*sh["argv"], *extra, "--emit-hout", str(Path(sh["out"]) / "hout")]
-    merge_argv += ["--emit-hout", str(a.emit_hout)]
+    merge_argv += ["--emit-hout", str(a.emit_hout), "--prune-hout-shards"]

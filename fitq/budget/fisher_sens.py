@@ -2018,7 +2018,7 @@ def main(argv: list[str] | None = None) -> int:
             doc = res["document"]
             if a.emit_hout:
                 from fitq.budget.fisher_hout import merge_fisher_hout_shards
-                hres = merge_fisher_hout_shards(a.merge, a.emit_hout)
+                hres = merge_fisher_hout_shards(a.merge, a.emit_hout, prune_shards=bool(getattr(a, "prune_hout_shards", False)))
                 print(f"[fitq fisher_sens] merged fused H_out -> {hres['path']}", flush=True)
             print(f"[fitq fisher_sens] merged {len(a.merge)} shards ({doc['rows']} rows, P={doc['probes']}) -> {res['path']}", flush=True)
             return 0

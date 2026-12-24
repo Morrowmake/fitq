@@ -481,7 +481,25 @@ def _merge_one(job: tuple) -> tuple:
 
 
 def _merge_files(out: Path, jobs: list, procs: int | None, done, *, prune_shards: bool = False) -> None:
-    eff_workers = min(4, max(1, os.cpu_count() or 1)) if procs is None else max(1, int(procs))
+    if procs is None:
+        try:
+            n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        except OSError:
+            n_cpu = os.cpu_count() or 1
+        eff_workers = min(12, max(1, int(n_cpu)))
+        if jobs:
+            try:
+                sample_b = int((Path(jobs[0][1][0]) / jobs[0][0]).stat().st_size)
+            except OSError:
+                sample_b = 0
+            if sample_b > 0:
+                from fitq.convert.runner import available_host_ram_bytes
+
+                avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+                if avail is not None and int(avail) > 0:
+                    eff_workers = min(eff_workers, max(1, int((int(avail) * 0.25) // max(1, sample_b * 3))))
+    else:
+        eff_workers = max(1, int(procs))
     max_workers = min(eff_workers, len(jobs))
     if max_workers <= 1:
         for n, parts, shas in jobs:
