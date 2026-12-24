@@ -1003,7 +1003,7 @@ def _sign_bytes(n: int) -> int:
 
 def entry_code_params(
     e: dict,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
     *,
     version: int | None = None,
 ) -> tuple[Any, int, int, int, float]:
@@ -1031,7 +1031,7 @@ def _strip_v2_entry(e: dict) -> dict:
     return {k: v for k, v in e.items() if k not in V2_STRIP_RECORD_KEYS}
 
 
-def part_sizes(e: dict, *, version: int = FORMAT_VERSION_20, snapshot: str = "2.0-dev") -> dict:
+def part_sizes(e: dict, *, version: int = FORMAT_VERSION_20, snapshot: str = "2.0") -> dict:
     """{part name: byte count} of a FITQ 2.0 tensor entry by the format rules."""
     kind, shape = e["kind"], e["shape"]
     if kind in MATRIX_KINDS:
@@ -1106,7 +1106,7 @@ def expected_shard_sizes(path_or_header) -> list[int]:
     ver = int(hdr.get("version", 0))
     if ver != FORMAT_VERSION_20:
         raise HxFormatError(f"unsupported container version {ver} (expected {FORMAT_VERSION_20})")
-    snap = str((hdr.get("meta") or {}).get("snapshot", "2.0-dev"))
+    snap = str((hdr.get("meta") or {}).get("snapshot", "2.0"))
     per_shard_payload = [0] * len(shards)
     for n in sorted(hdr["tensors"]):
         e = hdr["tensors"][n]

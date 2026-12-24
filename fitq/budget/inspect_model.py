@@ -101,14 +101,14 @@ def format_missing_table_error(info: dict) -> str:
     )
 
 
-def valid_embedding_modes(fmt: str = "2.0-dev") -> tuple[str, ...]:
+def valid_embedding_modes(fmt: str = "2.0") -> tuple[str, ...]:
     """Return valid ``--embedding`` storage modes for FITQ 2.0."""
     if fmt in ("2.0", "2.0-dev"):
         return VALID_EMBEDDING_20
     raise AutoMapError(f"--format {fmt!r}: expected '2.0' or '2.0-dev'")
 
 
-def valid_table_modes(fmt: str = "2.0-dev") -> tuple[str, ...]:
+def valid_table_modes(fmt: str = "2.0") -> tuple[str, ...]:
     """Return valid ``--table`` storage modes for FITQ 2.0."""
     if fmt in ("2.0", "2.0-dev"):
         return VALID_TABLE_20
@@ -202,7 +202,7 @@ class AllocUnit:
         return self.payload_bytes(width) + self.overhead_bytes
 
 
-def nearest_valid_bits(bpw: float, *, fmt: str = "2.0-dev") -> int | float:
+def nearest_valid_bits(bpw: float, *, fmt: str = "2.0") -> int | float:
     """Return the nearest FITQ 2.0 trellis width in ``VALID_BITS_20`` to ``bpw``."""
     _ = fmt
     best = min(VALID_BITS_20, key=lambda b: (abs(float(b) - float(bpw)), float(b)))
@@ -487,7 +487,7 @@ def _is_quant_scale_sidecar(name: str, all_tensors: dict[str, dict] | None = Non
     ))
 
 
-def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: str = "2.0-dev") -> dict:
+def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: str = "2.0") -> dict:
     """Inspect ``config.json`` + safetensors headers only and build allocation units & memory metadata."""
     if fmt not in ("2.0", "2.0-dev"):
         raise AutoMapError(f"--format {fmt!r}: expected '2.0' or '2.0-dev'")

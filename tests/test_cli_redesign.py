@@ -142,7 +142,7 @@ def test_top_level_cli_commands_and_aliases(tmp_path: Path):
         )
         assert rc.returncode == 0, f"alias={alias} failed: {rc.stderr}"
         plan = json.loads(rc.stdout)
-        assert plan["fitq_format"] == "2.0-dev"
+        assert plan["fitq_format"] == "2.0"
         assert "alloc_mode" not in plan
         assert plan["fast_conversion"] is False
 
@@ -247,7 +247,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     p_bal = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
-    assert p_bal["fitq_format"] == "2.0-dev"
+    assert p_bal["fitq_format"] == "2.0"
     assert "alloc_mode" not in p_bal
     assert p_bal["fast_conversion"] is False
     assert "preset" not in p_bal
@@ -298,7 +298,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     p_low20 = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_big), str(out), "--bpw", "1.25", "--table", "int8", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
-    assert p_low20["fitq_format"] == "2.0-dev"
+    assert p_low20["fitq_format"] == "2.0"
     assert "very low bitrate" in capsys.readouterr().err
 
     with pytest.raises(SystemExit):
@@ -344,7 +344,7 @@ def test_fitq_plan_positional_fitq2_bitrate_menu_and_preflight_card(tmp_path: Pa
     assert r.returncode == 0, r.stderr
     menu = json.loads(r.stdout)
     assert menu["format"] == "fitq-plan-bitrate-menu/1"
-    assert menu["fitq_format"] == "2.0-dev"
+    assert menu["fitq_format"] == "2.0"
     assert [row["bpw"] for row in menu["rows"]] == [2.0, 2.5, 3.0, 3.5, 4.0, 5.0]
     assert all(row["host_table_gb"] > 20.0 for row in menu["rows"])
     assert all(row["gpu_weights_gib"] > 0.0 and row["eta_default"].startswith("~") and row["eta_fast_conversion"].startswith("~") for row in menu["rows"])

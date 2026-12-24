@@ -28,7 +28,7 @@ def _case(root, rows, choice="int8row", *, worker=False):
     state.write_text('{"sig":"abc","phase":"tables"}')
     ck = SimpleNamespace(shape=lambda _: rows.shape, blocks={}, memmap=lambda _: rows, dtype=lambda _: "F32")
     a = SimpleNamespace(low_disk=True, out=root / "out", shard_gb=TARGET / (1 << 30),
-                        table_choice=choice, table="encoded", expert_workers=True)
+                        table_choice=choice, table="encoded", expert_workers=True, format="2.0-dev")
     encode_tables(SimpleNamespace(ck=ck), SimpleNamespace(record_names=NAMES_01.as_dict), [NAME],
                   a, "cpu", SimpleNamespace(phase=lambda _: nullcontext()),
                   lambda name: ChunkStore(name, work=root), lambda _: None, worker_state=state if worker else None)
@@ -65,7 +65,7 @@ def test_singleton_matches_ordinary_with_other_records(tmp_path, monkeypatch, pa
     monkeypatch.setattr(tables, "_default_table_chunk_rows", lambda *args: 4)
     choice = "int8row"
     if packed:
-        choice = CodeChoice("fq4", snapshot="2.0-dev")
+        choice = CodeChoice("fq4", snapshot="2.0")
         # Only search requires acceleration. Exercise scale calculation, full
         # wire packing and digesting with deterministic valid ring states.
         ring = _det_states("fq4", 64, tag="table")

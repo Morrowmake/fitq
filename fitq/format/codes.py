@@ -101,9 +101,9 @@ KNEE_SAFE_KEEP: dict[str, int] = {
 
 _TILE_CLS_CACHE: dict[tuple, type] = {}
 
-SNAPSHOTS = ("2.0-dev", "2.0")
-FORMATS = ("2.0-dev", "2.0")
-SNAPSHOT = "2.0-dev"
+SNAPSHOTS = ("2.0", "2.0-dev")
+FORMATS = ("2.0", "2.0-dev")
+SNAPSHOT = "2.0"
 
 _KEEP_RX = re.compile(r"keep([1-9]\d*)")
 
@@ -143,7 +143,7 @@ def snapshot_of(meta: dict | None) -> str:
     s = (meta or {}).get("snapshot")
     if isinstance(s, str) and s in ("0.1", "0.2", "1.0", "2.0-dev", "2.0"):
         return s
-    return "2.0-dev"
+    return "2.0"
 
 
 def code_name(name, snapshot: str | None = None):
@@ -172,7 +172,7 @@ def read_code_set(code: str, snap: str, V: int | None = None, centre: float | No
         raise ValueError(
             f"FITQ 1.0 code {code!r} is not supported in FITQ 2.0 (use fq0p5..fq6; FITQ 1.0 is archived separately)"
         )
-    return snap if snap in SNAPSHOTS else "2.0-dev"
+    return snap if snap in SNAPSHOTS else "2.0"
 
 
 def known_code(code) -> bool:

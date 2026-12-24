@@ -152,7 +152,7 @@ def _make_stub_moe_dir(root: Path, *, n_layers: int = 4, n_experts: int = 16) ->
 
 def _make_heavy_sens_dir(sdir: Path, *, n_layers: int = 4, n_experts: int = 16, fmt: str = "2.0-dev") -> Path:
     sdir.mkdir(parents=True, exist_ok=True)
-    is_20 = fmt == "2.0-dev"
+    is_20 = fmt in ("2.0", "2.0-dev")
     w_order = automap.WIDTH_ORDER_20 if is_20 else automap.WIDTH_ORDER
     w_mse = automap.WIDTH_MSE_20 if is_20 else automap.WIDTH_MSE
     units: dict[str, dict[str, float]] = {}

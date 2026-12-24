@@ -348,11 +348,11 @@ def validate_targeting_opts(
 
     tbl_mode = normalize_table_mode(opts.get("table"))
     if tbl_mode is not None:
-        v_tbl = valid_table_modes("2.0-dev")
+        v_tbl = valid_table_modes("2.0")
         if tbl_mode not in v_tbl:
             raise error_cls(f"--table {opts.get('table')!r} is not supported in FITQ 2.0; expected exact | int8 | fq2..fq6")
     emb_mode = normalize_embedding_mode(opts.get("embedding"))
-    v_emb = valid_embedding_modes("2.0-dev")
+    v_emb = valid_embedding_modes("2.0")
     if emb_mode not in v_emb:
         raise error_cls(f"--embedding {opts.get('embedding')!r} is not supported in FITQ 2.0; expected exact | int8 | fq2..fq6")
     vis_mode = normalize_vision_mode(opts.get("vision"))
@@ -381,7 +381,7 @@ def build_automap_kwargs(
         "rot_in_sharded_max": opts.get("rot_in_sharded_max", 128),
         "sensitivity_dir": opts["sensitivity"] if sensitivity_dir is None else sensitivity_dir,
         "model_settings": opts["model_settings"],
-        "fmt": "2.0-dev",
+        "fmt": "2.0",
     }
     if uniform_bits is not None:
         kw["uniform_bits"] = uniform_bits

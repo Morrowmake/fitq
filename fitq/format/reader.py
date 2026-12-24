@@ -106,7 +106,7 @@ def _check_entry(
     name: str,
     e: dict,
     tensors: dict,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
     *,
     legacy: bool = False,
     version: int = FORMAT_VERSION_20,

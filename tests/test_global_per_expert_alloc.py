@@ -516,7 +516,7 @@ def test_global_per_expert_fitq20_14code_ladder_budget_and_max_codes(tmp_path: P
             per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
         )
         assert res_g["summary"]["solver"] == "global_per_expert_dp"
-        assert res_g["summary"]["fitq_format"] == "2.0-dev"
+        assert res_g["summary"]["fitq_format"] == "2.0"
         assert res_g["summary"]["predicted_bpw"] <= bpw + 1e-4
         g_map = res_g["width_map"]["groups"]
         for k, w in g_map.items():

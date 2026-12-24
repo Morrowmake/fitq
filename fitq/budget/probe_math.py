@@ -73,14 +73,14 @@ _WIDTH_SORT_ORDER: dict[str, float] = {
 }
 
 
-def width_mse_map(fmt: str = "2.0-dev") -> dict[str, float]:
+def width_mse_map(fmt: str = "2.0") -> dict[str, float]:
     """Return normalized Gaussian MSE lookup map for FITQ 2.0."""
     if fmt in ("2.0", "2.0-dev"):
         return dict(WIDTH_MSE)
     raise ValueError(f"unsupported FITQ format {fmt!r}; expected '2.0' or '2.0-dev'")
 
 
-def width_order_for(fmt: str = "2.0-dev") -> tuple[str, ...]:
+def width_order_for(fmt: str = "2.0") -> tuple[str, ...]:
     """Return canonical ordered width keys for FITQ 2.0."""
     if fmt in ("2.0", "2.0-dev"):
         return WIDTH_ORDER

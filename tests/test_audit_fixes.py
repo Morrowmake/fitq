@@ -1574,7 +1574,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     # Compute exact feasible target_gb for tiny model
     a_probe = fq_plan.parser().parse_args(["--model", str(mdir), "--bpw", "4.0"])
     p_probe = fq_plan.compute_plan(mdir, fq_plan.parse_targeting_options(a_probe))
-    assert p_probe["summary"]["fitq_format"] == "2.0-dev"
+    assert p_probe["summary"]["fitq_format"] == "2.0"
     feas_gb = f"{p_probe['summary']['disk_gb']:.6f}"
 
     def _run_q(*args: str, use_raw: bool = False) -> tuple[int, dict | None, str]:
@@ -1604,7 +1604,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
         rc_p = fq_plan.main(["--model", str(mdir), *target_args, "--json"])
         cap_p = capsys.readouterr()
         assert rc_p == 0, cap_p.err
-        assert json.loads(cap_p.out)["summary"]["fitq_format"] == "2.0-dev"
+        assert json.loads(cap_p.out)["summary"]["fitq_format"] == "2.0"
 
     # 2. Fixed --bits or --width-map -> two-sided, NO sensitivity
     for fixed_args in (("--bits", "4"), ("--width-map", str(wmap_path))):
@@ -1624,7 +1624,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     rc_pb = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
     cap_pb = capsys.readouterr()
     assert rc_pb == 0, cap_pb.err
-    assert json.loads(cap_pb.out)["summary"]["fitq_format"] == "2.0-dev"
+    assert json.loads(cap_pb.out)["summary"]["fitq_format"] == "2.0"
 
     # 3. --sensitivity DIR -> reuses --sensitivity (no sensitivity stage)
     rc_s, doc_s, err_s = _run_q("--bpw", "4.0", "--sensitivity", str(sens_dir), use_raw=True)

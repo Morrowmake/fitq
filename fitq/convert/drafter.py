@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|dense)\.weight$"
 PACKED_KINDS = ("fq4", "fq5", "fq6")
 KINDS = ("exact", "int8", "plain8") + PACKED_KINDS
-FORMATS = ("2.0-dev",)
+FORMATS = ("2.0", "2.0-dev")
 ROLE = "drafter"
 HOT_VOCAB_RECORD = "hot_vocab"
 FILE_EXT = ".fitq"
@@ -415,7 +415,7 @@ def convert(
     linear_re: str = LINEAR_RE,
     seed: int = 0,
     rot_in_max: int | None = None,
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     log=print,
     converter: dict | None = None,
     effort: str | None = None,
@@ -434,9 +434,9 @@ def convert(
     from fitq.format.hadamard import Rotations
     from fitq.format.records import ExactTensor
 
-    if fmt == "2.0":
-        fmt = "2.0-dev"
-    if fmt != "2.0-dev":
+    if fmt == "2.0-dev":
+        fmt = "2.0"
+    if fmt != "2.0":
         raise SystemExit(f"unsupported format {fmt!r}: FITQ 2.0 drafter emits FITQ 2.0 folders only")
     if linear not in KINDS:
         raise SystemExit(
@@ -582,7 +582,7 @@ def convert(
             seeds={"rotation": seed},
             snapshot=fmt,
             names=file_names.as_dict(),
-            **({"a8_block_size": 128} if (fmt == "2.0-dev" and eff_rot_in_max != 1) else {}),
+            **({"a8_block_size": 128} if (fmt in ("2.0", "2.0-dev") and eff_rot_in_max != 1) else {}),
         )
         if out_is_folder:
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -673,7 +673,7 @@ def main(argv=None) -> int:
     from fitq.format.container import HxFormatError
     try:
         convert(
-            a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, "2.0-dev",
+            a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, "2.0",
             effort=a.effort, device=a.device, hot_vocab=a.hot_vocab, pin_target_weights=a.pin_target_weights,
             starts=a.starts,
         )

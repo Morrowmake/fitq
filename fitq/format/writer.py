@@ -744,7 +744,7 @@ class Writer:
         sizes = {n: {p: nb for p, (_, nb) in loc.items()} for n, loc in self.spool.items()}
         self._spool.flush()
         folder, manifest_path, stem = _v2_target_paths(self.path)
-        snap = str(meta.get("snapshot", "2.0-dev"))
+        snap = str(meta.get("snapshot", "2.0"))
         plan = plan_safetensors_shards(
             self.entries,
             sizes,
@@ -1023,7 +1023,7 @@ class DirectWriter:
         self._v2_manifest_path: Path | None = None
         self._v2_plan: dict | None = None
         self._v2_meta: dict | None = None
-        self._v2_snap: str = "2.0-dev"
+        self._v2_snap: str = "2.0"
         self._phase = _DirectPhase.PLANNING
         self._put: set = set()
         self.names = names
@@ -1111,7 +1111,7 @@ class DirectWriter:
         _close_checks(self.entries, meta, str(self.path), self.names)
         container_version_for_snapshot(meta.get("snapshot"))
         folder, manifest_path, stem = _v2_target_paths(self.path)
-        snap = str(meta.get("snapshot", "2.0-dev"))
+        snap = str(meta.get("snapshot", "2.0"))
         plan = plan_safetensors_shards(
             self.entries,
             self.sizes,
@@ -1669,7 +1669,7 @@ def _pool_init(
     counter,
     stop,
     threads: int,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
     res_cond=None,
     res_bytes=None,
     res_active=None,

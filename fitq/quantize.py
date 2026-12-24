@@ -1648,7 +1648,7 @@ def _patch_convert_argv_from_plan_map(
             fmt_in_out = (
                 out[out.index("--format") + 1]
                 if ("--format" in out and out.index("--format") + 1 < len(out))
-                else "2.0-dev"
+                else "2.0"
             )
             new_code = default_code(rec["bits"], snapshot=fmt_in_out)
             if "--effort" in out:

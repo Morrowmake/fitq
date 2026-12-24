@@ -269,7 +269,7 @@ def project_single_width_curve(
     kl_ref: float,
     ref_width: str = "fq3",
     *,
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     allowed_widths: tuple[str, ...] | None = None,
 ) -> dict[str, float]:
     """Project a single measured Fisher KL at ``ref_width`` across all FITQ codes via ``codes_fitq20.json`` MSE ratios."""
@@ -291,7 +291,7 @@ def project_single_width_curve(
     return curve
 
 
-def clamp_monotone_curve(curve: dict[str, float], *, fmt: str = "2.0-dev") -> dict[str, float]:
+def clamp_monotone_curve(curve: dict[str, float], *, fmt: str = "2.0") -> dict[str, float]:
     """Clamp negative values and enforce monotone non-increasing KL across increasing bitrates."""
     w_order = width_order_for(fmt)
     out: dict[str, float] = {}
@@ -623,9 +623,9 @@ def _finalize_fisher_document(
                 unit_score = float(s_agg["session_kl"])
             else:
                 unit_score = float(agg["macro_kl"])
-            units_out[uid] = project_single_width_curve(unit_score, ref_w, fmt="2.0-dev")
+            units_out[uid] = project_single_width_curve(unit_score, ref_w, fmt="2.0")
             for d in domains:
-                domain_units[d][uid] = project_single_width_curve(agg["per_domain"].get(d, 0.0), ref_w, fmt="2.0-dev")
+                domain_units[d][uid] = project_single_width_curve(agg["per_domain"].get(d, 0.0), ref_w, fmt="2.0")
                 domain_signed_diag[d][uid] = {
                     "kl_ref": round(float(agg["per_domain"].get(d, 0.0)), 10),
                     "mean_signed_a": round(float(agg["per_domain_signed"].get(d, 0.0)), 10),
@@ -655,8 +655,8 @@ def _finalize_fisher_document(
                             "mean_signed_a": round(float(agg["per_domain_signed"].get(d, 0.0)), 10),
                         }
             # Fill missing widths via nearest measured MSE ratio and clamp monotone
-            w_mse = width_mse_map("2.0-dev")
-            w_ord = width_order_for("2.0-dev")
+            w_mse = width_mse_map("2.0")
+            w_ord = width_order_for("2.0")
             full_c: dict[str, float] = {}
             for w in w_ord:
                 if w in raw_curve:
@@ -664,7 +664,7 @@ def _finalize_fisher_document(
                 else:
                     nw = min(raw_curve, key=lambda mw: abs(w_mse[mw] - w_mse[w]))
                     full_c[w] = raw_curve[nw] * (w_mse[w] / max(w_mse[nw], 1e-18))
-            units_out[uid] = clamp_monotone_curve(full_c, fmt="2.0-dev")
+            units_out[uid] = clamp_monotone_curve(full_c, fmt="2.0")
             for d in domains:
                 dc: dict[str, float] = {}
                 for w in w_ord:
@@ -673,7 +673,7 @@ def _finalize_fisher_document(
                     else:
                         nw = min(dom_raw[d], key=lambda mw: abs(w_mse[mw] - w_mse[w]))
                         dc[w] = dom_raw[d][nw] * (w_mse[w] / max(w_mse[nw], 1e-18))
-                domain_units[d][uid] = clamp_monotone_curve(dc, fmt="2.0-dev")
+                domain_units[d][uid] = clamp_monotone_curve(dc, fmt="2.0")
 
     if head_unit is not None and a_head_by_spec is not None and DEFAULT_HEAD_SPEC in a_head_by_spec:
         agg_h = aggregate_linear_macro_kl(
@@ -686,10 +686,10 @@ def _finalize_fisher_document(
             head_kl6 = max(0.0, float(s_agg_h["session_kl"])) * HEAD_STANDIN_CALIB_20
         else:
             head_kl6 = max(0.0, float(agg_h["macro_kl"])) * HEAD_STANDIN_CALIB_20
-        units_out["head"] = project_single_width_curve(head_kl6, "fq6", fmt="2.0-dev", allowed_widths=HEAD_ALLOWED_20)
+        units_out["head"] = project_single_width_curve(head_kl6, "fq6", fmt="2.0", allowed_widths=HEAD_ALLOWED_20)
         for d in domains:
             h_d = max(0.0, float(agg_h["per_domain"].get(d, 0.0))) * HEAD_STANDIN_CALIB_20
-            domain_units[d]["head"] = project_single_width_curve(h_d, "fq6", fmt="2.0-dev", allowed_widths=HEAD_ALLOWED_20)
+            domain_units[d]["head"] = project_single_width_curve(h_d, "fq6", fmt="2.0", allowed_widths=HEAD_ALLOWED_20)
 
     # Empirical-Bayes per-expert Fisher aggregation (usage-weighted & blended floored-freq x per-hit)
     expert_fisher_out: dict[str, Any] | None = None
@@ -787,7 +787,7 @@ def _finalize_fisher_document(
     return {
         "format": FISHER_SENS_SCHEMA,
         "schema": FISHER_SENS_SCHEMA,
-        "fitq_format": "2.0-dev",
+        "fitq_format": "2.0",
         "method": FISHER_METHOD,
         "model": str(model_path),
         "rows": int(len(row_domains)),

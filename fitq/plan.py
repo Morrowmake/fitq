@@ -40,7 +40,7 @@ class PlanError(ValueError):
 
 def _bits_arg(raw: str) -> int | float:
     try:
-        return parse_bits(raw, snapshot="2.0-dev")
+        return parse_bits(raw, snapshot="2.0")
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
 

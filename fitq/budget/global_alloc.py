@@ -131,7 +131,7 @@ def expert_kind_of_unit(u: Any) -> str:
 
 
 def _width_tables_for_fmt(
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     *,
     width_bits: dict[str, float] | None = None,
     width_mse: dict[str, float] | None = None,
@@ -299,7 +299,7 @@ def debias_sensitivity_doc(
         return {}
     if str(doc.get("method") or "").startswith("fisher_1bwd") or (doc.get("schema") or doc.get("format")) == "fitq-sensitivity/2":
         return {k: (dict(v) if isinstance(v, dict) else v) for k, v in raw_map.items()}
-    eff_fmt = fmt or "2.0-dev"
+    eff_fmt = fmt or "2.0"
     width_bits, _, sens_alias = _width_tables_for_fmt(eff_fmt)
 
     dom_units = doc.get("domain_units")
@@ -396,7 +396,7 @@ def apply_depth_rebalance(
     sens_curves: dict[str, dict[str, float]],
     units: list[Any],
     *,
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     beta: float = DEPTH_REBALANCE_BETA_DEFAULT,
     min_layers: int = DEPTH_REBALANCE_MIN_LAYERS,
     detrend: bool | None = None,
@@ -981,7 +981,7 @@ def solve_global_per_expert(
     expert_safe_floor: bool = False,
     allowed_expert_widths: tuple[str, ...] | None = None,
     cand_widths: tuple[str, ...] | None = None,
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     width_bits: dict[str, float] | None = None,
     width_mse: dict[str, float] | None = None,
     floor_dense_widths: dict[str, str] | None = None,

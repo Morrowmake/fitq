@@ -250,7 +250,7 @@ def _load_sensitivity_costs(
     *,
     head_unit: AllocUnit | None = None,
     st=None,
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     debias_dense: bool = False,
 ) -> dict[str, dict[str, float]]:
     """Load per-unit sensitivity KL damage curves from ``sensitivity_dir`` (JSON file or directory of JSON tables)."""
@@ -355,7 +355,7 @@ def apply_dense_dip_shrinkage(
     sens_curves: dict[str, dict[str, float]],
     units: list[AllocUnit],
     *,
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     dip_ratio: float = DENSE_DIP_SHRINK_RATIO,
     blend_weight: float = DENSE_DIP_SHRINK_BLEND,
     neighbor_radius: int = DENSE_DIP_NEIGHBOR_RADIUS,
@@ -486,7 +486,7 @@ _ROUTED_ENERGY_MAX_MEDIAN_MULT: float = 20.0
 _EXPERT_ROLE_MSE_CACHE_20: dict[str, dict[str, float]] | None = None
 
 
-def _load_expert_role_mses(fmt: str = "2.0-dev") -> dict[str, dict[str, float]]:
+def _load_expert_role_mses(fmt: str = "2.0") -> dict[str, dict[str, float]]:
     """Load role-specific FITQ 2.0 MSE curves from ``codes_fitq20.json`` for ``gate_up`` and ``down`` experts.
 
     Normalized so ``fq3`` equals its ladder Gaussian MSE, preserving sensitivity curve scale.
@@ -706,7 +706,7 @@ def _evaluate_per_expert_option(
     beta: float = 0.5,
     usage_res: tuple[list[float], list[float]] | None = None,
     allowed_widths: tuple[str, ...] | None = None,
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     max_codes: int | None = None,
 ) -> dict | None:
     """Solve & price a per-expert MoE option at mean width ``layer_width``."""
@@ -958,7 +958,7 @@ def generate(
     within_layer_mode: str | None = None,
     role_widths: dict[str, tuple[str, ...]] | list[str] | None = None,
     rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
-    fmt: str = "2.0-dev",
+    fmt: str = "2.0",
     max_expert_codes_per_layer: int | None = None,
     personal_sensitivity_dir: Path | str | None = None,
     expert_safe_floor: bool | None = None,
@@ -989,7 +989,7 @@ def generate(
         )
     if fmt not in ("2.0", "2.0-dev"):
         raise AutoMapError(f"unsupported format {fmt!r}: FITQ 2.0 converter emits FITQ 2.0 only")
-    fmt = "2.0-dev"
+    fmt = "2.0"
     if max_expert_codes_per_layer is not None and (
         isinstance(max_expert_codes_per_layer, bool) or int(max_expert_codes_per_layer) not in (0, 1, 2, 3)
     ):

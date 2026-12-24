@@ -59,7 +59,7 @@ def effective_rot_in_max(a) -> int | None:
     try:
         return resolve_rot_in_max(
             getattr(a, "rot_in_max", DEFAULTS["rot_in_max"]),
-            fitq_fmt=str(getattr(a, "format", "2.0-dev")),
+            fitq_fmt=str(getattr(a, "format", "2.0")),
             single_node=bool(getattr(a, "single_node", False)),
             explicit=bool(getattr(a, "_rot_in_max_explicit", False)),
         )
@@ -218,7 +218,7 @@ def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, sta
         if rots is None:
             dev = "cuda" if torch.cuda.is_available() else "cpu"
             rots = Rotations(0, dev, DEFAULT_ROT_IN_MAX_20, None)
-        choice = CodeChoice(code_name, eff or None, None, "auto", snapshot="2.0-dev", starts=starts)
+        choice = CodeChoice(code_name, eff or None, None, "auto", snapshot="2.0", starts=starts)
         key = f"VISION.in.{name.removesuffix('.weight')}"
         U = rots.get(key, K)
         si_key = key if U.b > 1 else None
@@ -265,7 +265,7 @@ def _bits_arg(raw: str) -> int | float:
     """Parse --bits for argparse: accepts FITQ 2.0 (0.5..6) widths."""
     from fitq.format.codes import parse_bits
     try:
-        return parse_bits(raw, snapshot="2.0-dev")
+        return parse_bits(raw, snapshot="2.0")
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
 
@@ -319,8 +319,8 @@ def parser():
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--code", default=None,
                    help="FITQ 2.0 trellis code for --bits (default: fq0p5 .. fq6)")
-    p.add_argument("--format", default="2.0-dev", choices=["2.0-dev", "2.0"],
-                   help="FITQ 2.0 format identifier (default: 2.0-dev; '2.0' accepted as alias)")
+    p.add_argument("--format", default="2.0", choices=["2.0", "2.0-dev"],
+                   help="FITQ 2.0 format identifier (default: 2.0; '2.0-dev' accepted as alias)")
     p.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
                    help="cyclic tail-biting multi-start count for FITQ 2.0 codes (default: 1; 2 or 4 opt-in)")
     p.add_argument("--allow-lowbit", action="store_true",
@@ -567,7 +567,7 @@ KIND_DEFAULTS = {"dense": {"upstream_lambda": 0.5, "upstream_rho": 0.25}, "moe":
 def code_set_of(a) -> str:
     """Return the FITQ 2.0 code set snapshot of the run's ``--format``."""
     from fitq.format.codes import code_set
-    return code_set(getattr(a, "format", "2.0-dev"))
+    return code_set(getattr(a, "format", "2.0"))
 
 
 def kind_defaults(a, st, argv) -> None:
@@ -641,7 +641,7 @@ def effective_starts(a) -> int:
 
 def recipe_of(a, choice, st=None) -> dict:
     defaults = dict(model_defaults(st))
-    defaults["rot_in_max"] = resolve_rot_in_max(defaults.get("rot_in_max"), fitq_fmt="2.0-dev")
+    defaults["rot_in_max"] = resolve_rot_in_max(defaults.get("rot_in_max"), fitq_fmt="2.0")
     if a.onesided is None:
         a.onesided = defaults["onesided"]
     a.rot_in_max = effective_rot_in_max(a)
@@ -656,7 +656,7 @@ def recipe_of(a, choice, st=None) -> dict:
         dev["single_node"] = True
     if effective_starts(a) != 1:
         r["starts"] = dev["starts"] = effective_starts(a)
-    r["format"] = dev["format"] = getattr(a, "format", "2.0-dev")
+    r["format"] = dev["format"] = getattr(a, "format", "2.0")
     for k, v in defaults.items():
         if v is not None and getattr(a, k) != v and k not in CHUNKING:   # chunking: recorded, never a deviation
             dev[k] = canonical_value(getattr(a, k)) if k in CODE_OPTS else getattr(a, k)

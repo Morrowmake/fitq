@@ -405,7 +405,7 @@ def test_eval_multigpu_cuda_fitq2_exact_parity_and_planted_fault(tmp_path: Path)
     vrep = verify_target(quant_dir, check_payloads=True)
     assert vrep["ok"], f"FITQ 2.0-dev verify failed: {vrep['errors']}"
     assert vrep["version"] == FORMAT_VERSION_20
-    assert vrep["snapshot"] == "2.0-dev"
+    assert vrep["snapshot"] == "2.0"
 
     # Determine 2 physical GPU IDs respecting any parent CUDA_VISIBLE_DEVICES
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")

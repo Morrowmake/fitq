@@ -1008,7 +1008,7 @@ def run_fisher_sensitivity(
     # Rows are divided among all shards, memory only among those on this machine.
     sh_here = resolve_shards_here(shards_here, sh_num)
     here_idx = sh_idx % sh_here
-    info = inspect_model(model_path, model_settings=model_settings, fmt="2.0-dev")
+    info = inspect_model(model_path, model_settings=model_settings, fmt="2.0")
     units_meta: list[AllocUnit] = list(info["units"])
     head_unit: AllocUnit | None = info.get("lm_head_unit")
     st = info.get("settings")
@@ -1804,7 +1804,7 @@ def run_fisher_sensitivity(
         shard_doc: dict[str, Any] = {
             "format": FISHER_SHARD_SCHEMA,
             "schema": FISHER_SHARD_SCHEMA,
-            "fitq_format": "2.0-dev",
+            "fitq_format": "2.0",
             "method": FISHER_METHOD,
             "model": str(model_path),
             "shard": int(sh_idx),
@@ -1911,7 +1911,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cuda")
     p.add_argument("--gpus", default=None, help="Multi-GPU row sharding IDs (e.g. 0,1,2,3 or auto)")
     p.add_argument("--model-settings", default=None)
-    p.add_argument("--format", default="2.0-dev", choices=["2.0-dev", "2.0"])
+    p.add_argument("--format", default="2.0", choices=["2.0", "2.0-dev"])
     p.add_argument("--max-rows", type=int, default=DEFAULT_ROWS)
     p.add_argument("--max-tokens", default=str(DEFAULT_MAX_TOKENS))
     p.add_argument("--probes", type=int, default=DEFAULT_PROBES)

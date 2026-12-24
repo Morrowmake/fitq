@@ -11,7 +11,7 @@ import re
 import torch
 
 from fitq.convert.runtime import low_disk as ld
-from fitq.format import tables, writer as fmt
+from fitq.format import codes as _codes, tables, writer as fmt
 from fitq.format.codes import CodeChoice
 from fitq.format.header import _code_fields, part_sizes, FORMAT_VERSION_20
 
@@ -51,7 +51,7 @@ def eligible(a, arch, name, directory, key):
                    for suffix in ("stripes", "scale.bin", data_key + ".bin"))
 
 
-def encode(path, folder, name, shape, choice, read_rows, ranges, names, device):
+def encode(path, folder, name, shape, choice, read_rows, ranges, names, device, *, snapshot=None):
     work = path.parents[2]
     ld.check(not ld.safe(path).exists(), "direct table already exists")
     sig = json.loads(ld.safe(work / "state.json").read_bytes())["sig"]
@@ -67,7 +67,8 @@ def encode(path, folder, name, shape, choice, read_rows, ranges, names, device):
         entry.update(kind="int8row")
     sizes = part_sizes(entry, version=FORMAT_VERSION_20)
     ld.check(sizes == {"scale": rows * 2, data_key: rows * row_bytes}, "wrong table layout")
-    plan = fmt.plan_safetensors_shards({name: entry}, {name: sizes}, shard_bytes=1)
+    eff_snap = snapshot or _codes.SNAPSHOT
+    plan = fmt.plan_safetensors_shards({name: entry}, {name: sizes}, shard_bytes=1, snapshot=eff_snap)
     lay = plan["shard_layouts"][0]
     offsets = plan["offs"][name]
     intent = ld.safe(path.with_suffix(".direct"))

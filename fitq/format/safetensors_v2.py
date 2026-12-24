@@ -55,7 +55,7 @@ def is_pad_tensor_name(st_name: str) -> bool:
     return st_name == SHARD_PAD_TENSOR or st_name.startswith(PAD_TENSOR_PREFIX)
 
 
-def quantization_config_dict(snapshot: str = "2.0-dev", manifest: str = MANIFEST_NAME) -> dict[str, str]:
+def quantization_config_dict(snapshot: str = "2.0", manifest: str = MANIFEST_NAME) -> dict[str, str]:
     """Tiny ``quantization_config`` object embedded in ``config.json`` (never dumps per-tensor lists)."""
     return {
         "quant_method": QUANT_METHOD,
@@ -68,7 +68,7 @@ def quantization_config_dict(snapshot: str = "2.0-dev", manifest: str = MANIFEST
 def render_config_with_quantization_config(
     raw_config_bytes: bytes,
     *,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
     manifest: str = MANIFEST_NAME,
 ) -> bytes:
     """Return ``config.json`` UTF-8 bytes with the compact ``quantization_config`` block injected."""
@@ -82,7 +82,7 @@ def render_config_with_quantization_config(
 def inject_quantization_config(
     config_path: Path | str,
     *,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
     manifest: str = MANIFEST_NAME,
 ) -> dict[str, Any]:
     """Atomically inject compact ``quantization_config`` into ``config.json`` and return its ``source_files`` entry."""
@@ -102,7 +102,7 @@ def safetensors_part_spec(
     entry: dict[str, Any],
     part_name: str,
     *,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
 ) -> tuple[str, str, list[int], int, bool]:
     """Map a logical FITQ 2.0 ``(tensor_name, entry, part_name)`` to its standard safetensors descriptor.
 
@@ -186,7 +186,7 @@ def safetensors_part_spec(
     raise HxFormatError(f"{name}: unsupported FITQ 2.0 tensor kind {kind!r}")
 
 
-def safetensors_part_map_for_entry(name: str, entry: dict[str, Any], *, snapshot: str = "2.0-dev") -> dict[str, str]:
+def safetensors_part_map_for_entry(name: str, entry: dict[str, Any], *, snapshot: str = "2.0") -> dict[str, str]:
     """Return canonical ``{logical_part_name: st_tensor_name}`` for a FITQ 2.0 tensor entry."""
     from fitq.format.header import FORMAT_VERSION_20, part_sizes
 
@@ -210,7 +210,7 @@ def _encode_padded_st_header(hdr_dict: dict[str, Any]) -> bytes:
 def build_safetensors_shard_layout(
     items: list[tuple[str, str, str, str, list[int], int, bool]],
     *,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
     manifest_name: str = MANIFEST_NAME,
 ) -> dict[str, Any]:
     """Deterministically lay out one FITQ 2.0 safetensors shard with 256 B tensor alignment and 16 KiB shard size.
@@ -360,7 +360,7 @@ def plan_safetensors_shards(
     shard_bytes: int = 0,
     stem: str = "model",
     split_groups: bool = True,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
     manifest_name: str = MANIFEST_NAME,
 ) -> dict[str, Any]:
     """Deterministically plan FITQ 2.0 safetensors shards (single or multi-shard) with full alignment.
@@ -480,7 +480,7 @@ def build_safetensors_index(
     weight_map: dict[str, str],
     total_size: int,
     *,
-    snapshot: str = "2.0-dev",
+    snapshot: str = "2.0",
 ) -> bytes:
     """Build standard Hugging Face ``model.safetensors.index.json`` UTF-8 bytes."""
     doc = {

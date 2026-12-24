@@ -20,7 +20,7 @@ from typing import Any
 from fitq.convert.runtime.ux import _probe_free_disk_bytes, format_duration
 from fitq.probe import probe_hardware
 
-DEFAULT_FORMAT = "2.0-dev"
+DEFAULT_FORMAT = "2.0"
 DEFAULT_PLAN_BITRATES: tuple[float, ...] = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0)
 LOWBIT_WARN_BPW_20 = 1.5
 
@@ -60,12 +60,12 @@ def parse_size_gb(raw: str | float | int) -> float:
 
 
 def normalize_format_arg(raw: str | None, *, default: str = DEFAULT_FORMAT) -> str:
-    """Normalize FITQ 2.0 format identifier (``2.0`` / ``2.0-dev`` -> ``2.0-dev``)."""
+    """Normalize FITQ 2.0 format identifier (``2.0`` / ``2.0-dev`` -> ``2.0``)."""
     if raw is None or str(raw).strip() == "":
         return default
     s = str(raw).strip().lower()
     if s in ("2.0", "2.0-dev", "2"):
-        return "2.0-dev"
+        return "2.0"
     raise ValueError(f"unsupported format {raw!r}: FITQ 2.0 converter emits FITQ 2.0 only")
 
 
@@ -164,7 +164,7 @@ def format_convert_preflight_card(
     sizing = plan.get("sizing") or {}
     am = plan.get("auto_width_map") or {}
     fitq_fmt = str(plan.get("fitq_format") or DEFAULT_FORMAT)
-    fmt_hdr = "FITQ 2.0" if fitq_fmt == "2.0-dev" else f"FITQ {fitq_fmt}"
+    fmt_hdr = "FITQ 2.0" if fitq_fmt in ("2.0", "2.0-dev") else f"FITQ {fitq_fmt}"
 
     model_name = Path(str(plan.get("model") or "model")).name
     n_layers = int(info.get("n_layers") or am.get("n_layers") or 0)

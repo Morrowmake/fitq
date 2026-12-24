@@ -899,7 +899,7 @@ def build_all_sensitivity_stages(
     seed_val: int,
     max_host_ram_bytes: int | None,
     per_expert_opt: bool | None,
-    fitq_fmt: str = "2.0-dev",
+    fitq_fmt: str = "2.0",
     emit_hout_general: Path | None = None,
     emit_hout_personal: Path | None = None,
     hout_sums: str = "split",

@@ -313,7 +313,7 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
                     from fitq.format.codes import ALL_CODES, code_info
                     vc = vmode.partition(":")[0]
                     if vc in ALL_CODES and info["shape"][0] % 16 == 0 and info["shape"][1] % 16 == 0:
-                        est_b = numel * float(code_info(vc, snapshot="2.0-dev")["bits"]) / 8
+                        est_b = numel * float(code_info(vc, snapshot="2.0")["bits"]) / 8
                     else:
                         est_b = nb
                 else:

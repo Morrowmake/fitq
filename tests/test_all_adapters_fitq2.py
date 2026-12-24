@@ -384,7 +384,7 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
         assert groups, f"{st.name}: empty width_map groups"
         bad_w = {k: w for k, w in groups.items() if w not in valid_20_widths}
         assert not bad_w, f"{st.name}: non-2.0-dev widths emitted: {list(bad_w.items())[:5]}"
-        assert gen["summary"]["fitq_format"] == "2.0-dev"
+        assert gen["summary"]["fitq_format"] == "2.0"
 
         # fitq plan parity with automap.generate
         p_args = plan_mod.parser().parse_args([
@@ -393,19 +393,19 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
         ])
         p_res = plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_args))
         assert p_res["width_map"] == gen["width_map"], f"{st.name}: fitq plan --format 2.0-dev drifted from automap!"
-        assert p_res["summary"]["fitq_format"] == "2.0-dev"
+        assert p_res["summary"]["fitq_format"] == "2.0"
 
         # widthmap.load + widthmap.resolve under SNAPSHOT="2.0-dev"
         wm_path = tmp_path / f"wm_{st.name}.json"
         automap.write_width_map(gen["width_map"], wm_path)
         prev_snap = fitq_codes.SNAPSHOT
         try:
-            fitq_codes.set_snapshot("2.0-dev")
+            fitq_codes.set_snapshot("2.0")
             fitq_settings.for_model(mdir, file=st.path)
             loaded_groups, _ = fitq_widthmap.load(wm_path)
             ck = Checkpoint(mdir)
             unit_roles = fitq_widthmap.units(ck)
-            base_c = fitq_codes.CodeChoice("fq3", snapshot="2.0-dev", starts=2)
+            base_c = fitq_codes.CodeChoice("fq3", snapshot="2.0", starts=2)
             resolved = fitq_widthmap.resolve(
                 loaded_groups, unit_roles, base_c, {}, allow_split=False, st=ck.settings,
             )
@@ -413,7 +413,7 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
             for u_name, ch in resolved.items():
                 if isinstance(ch, fitq_codes.CodeChoice):
                     assert ch.name in fitq_codes.CODES_20, f"{st.name}: {u_name} resolved to non-2.0 code {ch.name}"
-                    assert ch.snapshot == "2.0-dev"
+                    assert ch.snapshot == "2.0"
                 else:
                     assert ch in ("plain8", "exact"), f"{st.name}: unexpected resolved choice {ch!r}"
         finally:
@@ -1157,7 +1157,7 @@ def test_gpu_e2e_fitq2_sharded_convert_verify_eval_all_9_adapters(
     rec = verify_target(out_dir, check_payloads=True)
     assert rec["ok"] is True
     assert rec["version"] == FORMAT_VERSION_20
-    assert rec["snapshot"] == "2.0-dev"
+    assert rec["snapshot"] == "2.0"
     assert rec["shards"] >= 2, f"{adapter_name}: expected sharded v2 output, got {rec['shards']} shards"
     assert "fq4" in rec["codes"], f"{adapter_name}: expected fq4 codes in v2 output, got {rec['codes']}"
     assert not (set(rec["codes"]) & set(fitq_codes.LEGACY_FITQ10_CODES)), f"{adapter_name}: FITQ 1.0 codes leaked: {rec['codes']}"

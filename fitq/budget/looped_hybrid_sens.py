@@ -230,7 +230,7 @@ def fuse_qbg_direct_and_fisher(
             shares = _within_group_fisher_shares(exp_units, fallback_by_numel=False)
             for u in exp_units:
                 u_pert = max(1e-12, l_exp * shares[u.uid]) * pert_scale
-                fused_units[u.uid] = project_single_width_curve(u_pert, ref_width=pert_ref_w, fmt="2.0-dev")
+                fused_units[u.uid] = project_single_width_curve(u_pert, ref_width=pert_ref_w, fmt="2.0")
 
         if dense_units:
             if l not in qbg_dense_dkl:
@@ -244,7 +244,7 @@ def fuse_qbg_direct_and_fisher(
             shares = _within_group_fisher_shares(dense_units, fallback_by_numel=True)
             for u in dense_units:
                 u_pert = max(1e-12, l_dense * shares[u.uid]) * pert_scale
-                fused_units[u.uid] = project_single_width_curve(u_pert, ref_width=pert_ref_w, fmt="2.0-dev")
+                fused_units[u.uid] = project_single_width_curve(u_pert, ref_width=pert_ref_w, fmt="2.0")
 
     if "head" in fisher_units and isinstance(fisher_units["head"], dict):
         fused_units["head"] = dict(fisher_units["head"])
@@ -253,7 +253,7 @@ def fuse_qbg_direct_and_fisher(
     out.update({
         "format": FISHER_SENS_SCHEMA,
         "schema": FISHER_SENS_SCHEMA,
-        "fitq_format": "2.0-dev",
+        "fitq_format": "2.0",
         "method": LOOPED_HYBRID_METHOD,
         "default_depth_rebalance_beta": float(depth_rebalance_beta),
         "units": fused_units,
@@ -547,7 +547,7 @@ def run_looped_qbg_direct(
     model_path, text_path = Path(model_dir), Path(text_dir)
     sh_idx, sh_num = parse_shard_spec(shard)
     sh_here = resolve_shards_here(shards_here, sh_num)
-    info = inspect_model(model_path, model_settings=model_settings, fmt="2.0-dev")
+    info = inspect_model(model_path, model_settings=model_settings, fmt="2.0")
     units_meta: list[AllocUnit] = list(info["units"])
     st = info.get("settings")
     n_layers = int(info["n_layers"])
@@ -927,7 +927,7 @@ def run_looped_hybrid_sensitivity(
         shard_doc = {
             "format": LOOPED_HYBRID_SHARD_SCHEMA,
             "schema": LOOPED_HYBRID_SHARD_SCHEMA,
-            "fitq_format": "2.0-dev",
+            "fitq_format": "2.0",
             "method": LOOPED_HYBRID_METHOD,
             "model": str(model_dir),
             "model_settings": model_settings,
@@ -943,7 +943,7 @@ def run_looped_hybrid_sensitivity(
         atomic_write_json(sp_path, shard_doc, indent=2, sort_keys=True, trailing_newline=True)
         return {"path": str(sp_path), "document": shard_doc}
 
-    info = inspect_model(Path(model_dir), model_settings=model_settings, fmt="2.0-dev")
+    info = inspect_model(Path(model_dir), model_settings=model_settings, fmt="2.0")
     exp_dkl, dense_dkl = _aggregate_qbg_layer_scores(
         qbg_res["stream_kl_sums"], qbg_res["n_scored_by_row"], int(info["n_layers"]),
     )
@@ -1044,7 +1044,7 @@ def merge_looped_hybrid_shards(
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     fisher_merged = merge_fisher_shards([d["fisher_shard_path"] for d in docs], out_path / "fisher")
-    info = inspect_model(model_path, model_settings=model_settings, fmt="2.0-dev")
+    info = inspect_model(model_path, model_settings=model_settings, fmt="2.0")
     exp_dkl, dense_dkl = _aggregate_qbg_layer_scores(merged_kl_sums, merged_nsc, n_layers)
     qbg_meta = {
         "rows": int(len(row_recs)),
@@ -1071,7 +1071,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--text", default=None)
     p.add_argument("--out", required=True)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--format", default="2.0-dev", choices=("2.0-dev",))
+    p.add_argument("--format", default="2.0", choices=("2.0", "2.0-dev"))
     p.add_argument("--model-settings", default=None)
     p.add_argument("--max-rows", type=int, default=DEFAULT_ROWS)
     p.add_argument("--max-tokens", default=str(DEFAULT_MAX_TOKENS))

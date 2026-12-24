@@ -128,7 +128,7 @@ def resolve_rot_in_max(
       or an explicit power-of-2 cap) and ``--single-node`` opt-in restore wide rotation.
     """
     val = validate_rot_in_max(rot_in_max)
-    if fitq_fmt != "2.0-dev" or explicit or single_node:
+    if fitq_fmt not in ("2.0", "2.0-dev") or explicit or single_node:
         return val
     return DEFAULT_ROT_IN_MAX_20 if val is None else min(val, DEFAULT_ROT_IN_MAX_20)
 

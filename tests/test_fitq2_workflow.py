@@ -124,7 +124,7 @@ def test_automap_generate_20_dev_codes_and_fp32_scale_accounting(tmp_path: Path)
 
     # 1. Uniform 4-bit emits fq4 with FP32 scale accounting
     g20_u4 = automap.generate(mdir, uniform_bits=4, fmt="2.0-dev")
-    assert g20_u4["summary"]["fitq_format"] == "2.0-dev"
+    assert g20_u4["summary"]["fitq_format"] == "2.0"
     assert set(g20_u4["width_map"]["groups"].values()) == {"fq4"}
     assert set(g20_u4["summary"]["code_shares"].keys()) == {"fq4"}
 
@@ -139,7 +139,7 @@ def test_automap_generate_20_dev_codes_and_fp32_scale_accounting(tmp_path: Path)
 
     # 3. target_gb resolves cleanly on 2.0-dev
     g20_cap = automap.generate(mdir, target_gb=g20_u4["summary"]["disk_gb"], fmt="2.0-dev")
-    assert g20_cap["summary"]["fitq_format"] == "2.0-dev"
+    assert g20_cap["summary"]["fitq_format"] == "2.0"
 
 
 def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
@@ -163,18 +163,18 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     )
     assert r20.returncode == 0, f"stdout={r20.stdout}\nstderr={r20.stderr}"
     p20 = json.loads(r20.stdout)
-    assert p20["fitq_format"] == "2.0-dev"
+    assert p20["fitq_format"] == "2.0"
     assert p20["starts"] == 1
-    assert p20["auto_width_map"]["fitq_format"] == "2.0-dev"
+    assert p20["auto_width_map"]["fitq_format"] == "2.0"
     conv20 = next(s for s in p20["stages"] if s["name"] == "convert")["argv"]
-    assert conv20[conv20.index("--format") + 1] == "2.0-dev"
+    assert conv20[conv20.index("--format") + 1] == "2.0"
     assert conv20[conv20.index("--starts") + 1] == "1"
     pm20 = next(s for s in p20["stages"] if s["name"] == "plan_map")["config"]
-    assert pm20["fitq_format"] == "2.0-dev"
+    assert pm20["fitq_format"] == "2.0"
     sens20_st = next(s for s in p20["stages"] if s["name"] == "sensitivity")
     assert sens20_st["module"] == "fitq.budget.fisher_sens"
     sens20 = sens20_st["argv"]
-    assert sens20[sens20.index("--format") + 1] == "2.0-dev"
+    assert sens20[sens20.index("--format") + 1] == "2.0"
     assert sens20[sens20.index("--max-rows") + 1] == "256"
     assert sens20[sens20.index("--probes") + 1] == "4"
 
@@ -209,7 +209,7 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert p20_b["sizing"]["bits"] == 1.5
     conv20_b = next(s for s in p20_b["stages"] if s["name"] == "convert")["argv"]
     assert conv20_b[conv20_b.index("--bits") + 1] == "1.5"
-    assert conv20_b[conv20_b.index("--format") + 1] == "2.0-dev"
+    assert conv20_b[conv20_b.index("--format") + 1] == "2.0"
     assert conv20_b[conv20_b.index("--starts") + 1] == "4"
 
     # Signatures distinguish starts even with identical --out
@@ -239,7 +239,7 @@ def _make_tiny_target_fitq(path: Path, *, fmt: str = "2.0-dev") -> Path:
     u8 = torch.randint(1, 255, (32, 32), dtype=torch.uint8)
     s_row = (
         torch.linspace(0.01, 0.25, 32, dtype=torch.float32) + 1e-6
-        if fmt == "2.0-dev"
+        if fmt in ("2.0", "2.0-dev")
         else torch.linspace(0.01, 0.25, 32, dtype=torch.float16)
     )
     rec = Plain8Tensor(
@@ -291,14 +291,14 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
     assert (out_p8 / "model.safetensors").is_file()
     rep_p8 = verify_target(out_p8, check_payloads=True)
     assert rep_p8["ok"], f"verify_target failed: {rep_p8['errors']}"
-    assert rep_p8["snapshot"] == "2.0-dev"
+    assert rep_p8["snapshot"] == "2.0"
     assert rep_p8["is_drafter"] is True
     ok_pair, why_pair = fq_drafter.pairs(out_p8, target_20)
     assert ok_pair, why_pair
 
     with fitq_read(out_p8) as f:
         assert f.version == 2
-        assert f.snapshot == "2.0-dev"
+        assert f.snapshot == "2.0"
         assert "required_features" not in f.meta
         qname = "model.layers.0.self_attn.q_proj.weight"
         assert "s_row_dtype" not in f.entry(qname)
@@ -319,7 +319,7 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
         assert rep_pk["ok"], f"verify_target failed for {code_name}: {rep_pk['errors']}"
         with fitq_read(out_pk) as f:
             assert f.version == 2
-            assert f.snapshot == "2.0-dev"
+            assert f.snapshot == "2.0"
             assert "required_features" not in f.meta
             qname = "model.layers.0.self_attn.q_proj.weight"
             assert f.entry(qname)["code"] == code_name

@@ -610,7 +610,7 @@ def verify_target(
         tensor_jobs_by_shard[si] = []
         per_shard_expected_st_keys[si] = set()
 
-    eff_snap = snap if snap in VALID_VERIFY_SNAPSHOTS else "2.0-dev"
+    eff_snap = snap if snap in VALID_VERIFY_SNAPSHOTS else "2.0"
     for name, e in sorted(tensors.items()):
         kind = e.get("kind")
         kind_s = str(kind or "")

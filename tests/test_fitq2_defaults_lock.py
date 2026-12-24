@@ -161,8 +161,8 @@ def _make_stub_moe(mdir: Path, *, n_layers: int = 4, n_experts: int = 16, loop: 
 def _make_sens_for_model(mdir: Path, sdir: Path, *, fmt: str = "2.0-dev") -> Path:
     sdir.mkdir(parents=True, exist_ok=True)
     info = automap.inspect_model(mdir, fmt=fmt)
-    w_order = automap.WIDTH_ORDER_20 if fmt == "2.0-dev" else automap.WIDTH_ORDER
-    w_mse = automap.WIDTH_MSE_20 if fmt == "2.0-dev" else automap.WIDTH_MSE
+    w_order = automap.WIDTH_ORDER_20 if fmt in ("2.0", "2.0-dev") else automap.WIDTH_ORDER
+    w_mse = automap.WIDTH_MSE_20 if fmt in ("2.0", "2.0-dev") else automap.WIDTH_MSE
     units: dict[str, dict[str, float]] = {}
     for u in info["units"]:
         sc = 1.0 + 0.25 * max(0, u.layer)
@@ -171,7 +171,7 @@ def _make_sens_for_model(mdir: Path, sdir: Path, *, fmt: str = "2.0-dev") -> Pat
     if lm_u is not None:
         units[lm_u.uid] = {w: round(2.0 * float(w_mse[w]), 8) for w in w_order}
     doc = {
-        "format": "fitq-sensitivity/2" if fmt == "2.0-dev" else "fitq-sensitivity/1",
+        "format": "fitq-sensitivity/2" if fmt in ("2.0", "2.0-dev") else "fitq-sensitivity/1",
         "fitq_format": fmt,
         "units": units,
     }

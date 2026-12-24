@@ -937,7 +937,7 @@ def encode_tables(
                 ranges = (_table_stripe_ranges(shape[0], row_b) if is_striped_table(arch, k, c)
                           else [(0, shape[0])])
                 direct_tables.encode(path, Path(a.out), k, shape, c, _make_table_row_reader(arch, k, dev),
-                                     ranges, file_names, dev)
+                                     ranges, file_names, dev, snapshot=getattr(a, "format", None))
                 encoded += 1
             # 1. Giant 2-D tables (>= 512 MiB packed): disk-backed row-sharded stripes across ALL GPUs (< 0.5 GiB RAM)
             if large_tables:
