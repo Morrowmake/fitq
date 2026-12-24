@@ -115,6 +115,18 @@ def test_blend_hout_dirs_exact_linearity_sha_guard_and_prune(tmp_path: Path) -> 
             want = (0.75 * mats_a[li][name].to(torch.float64) + 0.25 * mats_b[li][name].to(torch.float64)).to(torch.float32)
             assert torch.equal(unpacked[name], want), f"layer {li}.{name} linearity mismatch"
 
+    # Unequal row counts (e.g. 256 general rows vs 32 personal rows): per-row normalization preserves exact 75/25 mix
+    dir_big = _make_packed_hout_dir(tmp_path / "hout_big", mats_a, ids_sha="sha_gen_111", rows=256)
+    dir_small = _make_packed_hout_dir(tmp_path / "hout_small", mats_b, ids_sha="sha_pers_222", rows=32)
+    out_uneq = tmp_path / "hout_blended_uneq"
+    fisher_hout.blend_hout_dirs([dir_big, dir_small], [0.75, 0.25], out_uneq, prune_inputs=False)
+    hsrc_u = HoutSource(out_uneq, legacy=False)
+    for li in range(2):
+        unpacked = hsrc_u.layer(li)["dense"]
+        for name in mats_a[li]:
+            want = (0.75 * mats_a[li][name].to(torch.float64) + 0.25 * (256.0 / 32.0) * mats_b[li][name].to(torch.float64)).to(torch.float32)
+            assert torch.equal(unpacked[name], want), f"layer {li}.{name} unequal-row scale mismatch"
+
     # Planted-fault RED: corrupting an input layer file fails SHA-256 verification before writing manifest
     bad_a = _make_packed_hout_dir(tmp_path / "hout_bad_a", mats_a, ids_sha="sha_gen_111")
     (bad_a / "layer000.pt").write_bytes((bad_a / "layer000.pt").read_bytes() + b"\x00")

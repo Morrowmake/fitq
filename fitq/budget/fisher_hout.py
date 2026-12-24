@@ -1376,6 +1376,12 @@ def blend_hout_dirs(
 
     out_p.mkdir(parents=True, exist_ok=True)
     jobs = [(fn, [m["files"][fn] for m in manifests]) for fn in ref_files]
+    # H_out matrices are probe-averaged sums over each source's row count; scale each source to
+    # ref_rows before applying w_list so weights represent exact per-row mixture fractions even
+    # when general (e.g. 256 rows) and personal (e.g. 64-156 rows) have different row counts.
+    src_rows = [max(1, int(m.get("rows") or (m.get("text") or {}).get("rows") or 1)) for m in manifests]
+    ref_rows_f = float(src_rows[0])
+    eff_weights = [float(w) * (ref_rows_f / float(r)) for w, r in zip(w_list, src_rows)]
     sample_bytes = 0
     if jobs:
         try:
@@ -1386,7 +1392,7 @@ def blend_hout_dirs(
     blended_files: dict[str, str] = {}
     if max_workers <= 1:
         for fn, shas in jobs:
-            _, sha = _blend_one_layer_file(out_p, fn, in_paths, shas, w_list, prune_inputs)
+            _, sha = _blend_one_layer_file(out_p, fn, in_paths, shas, eff_weights, prune_inputs)
             blended_files[fn] = sha
     else:
         prev_threads = torch.get_num_threads()
@@ -1395,7 +1401,7 @@ def blend_hout_dirs(
         try:
             with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fhout-blend") as ex:
                 futs = [
-                    ex.submit(_blend_one_layer_file, out_p, fn, in_paths, shas, w_list, prune_inputs)
+                    ex.submit(_blend_one_layer_file, out_p, fn, in_paths, shas, eff_weights, prune_inputs)
                     for fn, shas in jobs
                 ]
                 try:
