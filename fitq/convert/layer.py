@@ -1991,7 +1991,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
             chunks.flush()
         route_cache.clear()
         del Ho_shared_dev, Ho_shared_prep, Ho_shared_norm
-    if yielded_early and chunks is not None and not getattr(chunks, "lead", True):
+    if chunks is not None and not getattr(chunks, "lead", True):
+        if not yielded_early:
+            mode_lbl = "two-sided" if two else ("down-two-sided (shared H_out)" if use_shared_down else "one-sided")
+            log(f"  {pfx}: {E} experts rounded ({mode_lbl})")
         return [], {}, None
     records, stats, orig = assemble_expert_chunk_outputs(
         outs,

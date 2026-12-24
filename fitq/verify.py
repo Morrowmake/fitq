@@ -325,6 +325,51 @@ def _sample_decode_via_reader2(
     return decoded, s_errors
 
 
+def _check_expert_completeness(tensors: dict, names: hx.Names) -> list[str]:
+    """Validate that every MoE decoder/MTP layer has contiguous experts 0..E-1 with complete projections."""
+    errs: list[str] = []
+    experts: dict[int | str, dict[int, dict[str, str]]] = {}
+    valid_sets = (
+        frozenset({"gate_up", "down"}),
+        frozenset({"gate", "up", "down"}),
+        frozenset({"up", "down"}),
+    )
+    for name, e in tensors.items():
+        if not isinstance(e, dict) or e.get("kind") == "signs":
+            continue
+        m = names.expert_re.match(name)
+        mt = None if m else names.mtp_expert_re.match(name)
+        if not (m or mt):
+            continue
+        if e.get("kind") not in hx.MATRIX_KINDS:
+            errs.append(f"{name}: expert tensor must be packed/plain8, got {e.get('kind')!r}")
+            continue
+        key: int | str = int(m.group(1)) if m else f"mtp.{int(mt.group(1))}"
+        g = m or mt
+        assert g is not None
+        proj = names.canon_expert_proj(g.group(3))
+        slot = experts.setdefault(key, {}).setdefault(int(g.group(2)), {})
+        if proj in slot:
+            errs.append(f"{name} and {slot[proj]} both map to expert {g.group(2)}.{proj} in layer {key}")
+            continue
+        slot[proj] = name
+    for layer_key, ex in sorted(experts.items(), key=lambda kv: (isinstance(kv[0], str), kv[0])):
+        e_ids = sorted(ex)
+        if e_ids != list(range(len(ex))):
+            errs.append(
+                f"layer {layer_key}: experts must be contiguous 0..E-1 (found {len(ex)} experts, max index {e_ids[-1]})"
+            )
+            continue
+        kind_sets = {frozenset(v) for v in ex.values()}
+        if len(kind_sets) != 1 or next(iter(kind_sets)) not in valid_sets:
+            incomplete = [idx for idx, v in sorted(ex.items()) if frozenset(v) not in valid_sets]
+            errs.append(
+                f"layer {layer_key}: incomplete expert projections ({len(incomplete)} experts missing gate_up/down, "
+                f"e.g. indices {incomplete[:8]})"
+            )
+    return errs
+
+
 def verify_target(
     target: Path | str,
     *,
@@ -416,10 +461,13 @@ def verify_target(
             f"meta.trim: trimmed engine-check checkpoint ({meta['trim']!r}) is not a complete model"
         )
 
+    names_obj: hx.Names | None = None
     try:
-        hx.Names.of_meta(meta)
+        names_obj = hx.Names.of_meta(meta)
     except hx.HxFormatError as e:
         errors.append(str(e))
+    if names_obj is not None:
+        errors.extend(_check_expert_completeness(tensors, names_obj))
 
     shards_meta: list[dict] = []
     try:

@@ -598,7 +598,11 @@ def run_decoupled_expert_sweeps(
                 res_k = round_items_fn(k_prep[3], damp=ctx.damp, lazy=ctx.lazy) if k_prep[3] else {}
                 release_fn(k_prep[3], k_prep[4], res_k, keep_w=fast_post)
                 post_sub_fn(*k_prep, res_k, pos_b, tmp_got)
-                for r_obj in tmp_got["records"]:
+                recs_k = tmp_got["records"]
+                if any(hasattr(r, "materialize") for r in recs_k):
+                    from fitq.format.expert_pack_async import materialize_part_records
+                    recs_k = materialize_part_records(recs_k)
+                for r_obj in recs_k:
                     if isinstance(r_obj, SignVector):
                         if r_obj.key.startswith(sign_pfx_k) and r_obj.key.endswith(".down"):
                             srec_by_e[int(r_obj.key[len(sign_pfx_k) : -len(".down")])] = r_obj
