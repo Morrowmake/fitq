@@ -236,8 +236,8 @@ struct LayV16 {
     static constexpr int o_B2_err   = o_B0_err + 256 * 4;                           // B2[256] (1024 B)
     static constexpr int o_B3_err   = o_B2_err + 256 * 4;                           // B3[256] (1024 B)
     static constexpr int o_B1_err   = o_B3_err + 256 * 4;                           // LIN: B1[256] (1024 B); TERN: B1lo[16]+B1hi[16] (128 B)
-    static constexpr int o_Bq1      = up(o_B1_err + (IS_TERN ? 32 * 4 : 256 * 4));  // LIN: 128 B (0-conflict); TERN: 16 B exact B1hi
-    static constexpr int o_Bq2      = up(o_Bq1 + (IS_TERN ? 16 : 128));             // 128 B (0-conflict!)
+    static constexpr int o_Bq1      = up(o_B1_err + (IS_TERN ? 32 * 4 : 256 * 4));  // 128 B (0-conflict; TERN uses stride-8 slots)
+    static constexpr int o_Bq2      = up(o_Bq1 + 128);                              // 128 B (0-conflict!)
     static constexpr int o_Bq3      = up(o_Bq2 + 128);                              // 128 B (0-conflict!)
     static constexpr int o_ro_sc    = up(o_Bq3 + 128);                              // (MAX_SYM_SMEM+4)*4 B
     static constexpr int o_q_pre    = up(o_ro_sc + (MAX_SYM_SMEM + 4) * 4);         // (MAX_SYM_SMEM+4) B
@@ -702,7 +702,7 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
             }
         } else {
             if (tid < 16) {
-                L::Bq1()[tid] = quant_u8(__fsub_rd(L::B1hi_err()[tid], F->B_min[2]));
+                L::Bq1()[tid * 8] = quant_u8(__fsub_rd(L::B1hi_err()[tid], F->B_min[2]));
             }
             if (tid < 128) {
                 const int i0 = tid * 2, i1 = i0 + 1;
@@ -985,9 +985,8 @@ __device__ __noinline__ void eval_hits_v16() {
                     const int s = (int)L::Bq1()[o1] + (int)L::Bq2()[o2] + (int)L::Bq3()[o3] + (int)qp_u + neg_qlim;
                     return (uint32_t)s;
                 } else {
-                    const uint32_t A_h = hi_h + sc_p;
-                    const uint32_t A_m = A_h & 0x7F7F0000u;
-                    const uint32_t o1 = (A_h >> 11) & 0xFu;
+                    const uint32_t A_m = (hi_h + sc_p) & 0x7F7F7800u;
+                    const uint32_t o1 = __byte_perm(A_m, 0u, 0x4441u);
                     const uint32_t o2 = __byte_perm(A_m, 0u, 0x4442u);
                     const uint32_t o3 = A_m >> 24;
                     const int s = (int)L::Bq1()[o1] + (int)L::Bq2()[o2] + (int)L::Bq3()[o3] + (int)qp_u + neg_qlim;
