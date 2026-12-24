@@ -1840,8 +1840,8 @@ def main(argv=None):
             _committer.flush()
             drop_loop_state(work, l, capd)   # save reruns that application, and its merge needs the earlier ones' files
         t_layer.append(time.time() - t1)
+        _elastic.record_capture_wall(max(0.01, time.time() - tc), slice_secs_by_pid=(cap_coord.last_capture_slice_secs if shards else None))
         _elastic.sync_pending(pending)
-        _elastic.record_capture_wall(max(0.01, time.time() - tc))
         layer_prog.record(t_layer[-1], done=state["next"])
         _pstat = layer_prog.format_status(state["next"])
         log(f"{done}: {t_layer[-1]:.0f}s" + (f" ({_pstat})" if _pstat else ""))
