@@ -974,6 +974,7 @@ def run_fisher_sensitivity(
     emit_hout: Path | str | None = None,
     hout_sums: str = "split",
     hout_width_map: Path | str | None = None,
+    shared_expert_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
@@ -1154,7 +1155,7 @@ def run_fisher_sensitivity(
                 est_layer_b = int(max(1, max_layer_bf16_b) * (1 if dtype == torch.bfloat16 else 2))
                 shared_expert_store = attach_peer_shared_experts(
                     arch,
-                    out_path.parent,
+                    Path(shared_expert_root) if shared_expert_root is not None else out_path.parent,
                     sig_seed=f"fisher_sens:{model_path.resolve()}:{dtype}:{seed}:{rot_in_max}:{','.join(specs)}",
                     est_layer_bytes=est_layer_b, shard=(here_idx, sh_here),
                 )

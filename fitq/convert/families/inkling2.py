@@ -44,6 +44,79 @@ def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states[:, :, None, :, :].expand(b, h_kv, n_rep, s, d).reshape(b, h_kv * n_rep, s, d)
 
 
+class _CausalRPBSkewFn(torch.autograd.Function):
+    """0-bit exact, zero-gather Toeplitz skew for ``pb[q, k] = rel_logits[q, off + q - k]`` (0 <= d < E).
+
+    Eliminates ``rel_logits.gather(-1, clamped_idx).masked_fill(out_of_range, 0)`` whose backward under
+    ``torch.use_deterministic_algorithms(True)`` triggers deterministic ``scatter_add_`` radix sorts over
+    clamped out-of-range positions (e.g. ``24 x 2048 x 2048 = 100M`` elements per backward pass).
+    """
+
+    @staticmethod
+    def forward(ctx, rel_logits: torch.Tensor, kv_len: int, offset: int) -> torch.Tensor:
+        B, H, Q, E = (int(s) for s in rel_logits.shape)
+        K = int(kv_len)
+        off = int(offset)
+        ctx.kv_len = K
+        ctx.offset = off
+        ctx.rel_extent = E
+        if Q == 0 or K == 0 or E == 0:
+            return rel_logits.new_zeros((B, H, Q, K))
+        j_min = E - Q - off
+        j_max = E + K - 2 - off
+        if j_max < 0 or j_min >= E:
+            return rel_logits.new_zeros((B, H, Q, K))
+        pad_l = max(0, -j_min)
+        pad_r = max(0, j_max - (E - 1))
+        rev = rel_logits.flip(-1).contiguous()
+        buf = F.pad(rev, (pad_l, pad_r))
+        W = pad_l + E + pad_r
+        c0 = pad_l + (E - 1 - off)
+        return buf.as_strided((B, H, Q, K), (H * Q * W, Q * W, W - 1, 1), storage_offset=c0).contiguous()
+
+    @staticmethod
+    def backward(ctx, grad_pb: torch.Tensor):
+        B, H, Q, K = (int(s) for s in grad_pb.shape)
+        E = int(ctx.rel_extent)
+        off = int(ctx.offset)
+        if Q == 0 or K == 0 or E == 0:
+            return grad_pb.new_zeros((B, H, Q, E)), None, None
+        k_min = off - (E - 1)
+        k_max = Q - 1 + off
+        if k_max < 0 or k_min >= K:
+            return grad_pb.new_zeros((B, H, Q, E)), None, None
+        g_pad_l = max(0, -k_min)
+        g_pad_r = max(0, k_max - (K - 1))
+        gbuf = F.pad(grad_pb.contiguous(), (g_pad_l, g_pad_r))
+        Wg = g_pad_l + K + g_pad_r
+        gc0 = g_pad_l + k_min
+        grad_rev = gbuf.as_strided((B, H, Q, E), (H * Q * Wg, Q * Wg, Wg + 1, 1), storage_offset=gc0)
+        return grad_rev.flip(-1).contiguous(), None, None
+
+
+def rpb_toeplitz_bias(rel_logits: torch.Tensor, kv_len: int, offset: int = 0) -> torch.Tensor:
+    """Apply exact causal Toeplitz relative position bias without ``gather`` / deterministic ``scatter_add_``."""
+    return _CausalRPBSkewFn.apply(rel_logits, int(kv_len), int(offset))
+
+
+def _bind_fast_rpb(rpb: nn.Module) -> None:
+    """Bind zero-gather Toeplitz RPB onto ``rpb`` when ``relative_distance`` is marked standard causal ``q - k``."""
+    if getattr(rpb, "_fitq_fast_rpb_bound", False):
+        return
+    orig_fwd = type(rpb).forward
+
+    def _fast_rpb_forward(self, hidden_states: torch.Tensor, relative_distance: torch.Tensor, position_ids: torch.Tensor):
+        if getattr(relative_distance, "_fitq_causal_toeplitz", False) and relative_distance.ndim == 2:
+            relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+            relative_states = self.norm(relative_states, position_ids)
+            rel_logits = (relative_states @ self.proj).transpose(1, 2)
+            return rpb_toeplitz_bias(rel_logits, int(relative_distance.shape[1]), 0)
+        return orig_fwd(self, hidden_states, relative_distance, position_ids)
+
+    rpb.forward = types.MethodType(_fast_rpb_forward, rpb)
+    rpb._fitq_fast_rpb_bound = True
+
+
 def _bind_chunked_attention(attn: nn.Module) -> None:
     """Bind memory-bounded bit-exact chunked-Q eager attention onto an Inkling2 attention module."""
     if getattr(attn, "_fitq_chunked_attn_bound", False):
@@ -102,16 +175,21 @@ def _bind_chunked_attention(attn: nn.Module) -> None:
         q_dtype = query_states.dtype
         rel_extent = int(rpb.rel_extent)
 
+        use_toeplitz = (relative_distance is None) or bool(getattr(relative_distance, "_fitq_causal_toeplitz", False))
         if use_b_chunk:
             # Bit-exact batch-element chunking: preserves full [S, S] GEMM shapes per row while cutting
             # B=8@4K attention VRAM from ~38.6 GiB to ~3.8 GiB (0.000000e+00 max diff vs unchunked).
-            g_idx_1 = relative_distance.clamp(0, rel_extent - 1).expand(1, H, -1, -1)
-            out_of_range = (relative_distance < 0) | (relative_distance >= rel_extent)
+            if not use_toeplitz:
+                g_idx_1 = relative_distance.clamp(0, rel_extent - 1).expand(1, H, -1, -1)
+                out_of_range = (relative_distance < 0) | (relative_distance >= rel_extent)
             out_b: list[torch.Tensor] = []
             mask_batched = int(attention_mask.shape[0]) == int(B)
             for b in range(int(B)):
                 rel_logits_b = (rel_states[b : b + 1] @ rpb.proj).transpose(1, 2)
-                pb_b = rel_logits_b.gather(-1, g_idx_1).masked_fill(out_of_range, 0.0)
+                if use_toeplitz:
+                    pb_b = rpb_toeplitz_bias(rel_logits_b, S_k, 0)
+                else:
+                    pb_b = rel_logits_b.gather(-1, g_idx_1).masked_fill(out_of_range, 0.0)
                 del rel_logits_b
                 mask_b = attention_mask[b : b + 1] if mask_batched else attention_mask
                 aw = torch.matmul(query_states[b : b + 1], key_full[b : b + 1].transpose(2, 3)) * self.scaling
@@ -168,10 +246,14 @@ def _bind_chunked_attention(attn: nn.Module) -> None:
                 mask_c.masked_fill_(invalid.unsqueeze(0).unsqueeze(0), neg_fill)
 
             rel_c = (rel_states[:, q0:q1] @ rpb.proj).transpose(1, 2)
-            g_idx = rel_dist_c.clamp(0, rel_extent - 1).expand(B, H, -1, -1)
-            pos_bias_c = rel_c.gather(-1, g_idx)
-            pos_bias_c = pos_bias_c.masked_fill((rel_dist_c < 0) | (rel_dist_c >= rel_extent), 0.0)
-            del rel_c, g_idx
+            if use_toeplitz:
+                pos_bias_c = rpb_toeplitz_bias(rel_c, k1 - k0, q0 - k0)
+                del rel_c
+            else:
+                g_idx = rel_dist_c.clamp(0, rel_extent - 1).expand(B, H, -1, -1)
+                pos_bias_c = rel_c.gather(-1, g_idx)
+                pos_bias_c = pos_bias_c.masked_fill((rel_dist_c < 0) | (rel_dist_c >= rel_extent), 0.0)
+                del rel_c, g_idx
 
             aw = torch.matmul(query_states[:, :, q0:q1, :], key_full[:, :, k0:k1, :].transpose(2, 3)) * self.scaling
             aw = aw + pos_bias_c
@@ -192,6 +274,9 @@ def _bind_chunked_attention(attn: nn.Module) -> None:
 
     attn.forward = types.MethodType(_chunked_forward, attn)
     attn._fitq_chunked_attn_bound = True
+    rpb_mod = getattr(attn, "relative_position_bias", None)
+    if rpb_mod is not None:
+        _bind_fast_rpb(rpb_mod)
 
 
 def experts_forward_f32(self, hidden_states, top_k_index, top_k_weights):
@@ -549,6 +634,9 @@ class Inkling2LoopArch(DecoderArch):
             conv = getattr(self.M, self.st.arch["conv_mask"])(**mk)
             # When cache is None, get_relative_distance is identical across full and sliding layers.
             rel_dist = self.M.get_relative_distance(x, None, is_sliding=False)
+            pos_1d = torch.arange(S, device=self.dev)
+            if rel_dist.ndim == 2 and tuple(rel_dist.shape) == (S, S) and torch.equal(rel_dist, pos_1d[:, None] - pos_1d[None, :]):
+                rel_dist._fitq_causal_toeplitz = True
             entry = {
                 t: dict(
                     attention_mask=getattr(self.M, fn)(**mk), conv_mask=conv, cache=None, position_ids=pos,

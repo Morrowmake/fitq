@@ -920,6 +920,7 @@ def run_looped_hybrid_sensitivity(
         within_layer_mode=within_layer_mode, eb_k0=eb_k0, seed=seed, shard=shard, shards_here=shards_here,
         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
         expert_source=expert_source, max_host_ram_bytes=max_host_ram_bytes, single_node=single_node,
+        shared_expert_root=out_path.parent,
     )
 
     if sh_num > 1:
