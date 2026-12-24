@@ -390,7 +390,7 @@ def test_skill_md_collaborator_blueprint_and_hygiene():
         "--time-probe",
         "fitq verify",
         "fitq.budget.fisher_sens",
-        "fitq.budget.automap",
+        "--write-map",
         "fitq.convert.driver",
         "fitq eval-compare",
         "--starts 1",

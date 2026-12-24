@@ -23,8 +23,8 @@ As soon as the user mentions quantizing a model (or asks what fits), **quietly i
 - **This machine (the conversion host):** `fitq probe --json` (or `nvidia-smi` / `rocm-smi` / `sysctl -n hw.memsize`, `free -h`, `df -h` on disk and `/dev/shm`):
   - GPU model(s), count, VRAM per card, and backend (datacenter CUDA `1/2` FP64 vs. consumer CUDA `1/64` FP64 vs. AMD ROCm vs. Apple Silicon unified memory).
   - Available system RAM, `/dev/shm` free space, and free disk space (`>= 2.25×` estimated output recommended for full crash-resumability).
-- **The model (if already named):** `fitq plan <MODEL> --json` (zero weight load, `< 2 s`):
-  - Dense vs. MoE (`num_hidden_layers`, `num_experts`, `num_experts_per_tok`), full unquantized footprint, and which optional parts exist: **Vision/images**, **built-in fast drafter (MTP)**, and **system-RAM lookup tables (PLE/Engram)**.
+- **The model (if already named):** `fitq plan <MODEL> --bpw 3.5 --json` (zero weight load, `< 2 s`) alongside reading `<MODEL>/config.json`:
+  - Dense vs. MoE (`num_hidden_layers`, `num_experts`, `num_experts_per_tok`), full unquantized footprint, and which optional parts exist: **Vision/images** (`has_vision`), **built-in fast drafter (MTP)** (`has_mtp`), and **system-RAM lookup tables (PLE/Engram)** (`has_table`). *(Note: `fitq plan <MODEL> --json` without `--bpw`/`--size` prints the bitrate menu only.)*
 
 **Critical rule:** Never assume the machine doing the conversion is where the model will actually run. A user might convert on a big multi-GPU server to run on a single home RTX 3090, or convert on a local workstation to upload publicly for anyone to download.
 
@@ -64,7 +64,7 @@ Once you know **where it runs** and **All-Rounder vs. Personalized**, walk throu
   - Offer **2–3 concrete size options** (e.g., *Max accuracy / >= 128K context*, *Balanced sweet spot / ~500K+ context — Recommended*, *Compact / huge context or many parallel agents*) showing GPU memory used, room left for conversation memory, and disk size.
   - *Only if strictly 1 GPU locally:* Mention the optional single-GPU mode (`--single-node`) for a tiny extra accuracy bump, clearly warning it cannot later be split across multiple GPUs.
 - **If uploading or sharing:**
-  - Suggest standard GPU memory tiers (`8 / 12 / 16 / 24 / 32 / 48 GB`) or a multi-size lineup (reusing one sensitivity pass via `--sensitivity <WORK>/sensitivity` so you don't repeat analysis work).
+  - Suggest standard GPU memory tiers (`8 / 12 / 16 / 24 / 32 / 48 GB`) or a multi-size lineup: run size #1 with `--keep-work` so `<WORK>/sensitivity` and `<WORK>/hout` stay on disk, then pass `--sensitivity <WORK>/sensitivity --hout <WORK>/hout` (and optionally `--calib <WORK>/calib`) to sizes #2/#3 so you don't repeat analysis work, and delete `<WORK>` once the lineup finishes.
   - Always keep multi-GPU compatibility enabled (**never** use `--single-node` for shared/uploaded checkpoints).
 
 ### B. Model-Specific Extras *(ONLY ask for parts this model actually has!)*
@@ -82,9 +82,9 @@ Once you know **where it runs** and **All-Rounder vs. Personalized**, walk throu
 ### D. Conversion Time Budget & Zero-Size Accuracy Polish
 - **Best Quality vs. Faster Turnaround:**
   - **Best Quality (Standard — recommended):** Runs the full two-sided precision matching; takes longer, delivers the highest accuracy.
-  - **Faster Turnaround (`--fast-conversion`):** Cuts conversion time substantially (on MoE skips the slower output-gradient pass and uses a lighter sensitivity scan; on Dense uses faster search beams) with a modest quality trade-off.
+  - **Faster Turnaround (`--fast-conversion`):** Cuts conversion time with a tiny quality trade-off (on MoE uses a lighter `128×2` fused sensitivity + output-gradient pass while keeping full two-sided rounding and `1x` beams; on Dense halves calibration rows and uses faster search beams while keeping two-sided rounding).
   - **Honest ETAs (never invent memorized times):** Explain what drives runtime (model size, GPU speed, GPU count with `--gpus auto`). Before committing to a long run, explicitly offer the built-in **~1–2 min real-hardware timing probe**:
-    - `fitq plan <MODEL> <their options> --time-probe` *(include `--heal`, `--fast-conversion`, `--personalize`, `--table`, `--gpus`, etc. so every active stage—including detected heal residency mode—is measured on their actual hardware and all temp scratch is auto-cleaned)*.
+    - `fitq plan <MODEL> <their options> --time-probe` *(include `--heal`, `--fast-conversion`, `--personalize`, `--table`, `--gpus`, etc. so every active stage—including detected heal residency mode—is measured on their actual hardware and all temp scratch is auto-cleaned; note that if `<MODEL>` is an undownloaded Hub ID, `--time-probe` downloads the weights first, whereas plain `fitq plan` is header-only)*.
 - **Zero-Size Accuracy Polish (`--heal`):**
   - Opt-in `+0 B` post-quantization polish that tunes row scales against the original model (adds **zero** bytes to disk or GPU memory; includes a general-ability safety check + reversible rollback sidecar when personalized).
   - **When to recommend it:** Generally recommend healing for **`< 3 bpw`** checkpoints (materially improves accuracy and performance) **or any Personalized checkpoint** (improves performance on the user's own workloads). Always present it as the user's choice on the Go screen, and let them know that **if they skip healing now, they can always run it later on the finished checkpoint** (`fitq heal <ORIG> <OUT> --in-place`).
@@ -121,7 +121,7 @@ Show the **exact CLI command** cleanly right below the table for transparency, t
 Once the user says go, launch the CLI and stay an **active participant from start to finish**—never "fire and forget."
 
 ### Continuous Full-Stack Monitoring (Every Stage, Not Just Start/End)
-Check system health periodically throughout ingest, sensitivity, `H_out`, convert, heal, verify, and eval:
+Check system health periodically throughout ingest, sensitivity (with fused `H_out` on standard MoE / personalized runs, or standalone `H_out` on dense/looped), convert, verify, heal, and eval:
 - **GPUs & VRAM (`nvidia-smi` / `rocm-smi`):** Watch utilization %, power draw, VRAM used, temps, throttling, ECC/Xids, and orphan processes. Catch idle GPUs (`< 80%` sustained during compute) or VRAM climbing near capacity (`> 90%`) immediately.
 - **Host RAM & swap (`free -h`, `ps`):** Confirm swap stays near zero and RSS isn't leaking monotonically across layers.
 - **Disk, I/O & `/dev/shm` (`df -h`, `du -sh`):** Watch both filesystem capacity (`> 85%` is amber) **and** per-user `/dev/shm` quotas (`mount` / `quota`), and verify transient scratch cleans up between stages.
@@ -130,7 +130,7 @@ Check system health periodically throughout ingest, sensitivity, `H_out`, conver
 ### Active Intervention (Fix Problems Early Instead of Watching Hours Burn)
 Whenever you spot a bottleneck, warning, or failure:
 1. **Surface it immediately in plain English** with the exact measured symptom (never hide or wait hours).
-2. **Diagnose the root cause right away** (e.g. VRAM overestimated forcing CPU offload, `/dev/shm` quota tighter than `df -h`, RAM contention needing `--max-ram`, disk getting tight needing `--work` on a roomier drive, or a genuine converter bug/hardware tuning gap).
+2. **Diagnose the root cause right away** (e.g. VRAM overestimated forcing CPU offload, `/dev/shm` quota tighter than `df -h`, RAM contention needing `--max-ram`—note changing `--max-ram` invalidates a planned sensitivity signature and needs a fresh `--work` dir, whereas moving `--work` to a roomier drive preserves `plan_signature` cleanly—or a genuine converter bug/hardware tuning gap).
 3. **Intervene cleanly:**
    - Apply safe operational fixes immediately when lossless and aligned with the user's intent, or explain the concrete fix + time saved and ask before restarting if any work would be discarded.
    - **Patching the converter locally (ask & verify first):** FITQ is early software and may not be tuned yet for the user's exact GPU, driver, RAM/disk setup, or model. If the root cause lives in the converter itself (a bug, crash, or major hardware bottleneck), **explain the issue and proposed fix in plain English and ask the user whether they want you to patch it and verify correctness before resuming**. If they approve:
@@ -152,8 +152,8 @@ Before declaring the job complete:
 ```bash
 # Inspect & plan (zero weight load; add --time-probe for a ~1-2 min real-hardware ETA)
 fitq probe --json
-fitq plan <MODEL> --json
-fitq plan <MODEL> --bpw 3.2
+fitq plan <MODEL> --json                       # bitrate menu across common sizes
+fitq plan <MODEL> --bpw 3.2 --json             # full model extras (vision/MTP/table) + layout
 fitq plan <MODEL> --bpw 3.2 --heal --time-probe
 
 # All-Rounder conversions (`fitq convert` and `fitq quantize` are aliases; add --eval only if requested)
@@ -164,10 +164,10 @@ fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl
 
 # Personalized conversions (curate collaboratively first; --heal recommended, reversible +0 B)
 fitq collect --list-projects --json
-fitq collect -o sessions.jsonl --eval-out pers_eval.jsonl
+fitq collect -o sessions.jsonl --eval-out pers_eval.jsonl -y  # pass --project / --exclude-project as agreed
 fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl --heal
-fitq heal <ORIG> <OUT> --personalize sessions.jsonl
-fitq heal <ORIG> <OUT> --revert <OUT>/pre_personal_heal_rollback.safetensors
+fitq heal <ORIG> <OUT> --personalize sessions.jsonl --in-place
+fitq heal <ORIG> <OUT> --revert <OUT>/pre_personal_heal_rollback.safetensors  # (without --in-place, rollback lives in <OUT>-healed/)
 
 # Standalone +0 B healing on an existing FITQ 2.0 checkpoint
 fitq heal <ORIG> <OUT> --in-place
@@ -181,8 +181,8 @@ fitq drafter <DRAFTER_SRC> <OUT> <OUT_DRAFTER>
 ```
 
 **Power-user knobs (`--help-all`, surface ONLY when asked and do NOT use without specific instructions):**
-- `--max-expert-codes 1|2|3|0`: `1` = uniform routed experts per MoE layer (peak serving speed, full cross-layer allocation); `3` = default for `--personalize` (Reserve Floor); `0` = unconstrained.
+- `--max-expert-codes 1|2|3|0`: `1` = uniform routed experts per MoE layer (peak serving speed, full cross-layer allocation); `3` = default for all MoE models; `0` = unconstrained.
 - `--starts 1|2|4`: multi-start trellis search (`1` default; `2` or `4` trades extra runtime for tiny extra accuracy).
 - `--role-widths core=6,experts=4`: manual per-role width pins (skips sensitivity when every role is pinned to one width).
-- `--sensitivity <WORK>/sensitivity` & `--hout <WORK>/hout`: reuse one sensitivity / `H_out` pass across a multi-size lineup.
-- **Composable stages:** `python -m fitq.budget.fisher_sens`, `python -m fitq.budget.automap` (`fitq plan --write-map`), and `python -m fitq.convert.driver`.
+- `--keep-work` + `--sensitivity <WORK>/sensitivity --hout <WORK>/hout`: keep analysis artifacts from run #1 and reuse both across a multi-size lineup (clean up `<WORK>` when done).
+- **Composable stages:** `python -m fitq.budget.fisher_sens`, `fitq plan <MODEL> --write-map FILE`, and `python -m fitq.convert.driver`.
