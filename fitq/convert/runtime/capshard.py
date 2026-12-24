@@ -1406,9 +1406,15 @@ def finalize_reduced(d, plan, dev, parts, experts, capd, stop_at):
         _unlink_online_meta(pending)
         raise
     cleanup_accum(d)
+    keep_bin = str(recd.calls.bin_path) if getattr(recd.calls, "bin_path", None) is not None else None
+    keep_shm = str(recd.calls.shm_dir) if getattr(recd.calls, "shm_dir", None) is not None else None
     seen_bins: set[str] = set()
     for m in sources:
         bp_s = str(m.get("bin") or "")
+        if keep_bin is not None and bp_s == keep_bin:
+            continue
+        if keep_shm is not None and str(m.get("shm_dir") or "") == keep_shm:
+            continue
         if bp_s and bp_s in seen_bins:
             continue
         if bp_s:
@@ -1639,10 +1645,9 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
     full_pool_srcs = [s for s, m, sp, _k in pool_srcs if m is None and sp is None and s is not None]
     masked_pool_srcs = [(s, m, sp, k_sp) for s, m, sp, k_sp in pool_srcs if m is not None and s is not None]
 
-    # Fast zero-copy in-place tail reuse when pending is None and a single shared FP64 base_gram exists.
+    # Fast zero-copy in-place tail reuse when a single shared FP64 base_gram exists.
     reuse_shared_inplace = (
-        pending is None
-        and has_tail
+        has_tail
         and shared_accum_meta is not None
         and len(uniq_base_metas) == 1
         and not full_pool_srcs
@@ -1670,6 +1675,8 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
             # Cross-device fallback (e.g. different mount): keep in-place in src_shared_bin's dir.
             store_dir = src_shared_bin.parent
             final_bin = src_shared_bin
+        if pending is not None:
+            pending.update(bin=final_bin, shm_dir=store_dir if in_shm else None)
         out_t = None
         out_np = np.memmap(str(final_bin), dtype=np.float64, mode="r+", shape=(tot_elems,))
     else:

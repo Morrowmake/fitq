@@ -60,6 +60,9 @@ _PROBE_4096_MIN_FREE_BYTES = 640 << 20
 # Blocked recursive exact-FP64 TRTRI leaf sizes (1/3 n^3 FLOPs, zero full n x n eye allocation).
 _TRTRI_LEAF_CPU = 128
 _TRTRI_LEAF_CUDA = 256
+# On CUDA, blocked recursive TRTRI beats single cuBLAS solve_triangular(L, I) only at D >= 5120
+# (avoids multi-kernel overhead at D <= 4096 while saving O(n^2) FP64 eye VRAM at large D).
+_CUDA_TRTRI_MIN_DIM = 5120
 # Cap single-matrix MKL/OpenBLAS FP64 Cholesky threads to avoid cross-CCX/NUMA barrier thrashing on 64+ core hosts.
 _SINGLE_CPU_MAX_THREADS = 32
 _DEFAULT_PREFETCH_MAX_VRAM_FRAC = 0.45
@@ -213,6 +216,9 @@ def trtri_lower_fp64(
         for i in range(B):
             out[i].copy_(_trtri_lower_scipy_2d(work[i]))
         return out
+    if work.device.type == "cuda" and leaf is None and n < _CUDA_TRTRI_MIN_DIM:
+        eye = torch.eye(n, dtype=work.dtype, device=work.device).expand_as(work)
+        return torch.linalg.solve_triangular(work, eye, upper=False)
     eff_leaf = int(leaf) if leaf is not None else (_TRTRI_LEAF_CUDA if work.device.type == "cuda" else _TRTRI_LEAF_CPU)
     return _trtri_lower_blocked_fp64(work, leaf=max(1, eff_leaf))
 

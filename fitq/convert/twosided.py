@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 import torch
 
 from fitq.convert.cholesky import (
+    AsyncCholeskyPrefetcher,
     CholeskyPrefetcher,
     copy_to_cpu_pinned,
     copy_to_gpu_pinned,
@@ -1462,12 +1463,9 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                 out[it.name] = all_res[it.name]
         return out
 
-    prefetcher: CholeskyPrefetcher | None = None
+    prefetcher: AsyncCholeskyPrefetcher | None = None
     prefetched_hids: set[int] = set()
     prefetched_oids: set[int] = set()
-
-    def _hinv_out_cpu(h_cpu: torch.Tensor, lbl: str) -> torch.Tensor:
-        return hinv_chol(h_cpu, lbl, out_dtype=torch.float32)
 
     def _submit_prefetch_for_part(next_part: list[Item]) -> None:
         nonlocal prefetcher
@@ -1484,10 +1482,15 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                         and should_use_cpu_cholesky(nit.H.device, int(nit.H.shape[0]), for_async_prefetch=True)
                     ):
                         if prefetcher is None:
-                            prefetcher = CholeskyPrefetcher(max_workers=1)
-                        h_cpu = copy_to_cpu_pinned(nit.H.detach())
-                        prefetcher.submit(("in", nhid), precompute_twosided_in, h_cpu, damp, d_n, nit.name)
-                        prefetched_hids.add(nhid)
+                            prefetcher = AsyncCholeskyPrefetcher(max_workers=1, max_inflight=2, device=nit.H.device)
+                        est_in_b = int(nit.H.numel()) * 4
+                        if prefetcher.can_prefetch(est_in_b, device=nit.H.device):
+                            h_cpu = copy_to_cpu_pinned(nit.H.detach())
+                            if prefetcher.submit(
+                                ("in", nhid), precompute_twosided_in, h_cpu, damp, d_n, nit.name,
+                                est_vram_bytes=est_in_b, device=nit.H.device,
+                            ):
+                                prefetched_hids.add(nhid)
             if nit.precomputed_out is None and nit.Hop is not None and nit.Hop.dim() == 2:
                 noid = id(nit.Hop)
                 if (
@@ -1495,12 +1498,12 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                     and nit.Hop.device.type == "cuda"
                     and should_use_cpu_cholesky(nit.Hop.device, int(nit.Hop.shape[0]), for_async_prefetch=True)
                 ):
-                    est_out_b = int(nit.Hop.numel()) * 4
-                    if est_out_b <= int(0.45 * _cuda_avail_bytes(nit.Hop.device)):
-                        if prefetcher is None:
-                            prefetcher = CholeskyPrefetcher(max_workers=1)
-                        ho_cpu = copy_to_cpu_pinned(nit.Hop.detach())
-                        prefetcher.submit(("out", noid), _hinv_out_cpu, ho_cpu, f"{nit.name}: output factor")
+                    if prefetcher is None:
+                        prefetcher = AsyncCholeskyPrefetcher(max_workers=1, max_inflight=2, device=nit.Hop.device)
+                    if prefetcher.submit_dense_hinv(
+                        ("out", noid), nit.Hop, what=f"{nit.name}: output factor",
+                        out_dtype=torch.float32, target_device=nit.Hop.device, err_cls=HessianError,
+                    ):
                         prefetched_oids.add(noid)
 
     try:
@@ -1534,9 +1537,8 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                 if pout is None and it.Hop is not None:
                     oid = id(it.Hop)
                     if oid in prefetched_oids and prefetcher is not None:
-                        uo_c = prefetcher.get(("out", oid))
+                        pout = prefetcher.get(("out", oid))
                         prefetched_oids.discard(oid)
-                        pout = copy_to_gpu_pinned(uo_c, it.Hop.device, col_major=True)
                 specs.append((it.W, it.H, it.Hop, it.q, it.name, pin, pout))
             if pi + 1 < len(parts):
                 _submit_prefetch_for_part(parts[pi + 1])
@@ -1555,7 +1557,7 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
             prefetcher.close()
         pre_in_cache.clear()
     res: dict[str, Result] = {}
-    one_prefetcher: CholeskyPrefetcher | None = None
+    one_prefetcher: AsyncCholeskyPrefetcher | None = None
     one_prefetched: set[int] = set()
 
     def _submit_one_prefetch(next_idx: int) -> None:
@@ -1576,11 +1578,12 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
             and should_use_cpu_cholesky(H_next.device, int(H_next.shape[0]), for_async_prefetch=True)
         ):
             if one_prefetcher is None:
-                one_prefetcher = CholeskyPrefetcher(max_workers=1)
-            h_cpu = copy_to_cpu_pinned(H_next.detach())
+                one_prefetcher = AsyncCholeskyPrefetcher(max_workers=1, max_inflight=1, device=H_next.device)
             lbl = "+".join(it.name for it in nb_next[0])
-            one_prefetcher.submit(next_idx, precompute_ldlq, h_cpu, damp, d_next, lbl)
-            one_prefetched.add(next_idx)
+            if one_prefetcher.submit_dense_ldlq(
+                next_idx, H_next, damp, d_next, lbl, target_device=H_next.device, err_cls=HessianError,
+            ):
+                one_prefetched.add(next_idx)
 
     try:
         for bi, b in enumerate(batches):
@@ -1610,12 +1613,8 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                     ]
                 pre_one = None
                 if len(jobs) == 1 and bi in one_prefetched and one_prefetcher is not None:
-                    dead_c, u_c, ubinv_c = one_prefetcher.get(bi)
+                    pre_one = one_prefetcher.get(bi)
                     one_prefetched.discard(bi)
-                    dev_h = jobs[0][1].device
-                    u_d = copy_to_gpu_pinned(u_c, dev_h, col_major=True)
-                    ubinv_d = None if ubinv_c is None else copy_to_gpu_pinned(ubinv_c, dev_h, col_major=False)
-                    pre_one = (dead_c.to(dev_h), u_d, ubinv_d)
                 if bi + 1 < len(batches):
                     _submit_one_prefetch(bi + 1)
                 if len(jobs) == 1:

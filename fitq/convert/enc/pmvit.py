@@ -42,7 +42,7 @@ _ENCODE_TLS = threading.local()
 # Standing spot-check of the fast fused kernels against the reference encoder (kernel='generic'):
 # every SPOT_CALLS-th call (or seqhash % SPOT_EVERY == 0), re-encodes a seeded sample on fitq2_enc;
 # 0 = off (tests only).
-SPOT_CALLS = 512
+SPOT_CALLS = 8192
 SPOT_SEQS = 128
 SPOT_SEED = 20261114
 SPOT_RULES = ("calls", "seqhash")

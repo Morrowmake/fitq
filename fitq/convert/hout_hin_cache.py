@@ -506,3 +506,63 @@ def try_open_hin_cache(
     if cache_dir is None or not Path(cache_dir).exists():
         return None
     return HinCacheReader(Path(cache_dir), expected_signature=expected_signature, n_layers=n_layers)
+
+
+def maybe_open_dense_hin_cache(
+    *,
+    hout_dir: Path | None,
+    arch,
+    model_dir: str | Path,
+    base_ids: torch.Tensor,
+    base_vm: torch.Tensor | None,
+    text: dict | None,
+    rec: dict | None,
+    up_on: bool,
+    looped: bool,
+    record_to: str | None,
+    round_from: str | None,
+    is_worker: bool,
+    has_long_stream: bool,
+    ends_too: bool,
+    need_mtp_stream: bool,
+    head_choice: Any,
+    log=print,
+) -> HinCacheReader | None:
+    """Auto-open ``<hout_dir>/hin_cache`` by default for dense models when trunk hidden states are unneeded downstream."""
+    env_raw = os.environ.get("FITQ_USE_HIN_CACHE", "1").strip().lower()
+    if env_raw in ("0", "off", "false", "no"):
+        return None
+    if (
+        hout_dir is None
+        or is_worker
+        or bool(getattr(arch, "moe", False))
+        or up_on
+        or looped
+        or record_to
+        or round_from
+        or has_long_stream
+    ):
+        return None
+    pos_w = (rec or {}).get("deviations", {}).get("position_weights")
+    if pos_w is not None:
+        return None
+    # Trunk hidden states are still required after the layer loop when MTP or Hessian-rounded lm_head will run.
+    need_trunk_hidden_out = bool(ends_too and (need_mtp_stream or head_choice not in ("int8row", "exact")))
+    if need_trunk_hidden_out:
+        return None
+    hin_dir = Path(hout_dir) / "hin_cache"
+    if not hin_dir.exists():
+        return None
+    expected_sig = compute_hin_signature(
+        model_id=resolve_model_fingerprint(arch, model_dir),
+        ids=base_ids,
+        n_layers=int(arch.n_layers),
+        dtype=getattr(arch, "dtype", torch.bfloat16),
+        valid_mask=base_vm,
+        text_id=(text.get("text_id") if isinstance(text, dict) else None),
+        position_weights=pos_w,
+    )
+    reader = try_open_hin_cache(hin_dir, expected_signature=expected_sig, n_layers=int(arch.n_layers))
+    if reader is not None:
+        log(f"hout H_in cache: auto-active ({reader.n_layers} layers from {hin_dir}; skipping dense forward capture)")
+    return reader

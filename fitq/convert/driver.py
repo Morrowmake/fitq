@@ -1494,6 +1494,14 @@ def main(argv=None):
         enabled=bool(moe_cross_pipe and shards and not up_on and not looped and not a.record_to)
     )
     atexit.register(_cap_merger.close)
+    from fitq.convert.hout_hin_cache import maybe_open_dense_hin_cache
+    _hin_reader = maybe_open_dense_hin_cache(
+        hout_dir=(hdir if hsrc is not None else None), arch=arch, model_dir=a.model,
+        base_ids=base, base_vm=base_vm, text=text, rec=rec, up_on=up_on, looped=looped,
+        record_to=a.record_to, round_from=a.round_from, is_worker=bool(a.worker),
+        has_long_stream=("long" in streams), ends_too=ends_too, need_mtp_stream=need_mtp_stream,
+        head_choice=head_choice, log=log,
+    )
     _elastic = ElasticScheduler(
         work, sig, enabled=bool(cross_pipe and shards and not up_on and not looped and not a.record_to),
         idle_min=max(1.0, a.lead_claim_idle_min), log_fn=log,
@@ -1566,7 +1574,10 @@ def main(argv=None):
                 else None
             )
             worker_coord.prepare_for_layer(l)
-            layer = _prefetcher.build(l, nxt_l) if _prefetcher is not None else arch.build_layer(l)
+            _hin_hit = bool(_hin_reader is not None and not (work / "layers" / f"L{l:03d}.pt").exists())
+            _need_lead_layer = (not _hin_hit) or (l in todo and not (a.pipeline or dense_cross_pipe))
+            layer = ((_prefetcher.build(l, nxt_l) if _prefetcher is not None else arch.build_layer(l))
+                     if _need_lead_layer else None)
             if (hsrc is not None and not hsrc.legacy and nxt_l is not None and nxt_l != l
                     and nxt_l in todo and not (work / "layers" / f"L{nxt_l:03d}.pt").exists()):
                 hsrc.prefetch(nxt_l, unpack_dense=(not a.expert_workers and not arch.moe))
@@ -1575,11 +1586,11 @@ def main(argv=None):
                 _committer.poll_completed()
             else:
                 _committer.flush()
-            ex = arch.experts(layer)
+            ex = arch.experts(layer) if layer is not None else None
             # a layer outside --layers is only forwarded (its output feeds the next layer): no input statistics and no
             # host copies of its experts' inputs, only their routing (the coverage record); the same hidden states
             # --capture-shards K > 1: the slices' processes make their own hooks and recorders (sharded_capture)
-            hooks = HessianHooks(layer) if l in todo and not shards else None
+            hooks = HessianHooks(layer) if (l in todo and not shards and not _hin_hit) else None
             if a.record_to and l in todo and not shards:   # a re-recording (resumed job): the layer's earlier shards go
                 drop_spill(capd, f"L{l:03d}")              # first (sharded: open_layer_plan)
             if ex is not None and not shards:
@@ -1610,7 +1621,10 @@ def main(argv=None):
 
             _bg_published = False
             with clock.phase("capture"):
-                if shards:
+                if _hin_hit:
+                    hres = (_hin_reader.load_layer(l, device=("cpu" if (a.pipeline or dense_cross_pipe) else dev))
+                            if l in todo else None)
+                elif shards:
                     _use_bg_merge = should_use_bg_capture_merge(
                         cap_merger_enabled=_cap_merger.enabled, ex=ex, in_todo=(l in todo), pending=pending,
                         layer_committed=(work / "layers" / f"L{l:03d}.pt").exists(), keep_orig=bool(ctx.keep_orig),
@@ -1795,10 +1809,11 @@ def main(argv=None):
                     comp_advance(l, layer, par)
                     prof.stop(_ps)
             del hooks, recd, layer, ex
-            record_committed_stream_state(
-                state,
-                cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(ai + 1, 1 - par, serial_receipts, streams),
-            )
+            if not _hin_hit:
+                record_committed_stream_state(
+                    state,
+                    cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(ai + 1, 1 - par, serial_receipts, streams),
+                )
             state.update(next=ai + 1, parity=1 - par)
             _ps = prof.start("lead.assemble")
             for j in list(pending):
