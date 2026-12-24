@@ -1083,10 +1083,66 @@ def merge_fisher_hout_shards(
 
     atomic_write_json(out_p / "manifest.json", man_out, indent=1)
     if prune_shards:
+        shm_parents: set[Path] = set()
         for d, _ in pairs:
             (d / SHARD_MANIFEST_NAME).unlink(missing_ok=True)
             shutil.rmtree(d / ".fisher_hout_carry", ignore_errors=True)
+            if d.parent.name.startswith(_SHM_SHARD_STAGE_PREFIX):
+                shm_parents.add(d.parent)
+                shutil.rmtree(d, ignore_errors=True)
+        for sp in shm_parents:
+            try:
+                sp.rmdir()
+            except OSError:
+                pass
     return {"path": str(out_p), "manifest": man_out}
+
+
+_SHM_SHARD_STAGE_PREFIX = "fitq-fhout-"
+
+
+def resolve_multigpu_hout_staging_root(
+    n_shards: int,
+    *,
+    est_bytes_per_shard: int = 8 << 30,
+    shm_root: Path | str = Path("/dev/shm"),
+    max_host_ram_bytes: int | None = None,
+    avail_ram_bytes: int | None = None,
+) -> Path | None:
+    """Return a roomy ``/dev/shm`` staging root for transient multi-GPU ``fisher_hout`` shards, or ``None`` for disk.
+
+    Eliminates ~50+ GiB of transient NVMe shard writes & re-reads before ``merge_fisher_hout_shards`` when
+    both ``/dev/shm`` and cgroup host RAM have >= 2x estimated shard headroom (plus 32 GiB RAM margin).
+    """
+    raw = os.environ.get("FITQ_FISHER_HOUT_SHM_SHARDS", "1").strip().lower()
+    if raw in ("0", "off", "false", "no") or int(n_shards) <= 1:
+        return None
+    root = Path(shm_root)
+    if not (root.is_dir() and os.access(root, os.W_OK)):
+        return None
+    try:
+        stv = os.statvfs(root)
+    except OSError:
+        return None
+    shm_total = int(stv.f_blocks) * int(stv.f_frsize)
+    shm_avail = int(stv.f_bavail) * int(stv.f_frsize)
+    est_total = max(1, int(n_shards)) * max(1 << 20, int(est_bytes_per_shard))
+    need_shm = max(16 << 30, est_total * 2)
+    if shm_total <= 0 or shm_avail < need_shm or (shm_avail / shm_total) < 0.35:
+        return None
+    avail_ram = avail_ram_bytes
+    if avail_ram is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail_ram = available_host_ram_bytes(
+            fallback=None, use_sysconf_fallback=True, max_host_ram_bytes=max_host_ram_bytes,
+        )
+    elif max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        avail_ram = min(int(avail_ram), int(max_host_ram_bytes))
+    need_ram = est_total * 2 + (32 << 30)
+    if avail_ram is None or int(avail_ram) < need_ram:
+        return None
+    return root
 
 
 def add_fisher_hout_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -1106,6 +1162,21 @@ def configure_multigpu_hout(a: argparse.Namespace, shards: list[dict], merge_arg
         extra += ["--hout-sums", str(a.hout_sums)]
     if getattr(a, "hout_width_map", None):
         extra += ["--hout-width-map", str(a.hout_width_map)]
-    for sh in shards:
-        sh["argv"] = [*sh["argv"], *extra, "--emit-hout", str(Path(sh["out"]) / "hout")]
+    max_ram_raw = getattr(a, "max_host_ram", None)
+    max_ram_b = int(str(max_ram_raw).strip()) if (max_ram_raw is not None and str(max_ram_raw).strip().isdigit()) else None
+    shm_base = resolve_multigpu_hout_staging_root(len(shards), max_host_ram_bytes=max_ram_b)
+    stage_dir: Path | None = None
+    if shm_base is not None:
+        import atexit
+        import uuid
+
+        stage_dir = shm_base / f"{_SHM_SHARD_STAGE_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        try:
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            atexit.register(shutil.rmtree, stage_dir, ignore_errors=True)
+        except OSError:
+            stage_dir = None
+    for idx, sh in enumerate(shards):
+        hdir = (stage_dir / f"shard_{idx}") if stage_dir is not None else (Path(sh["out"]) / "hout")
+        sh["argv"] = [*sh["argv"], *extra, "--emit-hout", str(hdir)]
     merge_argv += ["--emit-hout", str(a.emit_hout), "--prune-hout-shards"]
