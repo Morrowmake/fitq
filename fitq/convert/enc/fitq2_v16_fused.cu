@@ -236,8 +236,8 @@ struct LayV16 {
     static constexpr int o_B2_err   = o_B0_err + 256 * 4;                           // B2[256] (1024 B)
     static constexpr int o_B3_err   = o_B2_err + 256 * 4;                           // B3[256] (1024 B)
     static constexpr int o_B1_err   = o_B3_err + 256 * 4;                           // LIN: B1[256] (1024 B); TERN: B1lo[16]+B1hi[16] (128 B)
-    static constexpr int o_Bq1      = up(o_B1_err + (IS_TERN ? 32 * 4 : 256 * 4));  // LIN: 128 B (0-conflict); TERN: 16 B exact B1hi
-    static constexpr int o_Bq2      = up(o_Bq1 + (IS_TERN ? 16 : 128));             // 128 B (0-conflict!)
+    static constexpr int o_Bq1      = up(o_B1_err + (IS_TERN ? 32 * 4 : 256 * 4));  // 128 B (0-conflict; TERN uses stride-8 slots)
+    static constexpr int o_Bq2      = up(o_Bq1 + 128);                              // 128 B (0-conflict!)
     static constexpr int o_Bq3      = up(o_Bq2 + 128);                              // 128 B (0-conflict!)
     static constexpr int o_ro_sc    = up(o_Bq3 + 128);                              // (MAX_SYM_SMEM+4)*4 B
     static constexpr int o_q_pre    = up(o_ro_sc + (MAX_SYM_SMEM + 4) * 4);         // (MAX_SYM_SMEM+4) B
@@ -702,7 +702,7 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
             }
         } else {
             if (tid < 16) {
-                L::Bq1()[tid] = quant_u8(__fsub_rd(L::B1hi_err()[tid], F->B_min[2]));
+                L::Bq1()[tid * 8] = quant_u8(__fsub_rd(L::B1hi_err()[tid], F->B_min[2]));
             }
             if (tid < 128) {
                 const int i0 = tid * 2, i1 = i0 + 1;
@@ -728,6 +728,9 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
 
         const int n_iters = (n_sym + NT - 1) / NT;
         int l_surv = 0;
+        uint32_t surv_mask = 0u;
+        uint32_t sc0_cached = 0u;
+        uint8_t  qp0_cached = 0u;
         for (int it = 0; it < n_iters; it++) {
             const int si = it * NT + tid;
             if (si < n_sym) {
@@ -738,8 +741,14 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
                     : L::B1_or_B0()[sc & 0xFFu];
                 if (ep <= ep_lim) {
                     l_surv++;
-                    const int bkt = use_q8 ? (int)(quant_u8(__fsub_rd(ep, ep_min)) >> 3) : 0;
+                    const uint8_t qp = use_q8 ? quant_u8(__fsub_rd(ep, ep_min)) : (uint8_t)0;
+                    const int bkt = use_q8 ? (int)(qp >> 3) : 0;
                     v16_smem_red_add_s32(&F->bkt_off[bkt], 1);
+                    if constexpr (!IS_TERN) {
+                        sc0_cached = (sc >> 1) | (sc << 31);
+                        qp0_cached = qp;
+                    }
+                    surv_mask |= (1u << it);
                 }
             }
         }
@@ -768,21 +777,29 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
         uint32_t* const dst_sc = L::ro_sc();
         uint8_t*  const dst_qp = L::q_pre();
 
-        for (int it = 0; it < n_iters; it++) {
-            const int si = it * NT + tid;
-            if (si < n_sym) {
+        if constexpr (!IS_TERN) {
+            // n_sym <= 256 <= NT -> at most 1 surviving item per thread, already cached in registers!
+            if (surv_mask) {
+                const int bkt = use_q8 ? (int)(qp0_cached >> 3) : 0;
+                const int pos = v16_smem_atomic_add_s32(&bkt_cur[bkt], 1);
+                dst_sc[pos] = sc0_cached;
+                dst_qp[pos] = qp0_cached;
+            }
+        } else {
+            uint32_t m = surv_mask;
+            #pragma unroll 1
+            while (m) {
+                const int it = __ffs(m) - 1;
+                m &= (m - 1u);
+                const int si = it * NT + tid;
                 const uint32_t sym = ((uint32_t)si << c_bits) | forced_low;
                 const uint32_t sc = sym * K0p;
-                const float ep = IS_TERN
-                    ? __fadd_rd(L::B1_or_B0()[sc & 0xFFu], L::B1lo_err()[(sc >> 8) & 0xFu])
-                    : L::B1_or_B0()[sc & 0xFFu];
-                if (ep <= ep_lim) {
-                    const uint8_t qp = use_q8 ? quant_u8(__fsub_rd(ep, ep_min)) : (uint8_t)0;
-                    const int bkt = use_q8 ? (int)(qp >> 3) : 0;
-                    const int pos = v16_smem_atomic_add_s32(&bkt_cur[bkt], 1);
-                    dst_sc[pos] = (sc >> 1) | (sc << 31); // ROTR(sc, 1)
-                    dst_qp[pos] = qp;
-                }
+                const float ep = __fadd_rd(L::B1_or_B0()[sc & 0xFFu], L::B1lo_err()[(sc >> 8) & 0xFu]);
+                const uint8_t qp = use_q8 ? quant_u8(__fsub_rd(ep, ep_min)) : (uint8_t)0;
+                const int bkt = use_q8 ? (int)(qp >> 3) : 0;
+                const int pos = v16_smem_atomic_add_s32(&bkt_cur[bkt], 1);
+                dst_sc[pos] = (sc >> 1) | (sc << 31); // ROTR(sc, 1)
+                dst_qp[pos] = qp;
             }
         }
         if (tid < 4) {
@@ -985,9 +1002,8 @@ __device__ __noinline__ void eval_hits_v16() {
                     const int s = (int)L::Bq1()[o1] + (int)L::Bq2()[o2] + (int)L::Bq3()[o3] + (int)qp_u + neg_qlim;
                     return (uint32_t)s;
                 } else {
-                    const uint32_t A_h = hi_h + sc_p;
-                    const uint32_t A_m = A_h & 0x7F7F0000u;
-                    const uint32_t o1 = (A_h >> 11) & 0xFu;
+                    const uint32_t A_m = (hi_h + sc_p) & 0x7F7F7800u;
+                    const uint32_t o1 = __byte_perm(A_m, 0u, 0x4441u);
                     const uint32_t o2 = __byte_perm(A_m, 0u, 0x4442u);
                     const uint32_t o3 = A_m >> 24;
                     const int s = (int)L::Bq1()[o1] + (int)L::Bq2()[o2] + (int)L::Bq3()[o3] + (int)qp_u + neg_qlim;
@@ -2999,11 +3015,11 @@ int get_sm_count_and_init(int dev) {
     TORCH_CHECK(err == cudaSuccess, "fitq2_v16_fused: cudaFuncSetAttribute(fallback) failed: ", cudaGetErrorString(err));
     const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688);
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 256, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<2048, false, 256>::total));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 4>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true, 256>::total));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 3>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true, 256>::total));
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 512, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<2048, false, 512>::total));
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 512, 2>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true, 512>::total));
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 256, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 4>,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 3>,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
     if (small_smem_sm) {
         C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 512, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 512, 2>,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
@@ -3105,7 +3121,7 @@ void encode_tiles_core(
     } else if (fast_tern) {
         blks_per_sm = use_512
             ? get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 512, 2>), 512, LayV16<512, true, 512>::total, 2)
-            : get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 256, 4>), 256, LayV16<512, true, 256>::total, 4);
+            : get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 256, 3>), 256, LayV16<512, true, 256>::total, 3);
     }
     const int max_grid = n_sms * blks_per_sm;
     const int grid_fast = (int)std::min<int64_t>(n_tasks, max_grid);
@@ -3178,7 +3194,7 @@ void encode_tiles_core(
             fitq2_v16_fused_kernel<512, true, 512, 2>
                 <<<grid_fast, 512, LayV16<512, true, 512>::total, stream>>>(cfg, io);
         } else {
-            fitq2_v16_fused_kernel<512, true, 256, 4>
+            fitq2_v16_fused_kernel<512, true, 256, 3>
                 <<<grid_fast, 256, LayV16<512, true, 256>::total, stream>>>(cfg, io);
         }
     }
