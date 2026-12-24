@@ -1142,7 +1142,7 @@ def run_fisher_sensitivity(
                     sh_idx=sh_idx, sh_num=sh_num, my_pos=my_pos, sums=hout_sums, width_map=hout_width_map,
                     kl_mask_all=km_all, valid_mask_all=vm_all,
                     max_host_ram_bytes=eff_max_host_ram,
-                    persist_carry=(False if not _chunk_ckpt_enabled() else None),
+                    persist_carry=(True if sh_here < sh_num and _chunk_ckpt_enabled() else (False if not _chunk_ckpt_enabled() else None)),
                     huge_layer_vram=huge_layer_vram,
                 )
             # Multi-GPU sharded MoE sensitivity: share ONE read-only CPU expert store (W and stand-in q_t)
