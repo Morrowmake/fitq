@@ -60,6 +60,7 @@ from fitq.budget.shard_split import resolve_shards_here, run_identity, shard_len
 from fitq.budget.shard_split import shard_whole_batch_positions as _shard_whole_batch_positions
 from fitq.convert.runtime.compat import restore_fp32_state, save_fp32_state, set_ieee_fp32
 from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.convert.runtime.streamio import _read_threads
 from fitq.text.kl_mask import summarize_kl_mask
 
 from fitq.budget.fisher_math import (
@@ -1163,7 +1164,7 @@ def run_fisher_sensitivity(
             if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
                 arch.ck.drop_read_cache = should_drop_fisher_read_cache(arch, max_host_ram_bytes=eff_max_host_ram)
             if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
-                own_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fsens-rd")
+                own_pool = ThreadPoolExecutor(max_workers=_read_threads(2), thread_name_prefix="fsens-rd")
                 arch.read_pool = own_pool
             sched_info = arch_schedule_info(arch, n_layers=n_layers)
             sched, is_looped, has_history = sched_info.sched, sched_info.is_looped, sched_info.has_history

@@ -86,6 +86,7 @@ from fitq.convert.runner import (
     is_looped_arch as _is_looped,
 )
 from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, load_valid_mask, pathfree
+from fitq.convert.runtime.streamio import _read_threads
 from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
 from fitq.convert.runtime.version import version
 from fitq.text.kl_mask import (
@@ -775,10 +776,6 @@ def unpack_hout_record(obj: dict) -> dict:
         out["dense"] = unpack_dense_hout(out["dense"], triu_dims)
         return out
     return obj
-
-
-def _LayerReads(arch, read_threads: int = 4) -> LayerPrefetcher:
-    return LayerPrefetcher(arch, read_threads=read_threads, thread_prefix="hout-layer-read")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1746,7 +1743,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         from copy import copy
         reader_arch = copy(arch)
         reader_arch._packed_hout = True
-    reads = _LayerReads(reader_arch)
+    reads = LayerPrefetcher(reader_arch, read_threads=_read_threads(4), thread_prefix="hout-layer-read")
     try:
         if _all_dense_skipped:
             log("hout: all dense linears skipped by role/width-map (--experts off, no MTP); writing empty layer records")

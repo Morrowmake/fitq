@@ -62,3 +62,52 @@ def test_read_bytes_identical_across_widths(monkeypatch, stream_file):
     assert stock.shape == rows.shape
     assert torch.equal(stock, rows)
     assert torch.equal(narrow, stock)
+
+
+def _spy_pools(monkeypatch, *modules):
+    """Record the width of every named thread pool the given modules create."""
+    widths = {}
+    for mod in modules:
+        real = mod.ThreadPoolExecutor
+
+        def make(max_workers=None, thread_name_prefix="", _real=real, **kw):
+            widths[thread_name_prefix] = max_workers
+            return _real(max_workers=max_workers, thread_name_prefix=thread_name_prefix, **kw)
+
+        monkeypatch.setattr(mod, "ThreadPoolExecutor", make)
+    return widths
+
+
+@pytest.mark.parametrize("raw, want", [(None, 2), ("abc", 2), ("6", 6)])
+def test_sensitivity_layer_reads_use_knob(monkeypatch, tmp_path, raw, want):
+    """The sensitivity stage reads layers with 2 threads, or as many as FITQ_READ_THREADS says."""
+    from fitq.budget import fisher_sens
+    from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
+
+    model = _make_tiny_qwen35_moe_dir(tmp_path / "model", D=64, V=128, E=8)
+    calib = _make_calib_dir(tmp_path / "calib", n_rows=2, seq_len=16, vocab=128)
+    monkeypatch.delenv("FITQ_READ_THREADS", raising=False)
+    if raw is not None:
+        monkeypatch.setenv("FITQ_READ_THREADS", raw)
+    widths = _spy_pools(monkeypatch, fisher_sens)
+    fisher_sens.run_fisher_sensitivity(
+        model, calib, tmp_path / "out", device="cpu", max_rows=2, max_tokens=16, n_probes=1, seed=7)
+    assert widths["fsens-rd"] == want
+
+
+@pytest.mark.parametrize("raw, want", [(None, 4), ("abc", 4), ("6", 6)])
+def test_hout_layer_reads_use_knob(monkeypatch, tmp_path, raw, want):
+    """The H_out stage reads layers with 4 threads, or as many as FITQ_READ_THREADS says."""
+    from fitq.convert import hout, runner
+    from tests.test_hout_no_mtp import _TinyMtpArch
+
+    monkeypatch.setattr(hout, "code_sha256", lambda _st: "test_sha")
+    monkeypatch.setattr(hout, "converter_commit", lambda: "test_commit")
+    monkeypatch.delenv("FITQ_READ_THREADS", raising=False)
+    if raw is not None:
+        monkeypatch.setenv("FITQ_READ_THREADS", raw)
+    widths = _spy_pools(monkeypatch, runner)
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1]])
+    hout.build(_TinyMtpArch(), ids, tmp_path / "out", text={"text_id": "t0", "ids_sha256": "abc", "rows": 2},
+               experts="off", sums="ieee", include_mtp=False, log=lambda _: None)
+    assert widths["hout-layer-read-ck"] == want
