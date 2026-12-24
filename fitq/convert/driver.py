@@ -56,6 +56,7 @@ from fitq.convert.capture_accel import (
     compute_trimmed_seq_len,
     discover_verified_route_counts,
     ensure_superbatch_proxy,
+    get_affinity_cpu_count,
     infer_local_worker_ranks,
     pad_trimmed_output,
     plan_affinity_worker_threads,
@@ -468,7 +469,8 @@ def main(argv=None):
             f"{trim['of'] if trim['mtp'] else 'none'}, head and output statistics on layer {trim['layers'] - 1}'s "
             f"output: an engine-check file, NOT the model (meta.trim)")
     t_sum = time.time()
-    model_files = arch.ck.files_sha256(work / "model_files.json", a.threads)
+    _sha_threads = int(a.threads) if a.worker else max(int(a.threads), min(16, get_affinity_cpu_count()))
+    model_files = arch.ck.files_sha256(work / "model_files.json", _sha_threads)
     log(f"weight files: sha256 of {len(model_files)} files ({time.time() - t_sum:.0f}s)")
     model_sums = None
     from fitq.convert.sources import _mask_sha256
