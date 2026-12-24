@@ -73,11 +73,20 @@ Once you know **where it runs** and **All-Rounder vs. Personalized**, walk throu
 - **System-RAM lookup table (`--table` — required on PLE/Engram models):** *"Part of this model lives in regular computer RAM or your storage (~XX GB), not GPU memory. Keeping it untouched (`exact`) gives zero accuracy loss if you have the RAM and disk; compressing it (`int8`, `fq6`, or `fq4`) saves tens of GB of RAM or disk on tighter machines."*
 
 ### C. Calibration Data (Branching on Fork #1)
-- **All-Rounder path:** FITQ's built-in offline 7-domain calibration pack runs automatically with zero setup. Recommend that the user use the general calibration pack unless they have a carefully designed calibration pack of their own (`--calib FILE`).
-- **Personalized path *(collaborate actively — never treat `fitq collect` as a blind one-liner)*:**
-  - Run `fitq collect --list-projects --json` and inspect real project names, recency, byte shares, and sample session paths (even reading a couple of project READMEs/samples if helpful) to understand what each project actually is.
-  - Decide **together** with the user: which active projects matter most, which stale/throwaway/ops projects to drop, whether to include active source files (`--include-code`), and whether to hold out their newest sessions (`--eval-out personal_eval.jsonl`) to verify real improvement honestly.
-  - Aim for `>= 32` distinct recent sessions (`~150K–1M` tokens), balanced across chosen projects so one huge debugging session doesn't drown out the rest (`fitq collect` auto-redacts secrets and strips terminal noise; supports Claude, Codex, Antigravity, Pi, OhMyPi, OpenCode, plus explicit folders/files).
+- **All-Rounder path:** FITQ's built-in offline 7-domain calibration pack runs automatically with zero setup. Recommend using the built-in pack unless the user already has a carefully designed general calibration pack (`--calib FILE`).
+- **Personalized path — Agent-Curated Pack *(Preferred; `fitq collect` CLI is a helper/fallback)*:**
+  - **Why you curate instead of blindly running a CLI:** A heuristic CLI (`fitq collect`) can only filter by folder name, date, and regexes—it cannot tell which conversations represent the user's real target workload versus throwaway debugging loops, setup chatter, or off-topic tasks, and it won't automatically pull in non-coding chats, notes, PRs, or domain docs. **Prefer collaborating directly with the user to curate both `personal_calib.jsonl` (calibration) and `personal_eval.jsonl` (strictly disjoint held-out eval)**, using `fitq collect` as a discovery/redaction helper or quick fallback for CLI-only users.
+  - **1. Talk through what to include (and exclude):**
+    - Run `fitq collect --list-projects --json` (and scan any other folders/repos/logs the user mentions) to inspect real projects, harnesses (Claude, Codex, Antigravity, Pi, OhMyPi, OpenCode), recency, and byte shares—reading sample sessions/READMEs if helpful so you speak in real project/task names.
+    - Ask the user plainly: *Which projects, languages, tools, or workflows should this model excel at? What should we leave out (stale repos, failed retry loops, one-off ops/setup, sensitive client work)? Are there non-coding chats, docs, research notes, or source files we should include too?*
+  - **2. Assemble `personal_calib.jsonl` + `personal_eval.jsonl` to match what the pipeline needs:**
+    - **Volume & reliability thresholds:** The converter applies full personalization strength (`reliability = 1.0`) at **`>= 32` distinct sessions/docs AND `>= 32,768` scored tokens** (below that it shrinks personalization automatically; `0` scored tokens fails). Aim for **`64–200` curated docs/sessions (`~150K–1M` tokens)** in `personal_calib.jsonl` so MoE expert coverage and 25%-blended calibration are rich, plus **`20–50` strictly disjoint held-out docs/sessions** in `personal_eval.jsonl` (e.g. the newest `15–20%` chronologically or separate held-out work) if the user wants to measure personal quality honestly. *(If the user has `< 16–32` sessions total, widen the time window, supplement with clean source files/domain docs, or recommend All-Rounder rather than overfitting a tiny sample.)*
+    - **Exact JSONL schema (one complete document or conversation per line — never stitch unrelated docs):**
+      - *Chats / agent sessions:* `{"messages": [{"role": "system"|"user"|"assistant"|"tool", "content": "...", "tool_calls": [...]}], "tools": [...], "category": "<project_or_task>"}` — keep real multi-turn assistant replies & tool calls intact, strip foreign-model hidden `<think>`/`reasoning_content` traces, and trim giant raw terminal/log dumps (`~2K` chars) so signal isn't drowned in noise.
+      - *Source code, docs, writing, notes:* `{"text": "...", "category": "<project_or_task>"}` — coherent files/sections (`>= 200` tokens), sliced cleanly if huge so one marathon file doesn't dominate.
+    - **Mandatory hygiene & balance:** Redact all API keys, tokens, passwords, private `.env` values, and secrets before writing; drop 0-text aborts, duplicate sessions, and broken retry loops; tag each line with `"category"` and balance across the user's chosen topics/projects (no single project drowning out the rest unless they want a single-project specialist); verify **zero overlap** between `personal_calib.jsonl` and `personal_eval.jsonl` (`fitq eval` also checks for overlap automatically).
+    - **Using `fitq collect` as a helper or fallback:** You can run `fitq collect` to parse & redact raw harness logs into a staging JSONL and then semantically filter, supplement, balance, and split it into `personal_calib.jsonl` + `personal_eval.jsonl`—or, if the user wants zero manual curation, use `fitq collect -o personal_calib.jsonl --eval-out personal_eval.jsonl --dry-run` first to preview counts/redactions and confirm before writing.
+  - **3. Show the user a quick plain-English pack summary** (included projects/sources, doc & token counts, excluded noise, held-out eval count, secrets redacted) before putting `--personalize personal_calib.jsonl` into the Step 4 proposal (and `--suite default_eval=default --suite personal=personal_eval.jsonl` if evaluating afterward).
 
 ### D. Conversion Time Budget & Zero-Size Accuracy Polish
 - **Best Quality vs. Faster Turnaround:**
@@ -162,11 +171,12 @@ fitq convert <MODEL> <OUT> --size 14G --fast-conversion -y
 fitq convert <MODEL> <OUT> --bpw 2.5 --table exact --heal -y
 fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl
 
-# Personalized conversions (curate collaboratively first; --heal recommended, reversible +0 B)
+# Personalized conversions (preferred: agent-curated personal_calib.jsonl + personal_eval.jsonl;
+# `fitq collect` is available as a discovery/redaction helper or automated CLI fallback)
 fitq collect --list-projects --json
-fitq collect -o sessions.jsonl --eval-out pers_eval.jsonl -y  # pass --project / --exclude-project as agreed
-fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl --heal
-fitq heal <ORIG> <OUT> --personalize sessions.jsonl --in-place
+fitq collect -o personal_calib.jsonl --eval-out personal_eval.jsonl --dry-run  # fallback preview
+fitq convert <MODEL> <OUT> --bpw 3.2 --personalize personal_calib.jsonl --heal
+fitq heal <ORIG> <OUT> --personalize personal_calib.jsonl --in-place
 fitq heal <ORIG> <OUT> --revert <OUT>/pre_personal_heal_rollback.safetensors  # (without --in-place, rollback lives in <OUT>-healed/)
 
 # Standalone +0 B healing on an existing FITQ 2.0 checkpoint
