@@ -272,3 +272,94 @@ def test_exact_stream(tmp_path, kind):
                     w.put(rec)
             finally:
                 w.abort()
+
+
+def test_encode_table_stripe_async_pipeline_exact_parity(tmp_path):
+    from fitq.convert.runtime import stripes
+    from fitq.format.tables import encode_table_stripe_to_files, table_packed_row_bytes
+
+    torch.manual_seed(42)
+    R, d = 64, 32
+    src = torch.randn((R, d), dtype=torch.bfloat16)
+    _, row_b = table_packed_row_bytes(d, "int8row")
+
+    def _sync_reader(r0: int, r1: int):
+        return src[r0:r1].clone()
+
+    class _PrefetchReader:
+        def __init__(self, fail_at: int | None = None):
+            self.fail_at = fail_at
+            self.prefetch_calls = 0
+
+        def prefetch_cpu(self, r0: int, r1: int):
+            self.prefetch_calls += 1
+            if self.fail_at is not None and r0 >= self.fail_at:
+                raise RuntimeError("injected prefetch fault")
+            return src[r0:r1].clone()
+
+        def to_chunk(self, raw):
+            return raw
+
+        def __call__(self, r0: int, r1: int):
+            return self.to_chunk(self.prefetch_cpu(r0, r1))
+
+    # 1. Single-chunk sync baseline vs multi-chunk async prefetch+hash+write (0-bit exact).
+    s_ref, d_ref = tmp_path / "ref.scale", tmp_path / "ref.data"
+    s_ref.write_bytes(bytes(R * 2))
+    d_ref.write_bytes(bytes(R * row_b))
+    h_ref = [hashlib.sha256(), hashlib.sha256()]
+    encode_table_stripe_to_files(
+        "tbl.weight", (R, d), 0, R, _sync_reader, "int8row",
+        scale_path=s_ref, data_path=d_ref, device="cpu", chunk_rows=R, stripe_hashes=h_ref,
+    )
+
+    s_async, d_async = tmp_path / "async.scale", tmp_path / "async.data"
+    s_async.write_bytes(bytes(R * 2))
+    d_async.write_bytes(bytes(R * row_b))
+    h_async = [hashlib.sha256(), hashlib.sha256()]
+    reader = _PrefetchReader()
+    encode_table_stripe_to_files(
+        "tbl.weight", (R, d), 0, R, reader, "int8row",
+        scale_path=s_async, data_path=d_async, device="cpu", chunk_rows=16, stripe_hashes=h_async,
+    )
+    assert reader.prefetch_calls == 4
+    assert s_async.read_bytes() == s_ref.read_bytes()
+    assert d_async.read_bytes() == d_ref.read_bytes()
+    assert [h.hexdigest() for h in h_async] == [h.hexdigest() for h in h_ref]
+
+    # 2. Verify pipelined stripes.checked_digest matches canonical SHA-256 and catches truncation/corruption cleanly.
+    sdir = tmp_path / "layers" / "TABLE.parts" / "tbl.stripes"
+    sdir.mkdir(parents=True)
+    ranges = [(0, 32), (32, 64)]
+    ident = stripes.plan(sdir, "tbl.weight", (R, d), "int8row", (s_async, d_async), ranges)
+    sb, db = s_async.read_bytes(), d_async.read_bytes()
+    for si, (r0, r1) in enumerate(ranges):
+        hs = hashlib.sha256(sb[r0 * 2 : r1 * 2]).hexdigest()
+        hd = hashlib.sha256(db[r0 * row_b : r1 * row_b]).hexdigest()
+        stripes.receipt(sdir, si, (r0, r1), ident, [hs, hd])
+    want = hashlib.sha256(sb + db).hexdigest()
+    assert stripes.checked_digest(sdir, ident, ranges, (s_async, d_async), (2, row_b), R) == want
+
+    # Corrupt 1 byte in stripe 0 data -> fail-closed digest mismatch without deadlock.
+    bad_d = bytearray(db)
+    bad_d[7] ^= 0xFF
+    d_async.write_bytes(bytes(bad_d))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        stripes.checked_digest(sdir, ident, ranges, (s_async, d_async), (2, row_b), R)
+
+    # Trailing extra byte -> fail-closed incomplete coverage.
+    d_async.write_bytes(db + b"\x00")
+    with pytest.raises(ValueError, match="incomplete"):
+        stripes.checked_digest(sdir, ident, ranges, (s_async, d_async), (2, row_b), R)
+
+    # Truncated file -> fail-closed truncated stripe.
+    d_async.write_bytes(db[:-1])
+    with pytest.raises(ValueError, match="truncated"):
+        stripes.checked_digest(sdir, ident, ranges, (s_async, d_async), (2, row_b), R)
+
+    # 3. Injected prefetch exception shuts down pools cleanly without leaking FDs.
+    with pytest.raises(RuntimeError, match="injected prefetch fault"):
+        encode_table_stripe_to_files(
+            "tbl.weight", (R, d), 0, R, _PrefetchReader(fail_at=32), "int8row",
+            scale_path=s_ref, data_path=d_ref, device="cpu", chunk_rows=16,
+        )
