@@ -394,7 +394,6 @@ def test_skill_md_collaborator_blueprint_and_hygiene():
         "fitq.budget.automap",
         "fitq.convert.driver",
         "fitq eval-compare",
-        "fitq self-calib",
         "--starts 1",
     ):
         assert req in text, f"SKILL.md missing required content: {req!r}"

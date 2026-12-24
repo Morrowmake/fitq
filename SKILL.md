@@ -185,5 +185,4 @@ fitq drafter <DRAFTER_SRC> <OUT> <OUT_DRAFTER>
 - `--starts 1|2|4`: multi-start trellis search (`1` default; `2` or `4` trades extra runtime for tiny extra accuracy).
 - `--role-widths core=6,experts=4`: manual per-role width pins (skips sensitivity when every role is pinned to one width).
 - `--sensitivity <WORK>/sensitivity` & `--hout <WORK>/hout`: reuse one sensitivity / `H_out` pass across a multi-size lineup.
-- `fitq self-calib --base-url <URL> --model <MODEL> --out ./self_calib.jsonl.gz`: optional on-policy calibration from an unquantized server.
 - **Composable stages:** `python -m fitq.budget.fisher_sens`, `python -m fitq.budget.automap` (`fitq plan --write-map`), and `python -m fitq.convert.driver`.

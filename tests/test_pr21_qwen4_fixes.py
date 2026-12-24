@@ -10,7 +10,6 @@ from pathlib import Path
 import torch
 
 from fitq.convert.families import qwen4x
-from fitq.text import self_calib
 
 
 def test_qwen4x_indexer_mask_handles_missing_block_topk(monkeypatch):
@@ -46,25 +45,9 @@ def test_qwen4x_indexer_mask_handles_missing_block_topk(monkeypatch):
     assert torch.equal(m_old, m_new)
 
 
-def test_qwen4_exp_effort_values_and_resolve_effort_map():
+def test_qwen4_exp_effort_values():
     spec_path = Path(__file__).resolve().parent.parent / "fitq" / "format" / "models" / "qwen4_exp.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     vals = spec["chat_template"]["effort_switch"]["values"]
     assert "medium" not in vals
     assert vals == ["xhigh", "high", "low"]
-
-    q4_map = self_calib.resolve_effort_map(vals)
-    assert q4_map == {"max": "xhigh", "med": "high", "low": "low"}
-    assert "medium" not in q4_map.values()
-
-    # Default OpenAI mapping unchanged when no custom values or when medium is supported
-    assert self_calib.resolve_effort_map(None) == {"max": "high", "med": "medium", "low": "low"}
-    assert self_calib.resolve_effort_map(["high", "medium", "low"]) == {"max": "high", "med": "medium", "low": "low"}
-
-    # thinking_request_kwargs respects resolved effort_map so 'medium' is never emitted for Qwen4
-    kw_med = self_calib.thinking_request_kwargs("med", effort_map=q4_map)
-    assert kw_med["reasoning_effort"] == "high"
-    kw_max = self_calib.thinking_request_kwargs("max", effort_map=q4_map)
-    assert kw_max["reasoning_effort"] == "xhigh"
-    kw_low = self_calib.thinking_request_kwargs("low", effort_map=q4_map)
-    assert kw_low["reasoning_effort"] == "low"

@@ -157,7 +157,6 @@ def test_single_source_of_truth_definitions_and_wiring():
         ("fitq/convert/driver.py", "fitq.convert.runner"),
         ("fitq/convert/runtime/streamio.py", "fitq.convert.runner"),
         ("fitq/text/ingest.py", "fitq.text.schema"),
-        ("fitq/text/self_calib.py", "fitq.text.schema"),
         ("fitq/budget/sens_clean.py", "fitq.text.schema"),
         ("fitq/eval.py", "fitq.text.schema"),
         ("fitq/quantize.py", "fitq.text.schema"),

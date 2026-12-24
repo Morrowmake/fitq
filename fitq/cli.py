@@ -12,7 +12,6 @@ Core commands:
 
 Utilities:
     fitq probe [--json]                Inspect local GPUs, RAM, disk, and fast kernels
-    fitq self-calib [args...]          Generate calibration text from an OpenAI-compatible API
     fitq eval-compare A B [args...]    Paired statistical comparison of two fitq eval JSON reports
     fitq drafter SRC TARGET OUT        Convert a speculative drafter to FITQ 2.0
 """
@@ -65,8 +64,6 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_module("fitq.probe", rest)
     if cmd == "collect":
         return _dispatch_module("fitq.text.collect_cli", rest)
-    if cmd == "self-calib":
-        return _dispatch_module("fitq.text.self_calib", rest)
     if cmd == "verify":
         return _dispatch_module("fitq.verify", rest)
     if cmd == "heal":

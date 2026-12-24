@@ -434,19 +434,24 @@ def test_packed_blockfp_and_cpu_offload_composition_bit_exact(kind: str):
 
 
 # ---------------------------------------------------------------------------------------------------- 5. Tool schema
-def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path):
-    """load_prompt_seeds + ingest_calibration_text preserve tools, tool_calls, tool_call_id, and name with 0 key loss."""
-    from fitq.text import ingest, self_calib as sc
+def test_rich_multiturn_tool_schema_preservation_ingest(tmp_path: Path):
+    """ingest_calibration_text preserves tools, tool_calls, tool_call_id, and name with 0 key loss."""
+    from fitq.text import ingest
 
-    # 1. Bundled seeds have 0 off-policy assistant turns while preserving tools schemas
-    seeds = sc.load_prompt_seeds()
-    assert not any(
-        str(m.get("role", "")).strip().lower() == "assistant" for s in seeds for m in s["messages"]
-    )
-    tool_seeds = [s for s in seeds if s["category"] == "agentic" and s.get("tools")]
-    assert len(tool_seeds) >= 90
-
-    sample_tools = tool_seeds[0]["tools"]
+    sample_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_info",
+                "description": "Retrieve info record by numeric key.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"k": {"type": "integer"}},
+                    "required": ["k"],
+                },
+            },
+        }
+    ]
     sample_recs = [
         {
             "id": "rich_3turn",
@@ -471,7 +476,6 @@ def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path)
             ],
         },
     ]
-    # Add a fresh multi-turn seed with assistant reply so ingest receives full multi-turn conversations
     rich_records: list[dict[str, Any]] = []
     for base in sample_recs:
         rec = json.loads(json.dumps(base))
@@ -481,27 +485,7 @@ def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path)
     seed_jsonl = tmp_path / "rich_tools.jsonl"
     seed_jsonl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rich_records) + "\n", encoding="utf-8")
 
-    # Round-trip through load_prompt_seeds(path, allow_assistant_turns=True)
-    with pytest.warns(UserWarning, match="imported assistant turns"):
-        reloaded = sc.load_prompt_seeds(seed_jsonl, allow_assistant_turns=True)
-    assert len(reloaded) == len(rich_records)
-    for orig, got in zip(rich_records, reloaded):
-        assert got.get("tools") == orig["tools"]
-        assert len(got["messages"]) == len(orig["messages"])
-        for om, gm in zip(orig["messages"], got["messages"]):
-            assert gm["role"] == om["role"]
-            if om.get("tool_calls"):
-                assert len(gm.get("tool_calls") or []) == len(om["tool_calls"])
-                for otc, gtc in zip(om["tool_calls"], gm["tool_calls"]):
-                    assert gtc["id"] == otc["id"]
-                    assert gtc["function"]["name"] == otc["function"]["name"]
-                    assert isinstance(gtc["function"]["arguments"], str)
-                    assert json.loads(gtc["function"]["arguments"]) == json.loads(otc["function"]["arguments"])
-            if om["role"] == "tool":
-                assert gm.get("tool_call_id") == om["tool_call_id"]
-                assert gm.get("name") == om["name"]
-
-    # 2. Recording tokenizer verifies ingest_calibration_text forwards tools, tool_calls, tool_call_id, and name intact
+    # Recording tokenizer verifies ingest_calibration_text forwards tools, tool_calls, tool_call_id, and name intact
     class _RecordingToolTok:
         eos_token_id = 2
         vocab_size = 512

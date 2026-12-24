@@ -290,7 +290,6 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
     from fitq.format.tables import int8_rows
     from fitq.text.ingest import _has_reasoning_trace, _render_chat_messages
     from fitq.text.schema import reasoning_tag_pairs
-    from fitq.text.self_calib import split_think_and_target_chars
 
     D, E, I, V, L = 64, 4, 64, 128, 2
     cp_name = "_synth_plugin_arch"
@@ -548,8 +547,6 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         assert "<synth_think>" in _render_chat_messages(
             [{"role": "assistant", "reasoning_content": "plan", "content": "ans"}], None, st=st
         )
-        tc_c, nt_c = split_think_and_target_chars("<synth_think>abc</synth_think>hello", st=st)
-        assert tc_c > 0 and nt_c == len("hello")
 
         arch = load_arch(mdir, device="cpu", dtype=torch.float32, settings=st)
         assert isinstance(arch, _SynthPluginArch)
