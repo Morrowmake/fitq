@@ -728,6 +728,9 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
 
         const int n_iters = (n_sym + NT - 1) / NT;
         int l_surv = 0;
+        uint32_t surv_mask = 0u;
+        uint32_t sc0_cached = 0u;
+        uint8_t  qp0_cached = 0u;
         for (int it = 0; it < n_iters; it++) {
             const int si = it * NT + tid;
             if (si < n_sym) {
@@ -738,8 +741,14 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
                     : L::B1_or_B0()[sc & 0xFFu];
                 if (ep <= ep_lim) {
                     l_surv++;
-                    const int bkt = use_q8 ? (int)(quant_u8(__fsub_rd(ep, ep_min)) >> 3) : 0;
+                    const uint8_t qp = use_q8 ? quant_u8(__fsub_rd(ep, ep_min)) : (uint8_t)0;
+                    const int bkt = use_q8 ? (int)(qp >> 3) : 0;
                     v16_smem_red_add_s32(&F->bkt_off[bkt], 1);
+                    if constexpr (!IS_TERN) {
+                        sc0_cached = (sc >> 1) | (sc << 31);
+                        qp0_cached = qp;
+                    }
+                    surv_mask |= (1u << it);
                 }
             }
         }
@@ -768,21 +777,29 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
         uint32_t* const dst_sc = L::ro_sc();
         uint8_t*  const dst_qp = L::q_pre();
 
-        for (int it = 0; it < n_iters; it++) {
-            const int si = it * NT + tid;
-            if (si < n_sym) {
+        if constexpr (!IS_TERN) {
+            // n_sym <= 256 <= NT -> at most 1 surviving item per thread, already cached in registers!
+            if (surv_mask) {
+                const int bkt = use_q8 ? (int)(qp0_cached >> 3) : 0;
+                const int pos = v16_smem_atomic_add_s32(&bkt_cur[bkt], 1);
+                dst_sc[pos] = sc0_cached;
+                dst_qp[pos] = qp0_cached;
+            }
+        } else {
+            uint32_t m = surv_mask;
+            #pragma unroll 1
+            while (m) {
+                const int it = __ffs(m) - 1;
+                m &= (m - 1u);
+                const int si = it * NT + tid;
                 const uint32_t sym = ((uint32_t)si << c_bits) | forced_low;
                 const uint32_t sc = sym * K0p;
-                const float ep = IS_TERN
-                    ? __fadd_rd(L::B1_or_B0()[sc & 0xFFu], L::B1lo_err()[(sc >> 8) & 0xFu])
-                    : L::B1_or_B0()[sc & 0xFFu];
-                if (ep <= ep_lim) {
-                    const uint8_t qp = use_q8 ? quant_u8(__fsub_rd(ep, ep_min)) : (uint8_t)0;
-                    const int bkt = use_q8 ? (int)(qp >> 3) : 0;
-                    const int pos = v16_smem_atomic_add_s32(&bkt_cur[bkt], 1);
-                    dst_sc[pos] = (sc >> 1) | (sc << 31); // ROTR(sc, 1)
-                    dst_qp[pos] = qp;
-                }
+                const float ep = __fadd_rd(L::B1_or_B0()[sc & 0xFFu], L::B1lo_err()[(sc >> 8) & 0xFu]);
+                const uint8_t qp = use_q8 ? quant_u8(__fsub_rd(ep, ep_min)) : (uint8_t)0;
+                const int bkt = use_q8 ? (int)(qp >> 3) : 0;
+                const int pos = v16_smem_atomic_add_s32(&bkt_cur[bkt], 1);
+                dst_sc[pos] = (sc >> 1) | (sc << 31); // ROTR(sc, 1)
+                dst_qp[pos] = qp;
             }
         }
         if (tid < 4) {
