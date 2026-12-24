@@ -34,7 +34,12 @@ from fitq.convert.capture_accel import (
     run_offloaded_capture_superbatch,
 )
 from fitq.convert.cli_args import _mtp_ctx, resolve_long_bs
-from fitq.convert.dense_io import estimate_layer_raw_bytes
+from fitq.convert.dense_io import (
+    cleanup_dense_shard_blob_dir,
+    estimate_layer_raw_bytes,
+    load_dense_shard_blobs,
+    write_dense_shard_blobs,
+)
 from fitq.convert.elastic_sched import (
     read_elastic_state,
     resolve_worker_role,
@@ -362,46 +367,8 @@ def save_calls_file(calls, cp: Path, capture_spill: bool) -> int:
 
 
 def load_dense_shard_inputs(dcap: Path, man: dict, task: dict, *, hsrc=None) -> tuple[dict, dict | None]:
-    """Load only the H / up / H_out tensors needed by one dense shard task (supports triu H_in & direct H_out)."""
-    meta_h = man["hres_meta"]
-    hres_sub: dict = {"leader": dict(meta_h["leader"]), "n": dict(meta_h["n"]), "H": {}}
-    if meta_h.get("n_tok") is not None:
-        hres_sub["n_tok"] = meta_h["n_tok"]
-    up_sub = {}
-    for ld in task["leaders"]:
-        ldata = torch.load(dcap / man["leader_files"][ld], map_location="cpu", weights_only=False)
-        if "H_triu" in ldata and "H_dim" in ldata:
-            from fitq.convert.hout import unpack_sym_triu
-            hres_sub["H"][ld] = unpack_sym_triu(ldata["H_triu"], int(ldata["H_dim"]))
-        else:
-            hres_sub["H"][ld] = ldata["H"]
-        if ldata.get("up") is not None:
-            up_sub[ld] = ldata["up"]
-    if up_sub:
-        hres_sub["up"] = up_sub
-    hout_sub = None
-    if task.get("hout_file"):
-        raw_hout = torch.load(dcap / task["hout_file"], map_location="cpu", weights_only=False)
-        if isinstance(raw_hout, dict) and "__dense_triu__" in raw_hout:
-            from fitq.convert.hout import unpack_dense_hout
-            hout_sub = unpack_dense_hout(raw_hout["dense"], raw_hout["__dense_triu__"])
-        else:
-            hout_sub = raw_hout
-    elif task.get("two", True) and isinstance(man.get("hout_source"), dict) and hsrc is not None:
-        hout_sub = hsrc.layer_dense_subset(int(man["hout_source"]["layer"]), set(task["names"]))
-    return hres_sub, hout_sub
-
-
-def _save_leader_file(lp: Path, H: torch.Tensor, up_dict: dict | None) -> None:
-    H_cpu = H.detach().cpu()
-    up_cpu = ({k: v.detach().cpu() for k, v in up_dict.items()} if up_dict is not None else None)
-    if (H_cpu.ndim == 2 and int(H_cpu.shape[0]) == int(H_cpu.shape[1]) and int(H_cpu.shape[0]) > 0
-            and torch.equal(H_cpu, H_cpu.T)):
-        from fitq.convert.hout import pack_sym_triu
-        lobj = {"H_triu": pack_sym_triu(H_cpu), "H_dim": int(H_cpu.shape[0]), "up": up_cpu}
-    else:
-        lobj = {"H": H_cpu, "up": up_cpu}
-    atomic_torch_save(lobj, lp)
+    """Load only the H / up / H_out tensors needed by one dense shard task (supports safetensors, triu & direct H_out)."""
+    return load_dense_shard_blobs(dcap, man, task, hsrc=hsrc)
 
 
 def _task_row_slices(mt: dict) -> dict[str, tuple[int, int]] | None:
@@ -481,67 +448,21 @@ def post_dense_shards(
     dcap = capd / f"L{l:03d}.dshards"
     dcap.mkdir(parents=True, exist_ok=True)
     todo_tasks = [t for t in tasks if not (store.dir / f"{t['tag']}.pt").exists()]
-    leader_files: dict[str, str] = {}
-    man_tasks: list[dict] = []
-    use_direct_hout = bool(
-        hsrc is not None and not getattr(hsrc, "legacy", True) and (hsrc.root / f"layer{l:03d}.pt").is_file()
+    blob_dir, need_direct_hout, leader_files, man_tasks = write_dense_shard_blobs(
+        dcap=dcap, l=l, stage=stage, hres=hres, hd=hd, hsrc=hsrc,
+        tasks=tasks, todo_tasks=todo_tasks, store_dir=store.dir,
+        copy_task_meta=_copy_task_meta,
+        io_workers_cap=max(1, min(8, get_affinity_cpu_count())),
     )
-    if todo_tasks:
-        leaders_todo = sorted({ld for t in todo_tasks for ld in t["leaders"]})
-        to_write_leaders: list[tuple[Path, torch.Tensor, dict | None]] = []
-        for li, ld in enumerate(leaders_todo):
-            lf = f"s{stage:02d}_leader_{li:04d}.pt"
-            lp = dcap / lf
-            if not lp.exists():
-                up_d = hres["up"][ld] if ("up" in hres and ld in hres["up"]) else None
-                to_write_leaders.append((lp, hres["H"][ld], up_d))
-            leader_files[ld] = lf
-        to_write_hout: list[tuple[Path, dict]] = []
-        shared_hout_files: dict[tuple[str, ...], str] = {}
-        for t in tasks:
-            hf = None
-            if t["two"] and not use_direct_hout and not (store.dir / f"{t['tag']}.pt").exists():
-                nkey = tuple(t["names"])
-                if nkey in shared_hout_files:
-                    hf = shared_hout_files[nkey]
-                else:
-                    hf = (f"s{stage:02d}_hout_{len(shared_hout_files):04d}.pt"
-                          if t.get("row_range") is not None else f"{t['tag']}_hout.pt")
-                    shared_hout_files[nkey] = hf
-                    hp = dcap / hf
-                    if not hp.exists():
-                        hout_d = {n: hd[n] for n in t["names"] if isinstance(hd, dict) and n in hd}
-                        to_write_hout.append((hp, hout_d))
-            man_tasks.append(_copy_task_meta(t, hout_file=hf))
-
-        def _save_hout_file(hp: Path, hout_d: dict) -> None:
-            from fitq.convert.hout import pack_dense_hout
-            packed_d, triu_dims = pack_dense_hout(hout_d)
-            payload = {"__dense_triu__": triu_dims, "dense": packed_d} if triu_dims else packed_d
-            atomic_torch_save(payload, hp)
-
-        n_writes = len(to_write_leaders) + len(to_write_hout)
-        io_workers = max(1, min(4, n_writes, get_affinity_cpu_count()))
-        if io_workers > 1:
-            with ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="dshard-io") as io_pool:
-                futs = [io_pool.submit(_save_leader_file, lp, H, up_d) for lp, H, up_d in to_write_leaders]
-                futs += [io_pool.submit(_save_hout_file, hp, hout_d) for hp, hout_d in to_write_hout]
-                for fut in futs:
-                    fut.result()
-        else:
-            for lp, H, up_d in to_write_leaders:
-                _save_leader_file(lp, H, up_d)
-            for hp, hout_d in to_write_hout:
-                _save_hout_file(hp, hout_d)
-    else:
-        man_tasks = [_copy_task_meta(t, hout_file=None) for t in tasks]
     man = {
         "sig": sig, "layer": l, "stage": stage, "order": list(plan["order"]), "pstats_exact": plan["pstats_exact"],
         "expected_slices": dict(plan.get("expected_slices") or {}),
         "hres_meta": {"leader": dict(hres["leader"]), "n": dict(hres["n"]), "n_tok": hres.get("n_tok")},
         "leader_files": leader_files, "tasks": man_tasks,
     }
-    if use_direct_hout and any(t["two"] for t in tasks):
+    if blob_dir != dcap:
+        man["blob_dir"] = str(blob_dir)
+    if need_direct_hout and any(t["two"] for t in tasks):
         man["hout_source"] = {"layer": int(l), "file": f"layer{l:03d}.pt"}
     mp = dcap / f"manifest_{stage:02d}.json"
     if todo_tasks or not mp.exists():
@@ -668,14 +589,16 @@ def dense_stage_sharded(
     finally:
         if completed and todo_tasks:
             (dcap / f"manifest_{stage:02d}.json").unlink(missing_ok=True)
+            blob_dir = Path(man["blob_dir"]) if man.get("blob_dir") else dcap
             for lf in leader_files.values():
-                (dcap / lf).unlink(missing_ok=True)
+                (blob_dir / lf).unlink(missing_ok=True)
             seen_hf: set[str] = set()
             for mt in man["tasks"]:
                 hf = mt.get("hout_file")
                 if hf and hf not in seen_hf:
                     seen_hf.add(hf)
-                    (dcap / hf).unlink(missing_ok=True)
+                    (blob_dir / hf).unlink(missing_ok=True)
+            cleanup_dense_shard_blob_dir(man.get("blob_dir"), dcap)
     return assemble_dense_tasks(
         plan["order"], [parts_by_tag[t["tag"]] for t in tasks], pfx, c, plan["pstats_exact"],
         expected_slices=plan.get("expected_slices"),

@@ -590,7 +590,8 @@ def write_and_cleanup_layer_commit(
         (capd / f"{name}.hall.pt").unlink(missing_ok=True)
         drop_spill_fn(capd, name)
         (capd / f"{name}.dense.pt").unlink(missing_ok=True)
-        shutil.rmtree(capd / f"{name}.dshards", ignore_errors=True)
+        from fitq.convert.dense_io import cleanup_dense_shards
+        cleanup_dense_shards(capd / f"{name}.dshards")
     if save_orig:
         atomic_torch_save_fn({"dense": orig, "experts": orig_experts}, work / "orig" / f"{name}.pt")
     if fingerprint and name != "MTP":

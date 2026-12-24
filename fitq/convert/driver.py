@@ -48,7 +48,7 @@ from fitq.convert.driver_workers import (
     post_dense_shards as _post_dense_shards_impl,
     save_calls_file as _save_calls_file,
 )
-from fitq.convert.dense_io import AsyncLayerCommitter, estimate_layer_raw_bytes
+from fitq.convert.dense_io import AsyncLayerCommitter, cleanup_dense_shards, estimate_layer_raw_bytes
 from fitq.convert.capture_accel import (
     DriverLayerPrefetcher,
     apply_affinity_worker_threads,
@@ -1105,7 +1105,7 @@ def main(argv=None):
                 shared_expert_store.unlink_layer(f"L{l:03d}")
             if not a.round_from:   # a recording is only read
                 drop_spill(capd, f"L{l:03d}")   # --capture-spill (this or an earlier job): shards not needed
-                shutil.rmtree(capd / f"L{l:03d}.dshards", ignore_errors=True)
+                cleanup_dense_shards(capd / f"L{l:03d}.dshards")
             if hsrc is not None:
                 hsrc.note(l, prior_files_read=(state.get("hout") or {}).get("files_read"),
                           allow_pruned=bool(hout_internal))
