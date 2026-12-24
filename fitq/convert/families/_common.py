@@ -1132,6 +1132,8 @@ def read_layer_tensors(ck, prefix: str, names: list[str], pool=None, *, mmap_nam
             plain_names.append(k)
     mm_set = {k for k in plain_names if k in mmap_names} if mmap_names else set()
     copy_names = [k for k in plain_names if k not in mm_set]
+    if mm_set and hasattr(ck, "mark_mmapped"):
+        ck.mark_mmapped(mm_set)
     got_plain = (
         dict(zip(copy_names, ck.get_many(copy_names, pool)))
         if (copy_names and pool is not None)

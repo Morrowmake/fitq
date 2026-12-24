@@ -991,7 +991,7 @@ def run_fisher_sensitivity(
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
-    from fitq.budget.sens_fast import allow_fisher_next_prefetch, release_layer_mod
+    from fitq.budget.sens_fast import allow_fisher_next_prefetch, release_layer_mod, should_drop_fisher_read_cache
     from fitq.convert.families import load_arch
     from fitq.convert.hout import _set_experts
     from fitq.convert.runner import (
@@ -1177,7 +1177,7 @@ def run_fisher_sensitivity(
                     shx_prepop = SharedExpertPrepopulator(arch, shared_expert_store, est_layer_bytes=est_layer_b)
             arch.expert_taps_alloc = False
             if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
-                arch.ck.drop_read_cache = True
+                arch.ck.drop_read_cache = should_drop_fisher_read_cache(arch, max_host_ram_bytes=eff_max_host_ram)
             if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
                 own_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fsens-rd")
                 arch.read_pool = own_pool

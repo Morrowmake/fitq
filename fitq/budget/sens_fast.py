@@ -443,3 +443,45 @@ def align_chunk_and_fwd_bs(
     if c > f:
         c = max(f, (c // f) * f)
     return c, f
+
+
+def should_drop_fisher_read_cache(
+    arch,
+    *,
+    max_host_ram_bytes: int | None = None,
+    avail_host_ram_bytes: int | None = None,
+) -> bool:
+    """Decide whether ``fisher_sens`` should issue ``POSIX_FADV_DONTNEED`` after safetensors reads.
+
+    Evicting whole safetensors shards from the OS page cache is counterproductive whenever:
+      - ``--expert-source mmap`` shares routed experts through the OS page cache across GPUs/chunks;
+      - host-side memmapped tables (PLE / Engram) reside inside the same checkpoint shards; or
+      - the checkpoint fits comfortably inside available host RAM (``<= 50%``), since multi-chunk
+        forward+backward sweeps re-read every layer ``2 * n_chunks`` times across all shards.
+    Tight-RAM runs on massive non-mmap checkpoints (``> 50%`` of available RAM) keep eviction enabled.
+    """
+    raw = os.environ.get("FITQ_FISHER_DROP_READ_CACHE", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if getattr(arch, "expert_source", "copy") == "mmap":
+        return False
+    if getattr(arch, "ple_layers", None) or getattr(arch, "engram_layout", None) is not None:
+        return False
+    ck = getattr(arch, "ck", None)
+    if ck is None or not hasattr(ck, "total_weight_bytes"):
+        return True
+    ckpt_b = int(ck.total_weight_bytes())
+    if ckpt_b <= 0:
+        return False
+    avail_ram = avail_host_ram_bytes
+    if avail_ram is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail_ram = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        avail_ram = int(max_host_ram_bytes) if avail_ram is None else min(int(avail_ram), int(max_host_ram_bytes))
+    if avail_ram is not None and int(avail_ram) > 0:
+        return ckpt_b > int(avail_ram * 0.50)
+    return True
