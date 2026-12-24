@@ -1493,7 +1493,10 @@ def main(argv=None):
     _prefetcher = DriverLayerPrefetcher(arch, dev=dev, thread_prefix="fitq-prefetch")
     atexit.register(_prefetcher.close)
     _cap_merger = AsyncCaptureMerger(
-        enabled=bool(moe_cross_pipe and shards and not up_on and not looped and not a.record_to)
+        enabled=bool(
+            moe_cross_pipe and shards and not up_on and not looped and not a.record_to
+            and os.environ.get("FITQ_BG_CAPTURE_MERGE", "0").strip().lower() in ("1", "on", "true", "yes")
+        )
     )
     atexit.register(_cap_merger.close)
     from fitq.convert.hout_hin_cache import maybe_open_dense_hin_cache
