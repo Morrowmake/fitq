@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
-from fitq.budget.memory import estimate_hout_segment_from_vram, estimate_hout_segment_terms
+from fitq.budget.memory import estimate_hout_segment_from_vram, estimate_hout_segment_terms, reference_gdn_reserve
 from fitq.convert.runner import (
     available_host_ram_bytes,
     has_history_arch as _has_history,
@@ -30,9 +30,12 @@ from fitq.convert.runtime.streamio import (
     RowWriter,
     _mem_available as _streamio_mem_available,
 )
-from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
+from fitq.convert.runtime.subprocess_orch import _sha256_stream, atomic_hash_torch_save
 from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, pathfree
-from fitq.text.kl_mask import kl_mask_sha256 as _kl_mask_sha256
+from fitq.text.kl_mask import (
+    hout_domain_scales_sha256 as _hout_domain_scales_sha256,
+    kl_mask_sha256 as _kl_mask_sha256,
+)
 
 BUILDER = "fitq.convert.hout"
 VERSION = 2                     # 2: no TF32 anywhere (1 summed the dense statistics in TF32)
@@ -62,12 +65,12 @@ class HoutError(RuntimeError):
 
 
 def _next_hout_step(
-    phase: str | HoutPhase, *, cur_next: int, gpar: int, draw: int, chunk: int, A: int, K: int,
+    phase: str | HoutPhase, *, cur_next: int, gpar: int, chunk: int, A: int,
     nchunks: int, mtp: bool, seg_end: int | None = None, seg_start: int | None = None,
     ce_acc: list[float] | None = None, ce_mtp_acc: list[float] | None = None,
     min_bwd_layer: int = 0,
 ) -> dict:
-    """Pure state-machine transition for the streaming H_out builder."""
+    """Pure state-machine transition for the streaming 1-draw Fisher H_out builder."""
     ph = HoutPhase(phase)
     if ph == HoutPhase.FWD:
         nxt = seg_end if seg_end is not None else (cur_next + 1)
@@ -80,11 +83,9 @@ def _next_hout_step(
         floor_idx = seg_start if seg_start is not None else cur_next
         if floor_idx > max(0, int(min_bwd_layer)):
             return {"next": floor_idx - 1, "gpar": 1 - gpar}
-        if draw + 1 < K:
-            return {"phase": HoutPhase.HEAD.value, "next": A, "draw": draw + 1}
         if chunk == nchunks - 1:
             return {"phase": HoutPhase.FINAL.value, "next": -1}
-        return {"phase": HoutPhase.FWD.value, "next": 0, "gpar": 0, "draw": 0, "chunk": chunk + 1,
+        return {"phase": HoutPhase.FWD.value, "next": 0, "gpar": 0, "chunk": chunk + 1,
                 "ce_acc0": list(ce_acc or []), "ce_mtp_acc0": list(ce_mtp_acc or [])}
     raise HoutError(f"_next_hout_step: cannot advance from terminal phase {ph.value!r}")
 
@@ -220,6 +221,9 @@ def _seg_grad_window(arch, n_layers_seg: int, seq_len: int, dev, max_window: int
     i_moe = (int(getattr(tc, "moe_intermediate_size", 0) or 0)
              * max(1, int(getattr(tc, "num_experts_per_tok", 1) or 1))) if tc is not None else 0
     est_per_layer = max(64 << 20, int(seq_len) * (10 * cw + 6 * max(i_dense, i_moe, 4 * cw)) * item)
+    # For long rows, budget the saved FP32 chunk intermediates as well.
+    if reserve := reference_gdn_reserve(arch):
+        est_per_layer += max(reserve, int(seq_len) * cw * 512)
     return max(1, min(m, min(int(avail * 0.50), max(0, avail - (2 << 30))) // est_per_layer))
 
 
@@ -315,18 +319,19 @@ def _layer_needs_dense_hout(arch, layer_idx: int, wm_groups: dict[str, str] | No
     return False
 
 
-def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: int, labels: int,
-                  kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> None:
-    """the finished blocks tile the rows 0..N-1 of `ids` in order, with one model / seed / label rule / file list"""
+def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: int,
+                  kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                  domain_scales: torch.Tensor | None = None) -> None:
+    """the finished blocks tile the rows 0..N-1 of `ids` in order, with one model / seed / 1-draw rule / file list"""
     N, S = ids.shape
     r0 = 0
     for p, m in zip(parts, mans):
         if m.get("row0", 0) != r0 or m["seq_len"] != S or m["seed"] != seed or m["builder"] != BUILDER \
                 or m["version"] != VERSION or pathfree(m["model"]) != pathfree(mans[0]["model"]) \
-                or m.get("labels_k", 1) != labels:
+                or m.get("labels_k", 1) != 1:
             raise HoutError(f"{p}: block starts at row {m.get('row0', 0)} (expected {r0}) or differs in seq_len / seed / "
                             f"builder / model from the first block, or was built with {m.get('labels_k', 1)} label "
-                            f"draws ({labels} expected)")
+                            f"draws (1 expected)")
         if m["rows_sha256"] != ids_sha256(ids[r0:r0 + m["rows"]]):
             raise HoutError(f"{p}: its rows are not rows {r0}..{r0 + m['rows'] - 1} of the text")
         if sorted(m["files"]) != sorted(mans[0]["files"]):
@@ -342,14 +347,21 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
                             f"{mans[0].get('width_map_sha256')!r} (--width-map must match across blocks)")
         if (m.get("kl_mask_sha256") is not None) != (mans[0].get("kl_mask_sha256") is not None):
             raise HoutError(f"{p}: kl_mask_sha256 presence differs from the first block (--kl-mask must match across blocks)")
-        if kl_mask is not None and m.get("kl_mask_sha256") is not None:
-            if m["kl_mask_sha256"] != _kl_mask_sha256(kl_mask[r0:r0 + m["rows"]]):
+        if kl_mask is not None:
+            want_km_sha = _kl_mask_sha256(kl_mask[r0:r0 + m["rows"]])
+            if m.get("kl_mask_sha256") != want_km_sha:
                 raise HoutError(f"{p}: kl_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of kl_mask")
         if valid_mask is not None:
             sub_vm = valid_mask[r0:r0 + m["rows"]]
             want_vm_sha = None if bool(sub_vm.all().item()) else _mask_sha256(sub_vm)
             if m.get("valid_mask_sha256") != want_vm_sha:
                 raise HoutError(f"{p}: valid_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of valid_mask")
+        if (m.get("domain_weight_sha256") is not None) != (mans[0].get("domain_weight_sha256") is not None):
+            raise HoutError(f"{p}: domain_weight_sha256 presence differs from the first block (--domain-weighting must match across blocks)")
+        if domain_scales is not None:
+            want_dw_sha = _hout_domain_scales_sha256(domain_scales[r0:r0 + m["rows"]])
+            if m.get("domain_weight_sha256") != want_dw_sha:
+                raise HoutError(f"{p}: domain_weight_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of domain_scales")
         r0 += m["rows"]
     if r0 != N:
         raise HoutError(f"blocks cover rows 0..{r0 - 1}, the text has {N}")
@@ -357,12 +369,75 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
         raise HoutError(f"text dict {text!r} does not describe the {N} rows passed in")
 
 
+_BLOCKS = ("Rg", "Ru", "Rd", "Ad")
+_BLOCK_LAYOUT = "block_triu_v1"
+
+
+def pack_expert_blocks(stats):
+    """Compact only bit-symmetric routed statistics, leaving asymmetric blocks intact."""
+    out = dict(stats)
+    shapes = {}
+    for key in _BLOCKS:
+        x = stats[key]
+        if x.dtype == torch.float32 and x.shape[-2:] == (BLK, BLK):
+            bits = x.view(torch.int32)
+            if torch.equal(bits, bits.transpose(-1, -2)):
+                shapes[key] = list(x.shape)
+                r, c = torch.triu_indices(BLK, BLK, device=x.device)
+                x = x[..., r, c]
+        out[key] = x.cpu()
+    if shapes:
+        out[_BLOCK_LAYOUT] = shapes
+    return out
+
+
+def _block_shapes(stats):
+    shapes = stats.get(_BLOCK_LAYOUT, {})
+    if not isinstance(shapes, dict) or set(shapes).difference(_BLOCKS):
+        raise HoutError("invalid expert block layout")
+    for key, shape in shapes.items():
+        x = stats.get(key)
+        if (not isinstance(shape, list) or len(shape) != (3 if key == "Ad" else 4)
+                or any(type(n) is not int or n < 1 for n in shape) or shape[-2:] != [BLK, BLK]
+                or not torch.is_tensor(x) or x.dtype != torch.float32
+                or list(x.shape) != shape[:-2] + [BLK * (BLK+1)//2]):
+            raise HoutError(f"invalid packed expert statistic {key}")
+    return shapes
+
+
+def unpack_expert_blocks(stats):
+    if stats is None or _BLOCK_LAYOUT not in stats:
+        return stats
+    out = dict(stats)
+    del out[_BLOCK_LAYOUT]
+    for key, shape in _block_shapes(stats).items():
+        x = stats[key]
+        r, c = torch.triu_indices(BLK, BLK, device=x.device)
+        full = x.new_empty(shape)
+        full[..., r, c] = x
+        full[..., c, r] = x
+        out[key] = full
+    return out
+
+
+def matching_experts(acc, rec):
+    a, b = acc["experts"], rec["experts"]
+    if _block_shapes(a) != _block_shapes(b):
+        a = acc["experts"] = unpack_expert_blocks(a)
+        b = unpack_expert_blocks(b)
+    for key in _BLOCKS:
+        if a[key].shape != b[key].shape:
+            raise HoutError(f"mismatched expert statistic {key}")
+    return a, b
+
+
 def _load_verified_torch(fp: Path, expected_sha: str) -> dict:
-    """Read a statistics shard ONCE into memory, verify its SHA-256, and deserialize via ``io.BytesIO``."""
-    raw = fp.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != expected_sha:
+    """Verify SHA-256 via GIL-free streaming digest, then deserialize via native C++ file reader."""
+    with open(fp, "rb") as fh:
+        got = _sha256_stream(fh)
+    if got != expected_sha:
         raise HoutError(f"{fp}: sha256 differs from its manifest")
-    return torch.load(io.BytesIO(raw), map_location="cpu")
+    return torch.load(str(fp), map_location="cpu")
 
 
 def _sum_file(n: str, parts: list, shas: list) -> dict:
@@ -375,41 +450,92 @@ def _sum_file(n: str, parts: list, shas: list) -> dict:
         for k, v in d["dense"].items():
             acc["dense"][k] = acc["dense"][k] + v
         if "experts" in d:
-            ea, eb = acc["experts"], d["experts"]
+            ea, eb = matching_experts(acc, d)
             for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
                 ea[k] = ea[k] + eb[k]
             ea["ntok"] += eb["ntok"]
     return acc
 
 
+def _verify_existing_merged_layer(fp: Path, expected_sha: str | None = None) -> str:
+    """Verify SHA-256 (if recorded) and torch payload via GIL-free streaming I/O, returning SHA-256."""
+    with open(fp, "rb") as fh:
+        got_sha = _sha256_stream(fh)
+    if expected_sha is not None and got_sha != expected_sha:
+        raise HoutError(f"{fp}: sha256 differs from merge state ({got_sha[:12]} != {expected_sha[:12]})")
+    try:
+        obj = torch.load(str(fp), map_location="cpu", weights_only=False)
+    except Exception as e:
+        raise HoutError(f"{fp}: corrupted existing merged layer file ({e})") from None
+    if not isinstance(obj, dict) or not isinstance(obj.get("dense"), dict):
+        raise HoutError(f"{fp}: invalid merged layer payload (missing 'dense' dict)")
+    return got_sha
+
+
 def _merge_one(job: tuple) -> tuple:
-    out, n, parts, shas, threads = job
-    torch.set_num_threads(threads)
-    return n, atomic_hash_torch_save(_sum_file(n, parts, shas), Path(out) / n)
+    out, n, parts, shas, _threads, prune_shards = job
+    sha = atomic_hash_torch_save(_sum_file(n, parts, shas), Path(out) / n, fsync=bool(prune_shards))
+    if prune_shards:
+        for p in parts:
+            (Path(p) / n).unlink(missing_ok=True)
+    return n, sha
 
 
-def _merge_files(out: Path, jobs: list, procs: int, done) -> None:
-    if procs <= 1 or len(jobs) <= 1:
-        for n, parts, shas in jobs:
-            done(n, atomic_hash_torch_save(_sum_file(n, parts, shas), out / n))
-        return
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor, as_completed
-    threads = max(1, torch.get_num_threads() // procs)
-    with ProcessPoolExecutor(min(procs, len(jobs)), mp_context=mp.get_context("spawn")) as ex:
-        futs = [ex.submit(_merge_one, (str(out), n, [str(p) for p in parts], list(shas), threads))
-                for n, parts, shas in jobs]
+def _merge_files(out: Path, jobs: list, procs: int | None, done, *, prune_shards: bool = False) -> None:
+    if procs is None:
         try:
-            for f in as_completed(futs):
-                done(*f.result())
-        except BaseException:
-            for f in futs:
-                f.cancel()
-            raise
+            n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        except OSError:
+            n_cpu = os.cpu_count() or 1
+        eff_workers = min(24, max(1, int(n_cpu)))
+        if jobs:
+            try:
+                sample_b = int((Path(jobs[0][1][0]) / jobs[0][0]).stat().st_size)
+            except OSError:
+                sample_b = 0
+            if sample_b > 0:
+                from fitq.convert.runner import available_host_ram_bytes
+
+                avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+                if avail is not None and int(avail) > 0:
+                    eff_workers = min(eff_workers, max(1, int((int(avail) * 0.25) // max(1, sample_b * 2))))
+    else:
+        eff_workers = max(1, int(procs))
+    max_workers = min(eff_workers, len(jobs))
+    if max_workers <= 1:
+        for n, parts, shas in jobs:
+            sha = atomic_hash_torch_save(_sum_file(n, parts, shas), out / n, fsync=bool(prune_shards))
+            if prune_shards:
+                for p in parts:
+                    (Path(p) / n).unlink(missing_ok=True)
+            done(n, sha)
+        return
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    prev_threads = torch.get_num_threads()
+    if prev_threads != 1:
+        torch.set_num_threads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="hout-merge") as ex:
+            futs = [
+                ex.submit(_merge_one, (out, n, parts, shas, 1, bool(prune_shards)))
+                for n, parts, shas in jobs
+            ]
+            try:
+                for f in as_completed(futs):
+                    done(*f.result())
+            except BaseException:
+                for f in futs:
+                    f.cancel()
+                raise
+    finally:
+        if prev_threads != 1:
+            torch.set_num_threads(prev_threads)
 
 
-def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int, labels: int,
-                     kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> None:
+def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int,
+                     kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                     domain_scales: torch.Tensor | None = None, extra_fields: dict | None = None) -> None:
     N, S = ids.shape
     sig = {k: mans[0]["signature"][k] for k in ("builder", "version", "model", "seq_len", "seed")}
     sig.update(text=dict(text), rows=N, rows_sha256=ids_sha256(ids))
@@ -419,8 +545,6 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
                         "seconds": m["seconds"]} for m in mans],
                labels=mans[0]["labels"], arithmetic=mans[0]["arithmetic"] + "; blocks summed in order (merge)",
                code_sha256=mans[0]["code_sha256"], signature=sig)
-    if labels > 1:
-        sig["labels_k"] = man["labels_k"] = labels
     for opt in ("position_weights", "arith", "width_map_sha256"):
         val = mans[0].get(opt)
         if (val is not None) if opt in ("position_weights", "width_map_sha256") else bool(val):
@@ -437,12 +561,26 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
         sig["valid_mask_sha256"] = man["valid_mask_sha256"] = hashlib.sha256(
             ":".join(str(m.get("valid_mask_sha256") or "") for m in mans).encode()
         ).hexdigest()
+    if mans[0].get("domain_weight_sha256") is not None:
+        sig["domain_weight_sha256"] = man["domain_weight_sha256"] = (
+            _hout_domain_scales_sha256(domain_scales)
+            if domain_scales is not None
+            else hashlib.sha256(":".join(str(m.get("domain_weight_sha256") or "") for m in mans).encode()).hexdigest()
+        )
+    if extra_fields:
+        man.update(extra_fields)
     _atomic_json(out / "manifest.json", man)
 
 
-def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print, labels: int = 1,
-          procs: int = 1, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> Path:
-    """Sum K finished row-block builds into ``out_dir`` in block order."""
+def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print,
+          procs: int | None = None, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+          domain_scales: torch.Tensor | None = None, prune_shards: bool = False) -> Path:
+    """Sum K finished row-block builds into ``out_dir`` in block order.
+
+    When ``prune_shards=True``, each merged layer file is fsynced and atomically replaced before
+    immediately unlinking the corresponding layer file across all input shards, eliminating the
+    ``(N+1)``-th merge disk spike with 0-bit parity and full crash-resume safety.
+    """
     out = Path(out_dir)
     ids = ids.cpu().contiguous()
     mans = []
@@ -451,14 +589,55 @@ def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, lo
         if not mp.exists():
             raise HoutError(f"{p}: not a finished statistics build (no manifest.json)")
         mans.append(json.loads(mp.read_text()))
-    _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask)
+    _check_blocks(parts, mans, ids, text, seed, kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales)
     out.mkdir(parents=True, exist_ok=True)
-    files = {}
-    _merge_files(out, [(n, parts, [m["files"][n] for m in mans]) for n in sorted(mans[0]["files"])], procs,
-                 lambda n, sha: files.__setitem__(n, sha))
-    _merged_manifest(out, mans, {n: files[n] for n in sorted(files)}, ids, text, seed, labels,
-                     kl_mask=kl_mask, valid_mask=valid_mask)
-    log(f"hout: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
+
+    state_p = out / ".merge_state.json"
+    mstate = json.loads(state_p.read_text()) if state_p.is_file() else {"merged": {}, "used": {}}
+    if not isinstance(mstate, dict):
+        mstate = {"merged": {}, "used": {}}
+    mstate.setdefault("merged", {})
+    mstate.setdefault("used", {})
+
+    files: dict[str, str] = {}
+    todo: list[tuple[str, list, list[str]]] = []
+    reused = 0
+    for n in sorted(mans[0]["files"]):
+        shard_shas = [m["files"][n] for m in mans]
+        dst = out / n
+        if dst.is_file():
+            prev_used = mstate["used"].get(n)
+            if prev_used is not None and prev_used != shard_shas:
+                raise HoutError(f"{dst}: existing merged layer came from different input shards; use a fresh --out")
+            got_sha = _verify_existing_merged_layer(dst, expected_sha=mstate["merged"].get(n))
+            files[n] = got_sha
+            mstate["merged"][n] = got_sha
+            mstate["used"][n] = shard_shas
+            if prune_shards:
+                for p in parts:
+                    (Path(p) / n).unlink(missing_ok=True)
+            reused += 1
+        else:
+            todo.append((n, parts, shard_shas))
+
+    if reused and prune_shards:
+        _atomic_json(state_p, mstate)
+
+    def _on_merged(n: str, sha: str) -> None:
+        files[n] = sha
+        if prune_shards:
+            mstate["merged"][n] = sha
+            mstate["used"][n] = [m["files"][n] for m in mans]
+            _atomic_json(state_p, mstate)
+
+    if todo:
+        _merge_files(out, todo, procs, _on_merged, prune_shards=prune_shards)
+    _merged_manifest(out, mans, {n: files[n] for n in sorted(files)}, ids, text, seed,
+                     kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales)
+    state_p.unlink(missing_ok=True)
+    reuse_note = f", reused {reused} verified layer(s)" if reused else ""
+    prune_note = ", shards pruned per layer" if prune_shards else ""
+    log(f"hout: merged {len(parts)} row blocks ({ids.shape[0]} rows{reuse_note}{prune_note}) -> {out}")
     return out
 
 
@@ -480,10 +659,11 @@ def _is_stub(fp: Path) -> bool:
         return f.read(len(STUB_TAG)) == STUB_TAG
 
 
-def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print, labels: int = 1,
+def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print,
                  works: list | None = None, consume: bool = False, poll_sec: float = 60.0,
                  budget_min: float | None = None, stop_file=None, procs: int = 1,
-                 kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> Path:
+                 kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                 domain_scales: torch.Tensor | None = None) -> Path:
     """Streaming merge while row blocks are still building (optionally stubbing consumed block files)."""
     out = Path(out_dir)
     parts = [Path(p) for p in parts]
@@ -528,14 +708,14 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
         mans = [json.loads((p / "manifest.json").read_text()) if (p / "manifest.json").exists() else None
                 for p in parts]
         if all(m is not None for m in mans):
-            _check_blocks(parts, mans, ids, text, seed, labels, kl_mask=kl_mask, valid_mask=valid_mask)
+            _check_blocks(parts, mans, ids, text, seed, kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales)
             if set(mans[0]["files"]) - set(fol["merged"]):
                 continue
             for n in mans[0]["files"]:
                 if fol["used"][n] != [m["files"][n] for m in mans]:
                     raise HoutError(f"{n}: merged from block files whose sha256 differ from the blocks' manifests")
-            _merged_manifest(out, mans, {n: fol["merged"][n] for n in sorted(mans[0]["files"])}, ids, text, seed, labels,
-                             kl_mask=kl_mask, valid_mask=valid_mask)
+            _merged_manifest(out, mans, {n: fol["merged"][n] for n in sorted(mans[0]["files"])}, ids, text, seed,
+                             kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales)
             log(f"hout follow: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
             return out
         if stop_file is not None and Path(stop_file).exists():
@@ -546,14 +726,12 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
         time.sleep(poll_sec)
 
 
-def text_rows(text_dir, legacy, model_dir, rows: int | None, sampletext_root, row_len: int | None = None
-              ) -> tuple[torch.Tensor, dict]:
+def text_rows(text_dir, model_dir, rows: int | None, row_len: int | None = None) -> tuple[torch.Tensor, dict]:
     from fitq.convert.sources import load_text
-    ids, text = load_text(None if text_dir is None else str(text_dir), None if legacy is None else str(legacy),
-                          str(model_dir), None if sampletext_root is None else Path(sampletext_root), row_len=row_len)
+    ids, text = load_text(None if text_dir is None else str(text_dir), str(model_dir), row_len=row_len)
     n = ids.shape[0] if rows is None else rows
     if not 1 <= n <= ids.shape[0]:
-        raise HoutError(f"{text_dir or legacy}: --rows {n}, the text has {ids.shape[0]} rows")
+        raise HoutError(f"{text_dir}: --rows {n}, the text has {ids.shape[0]} rows")
     base = ids[:n].contiguous()
     return base, {"text_id": text.get("text_id"), "ids_sha256": text["ids_sha256"], "rows": n,
                   "base_ids_sha256": ids_sha256(base)}
@@ -563,15 +741,80 @@ def _mem_available() -> int | None:
     return available_host_ram_bytes(fallback=None)
 
 
-def _resolve_chunk_dir(a) -> Path | None:
+def select_shm_hout_chunk_dir(
+    work_dir: Path | str,
+    est_chunk_bytes: int,
+    *,
+    n_gpus: int = 1,
+    shm_root: Path = Path("/dev/shm"),
+    min_headroom_mult: float = 1.5,
+    min_ram_headroom_mult: float = 1.5,
+    min_ram_margin_bytes: int = 8 << 30,
+    free_bytes_fn=None,
+    avail_ram_fn=None,
+) -> Path | None:
+    """Auto-select a PID-tagged ``/dev/shm/fitq-hout-<pid>-<tag>`` directory for ephemeral ``x*.bin``/``g*.bin`` when safe.
+
+    Requires POSIX, writable ``shm_root``, free space ``>= min_headroom_mult * (n_gpus * est_chunk_bytes)``,
+    and comfortable available host RAM (both ``>= min_ram_headroom_mult * total`` and ``>= total + min_ram_margin_bytes``).
+    Returns ``None`` to fall back seamlessly to ``work_dir`` on disk whenever headroom is tight.
+    """
+    if os.name != "posix":
+        return None
+    if os.environ.get("FITQ_HOUT_NO_SHM", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if est_chunk_bytes is None or int(est_chunk_bytes) <= 0:
+        return None
+    root = Path(shm_root)
+    if not (root.is_dir() and os.access(root, os.W_OK)):
+        return None
+    total_est = max(1, int(est_chunk_bytes)) * max(1, int(n_gpus))
+    try:
+        shm_free = int(shutil.disk_usage(root).free) if free_bytes_fn is None else free_bytes_fn(root)
+    except OSError:
+        return None
+    if shm_free is None or int(shm_free) < int(math.ceil(total_est * float(min_headroom_mult))):
+        return None
+    avail_ram = _mem_available() if avail_ram_fn is None else avail_ram_fn()
+    if avail_ram is not None:
+        avail_i = int(avail_ram)
+        if avail_i < int(math.ceil(total_est * float(min_ram_headroom_mult))):
+            return None
+        if avail_i - total_est < int(min_ram_margin_bytes):
+            return None
+    from fitq.convert.runtime.ux import make_fitq_shm_dir
+
+    tag = hashlib.sha256(str(Path(work_dir).resolve()).encode("utf-8")).hexdigest()[:12]
+    return make_fitq_shm_dir("hout", tag, shm_root=root)
+
+
+def _resolve_chunk_dir(
+    a,
+    *,
+    est_chunk_bytes: int | None = None,
+    n_gpus: int | None = None,
+    shm_root: Path = Path("/dev/shm"),
+    free_bytes_fn=None,
+    avail_ram_fn=None,
+) -> Path | None:
     if a.chunk_dir is not None:
         return Path(a.chunk_dir)
-    if Path("/dev/shm").is_dir():
+    wk = Path(a.work) if a.work is not None else Path(a.out) / "work"
+    if est_chunk_bytes is not None:
+        eff_ng = max(1, int(n_gpus)) if n_gpus is not None else max(1, int(getattr(a, "mem_divisor", 1) or 1))
+        return select_shm_hout_chunk_dir(
+            wk,
+            int(est_chunk_bytes),
+            n_gpus=eff_ng,
+            shm_root=shm_root,
+            free_bytes_fn=free_bytes_fn,
+            avail_ram_fn=avail_ram_fn,
+        )
+    if Path(shm_root).is_dir():
         from fitq.convert.runtime.ux import make_fitq_shm_dir
 
-        wk = Path(a.work) if a.work is not None else Path(a.out) / "work"
         tag = hashlib.sha256(str(wk.resolve()).encode()).hexdigest()[:12]
-        return make_fitq_shm_dir("hout", tag)
+        return make_fitq_shm_dir("hout", tag, shm_root=shm_root)
     return None
 
 
@@ -607,11 +850,77 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
     peak_scratch = 3 * max_gram_dim * max_gram_dim * 8
     log(f"hout: --segment auto -> {seg} layers (free VRAM {free_bytes / 2 ** 30:.1f} GiB, "
         f"est {per_layer_est / 2 ** 30:.2f} GiB/layer [weights {layer_bytes / 2 ** 30:.2f} + "
-        f"H_out {hout_acc_bytes / 2 ** 30:.2f}], peak Gram scratch {peak_scratch / 2 ** 30:.2f} GiB)")
+        f"H_out buffers and reference activations {hout_acc_bytes / 2 ** 30:.2f}], peak Gram scratch {peak_scratch / 2 ** 30:.2f} GiB)")
     return seg
 
 
-def _auto_chunk_budget_bytes(avail: int, mem_div: int, chunk_dir) -> int:
+def select_sticky_fp64_names(module, candidate_names, dev) -> frozenset[str]:
+    """Select previously ``is_gram_psd``-tripped dense linears that safely fit in FP64 on ``dev``."""
+    cands = set(candidate_names or ())
+    if not cands:
+        return frozenset()
+    d = torch.device(dev)
+    if d.type != "cuda" or not torch.cuda.is_available():
+        return frozenset(cands)
+    free_b, _ = _cap_mem_get_info(d)
+    budget = int(max(0, int(free_b) - (8 << 30)) * 0.35)
+    if budget <= 0:
+        return frozenset()
+    kept: set[str] = set()
+    used = 0
+    for n, m in module.named_modules():
+        if n in cands and isinstance(m, torch.nn.Linear):
+            extra = int(m.out_features) * int(m.out_features) * 4  # FP64 vs FP32 delta
+            if used + extra <= budget:
+                kept.add(n)
+                used += extra
+    return frozenset(kept)
+
+
+def auto_disk_chunk_budget_bytes(
+    work_dir: Path | str,
+    mem_div: int,
+    *,
+    low_disk: bool = False,
+    disk_free_bytes_fn=None,
+) -> int:
+    """Disk-backed per-rank chunk budget when ephemeral H_out work files spill to ``work_dir`` (not ``/dev/shm``).
+
+    Normal mode: ``min(45% of free disk, free disk - floor) // mem_div`` where ``floor = 128 GiB`` on
+    ``>= 512 GiB``-free filesystems (else ``max(16 GiB, free // 4)``).
+    ``--low-disk-noresume`` mode: conservative ``min(25% of free disk, free disk - 192 GiB) // mem_div``
+    when ``free >= 256 GiB`` (else ``0``, leaving small SSDs on the stock RAM/shm budget).
+    """
+    if os.environ.get("FITQ_HOUT_DISK_CHUNK", "auto").strip().lower() in ("0", "off", "false", "no"):
+        return 0
+    div = max(1, int(mem_div))
+    probe = Path(work_dir)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free_b = int(shutil.disk_usage(probe).free) if disk_free_bytes_fn is None else int(disk_free_bytes_fn(probe))
+    except OSError:
+        return 0
+    if free_b <= 0:
+        return 0
+    if low_disk:
+        if free_b < (256 << 30):
+            return 0
+        cap = max(0, min(int(free_b * 0.25), free_b - (192 << 30)))
+    else:
+        floor = (128 << 30) if free_b >= (512 << 30) else max(16 << 30, free_b // 4)
+        cap = max(0, min(int(free_b * 0.45), free_b - floor))
+    return cap // div
+
+
+def _auto_chunk_budget_bytes(
+    avail: int,
+    mem_div: int,
+    chunk_dir,
+    *,
+    shm_root: Path = Path("/dev/shm"),
+    shm_free_bytes_fn=None,
+) -> int:
     """Headroom-aware host-RAM budget for automatic H_out row chunking.
 
     Preserves the conservative ``25%`` cap on small (<= 32 GiB) hosts while letting large-RAM
@@ -621,9 +930,14 @@ def _auto_chunk_budget_bytes(avail: int, mem_div: int, chunk_dir) -> int:
     div = max(1, int(mem_div))
     raw_cap = max(avail // 4, min(int(avail * 0.55), avail - (24 << 30)))
     budget = raw_cap // div
-    if chunk_dir is None and Path("/dev/shm").is_dir():
+    if chunk_dir is None and Path(shm_root).is_dir():
         try:
-            budget = min(budget, ((shutil.disk_usage("/dev/shm").free * 3) // 4) // div)
+            shm_free = (
+                int(shutil.disk_usage(shm_root).free)
+                if shm_free_bytes_fn is None
+                else int(shm_free_bytes_fn(Path(shm_root)))
+            )
+            budget = min(budget, ((shm_free * 3) // 4) // div)
         except OSError:
             pass
     return budget
@@ -632,23 +946,64 @@ def _auto_chunk_budget_bytes(avail: int, mem_div: int, chunk_dir) -> int:
 def chunk_plan(
     a, arch, n_rows: int, seq_len: int, log=print, *,
     mem_available_fn=None, segment_plan_fn=None,
+    shm_root: Path = Path("/dev/shm"), shm_free_bytes_fn=None,
+    disk_free_bytes_fn=None,
 ) -> tuple[int | None, Path | None]:
     """Resolve ``(--row-chunk, --chunk-mem-gib, --chunk-dir)`` -> ``(rows_per_chunk, chunk_dir)``."""
     mem_fn = _mem_available if mem_available_fn is None else mem_available_fn
+    disk_fn = (lambda p: shutil.disk_usage(p).free) if disk_free_bytes_fn is None else disk_free_bytes_fn
     seg_fn = segment_plan if segment_plan_fn is None else segment_plan_fn
-    if a.row_chunk == "off":
-        return None, None
     seg_raw = str(getattr(a, "segment", "1"))
+    if hasattr(arch, "configure_sequence_length"):
+        arch.configure_sequence_length(seq_len)
     item = torch.empty((), dtype=arch.dtype).element_size()
+    mem_div = max(1, int(getattr(a, "mem_divisor", 1) or 1))
+    if a.row_chunk == "off":
+        if _is_looped(arch) or _has_history(arch):
+            n_apps_a = len(getattr(arch, "schedule", None) or range(int(arch.n_layers)))
+            per_row_off = (n_apps_a * arch.history_width + 2 * arch.W) * seq_len * item
+        else:
+            if seg_raw == "auto":
+                est_seg_off = max(1, int(seg_fn(a, arch, None, n_rows, log=lambda _m: None)))
+            else:
+                try:
+                    est_seg_off = max(1, int(seg_raw))
+                except ValueError:
+                    est_seg_off = 1
+            n_segs_off = (int(arch.n_layers) + est_seg_off - 1) // est_seg_off
+            per_row_off = (n_segs_off + 3) * arch.W * seq_len * item
+        est_b = int(n_rows) * int(per_row_off)
+        cdir = _resolve_chunk_dir(
+            a, est_chunk_bytes=est_b, n_gpus=mem_div,
+            shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
+        )
+        if cdir is not None:
+            log(f"hout: --row-chunk off: routing {est_b / 2 ** 30:.1f} GiB ephemeral activation/grad files to {cdir}")
+        return None, cdir
     if a.row_chunk == "auto":
         if _is_looped(arch):
-            log("hout: looped model architecture: --row-chunk auto falling back to one pass (off)")
-            return None, None
+            n_apps_a = len(getattr(arch, "schedule", None) or range(int(arch.n_layers)))
+            est_b = int(n_rows) * (n_apps_a * arch.history_width + 2 * arch.W) * seq_len * item
+            cdir = _resolve_chunk_dir(
+                a, est_chunk_bytes=est_b, n_gpus=mem_div,
+                shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
+            )
+            log(f"hout: looped model architecture: --row-chunk auto falling back to one pass (off)"
+                + (f", ephemeral files in {cdir}" if cdir is not None else ""))
+            return None, cdir
         if seg_raw != "auto":
             try:
                 if int(seg_raw) > 1:
-                    log(f"hout: --segment {seg_raw} requested: --row-chunk auto falling back to one pass (off)")
-                    return None, None
+                    est_seg_r = int(seg_raw)
+                    n_segs_r = (int(arch.n_layers) + est_seg_r - 1) // est_seg_r
+                    est_b = int(n_rows) * (n_segs_r + 3) * arch.W * seq_len * item
+                    cdir = _resolve_chunk_dir(
+                        a, est_chunk_bytes=est_b, n_gpus=mem_div,
+                        shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
+                    )
+                    log(f"hout: --segment {seg_raw} requested: --row-chunk auto falling back to one pass (off)"
+                        + (f", ephemeral files in {cdir}" if cdir is not None else ""))
+                    return None, cdir
             except ValueError:
                 pass
         else:
@@ -657,30 +1012,47 @@ def chunk_plan(
                 n_segs = (int(arch.n_layers) + est_seg - 1) // est_seg
                 per_row_seg = (n_segs + 3) * arch.W * seq_len * item
                 avail = mem_fn()
-                mem_div = max(1, int(getattr(a, "mem_divisor", 1) or 1))
                 budget: float | int | None
                 if a.chunk_mem_gib is not None:
                     budget = (a.chunk_mem_gib * 2 ** 30) / mem_div
                 elif avail:
                     budget = _auto_chunk_budget_bytes(int(avail), mem_div, a.chunk_dir)
+                    if a.chunk_dir is not None and not str(Path(a.chunk_dir)).startswith(str(shm_root)):
+                        # The segmented single pass streams its boundary files through the
+                        # explicit chunk-dir device, not through RAM: admit shapes the device
+                        # can hold, bounded to 4x the host-RAM figure so small disks change
+                        # nothing and unreadable disks keep the stock budget.
+                        try:
+                            disk_allowance = max(0, disk_fn(a.chunk_dir) - (8 << 30))
+                            budget = max(budget, min(disk_allowance, 4 * budget))
+                        except OSError:
+                            pass
                 else:
                     budget = None
                 if budget is not None and n_rows * per_row_seg <= budget:
-                    cdir = _resolve_chunk_dir(a)
+                    cdir = _resolve_chunk_dir(
+                        a, est_chunk_bytes=int(n_rows * per_row_seg), n_gpus=mem_div,
+                        shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
+                    )
                     log(f"hout: --segment auto resolves to {est_seg} layers: single pass of {n_rows} rows, "
                         f"{n_rows * per_row_seg / 2 ** 30:.1f} GiB of boundary files in {cdir or 'the work dir'}")
                     return n_rows, cdir
                 if a.chunk_mem_gib is None:
-                    log(f"hout: --segment auto resolves to {est_seg} layers: --row-chunk auto falling back to one pass (off)")
+                    hint = (", or give --chunk-mem-gib to override the auto budget"
+                            if a.chunk_dir is not None else "")
+                    log(f"hout: --segment auto resolves to {est_seg} layers: "
+                        f"--row-chunk auto falling back to one pass (off){hint}")
                     return None, None
-    per_row = ((arch.n_layers * arch.D + 2 * arch.W) if _has_history(arch) else ((arch.n_layers + 3) * arch.W)) * seq_len * item
+    per_row = ((arch.n_layers * arch.history_width + 2 * arch.W) if _has_history(arch) else ((arch.n_layers + 3) * arch.W)) * seq_len * item
     if a.row_chunk == "auto":
         avail = mem_fn()
-        mem_div = max(1, int(getattr(a, "mem_divisor", 1) or 1))
         if a.chunk_mem_gib is not None:
             budget = (a.chunk_mem_gib * 2 ** 30) / mem_div
         elif avail:
-            budget = _auto_chunk_budget_bytes(int(avail), mem_div, a.chunk_dir)
+            budget = _auto_chunk_budget_bytes(
+                int(avail), mem_div, a.chunk_dir,
+                shm_root=shm_root, shm_free_bytes_fn=shm_free_bytes_fn,
+            )
         else:
             log("hout: no memory figure (no /proc/meminfo, no --chunk-mem-gib): one pass, work files in --work")
             return None, None
@@ -697,7 +1069,74 @@ def chunk_plan(
         if rows < 1:
             raise HoutError(f"--row-chunk {a.row_chunk}: a number >= 1, 'auto' or 'off'")
     rows = min(rows, n_rows)
-    cdir = _resolve_chunk_dir(a)
+    cdir = _resolve_chunk_dir(
+        a, est_chunk_bytes=int(rows * per_row), n_gpus=mem_div,
+        shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
+    )
+    if (
+        a.row_chunk == "auto"
+        and a.chunk_mem_gib is None
+        and a.chunk_dir is None
+        and rows < n_rows
+    ):
+        n_chunks_shm = -(-n_rows // max(1, rows))
+        wk = Path(a.work) if getattr(a, "work", None) is not None else Path(a.out) / "work"
+        low_disk_flag = bool(getattr(a, "low_disk", False)) or (
+            os.environ.get("FITQ_LOW_DISK", "").strip().lower() in ("1", "true", "yes")
+        )
+        disk_budget = auto_disk_chunk_budget_bytes(
+            wk, mem_div, low_disk=low_disk_flag, disk_free_bytes_fn=disk_free_bytes_fn,
+        )
+        if (cdir is None and disk_budget > budget) or (n_chunks_shm >= 8 and disk_budget >= 2 * budget):
+            new_rows = min(n_rows, max(rows, int(disk_budget // per_row)))
+            if new_rows > rows:
+                rows = new_rows
+                cdir = _resolve_chunk_dir(
+                    a, est_chunk_bytes=int(rows * per_row), n_gpus=mem_div,
+                    shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
+                )
     log(f"hout: row chunks of {rows} of {n_rows} rows ({-(-n_rows // rows)} chunks), {rows * per_row / 2 ** 30:.1f} GiB "
         f"of work files per chunk in {cdir or 'the work dir'}")
     return rows, cdir
+
+
+def sampled_grad_blocks(GRAD_BLOCK, logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None = None,
+                 valid_mask: torch.Tensor | None = None):
+    """dL/dlogits = softmax - onehot of sampled labels (blocked over GRAD_BLOCK tokens, optionally scaled/masked per token)."""
+    with torch.no_grad():
+        T, dev = logits.shape[0], logits.device
+        if valid_mask is not None:
+            vm = valid_mask.reshape(-1).to(device=dev, dtype=torch.bool)
+            if vm.numel() != T:
+                raise HoutError(f"sampled_grad: valid_mask length {vm.numel()} != logits length {T}")
+            active = torch.nonzero(vm, as_tuple=False).squeeze(-1)
+            T = active.numel()
+            out_g = torch.zeros_like(logits)
+            if not T:
+                return out_g, 0.0
+            if scale is not None:
+                scale = scale.to(dev).index_select(0, active)
+        else:
+            active = None
+            out_g = torch.empty_like(logits)
+        gen = torch.Generator(device=dev).manual_seed(gen_seed)
+        ce_parts: list[torch.Tensor] = []
+        for b0 in range(0, T, GRAD_BLOCK):
+            b1 = min(T, b0 + GRAD_BLOCK)
+            rows = logits[b0:b1] if active is None else logits.index_select(0, active[b0:b1])
+            probs = torch.softmax(rows.float(), dim=-1)
+            del rows
+            y = torch.multinomial(probs, 1, generator=gen)[:, 0]
+            ar = torch.arange(probs.shape[0], device=dev)
+            ce_parts.append(torch.log(probs[ar, y].clamp_min(1e-30)).sum())
+            probs[ar, y] -= 1.0
+            blk = probs.to(logits.dtype)
+            if scale is not None:
+                blk = (blk.float() * scale[b0:b1].to(dev)[:, None]).to(blk.dtype)
+            if active is None:
+                out_g[b0:b1] = blk
+            else:
+                out_g.index_copy_(0, active[b0:b1], blk)
+            del probs, blk
+        ce = sum(-float(v) for v in torch.stack(ce_parts).cpu().tolist()) if ce_parts else 0.0
+        return out_g, ce

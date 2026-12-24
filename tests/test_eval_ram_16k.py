@@ -89,13 +89,16 @@ def test_eval_loop_drops_orig_cache_and_sizes_quant_cache_with_a8_buffers(monkey
             self.W = D
             self.D = D
             self.dev = dev
+            import weakref
             self.embed_w = emb.clone()
+            self.original = weakref.ref(self.embed_w)
             self.st = types.SimpleNamespace(embedding_name="embed.weight", head_name="lm_head.weight", arch={})
 
         def embed(self, x_ids):
             return F.embedding(x_ids.to(dev), self.embed_w)
 
         def build_layer(self, l):
+            assert self.embed_w is None and self.original() is None
             build_calls.append(l)
             return _Block(*w_orig[l])
 
@@ -154,6 +157,8 @@ def test_eval_loop_drops_orig_cache_and_sizes_quant_cache_with_a8_buffers(monkey
             return self._wr[tn]
 
     hx = _MockHxA8()
+    hx.tensors["embed.weight"] = {"kind": "exact"}
+    hx._wr["embed.weight"] = emb
     lin_names = {(l, nm): f"layers.{l}.{nm}.weight" for l in range(n_phys) for nm in ("lin1", "lin2")}
     ids = torch.randint(0, V, (4, 16), dtype=torch.int64)
     mask = torch.ones((4, 15), dtype=torch.bool)
@@ -199,7 +204,7 @@ def test_eval_loop_drops_orig_cache_and_sizes_quant_cache_with_a8_buffers(monkey
             }],
             takes_app=True, schedule=schedule, logit_chunk=32,
             activation="a8", dev=dev, dt=torch.bfloat16, dtype="bf16", quiet=True,
-            num_shards=num_shards,
+            num_shards=num_shards, release_untied_embed=True,
         )[0]
 
     # Reference: no cache (budget=0) -> all 4 steps build orig + apply hx
@@ -228,50 +233,8 @@ def test_eval_loop_drops_orig_cache_and_sizes_quant_cache_with_a8_buffers(monkey
 
 
 # ----------------------------------------------------------------------------------------------------
-# 2. Eager/history batch-size cap & chunked arch.final()
+# 2. Chunked arch.final()
 # ----------------------------------------------------------------------------------------------------
-def test_batch_size_caps_eager_or_history_at_8k_and_detects_config(tmp_path: Path):
-    # 64 GiB card: standard model gets bs=2 at 16K, eager/history gets bs=1 upfront!
-    assert fq_eval_shards.batch_size_from_free_bytes(None, 16384, 60 << 30, eager_or_history=False) == 2
-    assert fq_eval_shards.batch_size_from_free_bytes(None, 16384, 60 << 30, eager_or_history=True) == 1
-    assert fq_eval_shards.batch_size_from_free_bytes(None, 8192, 60 << 30, eager_or_history=True) == 1
-    # 4K stays unaffected (bs=8 on 64 GiB card)
-    assert fq_eval_shards.batch_size_from_free_bytes(None, 4096, 60 << 30, eager_or_history=True) == 8
-    # Explicit override always wins
-    assert fq_eval_shards.batch_size_from_free_bytes(3, 16384, 60 << 30, eager_or_history=True) == 3
-
-    # Config detection for Inkling2 vs standard Qwen3
-    ink_dir = tmp_path / "ink"
-    ink_dir.mkdir()
-    (ink_dir / "config.json").write_text(json.dumps({
-        "model_type": "inkling2_loop",
-        "text_config": {"model_type": "inkling2_loop_text", "n_layers_per_attn_res_block": 6},
-    }), encoding="utf-8")
-    assert fq_eval_shards._model_dir_uses_eager_or_history(ink_dir) is True
-
-    eager_dir = tmp_path / "eager"
-    eager_dir.mkdir()
-    (eager_dir / "config.json").write_text(json.dumps({
-        "model_type": "llama", "_attn_implementation": "eager",
-    }), encoding="utf-8")
-    assert fq_eval_shards._model_dir_uses_eager_or_history(eager_dir) is True
-
-    qwen_dir = tmp_path / "qwen"
-    qwen_dir.mkdir()
-    (qwen_dir / "config.json").write_text(json.dumps({
-        "model_type": "qwen3", "hidden_size": 2048,
-    }), encoding="utf-8")
-    assert fq_eval_shards._model_dir_uses_eager_or_history(qwen_dir) is False
-
-    # Arch detection in eval.py
-    arch_hist = types.SimpleNamespace(final_blocks=4, tc=types.SimpleNamespace(_attn_implementation="sdpa"))
-    arch_eager = types.SimpleNamespace(tc=types.SimpleNamespace(_attn_implementation="eager"))
-    arch_std = types.SimpleNamespace(tc=types.SimpleNamespace(_attn_implementation="sdpa"))
-    assert fq_eval._arch_uses_eager_or_history(arch_hist) is True
-    assert fq_eval._arch_uses_eager_or_history(arch_eager) is True
-    assert fq_eval._arch_uses_eager_or_history(arch_std) is False
-
-
 def test_chunked_final_bit_exact_for_long_history_arch():
     torch.manual_seed(7)
     calls: list[int] = []

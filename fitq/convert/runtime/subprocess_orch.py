@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal as _sig
 import subprocess
@@ -34,6 +35,7 @@ class MergeMode(str, Enum):
 
     BATCH = "batch"
     FOLLOW_CONSUME = "follow_consume"
+    SHARED_REDUCE = "shared_reduce"
 
 
 def _on_rocm() -> bool:
@@ -146,11 +148,109 @@ def parse_gpus(spec: str | None, *, error_cls: type[Exception] = ValueError) -> 
     return out
 
 
-def query_nvidia_smi_gpus() -> dict[str, tuple[int, tuple[int, int]]]:
-    """Query physical GPU ``{index_str: (free_bytes, (cc_major, cc_minor))}`` via ``nvidia-smi`` without initializing CUDA."""
+_SMI_NA_TOKENS = frozenset({"", "[n/a]", "n/a", "[not supported]", "not supported", "none"})
+_UNIFIED_GPU_NAME_RX = re.compile(r"\b(?:gb10|dgx\s*spark|orin|thor)\b", re.IGNORECASE)
+
+
+def parse_nvidia_smi_mib(raw: str | None) -> float | None:
+    """Parse a numeric MiB value from ``nvidia-smi`` CSV, returning ``None`` for ``[N/A]`` / ``N/A``."""
+    s = str(raw or "").strip()
+    if s.lower() in _SMI_NA_TOKENS:
+        return None
+    return float(s)
+
+
+def is_unified_memory_gpu_name(name: str | None) -> bool:
+    """True when a CUDA GPU name identifies a unified-memory SoC (e.g. NVIDIA GB10 / DGX Spark, Orin, Thor)."""
+    return bool(name and _UNIFIED_GPU_NAME_RX.search(str(name)))
+
+
+def _unified_cuda_free_bytes(idx_s: str, *, allow_torch_fallback: bool = True) -> int:
+    """Resolve available memory on a unified-memory CUDA GPU from ``/proc/meminfo`` ``MemAvailable`` (with optional torch fallback)."""
+    try:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+        if avail is not None and int(avail) > 0:
+            return int(avail)
+    except Exception:
+        pass
+    if allow_torch_fallback and idx_s.isdigit():
+        try:
+            import torch
+
+            if torch.cuda.is_available() and int(idx_s) < torch.cuda.device_count():
+                return int(torch.cuda.get_device_properties(int(idx_s)).total_memory)
+        except Exception:
+            pass
+    return 0
+
+
+def query_gpu_total_vram_bytes(gpus: list[str] | tuple[str, ...]) -> list[int]:
+    """Query per-GPU total VRAM bytes for physical GPU IDs/UUIDs via ``nvidia-smi`` without initializing CUDA.
+
+    Handles unified-memory GPUs (e.g. NVIDIA GB10 / DGX Spark, Orin, Thor) where ``memory.total``
+    is ``[N/A]`` or shared with host RAM by sizing from ``/proc/meminfo`` without touching ``torch.cuda``.
+    """
+    if not gpus:
+        return []
     try:
         r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,memory.free,compute_cap", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=index,memory.total,name,uuid", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    by_id: dict[str, int] = {}
+    by_uuid: dict[str, int] = {}
+    for ln in r.stdout.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) < 3:
+            continue
+        idx_s, tot_raw, gpu_name = parts[0], parts[1], parts[2]
+        uuid_s = parts[3] if len(parts) > 3 else ""
+        try:
+            tot_mib = parse_nvidia_smi_mib(tot_raw)
+        except ValueError:
+            continue
+        if tot_mib is None or is_unified_memory_gpu_name(gpu_name):
+            tot_b = _unified_cuda_free_bytes(idx_s, allow_torch_fallback=False)
+            if tot_b <= 0 and tot_mib is not None:
+                tot_b = int(tot_mib) * (1 << 20)
+        else:
+            tot_b = int(tot_mib) * (1 << 20)
+        if tot_b > 0:
+            by_id[idx_s] = tot_b
+            if uuid_s:
+                u = uuid_s.lower()
+                by_uuid[u] = tot_b
+                if u.startswith("gpu-"):
+                    by_uuid[u[4:]] = tot_b
+    out: list[int] = []
+    for gid in gpus:
+        g = str(gid).strip()
+        v = by_id.get(g)
+        if v is None:
+            gl = g.lower()
+            v = by_uuid.get(gl) or (by_uuid.get(gl[4:]) if gl.startswith("gpu-") else None)
+        if v is not None and v > 0:
+            out.append(int(v))
+    return out
+
+
+def query_nvidia_smi_gpus() -> dict[str, tuple[int, tuple[int, int]]]:
+    """Query physical GPU ``{index_str: (free_bytes, (cc_major, cc_minor))}`` via ``nvidia-smi`` without initializing CUDA.
+
+    Accepts ``[N/A]`` / ``N/A`` memory fields reported on unified-memory GPUs (such as NVIDIA GB10 / DGX Spark)
+    and sizes available memory from ``/proc/meminfo`` ``MemAvailable`` (or ``torch.cuda.get_device_properties`` fallback).
+    """
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free,compute_cap,name", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -163,13 +263,20 @@ def query_nvidia_smi_gpus() -> dict[str, tuple[int, tuple[int, int]]]:
             if len(parts) < 3:
                 continue
             idx_s = parts[0]
+            gpu_name = parts[3] if len(parts) > 3 else ""
             try:
-                free_mib = int(float(parts[1]))
+                free_mib = parse_nvidia_smi_mib(parts[1])
                 cc_parts = parts[2].split(".")
                 cc = (int(cc_parts[0]), int(cc_parts[1]) if len(cc_parts) > 1 else 0)
             except ValueError:
                 continue
-            out[idx_s] = (free_mib * (1 << 20), cc)
+            if free_mib is None or is_unified_memory_gpu_name(gpu_name):
+                free_bytes = _unified_cuda_free_bytes(idx_s)
+                if free_bytes <= 0 and free_mib is not None:
+                    free_bytes = int(free_mib) * (1 << 20)
+            else:
+                free_bytes = int(free_mib) * (1 << 20)
+            out[idx_s] = (free_bytes, cc)
         return out
     except OSError:
         return {}
@@ -185,6 +292,9 @@ def compute_row_ranges(total_rows: int, n_shards: int) -> list[tuple[int, int]]:
 def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     """Build a clean child-process environment preserving repo PYTHONPATH and merging ``extra_env``."""
     env = dict(os.environ)
+    env.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
+    if sys.platform.startswith("linux") and not _on_rocm():
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     pp = [str(_PKG_ROOT)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p and p != str(_PKG_ROOT)]
     env["PYTHONPATH"] = os.pathsep.join(pp)
     if extra_env:
@@ -196,9 +306,23 @@ def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def run_stage(modname: str, argv: list[str], *, extra_env: dict[str, str] | None = None) -> int:
-    """Execute a pipeline stage module in a clean subprocess (prevents CUDA init contamination across stages)."""
+    """Execute a pipeline stage module in a clean subprocess (forwards SIGINT/SIGTERM gracefully for crash-resume)."""
     cmd = [sys.executable, "-m", modname, *argv]
-    return int(subprocess.run(cmd, env=subprocess_env(extra_env)).returncode)
+    proc = subprocess.Popen(cmd, env=subprocess_env(extra_env))
+    try:
+        return int(proc.wait())
+    except BaseException as exc:
+        if proc.poll() is None:
+            sig = _sig.SIGINT if isinstance(exc, KeyboardInterrupt) else _sig.SIGTERM
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                terminate_procs([proc])
+        raise
 
 
 def spawn_stage(modname: str, argv: list[str], *, extra_env: dict[str, str] | None = None) -> subprocess.Popen:
@@ -214,8 +338,6 @@ def terminate_procs(procs: list[subprocess.Popen]) -> None:
         if os.name == "posix":
             try:
                 os.killpg(p.pid, sig)
-                return
-            except ProcessLookupError:
                 return
             except OSError:
                 pass
@@ -386,130 +508,28 @@ def _wait_parallel_procs(
 ) -> int:
     bad_rc = 0
     try:
-        for lbl, proc in procs:
-            rc = int(proc.wait())
-            if rc != 0:
-                print(f"[fitq quantize] stage={stage_name} gpu={lbl} exited with code {rc}", file=sys.stderr)
-                bad_rc = bad_rc or rc
-                terminate_procs_fn([p for _, p in procs if p is not proc])
+        pending = list(procs)
+        while pending:
+            still: list[tuple[str, subprocess.Popen]] = []
+            for lbl, proc in pending:
+                poll_fn = getattr(proc, "poll", None)
+                rc = int(proc.wait()) if poll_fn is None else poll_fn()
+                if rc is None:
+                    still.append((lbl, proc))
+                    continue
+                if rc != 0:
+                    print(f"[fitq quantize] stage={stage_name} gpu={lbl} exited with code {rc}", file=sys.stderr)
+                    bad_rc = bad_rc or int(rc)
+                    terminate_procs_fn([p for _, p in procs if p is not proc])
+                    return bad_rc
+            if not still:
+                break
+            pending = still
+            time.sleep(0.1)
         return bad_rc
     except BaseException:
         terminate_procs_fn([p for _, p in procs])
         raise
-
-
-def run_parallel_clean(
-    mod: str,
-    clean_argv: list[str],
-    *,
-    clean_cache_dir: Path | str,
-    gpus: list[str],
-    extra_env: dict[str, str] | None = None,
-    adaptive_batch_rows: int = 64,
-    run_stage_fn=None,
-    spawn_stage_fn=None,
-    terminate_procs_fn=None,
-) -> int:
-    """Orchestrate 3-phase multi-GPU row-sharded ``--clean-only`` (pwrite shards -> adaptive MoE waves -> atomic merge)."""
-    from fitq.budget.probe_math import _AdaptiveRoutingStopper, accumulate_route_counts
-
-    _run = run_stage if run_stage_fn is None else run_stage_fn
-    _spawn = spawn_stage if spawn_stage_fn is None else spawn_stage_fn
-    _term = terminate_procs if terminate_procs_fn is None else terminate_procs_fn
-
-    cdir = Path(clean_cache_dir)
-    gpu_list = [str(g) for g in gpus]
-    n_g = len(gpu_list)
-    if n_g <= 1:
-        lead = gpu_list[0] if gpu_list else "0"
-        return int(_run(mod, _rewrite_flag_value(list(clean_argv), "--clean-cache", str(cdir)),
-                        extra_env={**(extra_env or {}), **gpu_env(lead)}))
-
-    cdir.mkdir(parents=True, exist_ok=True)
-    for stale_pat in (".tmp_h*.bin", "clean_shard_*.json", "clean_route_*.json"):
-        for fp in cdir.glob(stale_pat):
-            fp.unlink(missing_ok=True)
-
-    base_argv = _rewrite_flag_value(list(clean_argv), "--clean-cache", str(cdir))
-    print(f"[fitq quantize] stage=sensitivity building shared clean cache across {n_g} GPUs ({','.join(gpu_list)}) -> {cdir}", flush=True)
-
-    # Phase 1: parallel row-sharded clean pass writing disjoint rows via os.pwrite
-    procs_p1: list[tuple[str, subprocess.Popen]] = []
-    try:
-        for i, gid in enumerate(gpu_list):
-            env_i = {**(extra_env or {}), **gpu_env(gid)}
-            argv_i = [*base_argv, "--clean-shard", f"{i}/{n_g}"]
-            procs_p1.append((gid, _spawn(mod, argv_i, extra_env=env_i)))
-    except BaseException:
-        _term([p for _, p in procs_p1])
-        raise
-    rc_p1 = _wait_parallel_procs(procs_p1, stage_name="sensitivity:clean_shard", terminate_procs_fn=_term)
-    if rc_p1 != 0:
-        return rc_p1
-
-    # Phase 2: adaptive MoE routing waves across N GPUs until _AdaptiveRoutingStopper converges or pool exhausted
-    shard_docs: list[dict[str, Any]] = []
-    for i in range(n_g):
-        sp = cdir / f"clean_shard_{i}.json"
-        if not sp.is_file():
-            print(f"[fitq quantize] stage=sensitivity missing {sp}", file=sys.stderr)
-            return 2
-        try:
-            shard_docs.append(json.loads(sp.read_text(encoding="utf-8")))
-        except (OSError, json.JSONDecodeError) as e:
-            print(f"[fitq quantize] stage=sensitivity unreadable {sp}: {e}", file=sys.stderr)
-            return 2
-
-    ref0 = shard_docs[0]
-    n_experts = int(ref0.get("n_experts") or 0)
-    adapt_pool_rows = int(ref0.get("adapt_pool_rows") or 0)
-    if bool(ref0.get("is_adaptive_route")) and n_experts > 0 and adapt_pool_rows > 0:
-        domains = list(ref0.get("domains") or [])
-        merged_rc: dict[str, dict[str, list[int]]] = {d: {} for d in domains}
-        total_rows_used = 0
-        for sd in shard_docs:
-            accumulate_route_counts(merged_rc, sd.get("route_counts"))
-            total_rows_used += int(sd.get("route_rows_used") or 0)
-        stopper = _AdaptiveRoutingStopper(n_experts=n_experts)
-        should_stop, st_info = stopper.update(merged_rc)
-        cursor, batch_sz = 0, max(1, int(adaptive_batch_rows))
-        while not should_stop and cursor < adapt_pool_rows:
-            c1 = min(adapt_pool_rows, cursor + batch_sz)
-            wave_n = c1 - cursor
-            sub_ranges = [(cursor + sr0, cursor + sr1) for sr0, sr1 in compute_row_ranges(wave_n, min(n_g, wave_n))]
-            procs_p2: list[tuple[str, subprocess.Popen]] = []
-            try:
-                for k, (a0, a1) in enumerate(sub_ranges):
-                    gid = gpu_list[k]
-                    env_k = {**(extra_env or {}), **gpu_env(gid)}
-                    argv_k = [*base_argv, "--route-only-slice", f"{a0}:{a1}"]
-                    procs_p2.append((gid, _spawn(mod, argv_k, extra_env=env_k)))
-            except BaseException:
-                _term([p for _, p in procs_p2])
-                raise
-            rc_p2 = _wait_parallel_procs(procs_p2, stage_name="sensitivity:route_wave", terminate_procs_fn=_term)
-            if rc_p2 != 0:
-                return rc_p2
-            for a0, a1 in sub_ranges:
-                rp = cdir / f"clean_route_{a0}_{a1}.json"
-                if not rp.is_file():
-                    print(f"[fitq quantize] stage=sensitivity missing {rp}", file=sys.stderr)
-                    return 2
-                rdoc = json.loads(rp.read_text(encoding="utf-8"))
-                accumulate_route_counts(merged_rc, rdoc.get("route_counts"))
-                total_rows_used += int(rdoc.get("rows_used") or (a1 - a0))
-            cursor = c1
-            should_stop, st_info = stopper.update(merged_rc)
-        sp_str = f"{st_info['mean_spearman']:.4f}" if st_info["mean_spearman"] is not None else "n/a"
-        print(
-            f"[fitq auto_sensitivity] parallel adaptive routing stopped ({st_info['reason'] or 'ceiling_or_pool_reached'}): "
-            f"{total_rows_used} rows, tail<10={st_info['tail_under_min_frac']:.1%}, spearman={sp_str}",
-            file=sys.stderr, flush=True,
-        )
-
-    # Phase 3: atomic rename .tmp_h*.bin -> h*.bin + cold-expert check + clean_meta.json (CPU-only, instant)
-    merge_clean_argv = ["--clean-cache", str(cdir), "--clean-merge", str(n_g), "--out", str(cdir)]
-    return int(_run(mod, merge_clean_argv, extra_env=extra_env))
 
 
 def run_parallel_shard_merge(
@@ -532,7 +552,7 @@ def run_parallel_shard_merge(
     raw_waves: list[list[dict]] = mg["waves"] if "waves" in mg else [mg["shards"]]
     waves: list[list[dict]] = [[dict(sh, argv=list(sh.get("argv") or [])) for sh in ws] for ws in raw_waves]
     is_hout = stage.get("name") == "hout"
-    is_sens = stage.get("name") == "sensitivity"
+    is_sens = stage.get("name") in ("sensitivity", "sensitivity_personal")
 
     merge_argv = list(mg.get("merge_argv") or [])
     merge_out_dir = (
@@ -543,75 +563,101 @@ def run_parallel_shard_merge(
 
     eff_clean_cache_dir: Path | None = Path(mg["clean_cache_dir"]) if mg.get("clean_cache_dir") else None
     shm_clean_dir: Path | None = None
+    clean_argv_eff = list(mg.get("clean_argv") or [])
+
+    fhout_shm_dir: Path | None = None
     if (
         is_sens
-        and mg.get("clean_argv")
-        and eff_clean_cache_dir is not None
-        and not (eff_clean_cache_dir / "clean_meta.json").is_file()
+        and not keep_work
+        and len(waves) == 1
+        and len(waves[0]) > 1
+        and "--emit-hout" in merge_argv
+        and all(_extract_flag_value(sh.get("argv") or [], "--emit-hout") is not None for sh in waves[0])
     ):
-        clean_argv_eff = list(mg["clean_argv"])
-        model_arg = _extract_flag_value(clean_argv_eff, "--model")
-        is_auto_clean = False
-        if merge_out_dir is not None:
-            try:
-                is_auto_clean = eff_clean_cache_dir.resolve().parent == merge_out_dir.resolve()
-            except OSError:
-                is_auto_clean = False
-        if is_auto_clean and model_arg:
-            from fitq.budget.memory import estimate_sens_clean_cache_bytes
+        has_existing_disk_hout = any(
+            (Path(eh) / "hout_shard_manifest.json").is_file()
+            or (sh.get("out") and (Path(sh["out"]) / "chunk_ckpt.json").is_file())
+            for sh in waves[0]
+            if (eh := _extract_flag_value(sh.get("argv") or [], "--emit-hout")) is not None
+        )
+        if not has_existing_disk_hout:
+            from fitq.budget.fisher_hout import _SHM_SHARD_STAGE_PREFIX, resolve_multigpu_hout_staging_root
 
-            mr_raw = _extract_flag_value(clean_argv_eff, "--max-rows")
-            mt_raw = _extract_flag_value(clean_argv_eff, "--max-tokens")
-            text_arg = _extract_flag_value(clean_argv_eff, "--text")
-            try:
-                mr_i = int(mr_raw) if mr_raw is not None else 32
-                mt_i = int(mt_raw) if mt_raw is not None else 1024
-            except ValueError:
-                mr_i, mt_i = 32, 1024
-            est_mr_i = mr_i
-            if text_arg and (Path(text_arg) / "valid_mask.pt").is_file():
-                # single-doc mode may scale sensitivity rows up to 2x (cap 64) to match packed active tokens
-                est_mr_i = max(mr_i, min(64, mr_i * 2))
-            est_cc_b = estimate_sens_clean_cache_bytes(model_arg, max_rows=est_mr_i, max_tokens=mt_i)
-            cand_shm = select_shm_clean_cache_dir(eff_clean_cache_dir, est_cc_b, shm_root=shm_root)
-            if cand_shm is not None:
-                shm_clean_dir = cand_shm
-                eff_clean_cache_dir = cand_shm
-                _ACTIVE_SHM_DIRS.add(shm_clean_dir)
-                clean_argv_eff = _rewrite_flag_value(clean_argv_eff, "--clean-cache", str(shm_clean_dir))
-                for ws in waves:
-                    for sh in ws:
-                        if "--clean-cache" in sh["argv"] or any(t.startswith("--clean-cache=") for t in sh["argv"]):
-                            sh["argv"] = _rewrite_flag_value(sh["argv"], "--clean-cache", str(shm_clean_dir))
-                print(
-                    f"[fitq quantize] stage=sensitivity using /dev/shm fast path for clean_cache "
-                    f"(est {(est_cc_b or 0) / 1e9:.2f} GB) -> {shm_clean_dir}",
-                    flush=True,
-                )
-    else:
-        clean_argv_eff = list(mg.get("clean_argv") or [])
+            max_ram_raw = _extract_flag_value(waves[0][0].get("argv") or [], "--max-host-ram")
+            max_ram_b = (
+                int(str(max_ram_raw).strip())
+                if (max_ram_raw is not None and str(max_ram_raw).strip().isdigit())
+                else None
+            )
+            shm_base = resolve_multigpu_hout_staging_root(
+                len(waves[0]), shm_root=shm_root, max_host_ram_bytes=max_ram_b,
+            )
+            if shm_base is not None:
+                import uuid
+
+                cand_dir = shm_base / f"{_SHM_SHARD_STAGE_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                try:
+                    cand_dir.mkdir(parents=True, exist_ok=True)
+                    fhout_shm_dir = cand_dir
+                    _ACTIVE_SHM_DIRS.add(fhout_shm_dir)
+                    for sh_idx, sh in enumerate(waves[0]):
+                        sh["argv"] = _rewrite_flag_value(
+                            sh["argv"], "--emit-hout", str(fhout_shm_dir / f"shard_{sh_idx}"),
+                        )
+                except OSError:
+                    fhout_shm_dir = None
 
     from fitq.convert.runtime.ux import shm_signal_guard, write_shm_owner_meta
     if shm_clean_dir is not None:
         write_shm_owner_meta(shm_clean_dir, kind="clean")
-    _shm_cm = shm_signal_guard((shm_clean_dir,) if shm_clean_dir is not None else ())
+    if fhout_shm_dir is not None:
+        write_shm_owner_meta(fhout_shm_dir, kind="fhout")
+    _guarded_shm = tuple(d for d in (shm_clean_dir, fhout_shm_dir) if d is not None)
+    _shm_cm = shm_signal_guard(_guarded_shm)
     _shm_cm.__enter__()
     try:
         if mg.get("clean_argv") and eff_clean_cache_dir is not None and not (eff_clean_cache_dir / "clean_meta.json").is_file():
             clean_gpus = [str(g) for g in (mg.get("gpus") or ["0"])]
-            if is_sens and len(clean_gpus) > 1 and mg.get("clean_shard") != "off" and _extract_flag_value(clean_argv_eff, "--model") is not None:
-                rc_clean = run_parallel_clean(
-                    mod, clean_argv_eff, clean_cache_dir=eff_clean_cache_dir, gpus=clean_gpus,
-                    extra_env=extra_env, run_stage_fn=_run, spawn_stage_fn=_spawn, terminate_procs_fn=_term,
-                )
-            else:
-                lead_gpu = clean_gpus[0]
-                print(f"[fitq quantize] stage={stage['name']} building shared clean cache on GPU {lead_gpu}", flush=True)
-                rc_clean = _run(mod, clean_argv_eff, extra_env={**(extra_env or {}), **gpu_env(lead_gpu)})
+            lead_gpu = clean_gpus[0]
+            print(f"[fitq quantize] stage={stage['name']} building shared clean cache on GPU {lead_gpu}", flush=True)
+            rc_clean = _run(mod, clean_argv_eff, extra_env={**(extra_env or {}), **gpu_env(lead_gpu)})
             if rc_clean != 0:
                 return rc_clean
 
         has_follow_state = bool(is_hout and merge_out_dir is not None and (merge_out_dir / "follow.json").is_file())
+        has_legacy_shards = bool(
+            is_hout and any(
+                sh.get("out") and (
+                    (Path(sh["out"]) / "manifest.json").is_file()
+                    or (Path(sh["out"]) / "work" / "state.json").is_file()
+                )
+                for ws in waves for sh in ws
+            )
+        )
+        sr_cfg = mg.get("shared_reduce") if isinstance(mg.get("shared_reduce"), dict) else None
+        if (
+            is_hout
+            and sr_cfg is not None
+            and sr_cfg.get("enabled")
+            and len(waves) == 1
+            and len(waves[0]) > 1
+            and not keep_work
+            and not has_follow_state
+            and not has_legacy_shards
+        ):
+            from fitq.convert.hout_reduce import run_shared_reduce_orchestrator
+
+            return int(
+                run_shared_reduce_orchestrator(
+                    stage,
+                    extra_env=extra_env,
+                    keep_work=keep_work,
+                    deadline=deadline,
+                    shm_root=shm_root,
+                    spawn_stage_fn=spawn_stage_fn,
+                    terminate_procs_fn=terminate_procs_fn,
+                )
+            )
         merge_mode = (
             MergeMode.FOLLOW_CONSUME
             if (has_follow_state or (is_hout and len(waves) == 1 and len(waves[0]) > 1 and not keep_work
@@ -656,12 +702,34 @@ def run_parallel_shard_merge(
                         continue
                     if not is_hout and s_out and sh.get("shard") and "/" in str(sh["shard"]):
                         si_s, sn_s = str(sh["shard"]).split("/", 1)
-                        if (sf_p := Path(s_out) / f"shard_{si_s}_of_{sn_s}.json").is_file():
-                            try:
-                                json.loads(sf_p.read_text(encoding="utf-8"))
+                        cand_names = (
+                            (f"hybrid_shard_{si_s}_of_{sn_s}.json", f"shard_{si_s}_of_{sn_s}.json")
+                            if "hybrid" in str(mod)
+                            else (f"shard_{si_s}_of_{sn_s}.json", f"hybrid_shard_{si_s}_of_{sn_s}.json")
+                        )
+                        skip_shard = False
+                        for cname in cand_names:
+                            sf_p = Path(s_out) / cname
+                            if not sf_p.is_file():
                                 continue
-                            except (OSError, json.JSONDecodeError):
+                            try:
+                                sdoc = json.loads(sf_p.read_text(encoding="utf-8"))
+                                if (
+                                    isinstance(sdoc, dict)
+                                    and int(sdoc.get("shard", -1)) == int(si_s)
+                                    and int(sdoc.get("num_shards", -1)) == int(sn_s)
+                                    and bool(sdoc.get("schema") or sdoc.get("format"))
+                                ):
+                                    skip_shard = True
+                                    break
+                            except (OSError, json.JSONDecodeError, TypeError, ValueError):
                                 pass
+                        if skip_shard:
+                            sh_emit_h = _extract_flag_value(sh.get("argv") or [], "--emit-hout")
+                            if sh_emit_h and not (Path(sh_emit_h) / "hout_shard_manifest.json").is_file():
+                                skip_shard = False
+                        if skip_shard:
+                            continue
                     env_i = dict(extra_env or {})
                     gid = sh.get("gpu")
                     if gid is not None:
@@ -672,15 +740,27 @@ def run_parallel_shard_merge(
                 if merge_mode == MergeMode.FOLLOW_CONSUME and procs:
                     follow_proc = _spawn(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "15", "--max-minutes", "0"], extra_env=extra_env)
                 bad_rc, paused = 0, False
-                for lbl, _sh, proc in procs:
-                    rc = proc.wait()
-                    if rc == 3:   # paused at the time budget: the others pause at their own checkpoint, keep them
-                        print(f"[fitq quantize] stage={stage['name']} gpu={lbl} paused (exit 3)", file=sys.stderr)
-                        paused = True
-                    elif rc != 0:
-                        print(f"[fitq quantize] stage={stage['name']} gpu={lbl} exited with code {rc}", file=sys.stderr)
-                        bad_rc = bad_rc or rc
-                        _term([p for _, _, p in procs if p is not proc] + ([follow_proc] if follow_proc else []))
+                pending = list(procs)
+                while pending:
+                    still: list[tuple[str, dict[str, Any], subprocess.Popen]] = []
+                    for lbl, sh_i, proc in pending:
+                        poll_fn = getattr(proc, "poll", None)
+                        rc = proc.wait() if poll_fn is None else poll_fn()
+                        if rc is None:
+                            still.append((lbl, sh_i, proc))
+                            continue
+                        if rc == 3:   # paused at the time budget: the others pause at their own checkpoint, keep them
+                            print(f"[fitq quantize] stage={stage['name']} gpu={lbl} paused (exit 3)", file=sys.stderr)
+                            paused = True
+                        elif rc != 0:
+                            print(f"[fitq quantize] stage={stage['name']} gpu={lbl} exited with code {rc}", file=sys.stderr)
+                            bad_rc = bad_rc or rc
+                            _term([p for _, _, p in procs if p is not proc] + ([follow_proc] if follow_proc else []))
+                            return bad_rc
+                    if not still:
+                        break
+                    pending = still
+                    time.sleep(0.1)
                 if bad_rc != 0:
                     return bad_rc
                 if paused:
@@ -704,7 +784,12 @@ def run_parallel_shard_merge(
         elif merge_mode == MergeMode.FOLLOW_CONSUME:
             merge_rc = _run(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
         else:
-            merge_rc = _run(mod, merge_argv, extra_env=extra_env)
+            eff_merge_argv = list(merge_argv)
+            if is_hout and not keep_work and "--merge" in eff_merge_argv and "--prune-shards" not in eff_merge_argv:
+                eff_merge_argv.append("--prune-shards")
+            elif is_sens and not keep_work and "--emit-hout" in eff_merge_argv and "--prune-hout-shards" not in eff_merge_argv:
+                eff_merge_argv.append("--prune-hout-shards")
+            merge_rc = _run(mod, eff_merge_argv, extra_env=extra_env)
 
         if merge_rc == 0 and is_hout and has_valid_hout_manifest(merge_out_dir):
             assert merge_out_dir is not None
@@ -728,7 +813,9 @@ def run_parallel_shard_merge(
                     sens_ok = isinstance(sens_doc, dict) and bool(sens_doc.get("units"))
                 except (OSError, json.JSONDecodeError):
                     sens_ok = False
-            if sens_ok:
+            merge_emit_h = _extract_flag_value(merge_argv, "--emit-hout")
+            hout_emit_ok = (merge_emit_h is None) or has_valid_hout_manifest(Path(merge_emit_h))
+            if sens_ok and hout_emit_ok:
                 merged_res, removed = merge_out_dir.resolve(), 0
                 to_clean: list[Path] = []
                 if eff_clean_cache_dir is not None:
@@ -750,32 +837,68 @@ def run_parallel_shard_merge(
                     print(f"[fitq quantize] cleaned up {removed} sensitivity transient dir(s) after verifying {sens_p}", flush=True)
         return merge_rc
     finally:
+        if is_sens or is_hout:
+            try:
+                from fitq.convert.shared_experts import cleanup_shared_experts_dirs
+
+                shx_dirs = [Path(sh["out"]).parent for ws in waves for sh in ws if sh.get("out")]
+                if merge_out_dir is not None:
+                    shx_dirs.append(merge_out_dir)
+                cleanup_shared_experts_dirs(shx_dirs)
+            except Exception:
+                pass
         _shm_cm.__exit__(None, None, None)
         if shm_clean_dir is not None:
             shutil.rmtree(shm_clean_dir, ignore_errors=True)
             _ACTIVE_SHM_DIRS.discard(shm_clean_dir)
+        if fhout_shm_dir is not None:
+            shutil.rmtree(fhout_shm_dir, ignore_errors=True)
+            _ACTIVE_SHM_DIRS.discard(fhout_shm_dir)
 
 
-def atomic_hash_torch_save(obj: Any, dst_path: Path, *, tmp_path: Path | None = None) -> str:
-    """Save ``obj`` via ``torch.save`` while hashing bytes in-memory, then atomically replace ``dst_path``."""
+def _sha256_stream(fh: Any) -> str:
+    """Compute SHA-256 hex digest of an open binary stream without holding the GIL."""
+    fd_fn = getattr(hashlib, "file_digest", None)
+    if fd_fn is not None:
+        return fd_fn(fh, "sha256").hexdigest()
+    h = hashlib.sha256()
+    buf = bytearray(1 << 20)
+    mv = memoryview(buf)
+    while True:
+        n = fh.readinto(buf)
+        if not n:
+            break
+        h.update(mv[:n])
+    return h.hexdigest()
+
+
+def atomic_hash_torch_save(
+    obj: Any,
+    dst_path: Path,
+    *,
+    tmp_path: Path | None = None,
+    fsync: bool = False,
+) -> str:
+    """Save ``obj`` via native C++ ``torch.save``, hash without GIL contention, and atomically replace ``dst_path``."""
+    import threading
     import torch
 
     dst = Path(dst_path)
-    tmp = Path(tmp_path) if tmp_path is not None else dst.with_name(dst.name + ".tmp")
-    h = hashlib.sha256()
-
-    class _HashWriter:
-        def __init__(self, fh):
-            self._f = fh
-        def write(self, b):
-            h.update(b)
-            return self._f.write(b)
-        def flush(self):
-            return self._f.flush()
-        def tell(self):
-            return self._f.tell()
-
-    with open(tmp, "wb") as fh:
-        torch.save(obj, _HashWriter(fh))
-    os.replace(tmp, dst)
-    return h.hexdigest()
+    tmp = (
+        Path(tmp_path)
+        if tmp_path is not None
+        else dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    )
+    try:
+        with open(tmp, "w+b") as fh:
+            torch.save(obj, fh)
+            fh.flush()
+            fh.seek(0)
+            digest = _sha256_stream(fh)
+            if fsync:
+                os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return digest

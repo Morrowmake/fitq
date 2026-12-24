@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
 """Unit tests for proportional VRAM reserves (12-24 GiB consumer GPUs vs 64-80 GiB cards)
-and pre-flight linear-attention (flash-linear-attention / causal-conv1d) advisory warnings.
+and pre-flight linear-attention (Triton) advisory warnings.
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import torch.nn as nn
 
 from fitq import plan as plan_mod
 from fitq import quantize as quant_mod
-from fitq.budget import auto_sensitivity
 from fitq.budget import memory as mem
 from fitq.convert import runner, settings as fq_settings
 
@@ -56,20 +55,24 @@ def _make_model_headers(mdir: Path, *, linear_attention: bool) -> Path:
     D, I, V, n_layers = 256, 512, 1024, 2
     if linear_attention:
         cfg = {
-            "architectures": ["Qwen3ForCausalLM"],
-            "model_type": "qwen3",
-            "num_hidden_layers": n_layers,
-            "hidden_size": D,
-            "intermediate_size": I,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 64,
-            "vocab_size": V,
-            "layer_types": ["linear_attention", "full_attention"],
-            "linear_num_value_heads": 4,
-            "linear_key_head_dim": 64,
-            "linear_value_head_dim": 64,
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "num_hidden_layers": n_layers,
+                "hidden_size": D,
+                "intermediate_size": I,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": V,
+                "layer_types": ["linear_attention", "full_attention"],
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 64,
+                "linear_value_head_dim": 64,
+            },
         }
+        pfx = "model.language_model."
     else:
         cfg = {
             "architectures": ["LlamaForCausalLM"],
@@ -82,13 +85,14 @@ def _make_model_headers(mdir: Path, *, linear_attention: bool) -> Path:
             "head_dim": 64,
             "vocab_size": V,
         }
+        pfx = "model."
     tensors: dict[str, tuple[list[int], str]] = {
-        "model.embed_tokens.weight": ([V, D], "BF16"),
-        "model.norm.weight": ([D], "BF16"),
+        pfx + "embed_tokens.weight": ([V, D], "BF16"),
+        pfx + "norm.weight": ([D], "BF16"),
         "lm_head.weight": ([V, D], "BF16"),
     }
     for l in range(n_layers):
-        p = f"model.layers.{l}."
+        p = f"{pfx}layers.{l}."
         tensors[p + "self_attn.q_proj.weight"] = ([D, D], "BF16")
         tensors[p + "self_attn.k_proj.weight"] = ([D // 2, D], "BF16")
         tensors[p + "self_attn.v_proj.weight"] = ([D // 2, D], "BF16")
@@ -147,58 +151,14 @@ def test_proportional_vram_reserve_cpu_and_oom_guard_integrity(monkeypatch, tmp_
     assert pref_res_24 == pytest.approx(8.4, abs=1e-9)
     assert runner.vram_budget_bytes(dev, reserve_gib=pref_res_24) == pytest.approx(int(7.6 * GIB), abs=4096)
 
-    # Verify _save_params passes proportional reserve (~3.6 GiB on 24 GiB vs 8.0 GiB on 64/80 GiB)
-    seen_reserves: list[float] = []
-    orig_budget = runner.vram_budget_bytes
-
-    def _spy_budget(d: torch.device, reserve_gib: float = 6.0) -> int:
-        seen_reserves.append(float(reserve_gib))
-        return orig_budget(d, reserve_gib=reserve_gib)
-
-    monkeypatch.setattr(auto_sensitivity, "_vram_budget_bytes", _spy_budget)
-    monkeypatch.setattr(runner, "vram_budget_bytes", _spy_budget)
-    p = nn.Parameter(torch.zeros(4, 4, dtype=torch.float32))
-
-    # On 24 GiB card with 16 GiB free -> reserve 3.6 GiB
-    auto_sensitivity._save_params([p], dev)
-    assert seen_reserves[-1] == pytest.approx(3.6, abs=1e-9)
-
-    # On 64 GiB card with 11 GiB free (tight 180B / 512-expert headroom) -> reserve capped at 8.0 GiB
-    # and vram_budget_bytes enforces >= 10 GiB headroom (leaving 1 GiB -> 4 GiB expert tensor falls back to CPU!)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (11 * GIB, 64 * GIB))
-    auto_sensitivity._save_params([p], dev)
-    assert seen_reserves[-1] == pytest.approx(8.0, abs=1e-9)
-    assert orig_budget(dev, reserve_gib=seen_reserves[-1]) == 1 * GIB
-
-    # On 80 GiB card with 12 GiB free -> reserve stays capped at 8.0 GiB (OOM guard intact!)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (12 * GIB, 80 * GIB))
-    auto_sensitivity._save_params([p], dev)
-    assert seen_reserves[-1] == pytest.approx(8.0, abs=1e-9)
-    assert orig_budget(dev, reserve_gib=seen_reserves[-1]) == 2 * GIB
-
-    # Verify _TensorSpillStore.put uses proportional reserve too (when tensor device matches vram_dev)
-    store = auto_sensitivity._TensorSpillStore(tmp_path / "spill", mem_cap_bytes=1 << 20, vram_dev=dev, vram_cap_bytes=1 << 30)
-    monkeypatch.setattr(auto_sensitivity, "_same_device", lambda _a, _b: True)
-    monkeypatch.setattr(runner, "same_device", lambda _a, _b: True)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (10 * GIB, 16 * GIB))
-    store.put(1, torch.zeros(4, 4, dtype=torch.float32))
-    assert seen_reserves[-1] == pytest.approx(2.4, abs=1e-9)
-    store.clear()
-
 
 # ---------------------------------------------------------------------------------------------------- 2. Linear-attention advisory
 def test_linear_attention_dependency_warning_fires_and_stays_silent(monkeypatch):
-    """Advisory fires iff model has linear-attention/DeltaNet/KDA/Mamba layers and lacks fla or causal_conv1d."""
-    orig_find_spec = importlib.util.find_spec
+    from fitq.convert.runtime import ux
 
-    def _mock_specs(*, has_fla: bool, has_cc1d: bool):
-        def _fake(name: str, package=None):
-            if name == "fla":
-                return object() if has_fla else None
-            if name == "causal_conv1d":
-                return object() if has_cc1d else None
-            return orig_find_spec(name, package)
-        monkeypatch.setattr(importlib.util, "find_spec", _fake)
+    monkeypatch.delenv("FITQ_FAST_GDN", raising=False)
+    def _mock_specs(present):
+        monkeypatch.setattr(ux, "_module_spec_present", lambda name: present and name == "triton")
 
     la_cfgs = [
         {"layer_types": ["linear_attention", "full_attention"], "num_hidden_layers": 2},
@@ -209,38 +169,24 @@ def test_linear_attention_dependency_warning_fires_and_stays_silent(monkeypatch)
         {"linear_num_value_heads": 32, "linear_key_head_dim": 128, "num_hidden_layers": 24},
     ]
 
-    # Missing both -> clear 1-paragraph advisory with fallback note & pip install hint
-    _mock_specs(has_fla=False, has_cc1d=False)
+    _mock_specs(False)
     for cfg in la_cfgs:
         w = mem.linear_attention_dependency_warning(None, cfg)
         assert w is not None, f"expected warning for {cfg}"
         assert "\n" not in w
-        assert "flash-linear-attention" in w and "causal-conv1d" in w
-        assert "pip install flash-linear-attention causal-conv1d" in w
-        assert "significantly slower" in w
+        assert "pip install triton" in w and "PyTorch fallback" in w
 
-    # Missing only fla -> warns
-    _mock_specs(has_fla=False, has_cc1d=True)
-    w_fla = mem.linear_attention_dependency_warning(None, la_cfgs[0])
-    assert w_fla is not None and "flash-linear-attention" in w_fla
-
-    # Missing only causal_conv1d -> warns
-    _mock_specs(has_fla=True, has_cc1d=False)
-    w_cc = mem.linear_attention_dependency_warning(None, la_cfgs[0])
-    assert w_cc is not None and "causal-conv1d" in w_cc
-
-    # Both installed -> silent!
-    _mock_specs(has_fla=True, has_cc1d=True)
+    _mock_specs(True)
     for cfg in la_cfgs:
         assert mem.linear_attention_dependency_warning(None, cfg) is None
 
     # Registered linear-attention profiles fire when packages missing; standard profiles stay silent!
-    _mock_specs(has_fla=False, has_cc1d=False)
+    _mock_specs(False)
     for profile_name in ("qwen3_5.json", "qwen3_5_moe.json", "qwen4_exp.json", "glm5_next.json"):
         st = fq_settings.load(fq_settings.DIR / profile_name)
         assert mem.linear_attention_dependency_warning(st, None) is not None, profile_name
 
-    # Standard dense/GQA/MLA/MoE models MUST stay completely silent even with both packages missing!
+    # Standard dense/GQA/MLA/MoE models MUST stay completely silent even with Triton missing!
     for profile_name in ("llama.json", "nanbeige43_33b.json", "mixtral.json", "gemma.json", "deepseek_v41.json", "ergo.json"):
         st = fq_settings.load(fq_settings.DIR / profile_name)
         assert mem.linear_attention_dependency_warning(st, {"num_hidden_layers": 32, "hidden_size": 4096}) is None, profile_name
@@ -258,6 +204,7 @@ def test_linear_attention_dependency_warning_fires_and_stays_silent(monkeypatch)
 def test_plan_and_quantize_cli_print_linear_attention_advisory(monkeypatch, tmp_path: Path, capsys):
     """fitq plan and fitq quantize print the advisory to stderr for linear-attention models when deps are missing,
     stay silent when deps are present or for standard Llama models, and keep JSON stdout valid."""
+    monkeypatch.delenv("FITQ_FAST_GDN", raising=False)
     la_dir = _make_model_headers(tmp_path / "m_la", linear_attention=True)
     llama_dir = _make_model_headers(tmp_path / "m_llama", linear_attention=False)
     cdir = _make_prebuilt_calib(tmp_path / "calib")
@@ -265,7 +212,7 @@ def test_plan_and_quantize_cli_print_linear_attention_advisory(monkeypatch, tmp_
 
     def _set_missing(missing: bool):
         def _fake(name: str, package=None):
-            if name in ("fla", "causal_conv1d"):
+            if name == "triton":
                 return None if missing else object()
             return orig_find_spec(name, package)
         monkeypatch.setattr(importlib.util, "find_spec", _fake)
@@ -274,18 +221,18 @@ def test_plan_and_quantize_cli_print_linear_attention_advisory(monkeypatch, tmp_
     _set_missing(True)
     assert plan_mod.main(["--model", str(la_dir), "--bpw", "4.0"]) == 0
     cap = capsys.readouterr()
-    assert "pip install flash-linear-attention causal-conv1d" in cap.err
-    assert "FITQ Quantization Plan" in cap.out
+    assert "pip install triton" in cap.err
+    assert "Quantization Plan" in cap.out
 
     assert plan_mod.main(["--model", str(la_dir), "--bpw", "4.0", "--json"]) == 0
     cap = capsys.readouterr()
     assert json.loads(cap.out)["format"] == "fitq-plan/1"
-    assert "pip install flash-linear-attention causal-conv1d" in cap.err
+    assert "pip install triton" in cap.err
 
-    assert plan_mod.main(["--model", str(la_dir), "--vram", "24GB"]) == 0
+    assert plan_mod.main(["--model", str(la_dir)]) == 0
     cap = capsys.readouterr()
-    assert "FITQ Context Tradeoff Menu" in cap.out
-    assert "pip install flash-linear-attention causal-conv1d" in cap.err
+    assert "FITQ 2.0 Bitrate Plan" in cap.out
+    assert "pip install triton" in cap.err
 
     assert quant_mod.main([
         "--model", str(la_dir), "--bpw", "4.0", "--out", str(tmp_path / "out_la"),
@@ -293,29 +240,56 @@ def test_plan_and_quantize_cli_print_linear_attention_advisory(monkeypatch, tmp_
     ]) == 0
     cap = capsys.readouterr()
     assert json.loads(cap.out)["format"] == "fitq-quantize-plan/2"
-    assert "pip install flash-linear-attention causal-conv1d" in cap.err
+    assert "pip install triton" in cap.err
 
     # 2. Missing deps + standard Llama model -> completely silent!
     assert plan_mod.main(["--model", str(llama_dir), "--bpw", "4.0"]) == 0
     cap = capsys.readouterr()
-    assert "flash-linear-attention" not in cap.err and "flash-linear-attention" not in cap.out
+    assert "pip install triton" not in cap.err and "pip install triton" not in cap.out
 
     assert quant_mod.main([
         "--model", str(llama_dir), "--bpw", "4.0", "--out", str(tmp_path / "out_llama"),
         "--text", str(cdir), "--dry-run",
     ]) == 0
     cap = capsys.readouterr()
-    assert "flash-linear-attention" not in cap.err and "flash-linear-attention" not in cap.out
+    assert "pip install triton" not in cap.err and "pip install triton" not in cap.out
 
     # 3. Deps present + linear-attention model -> completely silent!
     _set_missing(False)
     assert plan_mod.main(["--model", str(la_dir), "--bpw", "4.0"]) == 0
     cap = capsys.readouterr()
-    assert "flash-linear-attention" not in cap.err
+    assert "pip install triton" not in cap.err
 
     assert quant_mod.main([
         "--model", str(la_dir), "--bpw", "4.0", "--out", str(tmp_path / "out_la2"),
         "--text", str(cdir), "--dry-run",
     ]) == 0
     cap = capsys.readouterr()
-    assert "flash-linear-attention" not in cap.err
+    assert "pip install triton" not in cap.err
+
+
+def test_reference_gdn_shrinks_auto_segment(monkeypatch):
+    from types import SimpleNamespace
+    from fitq.convert import hout_plan
+    from fitq.convert.runtime import gdn_fast
+
+    arch = SimpleNamespace(dev="cuda", dtype=torch.bfloat16, n_layers=48, D=4096, moe=False,
+                           tc=SimpleNamespace(layer_types=["linear_attention"], intermediate_size=11008))
+    args = SimpleNamespace(segment="auto")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(hout_plan, "_cap_mem_get_info", lambda d: (40 * GIB, 40 * GIB))
+    monkeypatch.setattr(gdn_fast, "_HAS_TRITON", True)
+    monkeypatch.setenv("FITQ_FAST_GDN", "1")
+
+    def plan():
+        return hout_plan.segment_plan(args, arch, None, 64, log=lambda _: None)
+
+    arch.M = SimpleNamespace(torch_chunk_gated_delta_rule=lambda *a: None)
+    fallback = plan()
+    gdn_fast.install_fast_gdn(arch.M)
+    fused = plan()
+    assert 1 <= fallback <= 8 and fallback < fused
+    monkeypatch.setenv("FITQ_FAST_GDN", "0")
+    assert plan() == fallback
+    arch.tc.layer_types = ["full_attention"]
+    assert plan() == fused

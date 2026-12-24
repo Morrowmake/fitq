@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import Callable
+import warnings
 
 import numpy as np
 import torch
@@ -37,6 +39,28 @@ MAX_CHUNK_ELEMS = 256 << 20  # cap temporary FP32 chunk buffer (~1 GiB) for 1T-c
 
 _LUT_LOCK = threading.Lock()
 _LUT_CACHE: dict[torch.device, dict[str, torch.Tensor]] = {}
+_FILEBACKED_BLOCK_SOURCE: bool = False
+_FILEBACKED_ON_RESULT: Callable[[bool], None] | None = None
+
+
+def set_filebacked_block_source(
+    enabled: bool,
+    on_result: Callable[[bool], None] | None = None,
+) -> tuple[bool, Callable[[bool], None] | None]:
+    """Toggle file-backed ``np.memmap`` retention in ``PackedBlockFP.from_block_source``; returns prior state."""
+    global _FILEBACKED_BLOCK_SOURCE, _FILEBACKED_ON_RESULT
+    prev = (_FILEBACKED_BLOCK_SOURCE, _FILEBACKED_ON_RESULT)
+    _FILEBACKED_BLOCK_SOURCE = bool(enabled)
+    _FILEBACKED_ON_RESULT = on_result
+    return prev
+
+
+def _from_numpy_ro(a: np.ndarray) -> torch.Tensor:
+    if a.flags.writeable:
+        return torch.from_numpy(a)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="The given NumPy array is not writable", category=UserWarning)
+        return torch.from_numpy(a)
 
 
 def _canonical_kind(kind: str) -> str:
@@ -77,7 +101,7 @@ def _as_u8_tensor(arr, dev: torch.device) -> torch.Tensor:
         t = arr.contiguous().view(torch.uint8)
         return t.to(device=dev, non_blocking=non_blocking)
     a = np.ascontiguousarray(arr).view(np.uint8)
-    return torch.from_numpy(a).to(device=dev, non_blocking=non_blocking)
+    return _from_numpy_ro(a).to(device=dev, non_blocking=non_blocking)
 
 
 def _as_scale_f32_tensor(arr, scale_dtype: str, dev: torch.device) -> torch.Tensor:
@@ -89,9 +113,9 @@ def _as_scale_f32_tensor(arr, scale_dtype: str, dev: torch.device) -> torch.Tens
         return t.to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
     a = np.ascontiguousarray(arr)
     if scale_dtype == "BF16":
-        t = torch.from_numpy(a.view(np.uint16)).view(torch.bfloat16)
+        t = _from_numpy_ro(a.view(np.uint16)).view(torch.bfloat16)
         return t.to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
-    return torch.from_numpy(a).to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
+    return _from_numpy_ro(a).to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
 
 
 def _validate_fp8_elem(kind: str, elem: str | None) -> str:
@@ -118,6 +142,22 @@ def _mul_2d_block_torch(
 
 
 # ---------------------------------------------------------------------------------------------------- Direct Dequant
+_CPU_MXFP4_LUTS: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _get_cpu_mxfp4_np_luts() -> tuple[np.ndarray, np.ndarray]:
+    """Cached 256-entry byte-pair float32 LUT [256, 2] + E8M0 scale LUT [256] for GIL-releasing CPU MXFP4 unpack."""
+    global _CPU_MXFP4_LUTS
+    if _CPU_MXFP4_LUTS is None:
+        luts = get_luts(torch.device("cpu"))
+        e2m1 = luts["e2m1"]
+        b = torch.arange(256, dtype=torch.long)
+        pair_lut = torch.stack((e2m1[b & 15], e2m1[b >> 4]), dim=-1).numpy().copy()
+        e8m0_np = luts["e8m0"].numpy().copy()
+        _CPU_MXFP4_LUTS = (pair_lut, e8m0_np)
+    return _CPU_MXFP4_LUTS
+
+
 def dequant_mxfp4(
     data,
     scale,
@@ -127,6 +167,31 @@ def dequant_mxfp4(
 ) -> torch.Tensor:
     """Bit-exact device dequantization of OCP MXFP4 ``[*lead, N, K/2]`` + E8M0 ``[*lead, N, K/32]``."""
     dev = _resolve_device(device)
+    if dev.type == "cpu":
+        u_np = data.detach().cpu().numpy() if isinstance(data, torch.Tensor) else np.asarray(data)
+        s_np = scale.detach().cpu().numpy() if isinstance(scale, torch.Tensor) else np.asarray(scale)
+        u_np = np.ascontiguousarray(u_np, dtype=np.uint8)
+        s_np = np.ascontiguousarray(s_np, dtype=np.uint8)
+        if u_np.ndim < 2:
+            raise BlockFPError(f"mxfp4 expects >=2D packed tensor, got shape {tuple(u_np.shape)}")
+        lead = tuple(int(x) for x in u_np.shape[:-1])
+        K = 2 * int(u_np.shape[-1])
+        if K % 32 != 0 or tuple(int(x) for x in s_np.shape) != (*lead, K // 32):
+            raise BlockFPError(
+                f"mxfp4 scale shape {tuple(s_np.shape)} incompatible with packed weight shape {tuple(u_np.shape)} "
+                f"(logical {(*lead, K)})"
+            )
+        if bool((s_np == 255).any()):
+            raise BlockFPError("mxfp4 scale byte is 0xFF (E8M0 NaN)")
+        pair_lut, e8m0_np = _get_cpu_mxfp4_np_luts()
+        v = pair_lut[u_np].reshape(*lead, K // 32, 32)
+        with np.errstate(over="ignore"):
+            v *= e8m0_np[s_np][..., None]
+        if bool((s_np >= 253).any()) and not bool(np.isfinite(v).all()):
+            raise BlockFPError(f"mxfp4 dequantized weight contains non-finite values for shape {(*lead, K)}")
+        out = torch.from_numpy(v.reshape(*lead, K))
+        return out.to(dtype) if dtype is not None else out
+
     luts = get_luts(dev)
     u = _as_u8_tensor(data, dev).long()
     s = _as_u8_tensor(scale, dev).long()
@@ -520,8 +585,26 @@ class PackedBlockFP:
             raise BlockFPError(f"{src.name}: source format {src.kind!r} is not supported by PackedBlockFP")
         k = _canonical_kind(src.kind)
         sk = src.scale_name or (src.name + ("_scale_inv" if k in ("fp8_f32", "fp8_e8m0_2d") else "_scale"))
-        d = np.array(src._mm(src.name), order="C")
-        s = np.array(src._mm(sk), order="C")
+        md = src._mm(src.name)
+        ms = src._mm(sk)
+        if _FILEBACKED_BLOCK_SOURCE:
+            if (
+                isinstance(md, np.memmap)
+                and isinstance(ms, np.memmap)
+                and bool(md.flags["C_CONTIGUOUS"])
+                and bool(ms.flags["C_CONTIGUOUS"])
+            ):
+                d, s = md, ms
+                if _FILEBACKED_ON_RESULT is not None:
+                    _FILEBACKED_ON_RESULT(True)
+            else:
+                d = np.array(md, order="C")
+                s = np.array(ms, order="C")
+                if _FILEBACKED_ON_RESULT is not None:
+                    _FILEBACKED_ON_RESULT(False)
+        else:
+            d = np.array(md, order="C")
+            s = np.array(ms, order="C")
         sd = str(src.raw[sk]["dtype"])
         if k == "nvfp4":
             ts = float(src.scales[0]) if src.experts is None else np.asarray(src.scales, dtype=np.float32)
@@ -767,6 +850,55 @@ class PackedBlockFP:
             val = val.transpose(-2, -1).contiguous()
         return val if dst_dev == comp_dev else val.to(dst_dev)
 
+    def dequant_into(
+        self,
+        out: torch.Tensor,
+        *,
+        compute_device=None,
+        chunk: int = DEFAULT_EXPERT_CHUNK,
+        row_chunk: int = DEFAULT_ROW_CHUNK,
+    ) -> torch.Tensor:
+        """Stream-dequantize directly into preallocated ``out`` (zero intermediate full-tensor host buffer)."""
+        if tuple(out.shape) != tuple(self.shape):
+            raise BlockFPError(f"PackedBlockFP.dequant_into: out shape {tuple(out.shape)} != {self.shape}")
+        dst_dev = _resolve_device(out.device)
+        comp_dev = _resolve_device(compute_device) if compute_device is not None else dst_dev
+        dtype = out.dtype
+
+        if self.cat_parts is not None and len(self.shape) == 3 and not self.transpose and self.row_order is None:
+            E = int(self.shape[0])
+            eff_chunk = _effective_expert_chunk(chunk, self.shape[1], self.shape[2])
+            part_ros = [
+                None if p.row_order is None else torch.from_numpy(p.row_order).to(device=comp_dev, dtype=torch.long)
+                for p in self.cat_parts
+            ]
+            for e0 in range(0, E, eff_chunk):
+                e1 = min(E, e0 + eff_chunk)
+                row_off = 0
+                for p, ro_t in zip(self.cat_parts, part_ros):
+                    n_p = int(p.shape[-2])
+                    val = p._dequant_3d_slice(e0, e1, E, comp_dev, dtype, ro_t)
+                    out[e0:e1, row_off : row_off + n_p] = val if dst_dev == comp_dev else val.to(dst_dev)
+                    row_off += n_p
+            return out
+
+        if self.cat_parts is None and len(self.shape) == 3:
+            E = int(self.shape[0])
+            eff_chunk = _effective_expert_chunk(chunk, self.shape[1], self.shape[2])
+            ro_t = (
+                None
+                if self.row_order is None
+                else torch.from_numpy(self.row_order).to(device=comp_dev, dtype=torch.long)
+            )
+            for e0 in range(0, E, eff_chunk):
+                e1 = min(E, e0 + eff_chunk)
+                val = self._dequant_3d_slice(e0, e1, E, comp_dev, dtype, ro_t)
+                out[e0:e1] = val if dst_dev == comp_dev else val.to(dst_dev)
+            return out
+
+        out.copy_(self.dequant_to(dst_dev, dtype, compute_device=comp_dev, chunk=chunk, row_chunk=row_chunk))
+        return out
+
     def dequant_to(
         self,
         device,
@@ -786,23 +918,9 @@ class PackedBlockFP:
         comp_dev = _resolve_device(compute_device) if compute_device is not None else dst_dev
 
         if self.cat_parts is not None:
-            out = torch.empty(self.shape, device=dst_dev, dtype=dtype)
             if len(self.shape) == 3 and not self.transpose and self.row_order is None:
-                E = int(self.shape[0])
-                eff_chunk = _effective_expert_chunk(chunk, self.shape[1], self.shape[2])
-                part_ros = [
-                    None if p.row_order is None else torch.from_numpy(p.row_order).to(device=comp_dev, dtype=torch.long)
-                    for p in self.cat_parts
-                ]
-                for e0 in range(0, E, eff_chunk):
-                    e1 = min(E, e0 + eff_chunk)
-                    row_off = 0
-                    for p, ro_t in zip(self.cat_parts, part_ros):
-                        n_p = int(p.shape[-2])
-                        val = p._dequant_3d_slice(e0, e1, E, comp_dev, dtype, ro_t)
-                        out[e0:e1, row_off : row_off + n_p] = val if dst_dev == comp_dev else val.to(dst_dev)
-                        row_off += n_p
-                return out
+                out = torch.empty(self.shape, device=dst_dev, dtype=dtype)
+                return self.dequant_into(out, compute_device=comp_dev, chunk=chunk, row_chunk=row_chunk)
             # General fallback (2D concat, or row_order / transpose applied on top of concat_rows)
             raw_parts = [
                 p.dequant_to(comp_dev, dtype, compute_device=comp_dev, chunk=chunk, row_chunk=row_chunk)
@@ -821,19 +939,8 @@ class PackedBlockFP:
             return self._dequant_2d(dst_dev, comp_dev, dtype, row_chunk)
 
         if len(self.shape) == 3:
-            E = int(self.shape[0])
-            eff_chunk = _effective_expert_chunk(chunk, self.shape[1], self.shape[2])
             out = torch.empty(self.shape, device=dst_dev, dtype=dtype)
-            ro_t = (
-                None
-                if self.row_order is None
-                else torch.from_numpy(self.row_order).to(device=comp_dev, dtype=torch.long)
-            )
-            for e0 in range(0, E, eff_chunk):
-                e1 = min(E, e0 + eff_chunk)
-                val = self._dequant_3d_slice(e0, e1, E, comp_dev, dtype, ro_t)
-                out[e0:e1] = val if dst_dev == comp_dev else val.to(dst_dev)
-            return out
+            return self.dequant_into(out, compute_device=comp_dev, chunk=chunk, row_chunk=row_chunk)
 
         raise BlockFPError(f"PackedBlockFP: unsupported tensor rank {len(self.shape)} for shape {self.shape}")
 

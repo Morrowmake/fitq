@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Drafter files: a speculative-decoding drafter stored as its own FITQ file, paired to one target (FORMAT.md §4.2.4).
+"""Drafter checkpoints: a speculative-decoding drafter stored as a FITQ 2.0 folder, paired to one target.
 
-    fitq drafter --model DRAFTER_DIR --target TARGET.fitq --out DRAFTER.fitq [--linear plain8|t4|t5|t6]
-    fitq drafter --model MODEL_DIR --prefix PREFIX --target TARGET.fitq --out DRAFTER.fitq ...
+    fitq drafter DRAFTER_DIR TARGET_DIR OUT_DIR [--linear plain8|fq4|fq5|fq6]
+    fitq drafter MODEL_DIR TARGET_DIR OUT_DIR --prefix PREFIX ...
 
-Two sources, one file layout:
+Two sources, one folder layout:
 - a standalone drafter checkpoint (e.g. DFlash2): every tensor of the directory;
 - a drafter built into a model's own checkpoint: ``--prefix`` selects its tensors.
 
 Rounding (H = I, no input statistics):
 - ``plain8`` (default): unrotated by default (``rot_in = 1``, ``rot_out = 1``, zero sign vectors;
   pass ``--rot-in-max`` to enable rotated basis W U^T with input sign key ``DRAFT.in.<module>``),
-  rounded to nearest per row with ``Plain8Quantizer`` (fp16 row scale).
-- ``t4`` / ``t5`` / ``t6`` (split-trellis V=4 packed codes): rotated basis W U^T
-  (``rot_out = 1``, Hadamard block = largest power of two dividing K capped by ``--rot-in-max``),
-  fp16 RMS row scale, tail-biting beam Viterbi with H = I (no tap capture needed, zero target KL impact).
+  rounded to nearest per row with ``Plain8Quantizer``.
+- ``fq4`` / ``fq5`` / ``fq6`` (FITQ 2.0 packed codes): rotated basis W U^T
+  (``rot_out = 1``, Hadamard block capped by ``--rot-in-max``), FP32 RMS row scale,
+  tail-biting beam Viterbi with H = I (no tap capture needed, zero target KL impact).
 - Optional ``--hot-vocab FILE.bin`` (``uint32[K]``, K > 0 and K % 128 == 0, unique token ids):
   embeds the hot vocabulary table as an exact U32 record ``hot_vocab`` (role ``drafter``) and
   records ``meta.drafter.hot_vocab``.
@@ -35,8 +35,9 @@ if TYPE_CHECKING:
     import torch
 
 LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|dense)\.weight$"
-PACKED_KINDS = ("t4", "t5", "t6")
-KINDS = ("plain8",) + PACKED_KINDS
+PACKED_KINDS = ("fq4", "fq5", "fq6")
+KINDS = ("exact", "int8", "plain8") + PACKED_KINDS
+FORMATS = ("2.0", "2.0-dev")
 ROLE = "drafter"
 HOT_VOCAB_RECORD = "hot_vocab"
 FILE_EXT = ".fitq"
@@ -47,11 +48,10 @@ def _target_header(target):
     from fitq.format import container as hx
     from fitq.format.codes import is_legacy
     p = hx.resolve_weights_path(target)
-    if p.suffix != hx.FILE_EXT or not p.is_file():
-        raise SystemExit(f"--target {target}: not a FITQ file ({hx.FILE_EXT}) or model folder")
+    if not (p.suffix == hx.FILE_EXT or hx.is_v2_manifest_path(p)) or not p.is_file():
+        raise SystemExit(f"--target {target}: not a FITQ file ({hx.FILE_EXT} / {hx.MANIFEST_NAME}) or model folder")
     try:
-        with open(p, "rb") as f:
-            _, hdr, text = hx._read_prefix_header_text(f, p.stat().st_size, str(p))
+        _, hdr, text = hx.read_header_text(p)
         size = hx.expected_size(hdr)
         m = hdr["meta"]
         if is_legacy(m):
@@ -62,7 +62,7 @@ def _target_header(target):
             ok = sig == m.get("signature")
         else:
             stored, sig = hx.stored_signature10(text)
-            ok = sig == stored and m.get("weights_sha256") == hx.stored_weights_sha256(text)
+            ok = sig == stored and m.get("weights_sha256") == hx.header_weights_sha256(hdr, text)
     except (hx.HxFormatError, ValueError, KeyError) as e:
         raise SystemExit(f"--target {p}: not a readable FITQ header ({e})") from None
     if not ok or p.stat().st_size != size:
@@ -84,7 +84,18 @@ def target_identity(target, *, pin_target_weights: bool = False) -> dict:
     """
     from fitq.format import container as hx
     p, hdr, text = _target_header(target)
-    model = hdr["meta"].get("model") or {}
+    t_meta = hdr["meta"]
+    if t_meta.get("partial") is not None:
+        raise SystemExit(
+            f"--target {p}: target is a partial layer-set file (meta.partial={t_meta['partial']!r}), "
+            f"not a complete model; drafter pairing requires a complete target checkpoint"
+        )
+    if t_meta.get("trim") is not None:
+        raise SystemExit(
+            f"--target {p}: target is a trimmed engine-check file (meta.trim={t_meta['trim']!r}), "
+            f"not a complete model; drafter pairing requires a complete target checkpoint"
+        )
+    model = t_meta.get("model") or {}
     model_type = model.get("model_type")
     config_sha256 = model.get("config_sha256")
     if not isinstance(model_type, str) or not model_type:
@@ -95,7 +106,7 @@ def target_identity(target, *, pin_target_weights: bool = False) -> dict:
         )
     ident: dict[str, str] = {"model_type": model_type, "config_sha256": config_sha256}
     if pin_target_weights:
-        ident["weights_sha256"] = hx.stored_weights_sha256(text)
+        ident["weights_sha256"] = hx.header_weights_sha256(hdr, text)
     return ident
 
 
@@ -108,7 +119,12 @@ def pairs(drafter, target) -> tuple[bool, str]:
     """
     from fitq.format import container as hx
     _, dh = hx.header(hx.resolve_weights_path(drafter))
-    want = ((dh["meta"].get("drafter") or {}).get("target")) or {}
+    d_meta = dh["meta"]
+    if d_meta.get("partial") is not None:
+        return False, f"drafter is a partial layer-set checkpoint (meta.partial={d_meta['partial']!r}), not a complete model"
+    if d_meta.get("trim") is not None:
+        return False, f"drafter is a trimmed engine-check checkpoint (meta.trim={d_meta['trim']!r}), not a complete model"
+    want = ((d_meta.get("drafter") or {}).get("target")) or {}
     if not isinstance(want, dict):
         return False, "meta.drafter.target is missing or not an object"
     w_type = want.get("model_type")
@@ -119,7 +135,12 @@ def pairs(drafter, target) -> tuple[bool, str]:
         return False, "meta.drafter.target.config_sha256 is missing or not 64 lowercase hex digits"
 
     _, th, text = _target_header(target)
-    t_model = th["meta"].get("model") or {}
+    t_meta = th["meta"]
+    if t_meta.get("partial") is not None:
+        return False, f"target is a partial layer-set checkpoint (meta.partial={t_meta['partial']!r}), not a complete model"
+    if t_meta.get("trim") is not None:
+        return False, f"target is a trimmed engine-check checkpoint (meta.trim={t_meta['trim']!r}), not a complete model"
+    t_model = t_meta.get("model") or {}
     t_type = t_model.get("model_type")
     t_cfg = t_model.get("config_sha256")
     if w_type != t_type:
@@ -131,7 +152,7 @@ def pairs(drafter, target) -> tuple[bool, str]:
         w_sha = want["weights_sha256"]
         if not isinstance(w_sha, str) or not _HEX64_RE.match(w_sha):
             return False, "meta.drafter.target.weights_sha256 is not 64 lowercase hex digits"
-        got = hx.stored_weights_sha256(text)
+        got = hx.header_weights_sha256(th, text)
         if w_sha != got:
             return False, f"weights_sha256 differs (drafter {w_sha[:16]}, target {got[:16]})"
         return True, f"pinned: model_type={w_type}, config_sha256={w_cfg[:16]}, weights_sha256={got[:16]}"
@@ -139,17 +160,21 @@ def pairs(drafter, target) -> tuple[bool, str]:
 
 
 def _split_pass_cpu(pm, X: "torch.Tensor", start: "torch.Tensor", end: "torch.Tensor | None", keep: int) -> "torch.Tensor":
-    """Pure-torch CPU tail-biting beam pass for FITQ 1.0 V=4 split-trellis codes (t4 / t5 / t6)."""
+    """Pure-torch CPU tail-biting beam pass for FITQ 2.0 V=4 trellis codes (fq4/fq5/fq6)."""
     import torch
     from fitq.convert.enc.pmvit import M32, mul32
-    sp = pm.split
+    sp = pm.fitq2
+    if sp is None:
+        raise RuntimeError(f"{pm.name}: CPU trellis encoder requires a V=4 FITQ 2.0 code")
     L, kS_c, f_bits, sc, delta = sp["L"], sp["kS_c"], sp["f_bits"], sp["sc"], sp["delta"]
-    is_q2 = bool(sp.get("is_q2", 0))
     K0, K1 = sp["K0"], sp["K1"]
+    mode_id = int(sp["mode_id"])
+    if mode_id not in (1, 2, 3):
+        raise RuntimeError(f"{pm.name}: CPU trellis encoder does not support mode_id={mode_id}")
+    c_max = int(sp["max_c"]) + 1
     LG = L - kS_c
     maskL, maskG = pm.maskL, pm.maskG
     R = 1 << kS_c
-    c_max = 31 if is_q2 else 46
     c_vals = torch.arange(c_max, dtype=torch.float32)
     f_vals = torch.arange(1 << f_bits, dtype=torch.float32)
     q_grid = (sc * c_vals[:, None] + delta * f_vals[None, :] - float(pm.centre)) * float(pm.unit)  # [c_max, F]
@@ -169,9 +194,12 @@ def _split_pass_cpu(pm, X: "torch.Tensor", start: "torch.Tensor", end: "torch.Te
             s_flat = s.reshape(-1)
             A = mul32(s_flat, K0[ph])
             cw = ((A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F)) & M32
-            if not is_q2:
+            if mode_id == 2:
                 Bv = mul32(s_flat, K1[ph])
                 cw = (cw + (Bv & 0x0F0F0F0F)) & M32
+            elif mode_id == 3:
+                Bv = mul32(s_flat, K1[ph])
+                cw = (cw + (Bv & 0x0F0F0F0F) + ((Bv >> 4) & 0x0F0F0F0F)) & M32
             step_e = (
                 tab_err[t, 0, cw & 0xFF]
                 + tab_err[t, 1, (cw >> 8) & 0xFF]
@@ -218,9 +246,12 @@ def _split_pass_cpu(pm, X: "torch.Tensor", start: "torch.Tensor", end: "torch.Te
             st_t = torch.tensor(st_c, dtype=torch.long)
             A = int(mul32(st_t, K0[ph]))
             cw = ((A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F)) & M32
-            if not is_q2:
+            if mode_id == 2:
                 Bv = int(mul32(st_t, K1[ph]))
                 cw = (cw + (Bv & 0x0F0F0F0F)) & M32
+            elif mode_id == 3:
+                Bv = int(mul32(st_t, K1[ph]))
+                cw = (cw + (Bv & 0x0F0F0F0F) + ((Bv >> 4) & 0x0F0F0F0F)) & M32
             f0 = int(tab_f[t, 0, cw & 0xFF])
             f1 = int(tab_f[t, 1, (cw >> 8) & 0xFF])
             f2 = int(tab_f[t, 2, (cw >> 16) & 0xFF])
@@ -273,11 +304,18 @@ def rounded(
     rots,
     layer: int,
     choice=None,
+    *,
+    fp32_scales: bool = False,
+    orig_tensor: "torch.Tensor | None" = None,
 ):
-    """(matrix record, sign record) of W [N, K]: rotated W U^T, rounded with H = I (no input statistics)."""
+    """(matrix record, sign record) of W [N, K]: rotated W U^T, rounded with H = I (no input statistics).
+    Automatically promotes to ExactTensor (returning ``(ExactTensor, None)``) if the universal
+    reconstruction-error guard triggers (e.g., near-identity joining projections like ``mtp_linear``)."""
+    import sys as _sys
     import torch
+    from fitq.convert.protect import check_recon_guard
     from fitq.convert.quantizers import Plain8Quantizer
-    from fitq.format.records import PackedTensor, Plain8Tensor, SignVector
+    from fitq.format.records import ExactTensor, PackedTensor, Plain8Tensor, SignVector
     N, K = W.shape
     if N % 16 or K % 16:
         raise SystemExit(
@@ -289,28 +327,52 @@ def rounded(
     si_key = key if U.b > 1 else None
     sv = SignVector(key=key, neg=(U.signs < 0).cpu(), block=U.b) if U.b > 1 else None
     Wr = U.fwd(W.to(rots.device).double()).float()
+    s_dtype = torch.float32 if fp32_scales else torch.float16
     if kind in PACKED_KINDS:
         assert choice is not None
-        q = choice.quantizer(name)
+        q = choice.quantizer(name, fp32_scales=fp32_scales)
         q.fit(Wr, None)
         q.fit_group(Wr, 0)
         if Wr.is_cuda:
-            q.quantize(Wr, 0)
+            Qr = q.quantize(Wr, 0)
             st = q.last_states
         else:
+            if getattr(choice, "starts", 1) != 1:
+                raise SystemExit(
+                    f"--starts {choice.starts}: CPU drafter encoding supports --starts 1 only; use --device cuda for multi-start"
+                )
             st = _encode_split_cpu(choice.pm, q._tiles(Wr / q.s))
+            Qr = q._untile(choice.pm.decode(st).to(Wr.dtype), N, K) * q.s
+        wmse = float((Wr - Qr).pow(2).sum() / Wr.pow(2).sum().clamp_min(1e-30))
+        trig, lim = check_recon_guard(choice, wmse)
+        if trig:
+            print(
+                f"  WARNING: recon_guard: {name} ({choice.name}) wmse={wmse:.4%} > limit={lim:.2%} -> storing exact",
+                file=_sys.stderr, flush=True,
+            )
+            exact_t = (orig_tensor if orig_tensor is not None else W).detach().cpu()
+            return ExactTensor(name=name, tensor=exact_t, role=ROLE), None
         states = st.reshape(N // 16, K // 16, choice.nsteps).to(torch.int64).cpu()
-        s = q.s.view(-1).to(torch.float16).cpu()
+        s = q.s.view(-1).to(s_dtype).cpu()
         rec = PackedTensor(
             name=name, layer=layer, shape=(N, K), code=choice.describe(), states=states, s_row=s,
             sign_in=si_key, rot_in=U.b, out_neg=None, rot_out=1, role=ROLE,
         )
         return rec, sv
-    q = Plain8Quantizer(name)
+    q = Plain8Quantizer(name, fp32_scales=fp32_scales)
     q.fit_group(Wr, 0)
-    q.quantize(Wr, 0)
+    Qr = q.quantize(Wr, 0)
+    wmse = float((Wr - Qr).pow(2).sum() / Wr.pow(2).sum().clamp_min(1e-30))
+    trig, lim = check_recon_guard("plain8", wmse)
+    if trig:
+        print(
+            f"  WARNING: recon_guard: {name} (plain8) wmse={wmse:.4%} > limit={lim:.2%} -> storing exact",
+            file=_sys.stderr, flush=True,
+        )
+        exact_t = (orig_tensor if orig_tensor is not None else W).detach().cpu()
+        return ExactTensor(name=name, tensor=exact_t, role=ROLE), None
     u = q.last_u.to(torch.uint8).cpu()
-    s = q.s.view(-1).to(torch.float16).cpu()
+    s = q.s.view(-1).to(s_dtype).cpu()
     rec = Plain8Tensor(
         u8=u, name=name, layer=layer, shape=(N, K), s_row=s,
         sign_in=si_key, rot_in=U.b, out_neg=None, rot_out=1, role=ROLE,
@@ -353,15 +415,16 @@ def convert(
     linear_re: str = LINEAR_RE,
     seed: int = 0,
     rot_in_max: int | None = None,
-    fmt: str = "1.0",
+    fmt: str = "2.0",
     log=print,
     converter: dict | None = None,
     effort: str | None = None,
     device: str = "auto",
     hot_vocab: str | Path | None = None,
     pin_target_weights: bool = False,
+    starts: int | None = None,
 ) -> dict:
-    """Write a FITQ 1.0 drafter file ``out``; returns ``hxfile`` result dict."""
+    """Write a FITQ 2.0 drafter folder ``out``; returns ``hxfile`` result dict."""
     import torch
     from fitq.convert.ckpt import Checkpoint
     from fitq.convert.runtime.version import version as converter_version
@@ -371,15 +434,18 @@ def convert(
     from fitq.format.hadamard import Rotations
     from fitq.format.records import ExactTensor
 
-    if linear == "plain6":
-        raise SystemExit("--linear plain6 is retired in FITQ 1.0; use plain8, t4, t5 or t6")
+    if fmt == "2.0-dev":
+        fmt = "2.0"
+    if fmt != "2.0":
+        raise SystemExit(f"unsupported format {fmt!r}: FITQ 2.0 drafter emits FITQ 2.0 folders only")
     if linear not in KINDS:
         raise SystemExit(
-            f"--linear {linear}: expected one of {' / '.join(KINDS)} "
+            f"--linear {linear}: expected one of exact / int8 / fq6 / fq5 / fq4 "
             f"(other packed codes need input statistics from target taps)"
         )
-    if fmt != "1.0":
-        raise SystemExit(f"--format {fmt}: FITQ 1.0 drafters require --format 1.0")
+    if linear == "int8":
+        linear = "plain8"
+    fp32_scales = True
     if device == "auto":
         dev = "cuda" if (linear in PACKED_KINDS and torch.cuda.is_available()) else "cpu"
     elif device in ("cpu", "cuda"):
@@ -388,6 +454,10 @@ def convert(
         dev = device
     else:
         raise SystemExit(f"--device {device}: auto, cpu or cuda")
+    if starts is None:
+        starts = 1
+    if starts not in (1, 2, 4):
+        raise SystemExit(f"--starts {starts}: expected 1, 2, or 4")
 
     old_snap = _codes.SNAPSHOT
     set_snapshot(code_set(fmt))
@@ -403,15 +473,19 @@ def convert(
                 raise SystemExit(str(e)) from None
         out_raw = Path(out)
         if out_raw.name.endswith(FILE_EXT):
-            out = out_raw
-            out_is_folder = False
-            if out.exists():
-                raise SystemExit(f"{out} exists; never overwritten")
-        else:
-            out_is_folder = True
+            raise SystemExit(
+                f"--out {out_raw}: FITQ 2.0 drafters write standard safetensors folders "
+                f"(pass a directory, not {FILE_EXT})"
+            )
+        out_is_folder = True
+        if out_raw.name == hx.MANIFEST_NAME:
             if out_raw.exists():
                 raise SystemExit(f"{out_raw} exists; never overwritten")
-            out = out_raw / f"drafter{FILE_EXT}"
+            out = out_raw
+        else:
+            if out_raw.exists():
+                raise SystemExit(f"{out_raw} exists; never overwritten")
+            out = out_raw / hx.MANIFEST_NAME
         ident = target_identity(target, pin_target_weights=pin_target_weights)
         ck = Checkpoint(model)
         src_rec = source_record(model, ck, prefix)
@@ -466,21 +540,28 @@ def convert(
                 else "lm_head.weight"
             )
         file_names = hx.Names(layer_prefix, "mlp.experts", emb_name, head_name)
-        eff_rot_in_max = 1 if (rot_in_max is None and linear == "plain8") else rot_in_max
+        from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, validate_rot_in_max
+        if rot_in_max is None:
+            eff_rot_in_max = 1 if linear in ("plain8", "exact") else DEFAULT_ROT_IN_MAX_20
+        else:
+            eff_rot_in_max = validate_rot_in_max(rot_in_max)
         rots = Rotations(seed, dev, eff_rot_in_max, None)
-        choice = CodeChoice(linear, effort=effort, snapshot=fmt) if linear in PACKED_KINDS else None
+        choice = CodeChoice(linear, effort=effort, snapshot=fmt, starts=starts) if linear in PACKED_KINDS else None
         recs, nlin = [], 0
         for k in names:
             t = ck.get(k)
-            if t.dim() == 2 and rx.search(k[len(prefix):]):
-                rec, sv = rounded(k, t.float(), linear, rots, file_names.layer_of(k), choice=choice)
+            if linear != "exact" and t.dim() == 2 and rx.search(k[len(prefix):]):
+                rec, sv = rounded(
+                    k, t.float(), linear, rots, file_names.layer_of(k), choice=choice, fp32_scales=fp32_scales,
+                    orig_tensor=t,
+                )
                 recs.append(rec)
                 if sv is not None:
                     recs.append(sv)
                 nlin += 1
             else:
                 recs.append(ExactTensor(name=k, tensor=t, role=ROLE))
-        if not nlin:
+        if linear != "exact" and not nlin:
             raise SystemExit(
                 f"--linear-re {linear_re!r} matches no 2-D tensor under {prefix!r}: nothing would be rounded"
             )
@@ -489,6 +570,8 @@ def convert(
         drafter_meta = dict(target=ident, source=src_rec, linear=linear, linear_re=linear_re, statistics=None)
         if choice is not None:
             drafter_meta["effort"] = choice.effort
+            if starts != 1:
+                drafter_meta["starts"] = int(starts)
         if hv_meta is not None:
             drafter_meta["hot_vocab"] = hv_meta
         meta = dict(
@@ -499,6 +582,7 @@ def convert(
             seeds={"rotation": seed},
             snapshot=fmt,
             names=file_names.as_dict(),
+            **({"a8_block_size": 128} if (fmt in ("2.0", "2.0-dev") and eff_rot_in_max != 1) else {}),
         )
         if out_is_folder:
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -525,26 +609,54 @@ def convert(
         clear_workspaces()
 
 
+class _DrafterArgumentParser(argparse.ArgumentParser):
+    """Support positional ``fitq drafter SRC TARGET OUT`` alongside ``--model`` / ``--target`` / ``--out``."""
+
+    def parse_args(self, args=None, namespace=None):
+        ns = super().parse_args(args, namespace)
+        for pos_k, opt_k, lbl in (("model_pos", "model", "SRC/--model"), ("target_pos", "target", "TARGET/--target"), ("out_pos", "out", "OUT/--out")):
+            pv, ov = getattr(ns, pos_k, None), getattr(ns, opt_k, None)
+            if pv and ov and pv != ov:
+                self.error(f"{lbl} specified twice: {pv!r} and {ov!r}")
+            val = ov or pv
+            if not val:
+                self.error(f"{lbl} is required")
+            setattr(ns, opt_k, val)
+        return ns
+
+
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="fitq drafter", description=__doc__.split("\n")[0])
+    ap = _DrafterArgumentParser(prog="fitq drafter", description=__doc__.split("\n")[0])
     g_core = ap.add_argument_group("Core")
-    g_core.add_argument("--model", required=True, help="drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
-    g_core.add_argument("--target", required=True, help="target FITQ file (or model folder) this drafter pairs with")
-    g_core.add_argument("--out", required=True, help=f"output drafter folder or {FILE_EXT} file")
-    g_core.add_argument("--linear", default="plain8", choices=KINDS, help="linear weight code: plain8 (default, unrotated) | t6 | t5 | t4")
-    g_core.add_argument("--hot-vocab", default=None, help="optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
+    g_core.add_argument("model_pos", nargs="?", default=None, metavar="SRC",
+                        help="Drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
+    g_core.add_argument("target_pos", nargs="?", default=None, metavar="TARGET",
+                        help="Target FITQ 2.0 model folder this drafter pairs with")
+    g_core.add_argument("out_pos", nargs="?", default=None, metavar="OUT",
+                        help="Output FITQ 2.0 drafter folder")
+    g_core.add_argument("--model", default=None, help=argparse.SUPPRESS)
+    g_core.add_argument("--target", default=None, help=argparse.SUPPRESS)
+    g_core.add_argument("--out", default=None, help=argparse.SUPPRESS)
+    g_core.add_argument(
+        "--linear",
+        default="int8",
+        choices=KINDS,
+        metavar="exact|int8|fq6|fq5|fq4",
+        help="Linear weight storage: int8 (default, unrotated plain8) | exact | fq6 | fq5 | fq4",
+    )
+    g_core.add_argument("--hot-vocab", default=None, help="Optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
 
     g_adv = ap.add_argument_group("Advanced")
-    g_adv.add_argument("--effort", default=None, help="code effort for packed drafters (e.g. 1x, 2x, keep1024)")
-    g_adv.add_argument("--prefix", default="", help="built-in drafter: only tensors whose name starts with PREFIX")
-    g_adv.add_argument("--linear-re", default=LINEAR_RE, help="regex for 2D matrices (after PREFIX) stored in --linear")
-    g_adv.add_argument("--format", default="1.0", choices=("1.0",), help="FITQ container format (default: 1.0)")
+    g_adv.add_argument("--effort", default=None, help="Code effort for packed drafters (e.g. 1x, 2x, keep1024)")
+    g_adv.add_argument("--prefix", default="", help="Built-in drafter: only tensors whose name starts with PREFIX")
+    g_adv.add_argument("--linear-re", default=LINEAR_RE, help="Regex for 2D matrices (after PREFIX) stored in --linear")
+    g_adv.add_argument("--starts", type=int, default=None, choices=(1, 2, 4), help="Cyclic multi-start count for packed drafters (default: 1; 2 or 4 opt-in)")
     g_adv.add_argument("--seed", type=int, default=0)
     g_adv.add_argument(
         "--rot-in-max",
         type=int,
         default=None,
-        help="cap input Hadamard block size (default: 1 unrotated for plain8; largest power-of-2 divisor of K for t4/t5/t6)",
+        help="Cap input Hadamard block size (default: 1 unrotated for plain8; 128 for fq4/fq5/fq6)",
     )
     g_adv.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     g_adv.add_argument(
@@ -561,8 +673,9 @@ def main(argv=None) -> int:
     from fitq.format.container import HxFormatError
     try:
         convert(
-            a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, a.format,
+            a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, "2.0",
             effort=a.effort, device=a.device, hot_vocab=a.hot_vocab, pin_target_weights=a.pin_target_weights,
+            starts=a.starts,
         )
     except (FileNotFoundError, ValueError, re.error, HxFormatError, BlockFPError, OSError) as exc:
         print(f"fitq drafter: {exc}", file=sys.stderr)

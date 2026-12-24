@@ -221,7 +221,7 @@
       "name": "reasoning_effort",
       "values": [
         "xhigh",
-        "medium",
+        "high",
         "low"
       ],
       "default": "xhigh"

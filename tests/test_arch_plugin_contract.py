@@ -44,7 +44,7 @@ CORE_FILES = (
     "fitq/convert/drafter.py",
     "fitq/budget/automap.py",
     "fitq/budget/memory.py",
-    "fitq/budget/auto_sensitivity.py",
+    "fitq/budget/fisher_sens.py",
     "fitq/format/patch_header.py",
     "fitq/format/hadamard.py",
     "fitq/verify.py",
@@ -53,7 +53,6 @@ CORE_FILES = (
 )
 
 SHARED_FAMILY_INFRA_FILES = (
-    "fitq/convert/arch.py",
     "fitq/convert/families/base.py",
     "fitq/convert/families/decoder.py",
     "fitq/convert/families/_common.py",
@@ -203,7 +202,7 @@ def test_all_registered_model_profiles_contract(tmp_path: Path):
     from fitq.format.hadamard import is_tp_col_sharded, is_tp_row_sharded
     from fitq.text.schema import compile_think_patterns, reasoning_tag_pairs
 
-    assert rules.preset_role_ratio("6", "head") == pytest.approx(0.262)
+    assert rules.preset_role_ratio("6", "head") == pytest.approx(0.2517)
 
     code_paths = settings.discover_family_code_paths(force=True)
     json_files = sorted(MODELS_DIR.glob("*.json"))
@@ -219,6 +218,7 @@ def test_all_registered_model_profiles_contract(tmp_path: Path):
         assert {"A_log", "dt_bias", "e_score_correction_bias"}.issubset(st.caps.fp32_leaves)
 
         cfg = _synth_config_for_settings(st)
+        cfg.update(st.config_equals)
         mdir = tmp_path / jf.stem
         mdir.mkdir()
         (mdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -236,9 +236,6 @@ def test_all_registered_model_profiles_contract(tmp_path: Path):
 
         carry = settings.compute_carry_spec(cfg, matched, 4)
         assert carry.carry_mult >= 1 and carry.n_apps >= 4
-
-        kv = memory.extract_kv_spec(cfg, matched)
-        assert kv["state_gib_per_seq"] >= 0.0
 
         # Reasoning tags preserve model's primary think_start/think_end when declared
         pairs = reasoning_tag_pairs(matched)
@@ -273,7 +270,7 @@ def test_all_registered_model_profiles_contract(tmp_path: Path):
 def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
     """Brand-new _synth_plugin_arch (1 JSON + 1 FamilyAdapter, 0 core edits) passes all 9 pipeline stages on CPU."""
     from fitq import eval as fq_eval, verify as fq_verify
-    from fitq.budget import auto_sensitivity, automap, memory
+    from fitq.budget import automap, fisher_sens, memory
     from fitq.convert import hout as fq_hout, settings as fq_settings
     from fitq.convert.families import (
         CODE_PATHS,
@@ -293,7 +290,6 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
     from fitq.format.tables import int8_rows
     from fitq.text.ingest import _has_reasoning_trace, _render_chat_messages
     from fitq.text.schema import reasoning_tag_pairs
-    from fitq.text.self_calib import split_think_and_target_chars
 
     D, E, I, V, L = 64, 4, 64, 128, 2
     cp_name = "_synth_plugin_arch"
@@ -551,15 +547,11 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         assert "<synth_think>" in _render_chat_messages(
             [{"role": "assistant", "reasoning_content": "plan", "content": "ans"}], None, st=st
         )
-        tc_c, nt_c = split_think_and_target_chars("<synth_think>abc</synth_think>hello", st=st)
-        assert tc_c > 0 and nt_c == len("hello")
 
         arch = load_arch(mdir, device="cpu", dtype=torch.float32, settings=st)
         assert isinstance(arch, _SynthPluginArch)
 
         # Stage 3: memory
-        kv = memory.extract_kv_spec(cfg, st)
-        assert kv["runtime_base_gib"] == pytest.approx(1.75)
         res_est = memory.estimate_conversion_resources(
             n_layers=L, hidden_size=D, max_layer_params=100_000, max_linear_dim=D, is_moe=True,
         )
@@ -568,10 +560,10 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         # Stage 4: automap (verifies checkpoint_transposes works with ZERO hardcoded family checks!)
         info = automap.inspect_model(mdir, model_settings=json_path)
         assert info["n_layers"] == L and info["is_moe"] is True
-        am = automap.generate(mdir, bpw=4.0, allow_lowbit=True, model_settings=json_path)
+        am = automap.generate(mdir, bpw=4.0, model_settings=json_path)
         assert len(am["width_map"]) > 0
 
-        # Stage 5: auto_sensitivity (with post_expert_norm active!)
+        # Stage 5: fisher_sens (with post_expert_norm active!)
         import hashlib
         ids = torch.randint(0, V, (2, 12), generator=torch.Generator().manual_seed(7), dtype=torch.int64)
         calib_dir = tmp_path / "calib_synth"
@@ -587,11 +579,10 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
             "files": {"tokens.pt": {"rows": 2, "seq_len": 12, "ids_sha256": sha}},
         }), encoding="utf-8")
         sens_dir = tmp_path / "sens_out"
-        sens_res = auto_sensitivity.run_auto_sensitivity(
+        sens_res = fisher_sens.run_fisher_sensitivity(
             mdir, calib_dir, sens_dir,
             device="cpu", model_settings=str(json_path),
-            max_rows=2, max_tokens=12, route_rows=2,
-            sensitivity_mode="1pt-legacy",
+            max_rows=2, max_tokens=12, n_probes=2,
         )
         assert (sens_dir / "sensitivity.json").is_file()
         sens_doc = sens_res["document"]
@@ -607,11 +598,11 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         with pytest.raises(NotImplementedError, match="post_expert_norm"):
             fq_hout.build(arch, ids, tmp_path / "hout_refuse", seed=0, text=text_meta, experts="loop", log=lambda *_: None)
 
-        # Stage 7: convert -> write a real FITQ 1.0 model.fitq folder with meta.names, Plain8 + int8row + Exact
+        # Stage 7: convert -> write a real FITQ 2.0 checkpoint folder with meta.names, Plain8 (fp32 s_row) + int8row + Exact
         def _mk_plain8(name: str, layer_i: int, arr: np.ndarray, role: str) -> Plain8Tensor:
             t = torch.from_numpy(arr).float()
-            s_row = (t.abs().amax(dim=-1) / 127.0).clamp_min(1e-6).to(torch.float16)
-            q = torch.round(t / s_row.float().unsqueeze(-1)).clamp(-127, 127)
+            s_row = (t.abs().amax(dim=-1) / 127.0).clamp_min(1e-6).to(torch.float32)
+            q = torch.round(t / s_row.unsqueeze(-1)).clamp(-127, 127)
             u8 = (q.to(torch.int32) + 128).to(torch.uint8)
             return Plain8Tensor(name, layer_i, tuple(t.shape), u8, s_row, None, 1, None, 1, role=role)
 
@@ -619,7 +610,6 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         out_dir.mkdir()
         (out_dir / "config.json").write_text((mdir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
         (out_dir / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
-        fitq_path = out_dir / "model.fitq"
         names = Names(**st.record_names())
         emb_rec, _ = int8_rows(st.embedding_name, torch.from_numpy(tensors[st.embedding_name]), role="embedding")
         recs = [
@@ -641,9 +631,9 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
                 recs.append(_mk_plain8(f"{p}synth_mlp.experts.{e}.gate_up", l, tensors[p + "synth_mlp.experts.gate_up_proj"][e], "experts"))
                 recs.append(_mk_plain8(f"{p}synth_mlp.experts.{e}.down", l, tensors[p + "synth_mlp.experts.down_proj"][e], "experts"))
         write_fitq(
-            fitq_path,
+            out_dir,
             recs,
-            {"snapshot": "1.0", "partial": None, "names": names.as_dict(), "source": {"model_type": cp_name}},
+            {"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "source": {"model_type": cp_name}},
         )
 
         # Stage 8: verify
@@ -655,7 +645,7 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
             mdir, out_dir, [str(calib_dir)],
             rows=2, seq_len=12, batch_size=2,
             activation="a16", device="cpu", dtype="fp32",
-            model_settings=json_path, teacher_noise=False, quiet=True,
+            model_settings=json_path, quiet=True,
         )
         kl = float(ev["metrics"]["kl_mean"])
         assert math.isfinite(kl) and kl >= 0.0

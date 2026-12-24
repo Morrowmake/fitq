@@ -21,11 +21,10 @@ from __future__ import annotations
 import torch
 
 from fitq.convert.capture import _mm32
-from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
-from fitq.format.records import ExactTensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
+from fitq.convert.quantizers import Plain8Quantizer
+from fitq.format.records import ExactTensor, PackedTensor, Plain8Tensor, SignVector
 from fitq.convert.rounding import ldlq, precompute_ldlq
 from fitq.format.tables import int8_rows
-import fitq.convert.twosided as _twosided
 from fitq.convert.twosided import Item, _Capture, round_items
 
 
@@ -66,20 +65,18 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Te
             n += int(X.shape[0])
 
     if hasattr(stream, "path") and callable(stream.path):
-        from fitq.convert.runtime.streamio import stream_reader
-        with stream_reader(stream, parity, bs, dev) as rdr:
+        from fitq.convert.runtime.streamio import stream_reader, stream_valid_seq_lens
+        sl_h = stream_valid_seq_lens(stream)
+        with stream_reader(stream, parity, bs, dev, seq_lens=sl_h) as rdr:
             for _i0, _i1, chunk, _h in rdr:
-                _accum(chunk, vm_all[_i0:_i1] if vm_all is not None else None)
+                vm_c = vm_all[_i0:_i1] if vm_all is not None else None
+                if vm_c is not None and int(chunk.shape[1]) < int(vm_c.shape[1]):
+                    vm_c = vm_c[:, : int(chunk.shape[1])]
+                _accum(chunk, vm_c)
     else:
         for i in range(0, stream.N, bs):
             _accum(stream.h[parity][i:i + bs].to(dev), vm_all[i:i + bs] if vm_all is not None else None)
     return H, max(1, n)
-
-
-@torch.no_grad()
-def head_hessian(arch, stream, parity: int, bs: int, dev) -> torch.Tensor:
-    H, n = head_hessian_sums(arch, stream, parity, bs, dev)
-    return (H / n).float()
 
 
 HEAD_HESSIAN_NAME = "head_hessian.pt"
@@ -95,26 +92,27 @@ def save_head_hessian(work_dir, S: torch.Tensor, n: int, rows: int, seq_len: int
     if p.exists():
         return
     tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
-    torch.save(dict(He=S.double().cpu(), Ho=torch.zeros_like(S, dtype=torch.float64, device="cpu"), ne=int(n), no=0,
-                    rows=int(rows), stride=1, rows_of=int(rows), seq_len=seq_len, D=int(S.shape[0]),
-                    split_rel_frobenius=None, split_norm_ratio=None, text_id=None, ids_sha256=None,
-                    source="fitq.convert.ends.convert_ends (single sum over every base row)"), tmp)
-    os.replace(tmp, p)
+    try:
+        torch.save(dict(He=S.double().cpu(), Ho=torch.zeros_like(S, dtype=torch.float64, device="cpu"), ne=int(n), no=0,
+                        rows=int(rows), stride=1, rows_of=int(rows), seq_len=seq_len, D=int(S.shape[0]),
+                        split_rel_frobenius=None, split_norm_ratio=None, text_id=None, ids_sha256=None,
+                        source="fitq.convert.ends.convert_ends (single sum over every base row)"), tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     log(f"  head Hessian kept: {p} ({int(n)} tokens)")
 
 
 @torch.no_grad()
-def _head_precompute(Hq: torch.Tensor, damp: float, head_choice, block_order: str | None = None):
+def _head_precompute(Hq: torch.Tensor, damp: float, head_choice):
     """Precompute shared LDLQ Cholesky factor for lm_head chunks (bit-exact)."""
-    order = _twosided.BLOCK_ORDER if block_order is None else block_order
-    if head_choice is None or head_choice == "plain6":
+    if head_choice is None:
         return precompute_ldlq(Hq, damp, 1, "lm_head")
-    if order == "storage":
-        q_probe = head_choice.quantizer("lm_head")
-        res = precompute_ldlq(Hq, damp, q_probe.block_cols, "lm_head")
-        del q_probe
-        return res
-    return None
+    q_probe = head_choice.quantizer("lm_head")
+    res = precompute_ldlq(Hq, damp, q_probe.block_cols, "lm_head")
+    del q_probe
+    return res
 
 
 @torch.no_grad()
@@ -130,32 +128,37 @@ def _round_head_chunk(
     ctx,
     a,
     dev,
+    *,
+    n_tok: int = 0,
 ) -> dict:
     """Round one [r0:r0+head_chunk] slice of lm_head (100% bit-identical to serial convert_ends)."""
     Din = int(W_full.shape[1])
     Wc = W_full[r0:r0 + head_chunk].to(dev, torch.float32)
     Wr = U.fwd(Wc.double()).float()                     # W U^T row-wise (rot_out = 1)
-    if head_choice is None or head_choice == "plain6":
-        q = Plain8Quantizer("lm_head") if head_choice is None else Plain6Quantizer("lm_head")
+    fp32_s = bool(getattr(ctx, "fp32_scales", False))
+    use_srow_refit = bool(fp32_s and int(n_tok) >= 2048)
+    s_dt = torch.float32 if fp32_s else torch.float16
+    if head_choice is None:
+        q = Plain8Quantizer("lm_head", fp32_scales=fp32_s)
         cap = _Capture(q, Wr.shape[0], Din)
         Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
-        got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(torch.float16).cpu())
+        got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(s_dt).cpu())
     elif head_chol is not None:
-        q = head_choice.quantizer("lm_head")
+        q = head_choice.quantizer("lm_head", fp32_scales=fp32_s, srow_refit=use_srow_refit)
         cap = _Capture(q, Wr.shape[0], Din)
         Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32
-        got = dict(codes=cap.states.to(st_dtype).cpu(), s=q.s.view(-1).to(torch.float16).cpu())
+        got = dict(codes=cap.states.to(st_dtype).cpu(), s=q.s.view(-1).to(s_dt).cpu())
     else:
-        r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=head_choice.quantizer("lm_head"), consume_w=True)],
+        q = head_choice.quantizer("lm_head", fp32_scales=fp32_s, srow_refit=use_srow_refit)
+        r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=q, consume_w=True)],
                         damp=ctx.damp, lazy=ctx.lazy)["lm_head"]
         Q = r.Q
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32
-        got = dict(codes=r.states.to(st_dtype).cpu(), s=r.s.to(torch.float16).cpu())
+        got = dict(codes=r.states.to(st_dtype).cpu(), s=r.s.to(s_dt).cpu())
     Qo = U.inv(Q.double()).float()
     dW = Wc - Qo
-    got.update(err_num=float(((dW @ Hd) * dW).sum()), err_den=float(((Wc @ Hd) * Wc).sum()),
-               orig=Qo.cpu() if getattr(a, "save_orig", False) else None)
+    got.update(err_num=float(((dW @ Hd) * dW).sum()), err_den=float(((Wc @ Hd) * Wc).sum()))
     return got
 
 
@@ -196,6 +199,7 @@ def work_head_chunks(arch, ctx, a, head_choice, store, head_cap_dir, sig: str, l
     dev = ctx.device
     Hq = inp["Hq"].to(dev)
     Hd = inp["Hd"].to(dev)
+    n_tok = int(inp.get("n_tok", 0))
     del inp
     W = arch.head_weight()
     Din = int(W.shape[1])
@@ -213,7 +217,7 @@ def work_head_chunks(arch, ctx, a, head_choice, store, head_cap_dir, sig: str, l
             r0 = int(key[len("rows"):])
             t0 = time.time()
             store.before()
-            got = _round_head_chunk(W, r0, head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev)
+            got = _round_head_chunk(W, r0, head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev, n_tok=n_tok)
             store.save(key, got)
             log(f"{who}: HEAD chunk {key} ({time.time() - t0:.1f}s)")
             did = True
@@ -226,7 +230,7 @@ def work_head_chunks(arch, ctx, a, head_choice, store, head_cap_dir, sig: str, l
 
 @torch.no_grad()
 def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store=None, emb_rec=None,
-                 *, head_cap_dir=None, sig: str | None = None) -> dict:
+                 *, head_cap_dir=None, sig: str | None = None, long_stream=None, long_bs: int = 1) -> dict:
     """head_choice: None = plain 8-bit head, 'plain6' = plain 6-bit head, else the fitq.format.codes.CodeChoice of a packed
     head. store: the chunk store of the output layer (load(key) / before() / save(key, obj), as the layers'
     ChunkStore; when SharedChunkStore with `head_cap_dir` + `sig`, row chunks are shared with `--worker` GPUs)."""
@@ -268,13 +272,14 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
         records.append(SignVector(key="HEAD.in.lm_head", neg=(U.signs < 0).cpu(), block=U.b))
     Hq = Hd = None   # the head Hessian: computed only when a row chunk is still to round (a resumed write needs none)
     head_chol = None # S1: precomputed (dead, U, Ubinv) shared across all V / head_chunk chunks (bit-exact!)
+    n_tok_head = 0
     claim = getattr(store, "claim", None)
     sharded = claim is not None and head_cap_dir is not None and sig is not None
     r0s = list(range(0, V, a.head_chunk))
     keys = [f"rows{r0:07d}" for r0 in r0s]
 
     def _ensure_hessian():
-        nonlocal Hq, Hd, head_chol
+        nonlocal Hq, Hd, head_chol, n_tok_head
         if Hq is not None:
             return
         if stream is None:
@@ -283,13 +288,18 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 "(HEAD.done exists yet one or more work/layers/HEAD.parts/*.pt chunks are missing)"
             )
         S, n_tok = head_hessian_sums(arch, stream, parity, a.calib_bs, dev)
+        if long_stream is not None:
+            S_l, n_l = head_hessian_sums(arch, long_stream, parity, max(1, int(long_bs)), dev)
+            S = S + S_l
+            n_tok = int(n_tok) + int(n_l)
+        n_tok_head = int(n_tok)
         if getattr(a, "work_dir", None):   # tests and tools call convert_ends without a work directory
             save_head_hessian(a.work_dir, S, n_tok, stream.N, None, log)
         H = (S / n_tok).float()
         Hq = U.fwd(U.fwd(H.double()).T).T.float().to(dev)
         Hd = H.to(dev)
         del H, S
-        head_chol = _head_precompute(Hq, ctx.damp, head_choice, block_order=_twosided.BLOCK_ORDER)
+        head_chol = _head_precompute(Hq, ctx.damp, head_choice)
 
     parts_by_key: dict[str, dict] = {}
     if sharded and len(r0s) > 1 and any(store.load(k) is None for k in keys):
@@ -298,7 +308,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
         hcap.mkdir(parents=True, exist_ok=True)
         in_p = hcap / "head.in.pt"
         in_tmp = hcap / f"head.in.{os.getpid()}.tmp"
-        torch.save({"Hq": Hq.cpu(), "Hd": Hd.cpu()}, in_tmp)
+        torch.save({"Hq": Hq.cpu(), "Hd": Hd.cpu(), "n_tok": n_tok_head}, in_tmp)
         os.replace(in_tmp, in_p)
         man_p = hcap / "manifest.json"
         man_tmp = hcap / f"manifest.{os.getpid()}.tmp"
@@ -314,7 +324,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                     continue
                 if claim(key) and store.load(key) is None:
                     store.before()
-                    got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev)
+                    got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev, n_tok=n_tok_head)
                     store.save(key, got)
                     parts_by_key[key] = got
                 else:
@@ -323,7 +333,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 got_list = store.wait(key, [key], poll_sec=1.0)
                 if got_list is None:
                     store.before()
-                    got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev)
+                    got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev, n_tok=n_tok_head)
                     store.save(key, got)
                     parts_by_key[key] = got
                 else:
@@ -339,17 +349,13 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 _ensure_hessian()
                 if store is not None:
                     store.before()
-                got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev)
+                got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev, n_tok=n_tok_head)
                 if store is not None:
                     store.save(key, got)
             parts.append(got)
-    if getattr(a, "save_orig", False):   # the in-memory original basis (A3 read-back check)
-        from fitq.convert.runtime.atomic import atomic_torch_save
-
-        atomic_torch_save({"lm_head": torch.cat([p["orig"] for p in parts])}, Path(a.work_dir) / "orig" / "head.pt")
     codes, s_row = torch.cat([p["codes"] for p in parts]), torch.cat([p["s"] for p in parts])
     err_num, err_den = sum(p["err_num"] for p in parts), sum(p["err_den"] for p in parts)
-    kind = "plain8" if head_choice is None else "plain6" if head_choice == "plain6" else "packed"
+    kind = "plain8" if head_choice is None else "packed"
     st = dict(role="head", shape=[V, Din], proxy=err_num / max(err_den, 1e-30), head_chunk=a.head_chunk,
               tied=arch.tied, source=arch.head_name, kind=kind)
     stats["lm_head"] = st
@@ -358,11 +364,9 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                   out_neg=None, rot_out=1, role="head", stats=st)
     if head_choice is None:
         records.append(Plain8Tensor(u8=codes, **common))
-    elif head_choice == "plain6":
-        records.append(Plain6Tensor(u6=codes, **common))
     else:
         records.append(PackedTensor(code=head_choice.describe(), states=codes, **common))
-    what = {"plain8": "plain 8-bit", "plain6": "plain 6-bit"}.get(kind) or head_choice.name + " (packed)"
+    what = "plain 8-bit" if kind == "plain8" else head_choice.name + " (packed)"
     log(f"  output layer: {what}, LDLQ on the head Hessian, proxy {st['proxy']:.4g}")
     if emb_rec is None:   # the default: int8 rows
         emb_rec, _ = int8_rows(arch.st.embedding_name, arch.ck.get(arch.st.embedding_name))

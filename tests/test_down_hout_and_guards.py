@@ -134,7 +134,7 @@ def test_round_experts_shared_down_hout_activates_rotates_and_zero_extra_bytes(m
     Ho_shared = (A @ A.T) / D
     Ho_shared = 0.5 * (Ho_shared + Ho_shared.T)
 
-    c_t3 = CodeChoice("t3", effort="keep64", kernel="generic")
+    c_t3 = CodeChoice("fq3", effort="keep64", kernel="generic")
     st = _dummy_moe_settings()
     pfx = "model.language_model.layers.0."
 
@@ -270,7 +270,7 @@ def test_round_experts_shared_down_hout_composes_with_offload_and_batching(monke
     A = torch.randn(D, D)
     Ho_shared = 0.5 * ((A @ A.T) / D + ((A @ A.T) / D).T)
 
-    c_t4 = CodeChoice("t4", effort="keep64", kernel="generic")
+    c_t4 = CodeChoice("fq4", effort="keep64", kernel="generic")
     st = _dummy_moe_settings()
     pfx = "model.language_model.layers.0."
 
@@ -467,12 +467,12 @@ def test_embedding_opt_in_plan_and_quantize_accounting_and_cli(tmp_path: Path, c
     out_def = tmp_path / "out_def"
     out_ex = tmp_path / "out_ex"
     a_def = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--out", str(out_def), "--text", str(txt_dir),
-        "--bpw", "4.0", "--quality", "standard",
+        "--model", str(mdir), "--out", str(out_def), "--calib", str(txt_dir),
+        "--bpw", "4.0",
     ])
     a_ex = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--out", str(out_ex), "--text", str(txt_dir),
-        "--bpw", "4.0", "--quality", "standard", "--embedding", "exact",
+        "--model", str(mdir), "--out", str(out_ex), "--calib", str(txt_dir),
+        "--bpw", "4.0", "--embedding", "exact",
     ])
     q_def = fq_quantize.build_plan(a_def)
     q_ex = fq_quantize.build_plan(a_ex)
@@ -484,10 +484,10 @@ def test_embedding_opt_in_plan_and_quantize_accounting_and_cli(tmp_path: Path, c
     assert "--embedding" not in conv_def, "default int8row must not alter convert argv"
     assert "--embedding" in conv_ex and conv_ex[conv_ex.index("--embedding") + 1] == "exact"
 
-    # Also verify plan_map stage under --quality max carries embedding="exact"
+    # Also verify plan_map stage under --sensitivity-method fisher carries embedding="exact"
     a_max_ex = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--out", str(tmp_path / "out_max_ex"), "--text", str(txt_dir),
-        "--bpw", "4.0", "--quality", "max", "--embedding", "exact",
+        "--model", str(mdir), "--out", str(tmp_path / "out_max_ex"), "--calib", str(txt_dir),
+        "--bpw", "4.0", "--sensitivity-method", "fisher", "--embedding", "exact",
     ])
     q_max_ex = fq_quantize.build_plan(a_max_ex)
     pm_cfg = next(s for s in q_max_ex["stages"] if s["name"] == "plan_map")["config"]
@@ -495,8 +495,8 @@ def test_embedding_opt_in_plan_and_quantize_accounting_and_cli(tmp_path: Path, c
 
     # Signature must differ between int8row and exact (even with same --out)
     a_ex_same_out = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--out", str(out_def), "--text", str(txt_dir),
-        "--bpw", "4.0", "--quality", "standard", "--embedding", "exact",
+        "--model", str(mdir), "--out", str(out_def), "--calib", str(txt_dir),
+        "--bpw", "4.0", "--embedding", "exact",
     ])
     q_ex_same_out = fq_quantize.build_plan(a_ex_same_out)
     assert fq_quantize.plan_signature(q_def) != fq_quantize.plan_signature(q_ex_same_out)

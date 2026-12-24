@@ -1,31 +1,34 @@
-# reader2: Independent Reference Reader for FITQ
+# reader2: Independent Reference Reader for FITQ 2.0
 
-A minimal, standalone reader for the FITQ weight file format written directly from [`FORMAT.md`](../FORMAT.md) using
-only Python 3 and NumPy. It verifies both the specification's §6.8 test vectors and binary `.fitq` conformance files.
+A minimal, standalone reader for the FITQ 2.0 weight format written directly from [`FORMAT.md`](../FORMAT.md)
+using only Python 3 and NumPy. It independently verifies FITQ 2.0 (container version `2`) standard sharded
+`safetensors` + `fitq_manifest.json` checkpoints, `input_major` `[K/16, N/16]` tile order, 256 B / 16 KiB zero-copy
+alignment, FP32 linear `s_row`, all 15 `fq0p5`–`fq6` codes, and layout-invariant float-free `weights_sha256`.
 
 ## Files
 
 | File | Contents |
 |---|---|
-| `fitq_read.py` | Container parser, header/layout/integrity/source-file validation, per-kind decoding, and CLI |
-| `fitq_codec.py` | Canonical JSON encoder (§3.2), all seven trellis code types (`t2`–`t6`, §6), fp16, signs, rotation (§7), exact dtypes, and §6.8 vector verifier |
-| `fitq_golden.py` | `fitq-golden/1` expectations checker (`--check`) and spec-vector CLI (`--vectors`) |
+| `fitq_read.py` | FITQ 2.0 manifest/safetensors parser, alignment/integrity/source-file validation, per-kind decoding, and CLI |
+| `fitq_codec.py` | Canonical JSON encoder, all 15 FITQ 2.0 trellis codes (`fq0p5`–`fq6`), fp16, signs, rotation, exact dtypes, and vector verifier |
+| `fitq_golden.py` | `fitq-golden/1` expectations checker (`--check`) and spec-vector CLI (`--vectors-v2`) |
 
 ## Usage
 
 From the repository root:
 
 ```bash
-python3 reader2/fitq_golden.py --vectors FORMAT.md
-python3 reader2/fitq_golden.py --check vectors/EXPECTED.json
-python3 reader2/fitq_read.py vectors/rows.fitq --list
+python3 reader2/fitq_read.py --vectors-v2 FORMAT.md
+python3 reader2/fitq_read.py --check vectors_v2/EXPECTED.json
+python3 reader2/fitq_read.py vectors_v2/single --list
 python3 reader2/fitq_read.py PATH --dump NAME [--npy OUTDIR]
 python3 reader2/fitq_read.py PATH --sample N
 python3 reader2/fitq_read.py PATH --emit OUT.json
 ```
 
-`PATH` may be either a standalone `.fitq` file or a converted model folder holding a single `*.fitq` file alongside the
-files listed in `meta.source_files`. Opening a file runs all container, header, layout, hash, and value checks (§11.1).
+`PATH` may be a FITQ 2.0 model folder holding `fitq_manifest.json` + `.safetensors` shards (alongside the files listed in
+`meta.source_files`), or a direct path to `fitq_manifest.json` (or a sibling `.safetensors` shard). Opening a checkpoint
+runs all manifest, shard alignment, hash, and value checks.
 Exit codes: `0` pass, `1` `--check` failure or unknown `--dump` name, `2` format refusal (`REFUSED PATH: <field>: <reason>`).
 
 ## Python API
@@ -35,9 +38,9 @@ Exit codes: `0` pass, `1` `--check` failure or unknown `--dump` name, `2` format
 
 | Kind | Stored | Rotated (fp32) | Original basis (fp32) |
 |---|---|---|---|
-| `packed` | `q [N, K]` u8 (un-tiled to row-major matrix order) | §6.7 | §7.2 / §7.4 (fp64, rounded once) |
-| `plain8` | `u [N, K]` u8 (`0..255`, `q = u - 128`) | §5.2 | §7.2 / §7.4 |
-| `int8row` | `u [R, d]` u8 (`0..255`, `q = u - 128`) | §5.3 | = rotated (no rotation) |
-| `packedrow` | `q [R, d]` u8 (`d % 32 == 0`, zero tail pad bits) | §5.6 + §6.7 | = rotated (no rotation) |
+| `packed` | `q [N, K]` u8 (un-tiled from `input_major` to row-major matrix order) | §2 | §1.3 (fp64, rounded once) |
+| `plain8` | `u [N, K]` u8 (`0..255`, `q = u - 128`) | §1.3 | §1.3 (fp64, rounded once) |
+| `int8row` | `u [R, d]` u8 (`0..255`, `q = u - 128`) | §1.3 | = rotated (no rotation) |
+| `packedrow` | `q [R, d]` u8 (`d % 32 == 0`; `d % 64 == 0` for `V=16`, zero tail pad bits) | §2 + §3 | = rotated (no rotation) |
 | `exact` | raw values in original `dtype` (`BF16`/`F8` as raw `u16`/`u8`) | converted to fp32 (RNE) | = rotated |
 | `signs` | sign bits `[n]` u8 (`1` = −1, `0` = +1) | `±1.0` | = rotated |

@@ -2,7 +2,7 @@
 # Copyright 2026 Morrowmake
 """Held-out quality evaluation for FITQ checkpoints (``fitq eval``).
 
-Compares a quantized FITQ model folder (or standalone ``.fitq`` file) against its
+Compares a quantized FITQ 2.0 model folder (``fitq_manifest.json`` + ``.safetensors``) against its
 original Hugging Face checkpoint on held-out text, streaming one decoder layer at a
 time so arbitrarily large dense or MoE models can be evaluated on a single GPU.
 
@@ -38,10 +38,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fitq.convert.a8 import (
+    a8_block_size_for as _a8_block_size_for,
     a8_matmul_hilo as _a8_matmul_hilo,
     clear_a8_memo as _clear_a8_memo,
     quantize_activation_a8,
+    rescale_a8_activation as _rescale_a8_activation,
 )
+from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runner import (
     LayerPrefetcher,
     arch_schedule_info,
@@ -49,15 +52,31 @@ from fitq.convert.runner import (
     free_vram_bytes as _free_vram_bytes,
     loop_cache_budget_bytes as _loop_cache_budget_bytes,
     module_bytes as _module_bytes,
+    parse_byte_size as _parse_byte_size,
     ple_ctx as _ple_ctx,
+)
+from fitq.eval_multisuite import (
+    HiddenStateSpillStore as _HiddenStateSpillStore,
+    MULTISUITE_REPORT_FORMAT,
+    MULTISUITE_SHARD_PLAN_FORMAT,
+    compute_hidden_ram_budget_bytes as _compute_hidden_ram_budget_bytes,
+    evaluate_suites,
+    format_multisuite_report,
+    parse_suite_specs,
+    prepare_eval_suite as _prepare_eval_suite,
+    run_multisuite_shard_worker as _run_multisuite_shard_worker,
 )
 from fitq.format.container import HxFile, resolve_weights_path
 from fitq.format.hadamard import RHT
+from fitq.eval_ref_cache import (
+    EvalRefCache,
+    prepare_pass_ref_cache as _prepare_pass_ref_cache,
+    resolve_ref_cache as _resolve_ref_cache,
+    save_pass_ref_cache as _save_pass_ref_cache,
+)
 from fitq.eval_shards import (
     OOM_PASS2_WARNING,
     arch_has_history as _arch_has_history,
-    arch_uses_eager_or_history as _arch_uses_eager_or_history,
-    batch_size_from_free_bytes as _batch_size_from_free_bytes,
     extract_flip_records as _extract_flip_records,
     parse_eval_gpus,
     resolve_single_gpu_device as _resolve_single_gpu_device,
@@ -75,21 +94,25 @@ from fitq.eval_text import (
     _combined_trimmed_sha256,
     _load_eval_tokens,
     _trim_tokens,
+    build_eval_parser,
     build_kl_mask_summary,
     check_calib_doc_overlap as _check_calib_doc_overlap,
+    compute_token_diagnostics,
     format_eval_report,
     resolve_eval_mask_modes,
+    split_mixed_length_eval_tensors,
 )
 from fitq.eval_weights import (
-    _apply_hx_layer,
-    _collect_hx_embed_norm_overrides,
-    _collect_hx_final_overrides,
-    _decode_packed_batch,
-    _decode_packed_batch_tensors,
-    _input_rht,
-    _unrotate_weight_batch,
-    _weight_in_rotated,
-    _with_module_overrides,
+    _hidden_buffer, _write_hidden, _teacher_head, _original_tables,
+    _apply_hx_layer, _collect_hx_embed_norm_overrides, _collect_hx_final_overrides,
+    _decode_packed_batch_tensors, _hx_host_tables_ctx, _input_rht, _layer_quant_table_names,
+    _unrotate_weight_batch, _weight_in_rotated, _with_module_overrides,
+    build_eval_layer as _build_eval_layer,
+    configure_eval_offload_budget as _configure_eval_offload_budget,
+    make_eval_layer_skip_fn as _make_eval_layer_skip_fn,
+    resolve_eval_orig_head as _resolve_eval_orig_head,
+    restore_eval_offload_budget as _restore_eval_offload_budget,
+    run_offloaded_moe_superbatched_layer as _run_offloaded_moe_superbatched_layer,
 )
 from fitq.plan import PlanError, resolve_model_dir
 from fitq.text.ingest import (
@@ -109,8 +132,6 @@ from fitq.text.schema import (
 )
 
 ACTIVATION_ROUTES = ("a8", "a16")
-DEFAULT_TEACHER_NOISE_ROWS = 12
-DEFAULT_LONG_TEACHER_NOISE_ROWS = 4
 DEFAULT_EVAL_SEQ_LEN = 4096
 DEFAULT_LONG_EVAL_SEQ_LEN = 16384
 DEFAULT_EVAL_ROWS = 72
@@ -119,6 +140,7 @@ FULL_EVAL_PER_SUB_DOMAIN = 20
 LONG_EVAL_SUB_DOMAINS: tuple[str, ...] = (
     "long_agentic_swe",
     "long_code_trees",
+    "long_papers_qa",
     "long_papers",
     "long_qa_synthesis",
 )
@@ -129,9 +151,10 @@ STANDARD_EVAL_DOMAINS: tuple[str, ...] = (
     "multilingual",
     "stem",
     "structured",
+    "raw_anchor",
 )
 EVAL_PRESETS: dict[str, int] = {
-    "full": FULL_EVAL_PER_SUB_DOMAIN * 21,  # 420 rows: 20/sub-domain (340 @ 4K + 80 @ 16K)
+    "full": 288,  # All bundled v5 default_eval docs (266 @ 4K + 22 @ 16K)
 }
 _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
     ("0-2K", 0, 2048),
@@ -144,7 +167,7 @@ _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
 
 
 def _is_bundled_default_eval(text_specs: list[str]) -> bool:
-    """Return True iff ``text_specs`` resolves to the bundled default v4 evaluation corpus."""
+    """Return True iff ``text_specs`` resolves to the bundled default evaluation corpus."""
     if len(text_specs) != 1:
         return False
     def_ev = default_eval_source()
@@ -160,16 +183,16 @@ def _is_bundled_default_eval(text_specs: list[str]) -> bool:
 
 
 def resolve_eval_rows(rows: int | None, preset: str | None) -> int:
-    """Resolve evaluation row count from explicit ``--rows`` or ``--preset`` (mutually exclusive)."""
+    """Resolve evaluation row count from explicit ``--rows`` or ``--full`` / preset (mutually exclusive)."""
     if preset is not None:
         p_key = str(preset).strip().lower()
         if p_key not in EVAL_PRESETS:
             raise EvalError(
-                f"Unsupported --preset {preset!r}: expected one of {tuple(EVAL_PRESETS.keys())}"
+                f"Unsupported eval preset {preset!r}: expected one of {tuple(EVAL_PRESETS.keys())}"
             )
         if rows is not None:
             raise EvalError(
-                f"Cannot combine --preset {p_key!r} with explicit --rows {rows}; specify one or the other."
+                f"Cannot combine --full with explicit --rows {rows}; specify one or the other."
             )
         return int(EVAL_PRESETS[p_key])
     eff_rows = DEFAULT_EVAL_ROWS if rows is None else int(rows)
@@ -196,15 +219,11 @@ def _effective_batch_size(
     device: torch.device | None = None,
     arch=None,
 ) -> int:
-    """Resolve layer forward batch size: explicit positive int, or VRAM-aware auto cap."""
+    """Resolve layer forward batch size: explicit positive int, or deterministic single-document (1)."""
+    _ = (seq_len, device, arch)
     if batch_size is not None and int(batch_size) > 0:
         return int(batch_size)
-    return _batch_size_from_free_bytes(
-        batch_size,
-        seq_len,
-        _free_vram_bytes(device),
-        eager_or_history=_arch_uses_eager_or_history(arch),
-    )
+    return 1
 
 
 def _run_final(arch, h_slice: torch.Tensor, *, chunk_tokens: int = 4096) -> torch.Tensor:
@@ -238,7 +257,7 @@ def _run_batched_embed(
         if yb.device != dst:
             yb = yb.to(dst)
         if out is None:
-            out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=dst)
+            out = _hidden_buffer(n, s_max, yb, dst, row_lens)
         out[i:j, :b_len].copy_(yb)
         del yb
     assert out is not None
@@ -265,6 +284,12 @@ def _run_batched_layer(
     store_dev = h_buf.device
     out: torch.Tensor | None = None
     cur_bs = max(1, int(batch_size))
+    sb_out = _run_offloaded_moe_superbatched_layer(
+        arch, layer, layer_idx, h_buf, ids, cur_bs,
+        app=app, takes_app=takes_app, row_lens=row_lens,
+    )
+    if sb_out is not None:
+        return sb_out
     i = 0
     while i < n:
         j = min(n, i + cur_bs)
@@ -278,27 +303,33 @@ def _run_batched_layer(
                 yb = arch.run_layer(layer, layer_idx, xb, ib)
         except torch.cuda.OutOfMemoryError:
             del xb
-            if cur_bs <= 1:
-                raise
-            cur_bs = max(1, cur_bs // 2)
-            if on_bs_reduce is not None:
-                on_bs_reduce(cur_bs)
-            torch.cuda.empty_cache()
-            continue
+            if cur_bs > 1:
+                cur_bs = max(1, cur_bs // 2)
+                if on_bs_reduce is not None:
+                    on_bs_reduce(cur_bs)
+                torch.cuda.empty_cache()
+                continue
+            if store_dev.type != "cpu":
+                same_buf = out is h_buf
+                h_buf = h_buf.to("cpu")
+                if out is not None:
+                    out = h_buf if same_buf else out.to("cpu")
+                store_dev = torch.device("cpu")
+                torch.cuda.empty_cache()
+                continue
+            raise
         del xb
         if out is None:
             if yb.shape[2:] == h_buf.shape[2:] and yb.dtype == h_buf.dtype:
                 out = h_buf
             else:
                 try:
-                    out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=store_dev)
+                    out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
                 except torch.cuda.OutOfMemoryError:
                     store_dev = torch.device("cpu")
                     torch.cuda.empty_cache()
-                    out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=store_dev)
-        if store_dev != yb.device:
-            yb = yb.to(store_dev)
-        out[i:j, :b_len].copy_(yb)
+                    out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
+        _write_hidden(arch, layer_idx, app, out[i:j, :b_len], yb, out is h_buf and batch_size == 1)
         del yb
         i = j
     assert out is not None
@@ -341,10 +372,15 @@ def _compute_logit_tensors(
     log_p = F.log_softmax(orig_logits.float(), dim=-1)
     log_q = F.log_softmax(quant_logits.float(), dim=-1)
     p = log_p.exp()
-    q = log_q.exp()
-
-    kl_raw = (p * (log_p - log_q)).sum(dim=-1)
-    rev_kl_raw = (q * (log_q - log_p)).sum(dim=-1)
+    orig_top1_val, orig_top1_idx = p.max(dim=-1)
+    if (log_p.requires_grad or log_q.requires_grad or
+            not (log_p.is_contiguous() and log_q.is_contiguous())):
+        kl_raw = (p * (log_p - log_q)).sum(dim=-1)
+        rev_kl_raw = (log_q.exp() * (log_q - log_p)).sum(dim=-1)
+    else:
+        kl_raw = p.mul_(log_p - log_q).sum(dim=-1)
+        del p
+        rev_kl_raw = log_q.exp().mul_(log_q - log_p).sum(dim=-1)
     if m_dev is not None:
         val_ok = (
             torch.isfinite(kl_raw)
@@ -363,7 +399,6 @@ def _compute_logit_tensors(
     kl_tok = kl_raw.clamp_min(0.0)
     rev_kl_tok = rev_kl_raw.clamp_min(0.0)
 
-    orig_top1_val, orig_top1_idx = p.max(dim=-1)
     quant_top1_idx = log_q.argmax(dim=-1)
     top1_hit_tok = orig_top1_idx == quant_top1_idx
 
@@ -509,35 +544,18 @@ def _position_buckets(pred_len: int) -> list[tuple[str, int, int]]:
     return out
 
 
-def _select_teacher_noise_indices(
-    n_rows: int,
-    row_categories: list[str] | None,
-    max_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
-) -> list[int]:
-    """Deterministically pick up to ``max_rows`` row indices balanced round-robin across domains."""
-    cap = min(max(0, int(max_rows)), int(n_rows))
-    if cap <= 0:
-        return []
-    if not isinstance(row_categories, list) or len(row_categories) < n_rows:
-        return list(range(cap))
-    return sorted(stratified_row_indices([str(row_categories[i]) for i in range(n_rows)], cap))
-
-
-def _safe_kl_ratio(kl_quant: float, kl_floor: float) -> float | None:
-    if not (math.isfinite(kl_quant) and math.isfinite(kl_floor)) or kl_floor < 1e-6:
-        return None
-    return round(float(kl_quant) / float(kl_floor), 3)
-
-
 def _summarize_domain_macro(dom_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Equal-weight macro average across domains in ``dom_map``."""
+    """Equal-weight arithmetic and geometric macro average across domains in ``dom_map``."""
     keys = sorted(dom_map.keys())
     vals = [dom_map[k] for k in keys]
     n = float(len(vals))
+    kl_vals = [float(v["kl_mean"]) for v in vals]
+    kl_geom = float(math.exp(sum(math.log(max(x, 1e-12)) for x in kl_vals) / n)) if all(x > 0.0 for x in kl_vals) else 0.0
     out: dict[str, Any] = {
         "domains": keys,
         "domain_count": len(keys),
-        "kl_mean": float(sum(float(v["kl_mean"]) for v in vals) / n),
+        "kl_mean": float(sum(kl_vals) / n),
+        "kl_geom_mean": kl_geom,
         "kl_macro_mean": float(sum(float(v["kl_macro_mean"]) for v in vals) / n),
         "top1_match": float(sum(float(v["top1_match"]) for v in vals) / n),
     }
@@ -550,7 +568,7 @@ def _summarize_domain_macro(dom_map: dict[str, dict[str, Any]]) -> dict[str, Any
 
 def _score_logit_pair(
     arch,
-    h_ref: torch.Tensor,
+    h_ref: torch.Tensor | None,
     h_cmp: torch.Tensor,
     ids: torch.Tensor,
     score_mask: torch.Tensor,
@@ -563,9 +581,12 @@ def _score_logit_pair(
     dev: torch.device,
     row_lens: list[int] | None = None,
     cmp_head_u: RHT | None = None,
+    cmp_head_a8_block: int | None = None,
     cmp_final_overrides: list[tuple[nn.Module, str, torch.Tensor]] | None = None,
     return_top1_prob: bool = False,
     flips_out: list[dict[str, Any]] | None = None,
+    cached_ref_act: torch.Tensor | None = None,
+    collect_ref_act: list[torch.Tensor] | None = None,
     err_label: str = "logit evaluation",
 ) -> dict[str, np.ndarray]:
     """Stream final-norm + head logits and return 2D per-token metric arrays for a ``(ref, cmp)`` hidden pair."""
@@ -584,6 +605,7 @@ def _score_logit_pair(
     if return_top1_prob:
         out["top1_prob"] = np.zeros((n_rows, pred_len), dtype=np.float32)
 
+    ref_offset = 0
     for r0 in range(0, n_rows, eff_bs):
         r1 = min(n_rows, r0 + eff_bs)
         b_len = min(s_len, max(row_lens[r0:r1])) if row_lens is not None else s_len
@@ -591,24 +613,31 @@ def _score_logit_pair(
         active_idx = torch.nonzero(score_mask[r0:r1, :b_pred].reshape(-1), as_tuple=False).squeeze(-1)
         if active_idx.numel() == 0:
             continue
-        ref_f = _run_final(arch, h_ref[r0:r1, :b_len])[:, :b_pred, :]
         with _with_module_overrides(cmp_final_overrides):
             cmp_f = _run_final(arch, h_cmp[r0:r1, :b_len])[:, :b_pred, :]
-        ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
         cmp_flat = cmp_f.reshape(-1, cmp_f.shape[-1])
         tgt_flat = ids[r0:r1, 1:b_len].reshape(-1)
-        ref_act = ref_flat.index_select(0, active_idx.to(device=ref_flat.device))
         cmp_act = cmp_flat.index_select(0, active_idx.to(device=cmp_flat.device))
         tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
-        total_b = int(ref_act.shape[0])
+        total_b = int(cmp_act.shape[0])
+        if cached_ref_act is not None:
+            ref_act = cached_ref_act[ref_offset : ref_offset + total_b].to(device=dev)
+            ref_offset += total_b
+        else:
+            assert h_ref is not None
+            ref_f = _run_final(arch, h_ref[r0:r1, :b_len])[:, :b_pred, :]
+            ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
+            ref_act = ref_flat.index_select(0, active_idx.to(device=ref_flat.device))
+            if collect_ref_act is not None:
+                collect_ref_act.append(ref_act.detach().cpu())
         cols: dict[str, list[torch.Tensor]] = {k: [] for k in out}
         b_ok = torch.tensor(True, device=dev)
         for c0 in range(0, total_b, logit_chunk):
             c1 = min(total_b, c0 + logit_chunk)
             ol = arch.logits(ref_act[c0:c1], ref_head).float()
             if cmp_head_u is not None:
-                a_h, sc_h = quantize_activation_a8(cmp_act[c0:c1], cmp_head_u)
-                ql = arch.logits(a_h * sc_h, cmp_head).float()
+                a_h, sc_h = quantize_activation_a8(cmp_act[c0:c1], cmp_head_u, block_size=cmp_head_a8_block)
+                ql = arch.logits(_rescale_a8_activation(a_h, sc_h), cmp_head).float()
             else:
                 ql = arch.logits(cmp_act[c0:c1], cmp_head).float()
             res = _compute_logit_tensors(ol, ql, tgt_act[c0:c1], return_top1_prob=return_top1_prob)
@@ -628,6 +657,10 @@ def _score_logit_pair(
         bm_2d = score_mask_np[r0:r1, :b_pred]
         for k_arr, buf in out.items():
             buf[r0:r1, :b_pred][bm_2d] = torch.cat(cols[k_arr]).detach().cpu().numpy().astype(buf.dtype)
+    if cached_ref_act is not None and ref_offset != int(cached_ref_act.shape[0]):
+        raise EvalError(
+            f"Cached teacher activation count mismatch: consumed {ref_offset} != {int(cached_ref_act.shape[0])}"
+        )
     return out
 
 
@@ -699,6 +732,16 @@ def _run_eval_passes(
     release_untied_embed: bool = False,
     num_shards: int = 1,
     collect_flips: bool = False,
+    table_row_permute: bool = False,
+    table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+    table_cache_bytes: int | None = None,
+    max_host_ram_bytes: int | None = None,
+    spill_tmp_dir: str | Path | None = None,
+    spill_stats_out: dict[str, int] | None = None,
+    ref_cache_store: EvalRefCache | None = None,
+    orig_dir: Path | None = None,
+    model_settings: str | Path | None = None,
+    trust_remote_code: bool = False,
 ) -> list[dict[str, Any] | None]:
     """Run one or more streaming evaluation passes (e.g. 4K + 16K) in a single fused layer loop.
 
@@ -738,18 +781,33 @@ def _run_eval_passes(
             "allow_oom": bool(spec.get("allow_oom", False)),
             "active": True,
             "oom": False,
+            "spilled": False,
             "orig_h": None,
             "quant_h": None,
-            "noise_h": None,
-            "noise_idx": [],
-            "noise_ids": None,
-            "noise_row_lens": None,
         })
 
-    def _drop_pass_oom(ps: dict[str, Any]) -> None:
+    _prepare_pass_ref_cache(
+        states,
+        ref_cache_store=ref_cache_store,
+        orig_dir=orig_dir,
+        dtype=dtype,
+        dev=dev,
+        model_settings=model_settings,
+        trust_remote_code=trust_remote_code,
+        quiet=quiet,
+    )
+    spill_store = _HiddenStateSpillStore(base_dir=spill_tmp_dir)
+    hidden_ram_budget = _compute_hidden_ram_budget_bytes(
+        num_shards=num_shards, max_host_ram_bytes=max_host_ram_bytes,
+    )
+
+    def _drop_pass_oom(ps: dict[str, Any], ps_idx: int) -> None:
         ps["active"] = False
         ps["oom"] = True
-        ps["orig_h"] = ps["quant_h"] = ps["noise_h"] = None
+        ps["orig_h"] = ps["quant_h"] = ps["cached_ref_act"] = None
+        if ps.get("spilled"):
+            spill_store.drop(f"p{ps_idx}_orig")
+            spill_store.drop(f"p{ps_idx}_quant")
         if dev.type == "cuda":
             free_cuda_mem(dev)
 
@@ -760,6 +818,8 @@ def _run_eval_passes(
     final_overrides: list[tuple[nn.Module, str, torch.Tensor]] = []
     quant_cache: dict[int, nn.Module] = {}
     prefetcher: LayerPrefetcher | None = None
+    max_seq_len = max((int(ps["ids"].shape[1]) for ps in states), default=0)
+    saved_offload_budget = _configure_eval_offload_budget(arch, activation=activation, dt=dt, dev=dev, max_seq_len=max_seq_len)
 
     try:
         # 1. Embeddings (original vs. quantized, including exact embeddings) — load q_embed_w ONCE across all passes
@@ -780,9 +840,11 @@ def _run_eval_passes(
         embed_norm_overrides = _collect_hx_embed_norm_overrides(arch, hx)
 
         # Pin hidden states directly on GPU during embedding when they fit in pin_budget,
-        # avoiding a transient 2x CPU RAM spike before moving them to GPU.
+        # avoiding a transient 2x CPU RAM spike before moving them to GPU; excess CPU passes
+        # spill cleanly to disk under hidden_ram_budget.
         pin_budget = 0
         pin_used = 0
+        ram_used = 0
         arch_w = int(getattr(arch, "W", 0) or 0)
         arch_d = int(getattr(arch, "D", 0) or 0)
         est_w = arch_w or arch_d
@@ -795,58 +857,97 @@ def _run_eval_passes(
                 else int(free_v * 0.15)
             )
 
-        for ps in states:
+        def _state_mult(h_last: int) -> int:
+            if arch_w > 0 and h_last >= arch_w:
+                return 1
+            if arch_w > arch_d > 0 and h_last == arch_d:
+                return max(1, (arch_w + arch_d - 1) // arch_d)
+            if hasattr(arch, "final_blocks"):
+                return max(1, int(getattr(arch, "final_blocks", 1)) + 4)
+            return 1
+
+        def _embed_quant_into(ps: dict[str, Any], dst: torch.device | str) -> torch.Tensor:
+            orig_embed_w = arch.embed_w
+            try:
+                if q_embed_w is not None:
+                    arch.embed_w = q_embed_w
+                with _with_module_overrides(embed_norm_overrides):
+                    return _run_batched_embed(
+                        arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=dst,
+                    )
+            finally:
+                arch.embed_w = orig_embed_w
+                del orig_embed_w
+
+        has_q_embed = bool(q_embed_w is not None or embed_norm_overrides)
+
+        def _init_pass_embed(ps: dict[str, Any], ps_idx: int, dst: torch.device | str) -> None:
+            nonlocal ram_used
+            need_orig = bool(ps.get("needs_orig", True))
+            if not need_orig:
+                qh = (
+                    _embed_quant_into(ps, dst)
+                    if has_q_embed
+                    else _run_batched_embed(arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=dst)
+                )
+                if dst == "cpu":
+                    h_bytes = int(qh.numel()) * int(qh.element_size()) * _state_mult(int(qh.shape[-1]))
+                    if ram_used + h_bytes <= hidden_ram_budget:
+                        ps["quant_h"] = qh
+                        ram_used += h_bytes
+                    else:
+                        ps["spilled"] = True
+                        spill_store.save(f"p{ps_idx}_quant", qh, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del qh
+                else:
+                    ps["quant_h"] = qh
+                return
+            orig_h = _run_batched_embed(arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=dst)
+            if dst == "cpu":
+                h_bytes = int(orig_h.numel()) * int(orig_h.element_size()) * _state_mult(int(orig_h.shape[-1]))
+                if ram_used + 2 * h_bytes <= hidden_ram_budget:
+                    ps["orig_h"] = orig_h
+                    ps["quant_h"] = _embed_quant_into(ps, "cpu") if has_q_embed else orig_h.clone()
+                    ram_used += 2 * h_bytes
+                else:
+                    ps["spilled"] = True
+                    spill_store.save(f"p{ps_idx}_orig", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                    if not has_q_embed:
+                        spill_store.save(f"p{ps_idx}_quant", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del orig_h
+                    else:
+                        del orig_h
+                        qh = _embed_quant_into(ps, "cpu")
+                        spill_store.save(f"p{ps_idx}_quant", qh, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del qh
+            else:
+                ps["orig_h"] = orig_h
+                ps["quant_h"] = _embed_quant_into(ps, dst) if has_q_embed else orig_h.clone()
+
+        for ps_idx, ps in enumerate(states):
             n_p, s_p = int(ps["ids"].shape[0]), int(ps["ids"].shape[1])
+            n_streams = 2 if ps.get("needs_orig", True) else 1
             est_h_bytes = n_p * s_p * est_w * item_sz if est_w > 0 else 0
-            want_gpu = bool(dev.type == "cuda" and est_h_bytes > 0 and (pin_used + 2 * est_h_bytes <= pin_budget))
+            want_gpu = bool(dev.type == "cuda" and est_h_bytes > 0 and (pin_used + n_streams * est_h_bytes <= pin_budget))
             emb_dst: torch.device | str = dev if want_gpu else "cpu"
             try:
                 try:
-                    ps["orig_h"] = _run_batched_embed(
-                        arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
-                    )
-                    if q_embed_w is not None or embed_norm_overrides:
-                        orig_embed_w = arch.embed_w
-                        try:
-                            if q_embed_w is not None:
-                                arch.embed_w = q_embed_w
-                            with _with_module_overrides(embed_norm_overrides):
-                                ps["quant_h"] = _run_batched_embed(
-                                    arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
-                                )
-                        finally:
-                            arch.embed_w = orig_embed_w
-                    else:
-                        ps["quant_h"] = ps["orig_h"].clone()
+                    _init_pass_embed(ps, ps_idx, emb_dst)
                 except torch.cuda.OutOfMemoryError:
                     if not want_gpu:
                         raise
                     ps["orig_h"] = ps["quant_h"] = None
                     free_cuda_mem(dev)
                     emb_dst = "cpu"
-                    ps["orig_h"] = _run_batched_embed(
-                        arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
-                    )
-                    if q_embed_w is not None or embed_norm_overrides:
-                        orig_embed_w = arch.embed_w
-                        try:
-                            if q_embed_w is not None:
-                                arch.embed_w = q_embed_w
-                            with _with_module_overrides(embed_norm_overrides):
-                                ps["quant_h"] = _run_batched_embed(
-                                    arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
-                                )
-                        finally:
-                            arch.embed_w = orig_embed_w
-                    else:
-                        ps["quant_h"] = ps["orig_h"].clone()
+                    _init_pass_embed(ps, ps_idx, "cpu")
             except torch.cuda.OutOfMemoryError:
                 if not ps["allow_oom"]:
                     raise
-                _drop_pass_oom(ps)
+                _drop_pass_oom(ps, ps_idx)
                 continue
-            if emb_dst == dev:
-                pin_used += 2 * int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size())
+            ref_pin = ps["orig_h"] if ps.get("needs_orig", True) else ps["quant_h"]
+            if emb_dst == dev and ref_pin is not None:
+                pin_used += n_streams * int(ref_pin.numel()) * int(ref_pin.element_size())
 
         is_tied = bool(getattr(arch, "tied", False))
         if not is_tied:
@@ -856,50 +957,20 @@ def _run_eval_passes(
 
         if dev.type == "cuda":
             for ps in states:
-                if not ps["active"] or ps["orig_h"].device == dev:
+                if not ps["active"] or ps["spilled"]:
                     continue
-                h_last = int(ps["orig_h"].shape[-1])
-                if arch_w > 0 and h_last >= arch_w:
-                    state_mult = 1
-                elif arch_w > arch_d > 0 and h_last == arch_d:
-                    state_mult = max(1, (arch_w + arch_d - 1) // arch_d)
-                elif hasattr(arch, "final_blocks"):
-                    state_mult = max(1, int(getattr(arch, "final_blocks", 1)) + 4)
-                else:
-                    state_mult = 1
-                h_bytes = int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size()) * state_mult
-                if pin_used + 2 * h_bytes <= pin_budget:
-                    ps["orig_h"] = ps["orig_h"].to(dev)
+                need_orig = bool(ps.get("needs_orig", True))
+                ref_t = ps["orig_h"] if need_orig else ps["quant_h"]
+                if ref_t is None or ref_t.device == dev:
+                    continue
+                n_streams = 2 if need_orig else 1
+                h_bytes = int(ref_t.numel()) * int(ref_t.element_size()) * _state_mult(int(ref_t.shape[-1]))
+                if pin_used + n_streams * h_bytes <= pin_budget:
+                    if need_orig:
+                        ps["orig_h"] = ps["orig_h"].to(dev)
                     ps["quant_h"] = ps["quant_h"].to(dev)
-                    pin_used += 2 * h_bytes
-
-        for ps in states:
-            if not ps["active"]:
-                continue
-            spec = ps["spec"]
-            ids_p = ps["ids"]
-            row_lens_p = ps["row_lens"]
-            ti_p = ps["text_info"]
-            eff_bs_p = ps["eff_bs"]
-            noise_idx_override = spec.get("noise_idx_override")
-            teacher_noise = bool(spec.get("teacher_noise", True))
-            teacher_noise_rows = int(spec.get("teacher_noise_rows", 0))
-            tn_group_key = str(spec.get("teacher_noise_group_key", "row_categories"))
-            noise_idx_p: list[int] = []
-            if noise_idx_override is not None:
-                noise_idx_p = [int(i) for i in noise_idx_override]
-            elif teacher_noise and dtype == "bf16" and int(ids_p.shape[0]) >= 2 and eff_bs_p >= 2 and teacher_noise_rows > 0:
-                tn_groups = ti_p.get(tn_group_key)
-                if not isinstance(tn_groups, list) or len(tn_groups) < int(ids_p.shape[0]) or not any(tn_groups):
-                    tn_groups = ti_p.get("row_categories")
-                noise_idx_p = _select_teacher_noise_indices(int(ids_p.shape[0]), tn_groups, max_rows=teacher_noise_rows)
-            ps["noise_idx"] = noise_idx_p
-            if noise_idx_p:
-                ps["noise_h"] = ps["orig_h"].index_select(
-                    0, torch.tensor(noise_idx_p, dtype=torch.long, device=ps["orig_h"].device),
-                ).clone()
-                ps["noise_ids"] = ids_p[noise_idx_p].contiguous()
-                ps["noise_row_lens"] = [row_lens_p[i] for i in noise_idx_p]
+                    pin_used += n_streams * h_bytes
+                    ram_used = max(0, ram_used - n_streams * h_bytes)
 
         # 2. Fused decoder trunk (layer-by-layer; reads BF16 layer & applies FITQ weights ONCE for all active passes)
         seen_phys: set[int] = set()
@@ -911,46 +982,69 @@ def _run_eval_passes(
         )
         cached_bytes = 0
         can_prefetch = hasattr(arch, "read_layer") and "raw" in inspect.signature(arch.build_layer).parameters
-        prefetcher = LayerPrefetcher(arch, read_threads=4, thread_prefix="eval-prefetch") if can_prefetch else None
+        layer_skip_fn = _make_eval_layer_skip_fn(arch, hx, lin_names, states)
+        prefetcher = LayerPrefetcher(arch, read_threads=4, thread_prefix="eval-prefetch", skip_fn=layer_skip_fn) if can_prefetch else None
 
         def _persist_reduced_bs(ps: dict[str, Any], new_bs: int) -> None:
             ps["eff_bs"] = max(1, min(int(ps["eff_bs"]), int(new_bs)))
 
         def _run_orig_and_noise_all(mod_l: nn.Module, phys_l: int, step_idx: int) -> None:
-            for ps in states:
-                if not ps["active"]:
+            for ps_idx, ps in enumerate(states):
+                if not ps["active"] or not ps.get("needs_orig", True):
                     continue
+                h_in = (
+                    spill_store.load(f"p{ps_idx}_orig", row_lens=ps["row_lens"])
+                    if ps["spilled"]
+                    else ps.pop("orig_h")
+                )
                 try:
-                    ps["orig_h"] = _run_batched_layer(
-                        arch, mod_l, phys_l, ps["orig_h"], ps["ids"], ps["eff_bs"],
+                    h_out = _run_batched_layer(
+                        arch, mod_l, phys_l, h_in, ps["ids"], ps["eff_bs"],
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
                         on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
-                    if ps["noise_h"] is not None and ps["noise_ids"] is not None:
-                        ps["noise_h"] = _run_batched_layer(
-                            arch, mod_l, phys_l, ps["noise_h"], ps["noise_ids"], 1,
-                            app=step_idx, takes_app=takes_app, row_lens=ps["noise_row_lens"],
-                        )
+                    del h_in
+                    if ps["spilled"]:
+                        spill_store.save(f"p{ps_idx}_orig", h_out, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del h_out
+                        ps["orig_h"] = None
+                    else:
+                        ps["orig_h"] = h_out
                 except torch.cuda.OutOfMemoryError:
+                    h_in = None
                     if not ps["allow_oom"]:
                         raise
-                    _drop_pass_oom(ps)
+                    _drop_pass_oom(ps, ps_idx)
 
         def _run_quant_all(mod_l: nn.Module, phys_l: int, step_idx: int) -> None:
-            for ps in states:
+            for ps_idx, ps in enumerate(states):
                 if not ps["active"]:
                     continue
+                h_in = (
+                    spill_store.load(f"p{ps_idx}_quant", row_lens=ps["row_lens"])
+                    if ps["spilled"]
+                    else ps.pop("quant_h")
+                )
                 try:
-                    ps["quant_h"] = _run_batched_layer(
-                        arch, mod_l, phys_l, ps["quant_h"], ps["ids"], ps["eff_bs"],
+                    h_out = _run_batched_layer(
+                        arch, mod_l, phys_l, h_in, ps["ids"], ps["eff_bs"],
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
                         on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
+                    del h_in
+                    if ps["spilled"]:
+                        spill_store.save(f"p{ps_idx}_quant", h_out, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del h_out
+                        ps["quant_h"] = None
+                    else:
+                        ps["quant_h"] = h_out
                 except torch.cuda.OutOfMemoryError:
+                    h_in = None
                     if not ps["allow_oom"]:
                         raise
-                    _drop_pass_oom(ps)
-            _clear_a8_memo()
+                    _drop_pass_oom(ps, ps_idx)
+                finally:
+                    _clear_a8_memo()
 
         if prefetcher is not None and schedule:
             prefetcher.prefetch(schedule[0][0])
@@ -958,53 +1052,81 @@ def _run_eval_passes(
             rem_uses[phys_l] -= 1
             keep_after = rem_uses[phys_l] > 0
             active_ids = tuple(ps["ids"] for ps in states if ps["active"])
+            need_orig_layer = any(ps["active"] and ps.get("needs_orig", True) for ps in states)
             nxt_l = schedule[step_idx + 1][0] if step_idx + 1 < len(schedule) else None
-            with _ple_ctx(arch, [phys_l], *active_ids):
-                # Original weights are always built fresh from OS-page-cache-shared safetensors (no private orig_cache).
-                layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
-                _run_orig_and_noise_all(layer, phys_l, step_idx)
-                if phys_l in quant_cache:
-                    del layer
-                    quant_layer = quant_cache[phys_l].to(dev)
-                    _run_quant_all(quant_layer, phys_l, step_idx)
-                    if keep_after:
-                        quant_layer.to("cpu")
-                    else:
-                        cached_bytes = max(0, cached_bytes - _module_bytes(quant_layer))
-                        del quant_cache[phys_l], quant_layer
-                    _maybe_clear_cuda(dev)
-                    continue
-
-                ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
-                has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
-                n_swapped, n_a8 = _apply_hx_layer(
-                    arch, layer, phys_l, hx, lin_names,
-                    activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables,
-                )
-                if phys_l not in seen_phys:
-                    tensors_applied += n_swapped
-                    a8_matrices += n_a8
-                    seen_phys.add(phys_l)
-                _run_quant_all(layer, phys_l, step_idx)
-                # Size quant_cache AFTER _apply_hx_layer so A8 split buffers (_fitq_*_lo) are accurately accounted for.
-                qbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
-                if keep_after and not has_offload and max_cache_bytes > 0 and (cached_bytes + qbytes <= max_cache_bytes):
-                    layer.to("cpu")
-                    quant_cache[phys_l] = layer
-                    cached_bytes += qbytes
+            nxt_pref = None if (not need_orig_layer and nxt_l in quant_cache) else nxt_l
+            skip_build_cached = bool(not need_orig_layer and phys_l in quant_cache)
+            has_q_tables = bool(_layer_quant_table_names(arch, hx, phys_l))
+            if has_q_tables:
+                if need_orig_layer:
+                    orig_ids = tuple(ps["ids"] for ps in states if ps["active"] and ps.get("needs_orig", True))
+                    with _original_tables(arch, phys_l, orig_ids, _ple_ctx):
+                        layer = _build_eval_layer(arch, prefetcher, phys_l, nxt_pref, layer_skip_fn)
+                        _run_orig_and_noise_all(layer, phys_l, step_idx)
                 else:
-                    del layer
-                _maybe_clear_cuda(dev)
+                    layer = _build_eval_layer(arch, prefetcher, phys_l, nxt_pref, layer_skip_fn, skip_build=skip_build_cached)
+                q_ctx = _hx_host_tables_ctx(
+                    arch, hx, phys_l, active_ids, dtype=getattr(arch, "dtype", dt),
+                    max_bytes=table_cache_bytes, permute_rows=table_row_permute, row_index_transform=table_row_hook,
+                )
+            else:
+                q_ctx = contextlib.nullcontext(([], None))
+            outer_ctx = contextlib.nullcontext() if has_q_tables else _original_tables(arch, phys_l, active_ids, _ple_ctx)
+            with outer_ctx:
+                if not has_q_tables:
+                    layer = _build_eval_layer(arch, prefetcher, phys_l, nxt_pref, layer_skip_fn, skip_build=skip_build_cached)
+                    if need_orig_layer:
+                        _run_orig_and_noise_all(layer, phys_l, step_idx)
+                with q_ctx as (handled_tbls, _tcache):
+                    if phys_l in quant_cache:
+                        del layer
+                        quant_layer = quant_cache[phys_l].to(dev)
+                        _run_quant_all(quant_layer, phys_l, step_idx)
+                        if keep_after:
+                            quant_layer.to("cpu")
+                        else:
+                            cached_bytes = max(0, cached_bytes - _module_bytes(quant_layer))
+                            del quant_cache[phys_l], quant_layer
+                        _maybe_clear_cuda(dev)
+                        continue
+
+                    n_swapped, n_a8 = _apply_hx_layer(
+                        arch, layer, phys_l, hx, lin_names,
+                        activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables,
+                        handled_tables=set(handled_tbls) if handled_tbls else None,
+                    )
+                    ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
+                    has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
+                    del ex_mod_l
+                    if phys_l not in seen_phys:
+                        tensors_applied += n_swapped
+                        a8_matrices += n_a8
+                        seen_phys.add(phys_l)
+                    _run_quant_all(layer, phys_l, step_idx)
+                    # Size quant_cache AFTER _apply_hx_layer so A8 split buffers (_fitq_*_lo) are accurately accounted for.
+                    qbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
+                    if keep_after and not has_offload and max_cache_bytes > 0 and (cached_bytes + qbytes <= max_cache_bytes):
+                        layer.to("cpu")
+                        quant_cache[phys_l] = layer
+                        cached_bytes += qbytes
+                    else:
+                        if has_offload:
+                            from fitq.budget.sens_fast import release_layer_mod
+
+                            release_layer_mod(arch, layer)
+                        del layer
+                    _maybe_clear_cuda(dev)
 
         # 3. Final norm + output head + chunked fp32 logit metrics (head & final overrides loaded ONCE for all passes)
         final_overrides = _collect_hx_final_overrides(arch, hx)
-        orig_head = arch.head_weight().to(device=dev, dtype=dt)
+        orig_head = _resolve_eval_orig_head(arch, dev, dt, is_tied=is_tied)
         head_tname = lin_names.get((-1, "lm_head"))
         if head_tname is None and hasattr(arch, "st") and arch.st.head_name in hx.tensors:
             head_tname = arch.st.head_name
         if head_tname is None and arch.head_name in hx.tensors:
             head_tname = arch.head_name
         head_u: RHT | None = None
+        a8_block_size = _a8_block_size_for(getattr(hx, "snapshot", "2.0"), meta=getattr(hx, "meta", None)) if activation == "a8" else None
         if head_tname is not None:
             head_u = _input_rht(hx, head_tname, dev) if activation == "a8" else None
             if head_u is not None:
@@ -1019,6 +1141,8 @@ def _run_eval_passes(
         else:
             quant_head = orig_head
 
+        if not is_tied:
+            orig_head = _teacher_head(arch, orig_head, quant_head, logit_chunk)
         if tensors_applied == 0 and any(
             e["kind"] not in ("exact", "signs") for e in hx.tensors.values()
         ):
@@ -1028,45 +1152,48 @@ def _run_eval_passes(
             )
 
         results: list[dict[str, Any] | None] = []
-        for ps in states:
+        for ps_idx, ps in enumerate(states):
             if not ps["active"]:
                 results.append(None)
                 continue
+            orig_h_s = quant_h_s = None
             try:
                 score_mask_np = ps["score_mask"].cpu().numpy().astype(np.bool_)
                 if not bool(score_mask_np.any()):
                     raise EvalError("Zero scored tokens evaluated")
+                cached_ref_act = ps.get("cached_ref_act")
+                want_save_ref = bool(
+                    cached_ref_act is None
+                    and ref_cache_store is not None
+                    and ps.get("ref_cache_key") is not None
+                    and int(ps["eff_bs"]) == int(ps.get("init_eff_bs", ps["eff_bs"]))
+                )
+                collect_ref_act: list[torch.Tensor] | None = [] if want_save_ref else None
+                if ps["spilled"]:
+                    orig_h_s = None if cached_ref_act is not None else spill_store.load(f"p{ps_idx}_orig", row_lens=ps["row_lens"])
+                    quant_h_s = spill_store.load(f"p{ps_idx}_quant", row_lens=ps["row_lens"])
+                else:
+                    orig_h_s, quant_h_s = (None if cached_ref_act is not None else ps["orig_h"]), ps["quant_h"]
                 flips_p: list[dict[str, Any]] | None = [] if collect_flips else None
                 scored = _score_logit_pair(
-                    arch, ps["orig_h"], ps["quant_h"], ps["ids"], ps["score_mask"], score_mask_np,
+                    arch, orig_h_s, quant_h_s, ps["ids"], ps["score_mask"], score_mask_np,
                     orig_head, quant_head,
                     eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["row_lens"],
-                    cmp_head_u=head_u, cmp_final_overrides=final_overrides,
-                    return_top1_prob=True, flips_out=flips_p, err_label="logit evaluation",
+                    cmp_head_u=head_u, cmp_head_a8_block=a8_block_size, cmp_final_overrides=final_overrides,
+                    return_top1_prob=True, flips_out=flips_p,
+                    cached_ref_act=cached_ref_act, collect_ref_act=collect_ref_act,
+                    err_label="logit evaluation",
                 )
-                tn_scored: dict[str, np.ndarray] | None = None
-                tn_mask_np: np.ndarray | None = None
-                noise_idx_p = ps["noise_idx"]
-                if ps["noise_h"] is not None and noise_idx_p:
-                    tn_mask = ps["score_mask"][noise_idx_p]
-                    tn_mask_np = tn_mask.cpu().numpy().astype(np.bool_)
-                    if bool(tn_mask_np.any()):
-                        orig_idx_t = torch.tensor(noise_idx_p, dtype=torch.long, device=ps["orig_h"].device)
-                        tn_scored = _score_logit_pair(
-                            arch, ps["noise_h"], ps["orig_h"].index_select(0, orig_idx_t), ps["ids"][noise_idx_p],
-                            tn_mask, tn_mask_np, orig_head, orig_head,
-                            eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["noise_row_lens"],
-                            err_label="teacher noise-floor evaluation",
-                        )
+                if want_save_ref and collect_ref_act:
+                    _save_pass_ref_cache(ps, collect_ref_act, ref_cache_store=ref_cache_store, quiet=quiet)
+                    del collect_ref_act
                 pass_out: dict[str, Any] = {
                     "scored": scored,
                     "score_mask_np": score_mask_np,
-                    "tn_scored": tn_scored,
-                    "tn_mask_np": tn_mask_np,
-                    "noise_idx": noise_idx_p,
                     "eff_bs": ps["eff_bs"],
                     "tensors_applied": tensors_applied,
                     "a8_matrices": a8_matrices,
+                    **({"a8_block_size": int(a8_block_size)} if a8_block_size is not None else {}),
                     "skipped_tables": list(skipped_tables),
                     "row_lens": ps["row_lens"],
                 }
@@ -1076,18 +1203,28 @@ def _run_eval_passes(
             except torch.cuda.OutOfMemoryError:
                 if not ps["allow_oom"]:
                     raise
-                _drop_pass_oom(ps)
+                _drop_pass_oom(ps, ps_idx)
                 results.append(None)
             finally:
-                ps["orig_h"] = ps["quant_h"] = ps["noise_h"] = None
+                del orig_h_s, quant_h_s
+                ps["orig_h"] = ps["quant_h"] = ps["cached_ref_act"] = None
+                if ps["spilled"]:
+                    spill_store.drop(f"p{ps_idx}_orig")
+                    spill_store.drop(f"p{ps_idx}_quant")
         return results
     finally:
+        _restore_eval_offload_budget(arch, saved_offload_budget)
         _clear_a8_memo()
         if prefetcher is not None:
             prefetcher.close()
         quant_cache.clear()
         for ps in states:
-            ps["orig_h"] = ps["quant_h"] = ps["noise_h"] = None
+            ps["orig_h"] = ps["quant_h"] = ps["cached_ref_act"] = None
+        if spill_stats_out is not None:
+            spill_stats_out.update(spill_store.stats())
+            spill_stats_out["hidden_ram_budget"] = int(hidden_ram_budget)
+            spill_stats_out["spilled_passes"] = sum(1 for ps in states if ps.get("spilled"))
+        spill_store.close()
         del orig_head, quant_head, q_embed_w, embed_norm_overrides, final_overrides
         if dev.type == "cuda":
             free_cuda_mem(dev)
@@ -1110,18 +1247,17 @@ def _run_eval_pass(
     dev: torch.device,
     dt: torch.dtype,
     dtype: str,
-    teacher_noise: bool,
-    teacher_noise_rows: int,
-    teacher_noise_group_key: str = "row_categories",
     pass_name: str | None = None,
     orig_name: str = "",
     quant_name: str = "",
     dev_str: str = "",
     quiet: bool = False,
-    noise_idx_override: list[int] | None = None,
     release_untied_embed: bool = False,
     num_shards: int = 1,
     collect_flips: bool = False,
+    table_row_permute: bool = False,
+    table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+    table_cache_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Run one full streaming evaluation pass (embeddings -> decoder trunk -> logits) on ``ids``."""
     out = _run_eval_passes(
@@ -1131,11 +1267,7 @@ def _run_eval_pass(
             "score_mask": score_mask,
             "text_info": text_info,
             "batch_size": batch_size,
-            "teacher_noise": teacher_noise,
-            "teacher_noise_rows": teacher_noise_rows,
-            "teacher_noise_group_key": teacher_noise_group_key,
             "pass_name": pass_name,
-            "noise_idx_override": noise_idx_override,
             "allow_oom": False,
         }],
         takes_app=takes_app, schedule=schedule, logit_chunk=logit_chunk,
@@ -1144,6 +1276,9 @@ def _run_eval_pass(
         release_untied_embed=release_untied_embed,
         num_shards=num_shards,
         collect_flips=collect_flips,
+        table_row_permute=table_row_permute,
+        table_row_hook=table_row_hook,
+        table_cache_bytes=table_cache_bytes,
     )[0]
     assert out is not None
     return out
@@ -1178,6 +1313,7 @@ def _build_eval_report(
     """Assemble a ``fitq-eval/1`` report from Pass 1 (and optional Pass 2) metric arrays."""
     tensors_applied = int(r1["tensors_applied"])
     a8_matrices = int(r1["a8_matrices"])
+    a8_block_size = r1.get("a8_block_size")
     eff_bs = int(r1["eff_bs"])
     skipped_tables = list(r1["skipped_tables"])
     if r2 is not None:
@@ -1204,6 +1340,7 @@ def _build_eval_report(
         scored_tot = int(text_info_1["scored_tokens"]) + int(text_info_2["scored_tokens"])
         valid_tot = int(text_info_1["total_valid_tokens"]) + int(text_info_2["total_valid_tokens"])
         fb_tot = int(text_info_1.get("fallback_unmasked_rows", 0)) + int(text_info_2.get("fallback_unmasked_rows", 0))
+        empty_tot = int(text_info_1.get("empty_masked_rows", 0)) + int(text_info_2.get("empty_masked_rows", 0))
         km_mode_c = str(text_info_1.get("kl_mask_mode", "off" if text_info_1["score_tokens_mode"] == "all" else "auto"))
         text_info: dict[str, Any] = {
             "source": text_info_1["source"],
@@ -1218,8 +1355,9 @@ def _build_eval_report(
             "total_valid_tokens": valid_tot,
             "score_tokens_mode": text_info_1["score_tokens_mode"],
             "kl_mask_mode": km_mode_c,
+            "empty_masked_rows": empty_tot,
             "fallback_unmasked_rows": fb_tot,
-            "kl_mask_summary": build_kl_mask_summary(scored_tot, valid_tot, fb_tot),
+            "kl_mask_summary": build_kl_mask_summary(scored_tot, valid_tot, fb_tot, empty_masked_rows=empty_tot),
             "unpacked_single_doc": True,
             "chat_rows": int(text_info_1.get("chat_rows", 0)) + int(text_info_2.get("chat_rows", 0)),
             "assistant_masked_rows": int(text_info_1.get("assistant_masked_rows", 0)) + int(text_info_2.get("assistant_masked_rows", 0)),
@@ -1237,33 +1375,9 @@ def _build_eval_report(
             row_sub_domains=row_sds_c if len(row_sds_c) == text_info["rows"] else None,
             row_sub_langs=row_sls_c if len(row_sls_c) == text_info["rows"] else None,
         )
-        tn_cmp_bs_list: list[int] | None = None
-        if r1["tn_scored"] is not None and r2["tn_scored"] is not None and r1["tn_mask_np"] is not None and r2["tn_mask_np"] is not None:
-            tn_scored = {k: _concat_pass_arrays(r1["tn_scored"][k], r2["tn_scored"][k]) for k in r1["tn_scored"]}
-            tn_mask_np = _concat_pass_arrays(r1["tn_mask_np"], r2["tn_mask_np"])
-            noise_idx = [*r1["noise_idx"], *(n1 + i for i in r2["noise_idx"])]
-            if int(r1["eff_bs"]) != int(r2["eff_bs"]):
-                tn_cmp_bs_list = [int(r1["eff_bs"]), int(r2["eff_bs"])]
-            tn_cmp_bs = int(r1["eff_bs"])
-        elif r1["tn_scored"] is not None:
-            tn_scored, tn_mask_np, noise_idx = r1["tn_scored"], r1["tn_mask_np"], list(r1["noise_idx"])
-            tn_cmp_bs = int(r1["eff_bs"])
-        elif r2["tn_scored"] is not None:
-            tn_scored, tn_mask_np = r2["tn_scored"], r2["tn_mask_np"]
-            noise_idx = [n1 + i for i in r2["noise_idx"]]
-            tn_cmp_bs = int(r2["eff_bs"])
-        else:
-            tn_scored = tn_mask_np = None
-            noise_idx = []
-            tn_cmp_bs = int(r1["eff_bs"])
     else:
         scored = r1["scored"]
         score_mask_np = r1["score_mask_np"]
-        tn_scored = r1["tn_scored"]
-        tn_mask_np = r1["tn_mask_np"]
-        noise_idx = list(r1["noise_idx"])
-        tn_cmp_bs = int(r1["eff_bs"])
-        tn_cmp_bs_list = None
         row_lens = list(r1["row_lens"])
         text_info = text_info_1
 
@@ -1330,13 +1444,22 @@ def _build_eval_report(
                 all_dm = _summarize_domain_macro(by_domain)
                 domain_macro = {"all_domains": all_dm}
                 overall["domain_macro_kl_mean"] = all_dm["kl_mean"]
+                overall["domain_geom_kl_mean"] = all_dm["kl_geom_mean"]
                 overall["domain_macro_count"] = all_dm["domain_count"]
+                if "multilingual" in by_domain:
+                    core_doms = {k: v for k, v in by_domain.items() if k not in ("multilingual", "long_context")}
+                    if len(core_doms) >= 2:
+                        core_dm = _summarize_domain_macro(core_doms)
+                        domain_macro["core_domains"] = core_dm
+                        overall["core_geom_kl_mean"] = core_dm["kl_geom_mean"]
+                        overall["multilingual_kl_mean"] = float(by_domain["multilingual"]["kl_mean"])
                 if "long_context" in by_domain:
                     doms_2k = {k: v for k, v in by_domain.items() if k != "long_context"}
                     if doms_2k:
                         dm_2k = _summarize_domain_macro(doms_2k)
                         domain_macro["domains_2k"] = dm_2k
                         overall["domain_macro_2k_kl_mean"] = dm_2k["kl_mean"]
+                        overall["domain_geom_2k_kl_mean"] = dm_2k["kl_geom_mean"]
                         overall["domain_macro_2k_count"] = dm_2k["domain_count"]
 
     if has_row_sub_doms:
@@ -1367,33 +1490,6 @@ def _build_eval_report(
             rev_kl=_g("rev_kl"), mask=mask_a,
         )
 
-    teacher_noise_report: dict | None = None
-    if tn_scored is not None and tn_mask_np is not None and bool(tn_mask_np.any()):
-        tn_sum = _sum_dict(tn_scored, tn_mask_np)
-        q_sub_mask = score_mask_np[noise_idx]
-        q_sub_kl = float((kl_2d[noise_idx] * q_sub_mask).sum() / max(1, int(q_sub_mask.sum())))
-        teacher_noise_report = {
-            "method": "orig_bf16_bs1_vs_batch", "ref_batch_size": 1, "cmp_batch_size": int(tn_cmp_bs),
-            "rows": len(noise_idx), **tn_sum, "quant_kl_on_subset": q_sub_kl,
-            "quant_to_floor_kl_ratio": _safe_kl_ratio(overall["kl_mean"], tn_sum["kl_mean"]),
-            "subset_quant_to_floor_kl_ratio": _safe_kl_ratio(q_sub_kl, tn_sum["kl_mean"]),
-        }
-        if tn_cmp_bs_list is not None:
-            teacher_noise_report["cmp_batch_sizes"] = tn_cmp_bs_list
-        if by_domain is not None and isinstance(row_cats, list):
-            tn_cats = [row_cats[i] for i in noise_idx]
-            tn_by_dom: dict[str, dict] = {}
-            for cat in sorted(by_domain):
-                sub_i = np.array([j for j, c in enumerate(tn_cats) if c == cat], dtype=np.int64)
-                if sub_i.size == 0 or not bool(tn_mask_np[sub_i].any()):
-                    continue
-                tdm = _sum_dict(tn_scored, tn_mask_np[sub_i], sel=sub_i)
-                tdm["rows"] = int(sub_i.size)
-                tdm["quant_to_floor_kl_ratio"] = _safe_kl_ratio(by_domain[cat]["kl_mean"], tdm["kl_mean"])
-                tn_by_dom[cat] = tdm
-            if tn_by_dom:
-                teacher_noise_report["by_domain"] = tn_by_dom
-
     by_position: dict[str, dict] | None = None
     buckets = _position_buckets(pred_len)
     if buckets:
@@ -1421,16 +1517,55 @@ def _build_eval_report(
         int(n_tokens),
         int(text_info["total_valid_tokens"]),
         int(text_info.get("fallback_unmasked_rows", 0)),
+        empty_masked_rows=int(text_info.get("empty_masked_rows", 0)),
     )
+    def _redact_report_model_id(raw: Path | str) -> str:
+        from fitq.convert.model_card import _clean_repo_or_name
+
+        cleaned = _clean_repo_or_name(raw)
+        return cleaned if cleaned else Path(str(raw)).name
+
+    def _redact_text_source(raw: object) -> object:
+        if not isinstance(raw, str) or not raw.strip():
+            return raw
+        parts_out: list[str] = []
+        for tok in raw.split(","):
+            t = tok.strip()
+            if not t:
+                continue
+            if t.startswith("hf:"):
+                parts_out.append(t)
+            elif "=" in t and not t.startswith((".", "/", "~")):
+                cat, val = t.split("=", 1)
+                v = val.strip()
+                if v.startswith("hf:"):
+                    parts_out.append(f"{cat.strip()}={v}")
+                elif "/" in v or "\\" in v:
+                    parts_out.append(f"{cat.strip()}={Path(v.replace(chr(92), '/')).name}")
+                else:
+                    parts_out.append(f"{cat.strip()}={v}")
+            elif "/" in t or "\\" in t:
+                parts_out.append(Path(t.replace("\\", "/")).name)
+            else:
+                parts_out.append(t)
+        return ", ".join(parts_out)
+
+    clean_text_info = {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS}
+    if "source" in clean_text_info:
+        clean_text_info["source"] = _redact_text_source(clean_text_info["source"])
+
     report: dict = {
-        "format": "fitq-eval/1", "orig_model": str(orig_dir), "quant_model": str(quant_path),
+        "format": "fitq-eval/1",
+        "orig_model": _redact_report_model_id(orig_dir),
+        "quant_model": _redact_report_model_id(quant_path),
         "device": dev_str, "dtype": dtype, "activation_route": activation, "a8_matrices": a8_matrices,
+        **({"a8_block_size": int(a8_block_size)} if a8_block_size is not None else {}),
         **({"sim_tp": int(sim_tp)} if int(sim_tp) > 1 else {}),
         "batch_size": eff_bs, "score_tokens_mode": str(text_info["score_tokens_mode"]),
         "kl_mask_mode": kl_mask_mode, "kl_mask_summary": kl_mask_summary,
         "unpacked_single_doc": bool(text_info["unpacked_single_doc"]),
         "scored_tokens": int(n_tokens), "total_valid_tokens": int(text_info["total_valid_tokens"]),
-        "text": {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS},
+        "text": clean_text_info,
         "in_sample_warning": in_sample_warning, "layers_evaluated": int(layers_evaluated),
         "tensors_applied": tensors_applied, "tokens_evaluated": n_tokens,
         "metrics": overall, "elapsed_s": round(time.time() - t0, 2),
@@ -1438,12 +1573,12 @@ def _build_eval_report(
     for rk, rv in (
         ("gpus", gpus if gpus and len(gpus) > 1 else None),
         ("preset", preset_key),
-        ("teacher_noise_floor", teacher_noise_report),
         ("warnings", eval_warnings or None),
         ("calib_doc_overlap_count", int(doc_overlap_count) if doc_overlap_count > 0 else None),
         ("calib_doc_overlap_domains", doc_overlap_domains if (doc_overlap_count > 0 and doc_overlap_domains) else None),
         ("by_domain", by_domain), ("domain_macro", domain_macro),
         ("by_sub_domain", by_sub_domain), ("by_position", by_position),
+        ("diagnostics", compute_token_diagnostics(scored, score_mask_np, by_domain=by_domain, by_sub_domain=by_sub_domain)),
         ("per_row", per_row or None),
     ):
         if rv is not None:
@@ -1474,13 +1609,17 @@ def evaluate_checkpoint(
     model_settings: str | Path | None = None,
     trust_remote_code: bool = False,
     tokenizer: Any = None,
-    teacher_noise: bool = True,
-    teacher_noise_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
     dump_flips: str | Path | None = None,
+    table_row_permute: bool = False,
+    table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+    table_cache_bytes: int | None = None,
+    max_host_ram_bytes: int | None = None,
+    ref_cache: str | Path | EvalRefCache | None = "auto",
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
+    disable_matmul_tf32()
     t0 = time.time()
     eff_rows = resolve_eval_rows(rows, preset)
     preset_key = str(preset).strip().lower() if preset is not None else None
@@ -1495,6 +1634,7 @@ def evaluate_checkpoint(
     score_mode, kl_mask_mode = resolve_eval_mask_modes(score_tokens, kl_mask)
     if batch_size is not None and int(batch_size) < 1:
         raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
+    ref_cache_store = _resolve_ref_cache(ref_cache, quiet=quiet)
     gpu_ids = parse_eval_gpus(gpus, device=device)
     if trust_remote_code:
         os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
@@ -1510,157 +1650,26 @@ def evaluate_checkpoint(
 
     dt = torch.bfloat16 if dtype == "bf16" else torch.float32
 
-    is_bundled = _is_bundled_default_eval(text_specs)
-    want_dual_pass = (
-        is_bundled
-        and seq_len is None
-        and rows is None
-        and domain_weights is None
-        and not bool(no_long)
+    prep = _prepare_eval_suite(
+        text_specs,
+        orig_dir,
+        rows=rows,
+        eff_rows=eff_rows,
+        preset_key=preset_key,
+        seq_len=seq_len,
+        no_long=no_long,
+        domain_weights=domain_weights,
+        score_mode=score_mode,
+        kl_mask_mode=kl_mask_mode,
+        trust_remote_code=trust_remote_code,
+        tokenizer_box=[tokenizer],
+        quiet=quiet,
     )
-    bundled_standard_only = (
-        is_bundled
-        and bool(no_long)
-        and domain_weights is None
-    )
-
-    preloaded: tuple[list[dict], list[StructuredDoc]] | None = None
-    has_v4_long = False
-    if want_dual_pass or bundled_standard_only:
-        try:
-            parsed_b = parse_text_specs(text_specs)
-            src_meta_b, plan_items_b = _fingerprint_sources(parsed_b)
-            max_chars_b = max(64 << 20, FULL_EVAL_PER_SUB_DOMAIN * 21 * DEFAULT_LONG_EVAL_SEQ_LEN * 16)
-            docs_b = _load_plan_structured_documents(plan_items_b, max_chars_per_source=max_chars_b)
-            preloaded = (src_meta_b, docs_b)
-            long_set = set(LONG_EVAL_SUB_DOMAINS)
-            has_v4_long = any(d.sub_domain in long_set for d in docs_b) and any(
-                d.sub_domain not in long_set for d in docs_b
-            )
-        except IngestError as e:
-            raise EvalError(f"Failed to ingest evaluation text: {e}") from None
-
-    dual_pass = want_dual_pass and has_v4_long
-    tok_cached = (
-        tokenizer
-        if tokenizer is not None
-        else (
-            _load_tokenizer(orig_dir, trust_remote_code=trust_remote_code)
-            if dual_pass
-            else None
-        )
-    )
-
-    eval_warnings: list[str] = []
-
-    def _warn(msg: str) -> None:
-        eval_warnings.append(msg)
-        if not quiet:
-            print(f"WARNING: {msg}", file=sys.stderr)
-
-    pass1_seq_cap = DEFAULT_EVAL_SEQ_LEN if seq_len is None else int(seq_len)
-    pass2_seq_cap = DEFAULT_LONG_EVAL_SEQ_LEN
-    # Respect model max_position_embeddings so short-context models (e.g. 4K/8K) never evaluate past trained context.
-    try:
-        cfg_p = orig_dir / "config.json"
-        if cfg_p.is_file():
-            cfg_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
-            tc_obj = cfg_obj.get("text_config") if isinstance(cfg_obj.get("text_config"), dict) else cfg_obj
-            raw_mpe = tc_obj.get("max_position_embeddings") or cfg_obj.get("max_position_embeddings")
-            if raw_mpe is not None:
-                mpe = int(raw_mpe)
-                if mpe > 0 and mpe < pass1_seq_cap:
-                    pass1_seq_cap = mpe
-                    _warn(f"Capping standard eval pass to model max_position_embeddings={mpe}.")
-                if dual_pass and mpe > 0 and mpe < pass2_seq_cap:
-                    pass2_seq_cap = mpe
-                    _warn(f"Capping long-context pass to model max_position_embeddings={mpe}.")
-    except (OSError, ValueError, TypeError):
-        pass
-    if dual_pass or (bundled_standard_only and has_v4_long):
-        if rows is None and preset_key == "full":
-            p1_per_sd: int | None = FULL_EVAL_PER_SUB_DOMAIN
-            p1_max_rows = FULL_EVAL_PER_SUB_DOMAIN * 17
-        else:
-            p1_per_sd = None
-            p1_max_rows = DEFAULT_EVAL_ROWS if rows is None else int(rows)
-        ids_1, _vm_1, score_mask_1, text_info_1 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=p1_max_rows,
-            seq_len=pass1_seq_cap,
-            domain_weights=None,
-            score_tokens=score_mode,
-            kl_mask=kl_mask_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
-            per_sub_domain=p1_per_sd,
-            _preloaded=preloaded,
-        )
-    else:
-        ids_1, _vm_1, score_mask_1, text_info_1 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=eff_rows,
-            seq_len=pass1_seq_cap,
-            domain_weights=domain_weights,
-            score_tokens=score_mode,
-            kl_mask=kl_mask_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            _preloaded=preloaded,
-        )
-
-    ids_2: torch.Tensor | None = None
-    score_mask_2: torch.Tensor | None = None
-    text_info_2: dict | None = None
-    if dual_pass:
-        p2_per_sd = (
-            FULL_EVAL_PER_SUB_DOMAIN
-            if preset_key == "full"
-            else max(1, DEFAULT_LONG_EVAL_ROWS // len(LONG_EVAL_SUB_DOMAINS))
-        )
-        p2_max_rows = p2_per_sd * len(LONG_EVAL_SUB_DOMAINS)
-        ids_2, _vm_2, score_mask_2, text_info_2 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=p2_max_rows,
-            seq_len=pass2_seq_cap,
-            domain_weights=None,
-            score_tokens=score_mode,
-            kl_mask=kl_mask_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            include_sub_domains=LONG_EVAL_SUB_DOMAINS,
-            per_sub_domain=p2_per_sd,
-            override_category="long_context",
-            _preloaded=preloaded,
-        )
-
-    preloaded = None
-    tok_cached = None
-
-    if not text_info_1.get("unpacked_single_doc", False):
-        _warn(
-            "Evaluating pre-packed token tensor (not raw documents): cross-document stitching and "
-            "system/user prompt tokens are not masked, which can inflate KL on chat or hybrid linear-attention/SSM "
-            "models. Pass raw .jsonl/.txt for clean single-document assistant-token evaluation."
-        )
-    if (skipped_na_1 := int(text_info_1.get("skipped_no_asst_docs") or 0)) > 0:
-        _warn(
-            f"Skipped {skipped_na_1} chat document(s) whose prompt exceeded --seq-len {pass1_seq_cap} "
-            "(leaving 0 assistant tokens inside the window; increase --seq-len to include them)."
-        )
-    if (trunc_lc_1 := int(text_info_1.get("truncated_long_context_docs") or 0)) > 0 and pass1_seq_cap < DEFAULT_LONG_EVAL_SEQ_LEN:
-        _warn(
-            f"Truncated {trunc_lc_1} long_context document(s) to --seq-len {pass1_seq_cap} "
-            "(pass --seq-len 8192 or 16384 to evaluate full long-context spans)."
-        )
-    if dual_pass and text_info_2 is not None and (skipped_na_2 := int(text_info_2.get("skipped_no_asst_docs") or 0)) > 0:
-        _warn(
-            f"Skipped {skipped_na_2} chat document(s) in 16K pass whose prompt exceeded {pass2_seq_cap} tokens."
-        )
+    ids_1, score_mask_1, text_info_1 = prep["ids_1"], prep["score_mask_1"], prep["text_info_1"]
+    ids_2, score_mask_2, text_info_2 = prep["ids_2"], prep["score_mask_2"], prep["text_info_2"]
+    dual_pass = prep["dual_pass"]
+    eval_warnings = prep["eval_warnings"]
+    _warn = prep["warn_fn"]
 
     if len(gpu_ids) >= 2:
         sharded = _run_sharded_eval(
@@ -1681,14 +1690,11 @@ def evaluate_checkpoint(
             dtype=dtype,
             model_settings=model_settings,
             trust_remote_code=trust_remote_code,
-            teacher_noise=teacher_noise,
-            teacher_noise_rows=int(teacher_noise_rows),
-            long_teacher_noise_rows=DEFAULT_LONG_TEACHER_NOISE_ROWS,
-            select_noise_fn=_select_teacher_noise_indices,
             extract_row_lens_fn=_extract_row_lens,
             quiet=quiet,
             shard_tmp_dir=shard_tmp_dir,
             collect_flips=(dump_flips is not None),
+            ref_cache=ref_cache,
         )
         if sharded is not None:
             r1_s, r2_s, merge_warns, in_sample_s, layers_eval_s, eff_shards = sharded
@@ -1730,12 +1736,19 @@ def evaluate_checkpoint(
             )
         dev_str = _resolve_single_gpu_device(gpu_ids[0])
     else:
-        dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+        if device == "auto":
+            from fitq.probe import detect_best_device
+            dev_str = detect_best_device()
+        else:
+            dev_str = device
     dev = torch.device(dev_str)
 
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
+    arch.expert_taps_alloc = False
+    if quiet:
+        arch.offload_log = lambda _m: None
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 
@@ -1752,16 +1765,12 @@ def evaluate_checkpoint(
         lin_names = hx.linear_names()
 
         has_p2 = bool(dual_pass and ids_2 is not None and score_mask_2 is not None and text_info_2 is not None)
-        p2_tn_rows = min(int(teacher_noise_rows), DEFAULT_LONG_TEACHER_NOISE_ROWS) if int(teacher_noise_rows) > 0 else 0
         if _run_eval_pass is _DEFAULT_RUN_EVAL_PASS:
             pass_specs: list[dict[str, Any]] = [{
                 "ids": ids_1,
                 "score_mask": score_mask_1,
                 "text_info": text_info_1,
                 "batch_size": batch_size,
-                "teacher_noise": teacher_noise,
-                "teacher_noise_rows": int(teacher_noise_rows),
-                "teacher_noise_group_key": "row_categories",
                 "pass_name": ("standard_4k" if dual_pass else None),
                 "allow_oom": False,
             }]
@@ -1771,9 +1780,6 @@ def evaluate_checkpoint(
                     "score_mask": score_mask_2,
                     "text_info": text_info_2,
                     "batch_size": batch_size,
-                    "teacher_noise": teacher_noise,
-                    "teacher_noise_rows": p2_tn_rows,
-                    "teacher_noise_group_key": "row_sub_domains",
                     "pass_name": "long_16k",
                     "allow_oom": True,
                 })
@@ -1786,6 +1792,15 @@ def evaluate_checkpoint(
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 release_untied_embed=True,
                 collect_flips=(dump_flips is not None),
+                table_row_permute=table_row_permute,
+                table_row_hook=table_row_hook,
+                table_cache_bytes=table_cache_bytes,
+                max_host_ram_bytes=max_host_ram_bytes,
+                spill_tmp_dir=shard_tmp_dir,
+                ref_cache_store=ref_cache_store,
+                orig_dir=orig_dir,
+                model_settings=model_settings,
+                trust_remote_code=trust_remote_code,
             )
             r1 = pass_results[0]
             assert r1 is not None
@@ -1800,8 +1815,6 @@ def evaluate_checkpoint(
                 ids=ids_1, score_mask=score_mask_1, text_info=text_info_1,
                 batch_size=batch_size, logit_chunk=logit_chunk, activation=activation, sim_tp=sim_tp,
                 dev=dev, dt=dt, dtype=dtype,
-                teacher_noise=teacher_noise, teacher_noise_rows=int(teacher_noise_rows),
-                teacher_noise_group_key="row_categories",
                 pass_name=("standard_4k" if dual_pass else None),
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 **_rp_extra,
@@ -1813,10 +1826,8 @@ def evaluate_checkpoint(
                         arch, hx, lin_names,
                         takes_app=takes_app, schedule=schedule,
                         ids=ids_2, score_mask=score_mask_2, text_info=text_info_2,
-                        batch_size=batch_size, logit_chunk=logit_chunk, activation=activation,
+                        batch_size=batch_size, logit_chunk=logit_chunk, activation=activation, sim_tp=sim_tp,
                         dev=dev, dt=dt, dtype=dtype,
-                        teacher_noise=teacher_noise, teacher_noise_rows=p2_tn_rows,
-                        teacher_noise_group_key="row_sub_domains",
                         pass_name="long_16k",
                         orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                         **_rp_extra,
@@ -1850,67 +1861,13 @@ def evaluate_checkpoint(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="fitq eval",
-        description="Measure held-out forward KL divergence, top-1 agreement, and perplexity of a FITQ model vs. its original checkpoint.",
+    return build_eval_parser(
+        default_eval_rows=DEFAULT_EVAL_ROWS,
+        default_long_eval_rows=DEFAULT_LONG_EVAL_ROWS,
+        default_eval_seq_len=DEFAULT_EVAL_SEQ_LEN,
+        default_long_eval_seq_len=DEFAULT_LONG_EVAL_SEQ_LEN,
+        activation_routes=ACTIVATION_ROUTES,
     )
-    p.add_argument("--orig", required=True, help="Original Hugging Face model directory or Hub repo ID")
-    p.add_argument("--quant", required=True, help="Quantized FITQ model folder or standalone .fitq file")
-    p.add_argument("--text", action="append", required=False, default=None, metavar="SRC",
-                   help="Held-out evaluation text: .jsonl/.jsonl.gz, .txt, dir, domain=file.jsonl, packed dir, .pt tensor, or hf:dataset[:config[:split]] (default: bundled 7-domain held-out set)")
-    p.add_argument("--domain-weights", default=None, metavar="SPEC",
-                   help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance")
-    p.add_argument("--preset", choices=list(EVAL_PRESETS.keys()), default=None,
-                   help=(
-                       "Evaluation preset (mutually exclusive with --rows): full "
-                       "(340 rows @ 4K + 80 rows @ 16K = 20/sub-domain across all 21 bundled sub-domains; "
-                       "default without --preset is 72 @ 4K + 12 @ 16K = 84 rows)"
-                   ))
-    p.add_argument("--rows", type=int, default=None,
-                   help=(
-                       f"Number of evaluation rows / documents (overrides dual-pass on bundled eval; "
-                       f"default: {DEFAULT_EVAL_ROWS} @ {DEFAULT_EVAL_SEQ_LEN} + {DEFAULT_LONG_EVAL_ROWS} @ {DEFAULT_LONG_EVAL_SEQ_LEN} "
-                       f"on bundled v4 eval, or {DEFAULT_EVAL_ROWS} on custom --text)"
-                   ))
-    p.add_argument("--seq-len", type=int, default=None,
-                   help=(
-                       f"Maximum sequence length per row (default: dual-pass {DEFAULT_EVAL_SEQ_LEN} + "
-                       f"{DEFAULT_LONG_EVAL_SEQ_LEN} on bundled v4 eval; {DEFAULT_EVAL_SEQ_LEN} for custom --text)"
-                   ))
-    p.add_argument("--no-long", action="store_true",
-                   help=(
-                       f"Skip the {DEFAULT_LONG_EVAL_SEQ_LEN}-token long_context pass "
-                       f"(evaluates the 6 standard 4K domains / 17 sub-domains at {DEFAULT_EVAL_SEQ_LEN} only)"
-                   ))
-    p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
-                   help="Which tokens to score: auto (default: assistant response tokens on chat/messages records, all valid tokens on raw text records), assistant (assistant response tokens only), or all (all valid non-padding tokens)")
-    p.add_argument("--kl-mask", choices=list(KL_MASK_MODES), default="auto",
-                   help="Assistant-only chat KL masking: auto (default: score assistant tokens on chat records and all valid tokens on raw non-chat records) or off (score all valid tokens without chat masking)")
-    p.add_argument("--batch-size", type=int, default=None,
-                   help="Rows per layer forward batch (default: auto, VRAM-aware up to 32K tokens/step with OOM backoff)")
-    p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")
-    p.add_argument("--activation", choices=list(ACTIVATION_ROUTES), default="a8",
-                   help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)")
-    p.add_argument("--sim-tp", type=int, default=1, metavar="N",
-                   help="Simulate TP=N row-parallel per-rank A8 activation quantization & partial-sum reduction (default: 1; requires --activation a8)")
-    p.add_argument("--no-teacher-noise", action="store_true",
-                   help="Skip measuring the unquantized teacher BF16 noise floor (orig bs=1 vs batched orig on a stratified subset).")
-    p.add_argument("--teacher-noise-rows", type=int, default=DEFAULT_TEACHER_NOISE_ROWS,
-                   help=f"Stratified rows used for the teacher BF16 noise-floor reference (default: {DEFAULT_TEACHER_NOISE_ROWS})")
-    p.add_argument("--device", default="auto", help="Execution device: auto (default), cuda, cuda:0, or cpu")
-    p.add_argument("--gpus", default=None, metavar="SPEC",
-                   help="GPUs to shard evaluation across: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
-    p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help="Layer execution dtype (default: bf16)")
-    p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
-    p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
-    p.add_argument("--out", default=None, metavar="REPORT.json", help="Optional path to write fitq-eval/1 JSON report")
-    p.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help="Optional path to dump per-token high-confidence flip records as JSONL")
-    p.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
-    p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--_shard-out", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--_quiet", action="store_true", help=argparse.SUPPRESS)
-    return p
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1934,10 +1891,22 @@ def main(argv: list[str] | None = None) -> int:
             dev = torch.device(dev_str)
             dt = torch.bfloat16 if a.dtype == "bf16" else torch.float32
             with torch.no_grad():
-                _run_eval_shard_worker(
+                plan_path = Path(a._shard_plan)
+                plan_fmt = None
+                if plan_path.is_file():
+                    try:
+                        plan_fmt = json.loads(plan_path.read_text(encoding="utf-8")).get("format")
+                    except (OSError, json.JSONDecodeError):
+                        plan_fmt = None
+                worker_fn = (
+                    _run_multisuite_shard_worker
+                    if plan_fmt == MULTISUITE_SHARD_PLAN_FORMAT
+                    else _run_eval_shard_worker
+                )
+                worker_fn(
                     shard_spec=a._shard,
                     shard_out=Path(a._shard_out),
-                    shard_plan=Path(a._shard_plan),
+                    shard_plan=plan_path,
                     orig_dir=orig_dir,
                     quant_path=quant_path,
                     activation=str(a.activation).strip().lower(),
@@ -1948,16 +1917,81 @@ def main(argv: list[str] | None = None) -> int:
                     dev_str=dev_str,
                     logit_chunk=a.logit_chunk,
                     model_settings=a.model_settings,
+                    trust_remote_code=bool(a.trust_remote_code),
+                    ref_cache=a.ref_cache,
                     quiet=bool(a._quiet or a.json),
-                    run_pass_fn=_run_eval_pass,
                     run_passes_fn=_run_eval_passes,
                     check_overlap_fn=_check_calib_overlap,
-                    free_cuda_fn=free_cuda_mem,
                 )
             return 0
         except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
             print(f"fitq eval: error: {e}", file=sys.stderr)
             return 2
+
+    max_host_ram_bytes: int | None = None
+    if getattr(a, "max_host_ram", None) is not None and str(a.max_host_ram).strip() != "":
+        try:
+            max_host_ram_bytes = _parse_byte_size(a.max_host_ram)
+        except ValueError as e:
+            print(f"fitq eval: error: --max-host-ram: {e}", file=sys.stderr)
+            return 2
+
+    gpus_explicit = bool(getattr(a, "_gpus_explicit", False))
+    eff_gpus = a.gpus
+    if not gpus_explicit:
+        if str(a.device).strip().lower() not in ("auto", "cuda"):
+            eff_gpus = None
+        else:
+            try:
+                detected = parse_eval_gpus("auto", device=a.device)
+                eff_gpus = "auto" if len(detected) > 1 else None
+            except EvalError:
+                eff_gpus = None
+
+    if getattr(a, "suites", None):
+        if a.text:
+            print(
+                "fitq eval: error: Cannot combine --suite with --eval-set/--text; pass all datasets via --suite NAME=SRC",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            ms_report = evaluate_suites(
+                a.orig, a.quant, a.suites, rows=a.rows, preset=("full" if a.full else None), seq_len=a.seq_len,
+                no_long=bool(a.no_long),
+                batch_size=1, logit_chunk=a.logit_chunk, domain_weights=a.domain_weights,
+                score_tokens=a.score_tokens, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=eff_gpus, dtype=a.dtype,
+                model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
+                quiet=a.json,
+                shard_tmp_dir=(Path(a.out_dir) if a.out_dir else (Path(a.out).parent if a.out else None)),
+                dump_flips=a.dump_flips,
+                max_host_ram_bytes=max_host_ram_bytes,
+                ref_cache=a.ref_cache,
+            )
+        except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
+            print(f"fitq eval: error: {e}", file=sys.stderr)
+            return 2
+
+        if a.out_dir or a.out:
+            from fitq.convert.runtime.atomic import atomic_write_json
+
+            if a.out_dir:
+                out_dir_p = Path(a.out_dir)
+                out_dir_p.mkdir(parents=True, exist_ok=True)
+                for s_name, s_rep in ms_report["suites"].items():
+                    atomic_write_json(out_dir_p / f"{s_name}.json", s_rep, indent=2, trailing_newline=True)
+            if a.out:
+                atomic_write_json(a.out, ms_report, indent=2, trailing_newline=True)
+
+        if a.json:
+            print(json.dumps(ms_report, indent=2))
+        else:
+            print(format_multisuite_report(ms_report))
+        return 0
+
+    if getattr(a, "out_dir", None):
+        print("fitq eval: error: --out-dir can only be used together with --suite NAME=SRC", file=sys.stderr)
+        return 2
 
     text_specs = a.text
     eff_domain_weights = a.domain_weights
@@ -1967,8 +2001,8 @@ def main(argv: list[str] | None = None) -> int:
             text_specs = [def_ev]
             if not a.json:
                 print(
-                    "[fitq eval] no --text supplied; using bundled held-out default eval set "
-                    "(pass --text for your own benchmark)",
+                    "[fitq eval] no --eval-set supplied; using bundled held-out default eval set "
+                    "(pass --eval-set for your own benchmark)",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1976,14 +2010,15 @@ def main(argv: list[str] | None = None) -> int:
             text_specs = []
     try:
         report = evaluate_checkpoint(
-            a.orig, a.quant, text_specs, rows=a.rows, preset=a.preset, seq_len=a.seq_len,
+            a.orig, a.quant, text_specs, rows=a.rows, preset=("full" if a.full else None), seq_len=a.seq_len,
             no_long=bool(a.no_long),
-            batch_size=a.batch_size, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
-            score_tokens=a.score_tokens, kl_mask=a.kl_mask, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=a.gpus, dtype=a.dtype,
+            batch_size=1, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
+            score_tokens=a.score_tokens, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=eff_gpus, dtype=a.dtype,
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
-            teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
             dump_flips=a.dump_flips,
+            max_host_ram_bytes=max_host_ram_bytes,
+            ref_cache=a.ref_cache,
         )
     except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
         print(f"fitq eval: error: {e}", file=sys.stderr)

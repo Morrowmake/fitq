@@ -3,7 +3,6 @@
 """Comprehensive unit tests & planted-fault RED controls for Tier 1-2 bit-exact converter speedups:
   - T2.2: fitq/convert/hout.py _Rows backed by streamio.RowReader / RowWriter (no memmap/msync)
   - T1.4b: fitq/convert/hout.py single-forward VRAM-bounded seg_bwd (bit-exact torch.equal)
-  - T1.6: fitq/budget/auto_sensitivity.py zero-duplicate stand-in, attention-skip, prefetch, shared clean cache
   - T1.3a: fitq/format/container.py PrepackedRecord / pack_packed_matrix_u32 / metadata-only WritePool.plan()
 """
 from __future__ import annotations
@@ -21,7 +20,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fitq.budget import auto_sensitivity, automap
 from fitq.convert import hout
 from fitq.format import container as hx
 from fitq.format.records import ExactTensor, PackedTensor, Plain8Tensor, SignVector
@@ -163,7 +161,7 @@ def test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls(tmp_path, monke
     """T1.4b: Single-forward seg_bwd eliminates redundant no_grad forwards, stays 100% bit-exact (torch.equal)
     across dense & MoE and across grad_win = 1 / 2 / 4, sizes grad_win deterministically under tight VRAM,
     and fails RED on planted NaN."""
-    from fitq.convert.arch import Qwen35Arch
+    from fitq.convert.families import Qwen35Arch
 
     ids = torch.randint(0, 128, (3, 16), generator=torch.Generator().manual_seed(19))
     sha = hout.ids_sha256(ids)
@@ -223,335 +221,6 @@ def test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls(tmp_path, monke
                    log=lambda *_: None, experts="off", segment=2)
 
 
-# ------------------------------------------------------------------------------------------------- T1.6: auto_sensitivity
-def _make_dense_safetensors_headers(mdir: Path, n_layers: int = 4, D: int = 32, I: int = 64, V: int = 64,
-                                    loop: tuple[int, int, int] | None = None) -> None:
-    mdir.mkdir(parents=True, exist_ok=True)
-    cfg = {
-        "model_type": "llama",
-        "hidden_size": D,
-        "intermediate_size": I,
-        "num_hidden_layers": n_layers,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 2,
-        "vocab_size": V,
-        "tie_word_embeddings": False,
-    }
-    if loop is not None:
-        cfg["loop_start"], cfg["loop_end"], cfg["loop_passes"] = loop
-    (mdir / "config.json").write_text(json.dumps(cfg))
-    sd = {
-        "model.embed_tokens.weight": torch.zeros(V, D, dtype=torch.bfloat16),
-        "model.norm.weight": torch.ones(D, dtype=torch.bfloat16),
-        "lm_head.weight": torch.zeros(V, D, dtype=torch.bfloat16),
-    }
-    for l in range(n_layers):
-        p = f"model.layers.{l}."
-        sd[p + "self_attn.q_proj.weight"] = torch.zeros(D, D, dtype=torch.bfloat16)
-        sd[p + "self_attn.k_proj.weight"] = torch.zeros(D, D, dtype=torch.bfloat16)
-        sd[p + "self_attn.v_proj.weight"] = torch.zeros(D, D, dtype=torch.bfloat16)
-        sd[p + "self_attn.o_proj.weight"] = torch.zeros(D, D, dtype=torch.bfloat16)
-        sd[p + "mlp.gate_proj.weight"] = torch.zeros(I, D, dtype=torch.bfloat16)
-        sd[p + "mlp.up_proj.weight"] = torch.zeros(I, D, dtype=torch.bfloat16)
-        sd[p + "mlp.down_proj.weight"] = torch.zeros(D, I, dtype=torch.bfloat16)
-    from safetensors.torch import save_file
-    save_file(sd, str(mdir / "model.safetensors"))
-
-
-class _RealAttnMod(nn.Module):
-    def __init__(self, D: int, counter: list[int]):
-        super().__init__()
-        self.q_proj = nn.Linear(D, D, bias=False)
-        self.k_proj = nn.Linear(D, D, bias=False)
-        self.v_proj = nn.Linear(D, D, bias=False)
-        self.o_proj = nn.Linear(D, D, bias=False)
-        self._counter = counter
-
-    def forward(self, x: torch.Tensor):
-        self._counter[0] += 1
-        return self.o_proj(self.q_proj(x) + self.k_proj(x) + self.v_proj(x)) * 0.05, None
-
-
-class _RealMlpMod(nn.Module):
-    def __init__(self, D: int, I: int):
-        super().__init__()
-        self.gate_proj = nn.Linear(D, I, bias=False)
-        self.up_proj = nn.Linear(D, I, bias=False)
-        self.down_proj = nn.Linear(I, D, bias=False)
-
-    def forward(self, x: torch.Tensor):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x)) * 0.05
-
-
-class _RealDecoderLayer(nn.Module):
-    def __init__(self, l_idx: int, D: int, I: int, attn_counter: list[int], *, swap_order: bool = False):
-        super().__init__()
-        torch.manual_seed(200 + l_idx)
-        self.self_attn = _RealAttnMod(D, attn_counter)
-        self.mlp = _RealMlpMod(D, I)
-        self.swap_order = swap_order
-
-    def forward(self, x: torch.Tensor):
-        if self.swap_order:
-            m = self.mlp(x)
-            a, _ = self.self_attn(x + m)
-            return x + m + a
-        a, _ = self.self_attn(x)
-        h = x + a
-        return h + self.mlp(h)
-
-
-def _make_fake_arch(n_layers: int = 4, D: int = 32, I: int = 64, V: int = 64,
-                    sched: list[tuple[int, int]] | None = None, swap_order: bool = False):
-    attn_calls = [0]
-    read_calls = []
-    build_calls = []
-    raw_hits = [0]
-
-    class _Arch:
-        def __init__(self):
-            torch.manual_seed(17)
-            self._emb = nn.Embedding(V, D)
-            self._head = torch.randn(V, D) * 0.2
-            self._templates = [_RealDecoderLayer(l, D, I, attn_calls, swap_order=swap_order) for l in range(n_layers)]
-            self.schedule = sched if sched is not None else [(l, 0) for l in range(n_layers)]
-            self.layer_types = ["full_attention"] * n_layers
-            self.read_pool = None
-
-        def embed(self, ids):
-            return self._emb(ids)
-
-        def read_layer(self, l: int, pool=None):
-            read_calls.append(l)
-            return {k: v.detach().clone() for k, v in self._templates[l].state_dict().items()}
-
-        def build_layer(self, l: int, raw: dict | None = None):
-            build_calls.append(l)
-            mod = _RealDecoderLayer(l, D, I, attn_calls, swap_order=swap_order)
-            if raw is not None:
-                raw_hits[0] += 1
-                mod.load_state_dict(raw)
-            else:
-                mod.load_state_dict(self._templates[l].state_dict())
-            return mod
-
-        def layer_prefix(self, l: int):
-            return f"model.layers.{l}."
-
-        def run_layer(self, mod, l, x, ids, app: int | None = None):
-            return mod(x)
-
-        def final(self, x):
-            return x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-
-        def head_weight(self):
-            return self._head
-
-        def logits(self, h, W):
-            return h @ W.T
-
-    return _Arch, attn_calls, read_calls, build_calls, raw_hits
-
-
-def test_t16_auto_sensitivity_zero_dup_attn_skip_prefetch_and_clean_cache(tmp_path, monkeypatch):
-    """T1.6: Proves (1) zero duplicate _rotated_standin_detail per layer, (2) 100% bit-exact attention-skip
-    for MLP probes + planted order-swap control, (3) background prefetch via read_layer/build_layer(l, raw),
-    and (4) 100% identical multi-shard merge with shared clean_cache_dir + planted signature-mismatch RED control."""
-    import fitq.convert.arch as conv_arch
-
-    mdir = tmp_path / "m_t16"
-    _make_dense_safetensors_headers(mdir, n_layers=4, D=32, I=64, V=64)
-    tdir = tmp_path / "t_t16"
-    tdir.mkdir()
-    torch.save(torch.randint(0, 64, (4, 8), dtype=torch.long), tdir / "tokens.pt")
-    (tdir / "manifest.json").write_text(json.dumps({"rows": 4, "seq_len": 8, "row_domains": ["code", "code", "chat", "chat"]}))
-
-    # 1) Measure optimized run (with zero-dup standin + attn-skip + prefetch)
-    ArchCls, attn_fast, read_fast, build_fast, raw_fast = _make_fake_arch(4)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchCls())
-
-    standin_calls = [0]
-    orig_standin = auto_sensitivity._rotated_standin_detail
-
-    def _count_standin(*a, **k):
-        standin_calls[0] += 1
-        return orig_standin(*a, **k)
-
-    monkeypatch.setattr(auto_sensitivity, "_rotated_standin_detail", _count_standin)
-    res_fast = auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "out_fast", device="cpu", max_rows=4, max_tokens=8)
-    doc_fast = res_fast["document"]
-
-    # Default 2pt-fp32: 4 layers x 7 params x 2 probe points (lo+hi, 1x each, NEVER 2x!) + 2 lm_head = 58 exact calls!
-    assert standin_calls[0] == 58, f"expected 58 standin calls (2pt 1x/param/pt + 2 head), got {standin_calls[0]}"
-    # Prefetcher called read_layer and fed raw to build_layer for layers 1, 2, 3!
-    assert raw_fast[0] >= 3 and len(read_fast) >= 3, (raw_fast, read_fast)
-    assert build_fast == [0, 1, 2, 3]
-
-    # Legacy 1pt-legacy control: 4 layers x 7 params x 1 probe + 2 head = 30 exact calls!
-    standin_calls[0] = 0
-    ArchLeg, attn_leg, _, _, _ = _make_fake_arch(4)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchLeg())
-    auto_sensitivity.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out_leg", device="cpu", max_rows=4, max_tokens=8, sensitivity_mode="1pt-legacy",
-    )
-    assert standin_calls[0] == 30, f"expected 30 standin calls in 1pt-legacy, got {standin_calls[0]}"
-
-    # 2) Compare against attention-skip DISABLED: must be 100% IDENTICAL, and attn calls strictly fewer with skip!
-    ArchCls2, attn_noskip, _, _, _ = _make_fake_arch(4)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchCls2())
-    orig_memo_init = auto_sensitivity._AttnMemo.__init__
-
-    def _disabled_memo(self, *a, **k):
-        orig_memo_init(self, *a, **k)
-        self.eligible = False
-
-    monkeypatch.setattr(auto_sensitivity._AttnMemo, "__init__", _disabled_memo)
-    res_noskip = auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "out_noskip", device="cpu", max_rows=4, max_tokens=8)
-    monkeypatch.setattr(auto_sensitivity._AttnMemo, "__init__", orig_memo_init)
-    assert res_noskip["document"] == doc_fast, "attention-skip changed sensitivity.json!"
-    # 4 layers x 2 probe points x (2 pure-MLP unit probes + 1 MLP sublayer anchor probe) = 24 attention forward passes skipped!
-    assert attn_noskip[0] - attn_fast[0] == 24, f"expected 24 skipped attn passes, got {attn_noskip[0]} - {attn_fast[0]}"
-
-    # 3) Planted control for _AttnMemo: swapped MLP->Attn order must NOT skip (eligible=True, but trace rejects!)
-    ArchSwap, attn_swap, _, _, _ = _make_fake_arch(4, swap_order=True)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchSwap())
-    res_swap = auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "out_swap", device="cpu", max_rows=4, max_tokens=8)
-    assert len(res_swap["document"]["units"]) == 17  # 4*4 units + head (q/k/v grouped? no: 4*4=16+1)
-    assert attn_swap[0] == attn_noskip[0], f"swapped layer should skip 0 attn passes, got {attn_swap[0]} vs {attn_noskip[0]}"
-
-    # 4) Multi-shard shared clean_cache_dir (non-looped): 100% identical to 1-shard baseline & skips layers!
-    cc_dir = tmp_path / "clean_cache_nonloop"
-    ArchS0, _, _, build_s0, _ = _make_fake_arch(4)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchS0())
-    auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "sh0", device="cpu", max_rows=4, max_tokens=8, shard="0/2", clean_cache_dir=cc_dir)
-    assert (cc_dir / "clean_meta.json").is_file()
-
-    ArchS1, attn_s1, _, build_s1, _ = _make_fake_arch(4)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchS1())
-    auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "sh1", device="cpu", max_rows=4, max_tokens=8, shard="1/2", clean_cache_dir=cc_dir)
-    res_merged = auto_sensitivity.merge_shards([tmp_path / "sh0", tmp_path / "sh1"], tmp_path / "merged_nl")
-    assert res_merged["document"] == doc_fast, "clean_cache sharded merge differs from 1-shard baseline!"
-
-    # Planted-fault RED controls for clean_cache_dir:
-    # (a) mismatched max_tokens -> AutoSensitivityError
-    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="signature mismatch"):
-        auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "sh_bad_tok", device="cpu", max_rows=4, max_tokens=4, shard="1/2", clean_cache_dir=cc_dir)
-    # (b) truncated activation file -> AutoSensitivityError
-    cc_bad = tmp_path / "clean_cache_trunc"
-    import shutil
-    shutil.copytree(cc_dir, cc_bad)
-    (cc_bad / "h001.bin").write_bytes(b"\x00" * 4)
-    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="size"):
-        auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "sh_bad_bin", device="cpu", max_rows=4, max_tokens=8, shard="1/2", clean_cache_dir=cc_bad)
-
-    # 5) Looped model: zero-dup standin + attention-skip + looped raw-layer cache (read_layer <= 1x per unique layer!)
-    #    + shared clean_cache_dir skips ENTIRE clean pass on shard 1!
-    loop_sched = [(0, 0), (1, 0), (2, 0), (1, 1), (2, 1), (3, 0)]
-    ArchLRef, _, read_lref, build_lref, _ = _make_fake_arch(4, sched=loop_sched)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchLRef())
-    res_lref = auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "l_ref", device="cpu", max_rows=4, max_tokens=8)
-    assert len(build_lref) >= 10, f"expected >= 10 looped layer builds, got {build_lref}"
-    assert sorted(read_lref) == [0, 1, 2, 3], f"expected read_layer called ONCE per unique layer, got {read_lref}"
-
-    cc_loop = tmp_path / "clean_cache_loop"
-    ArchLS0, _, _, build_ls0, _ = _make_fake_arch(4, sched=loop_sched)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchLS0())
-    auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "l_s0", device="cpu", max_rows=4, max_tokens=8, shard="0/2", clean_cache_dir=cc_loop)
-
-    ArchLS1, _, _, build_ls1, _ = _make_fake_arch(4, sched=loop_sched)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchLS1())
-    auto_sensitivity.run_auto_sensitivity(mdir, tdir, tmp_path / "l_s1", device="cpu", max_rows=4, max_tokens=8, shard="1/2", clean_cache_dir=cc_loop)
-    res_lmerged = auto_sensitivity.merge_shards([tmp_path / "l_s0", tmp_path / "l_s1"], tmp_path / "l_merged")
-    assert res_lmerged["document"] == res_lref["document"], "looped clean_cache merge differs from baseline!"
-    # Shard 1 skipped all 6 clean-pass builds (vs shard 0 which ran them to populate the cache)
-    assert len(build_ls1) <= len(build_ls0) - 4, f"looped shard 1 did not skip clean pass: s1={build_ls1} vs s0={build_ls0}"
-
-    # 6) Regression check for _same_device("cuda", "cuda:0") so VRAM caches always match & clone without aliasing!
-    assert auto_sensitivity._same_device(torch.device("cuda"), torch.device("cuda:0"))
-    assert auto_sensitivity._same_device(torch.device("cuda:0"), torch.device("cuda"))
-    assert not auto_sensitivity._same_device(torch.device("cuda:0"), torch.device("cuda:1"))
-    assert not auto_sensitivity._same_device(torch.device("cpu"), torch.device("cuda:0"))
-
-
-def test_auto_sensitivity_sublayer_isolation_and_direct_kl_cap():
-    """Verify sublayer-separated anchor map KL eliminates cross-sublayer RMS dilution (e.g. 33x GDN spike
-    starving experts), caps chaotic non-additive L0/L1 direct_kl saturation, and closes hybrid anchor gaps."""
-    # 1) Hybrid 40-layer 3:1 GDN:full_attention regime anchor max-gap guard
-    regimes = [f"trunk:{'full_attention' if (l % 4 == 3) else 'linear_attention'}" for l in range(40)]
-    anchors = auto_sensitivity._select_anchor_layers(40, regimes=regimes)
-    fa_anc = sorted(l for l in anchors if l % 4 == 3)
-    assert fa_anc[0] == 3 and fa_anc[-1] == 39
-    max_fa_gap = max(b - a for a, b in zip(fa_anc, fa_anc[1:]))
-    assert max_fa_gap <= 8, f"full_attention anchors have >8 layer blind spot: {fa_anc}"
-
-    # 2) Cross-sublayer 33x RMS dilution immunity + chaotic direct_kl saturation cap
-    n_layers = 6
-    units_meta = []
-    unit_iso = {}
-    layer_iso = {}
-    for l in range(n_layers):
-        units_meta.append({"uid": f"L{l}.linear_attn.in_proj_qkv", "layer": l, "role": "linear_attn"})
-        units_meta.append({"uid": f"L{l}.experts.down", "layer": l, "role": "experts"})
-        units_meta.append({"uid": f"L{l}.experts.gate_up", "layer": l, "role": "experts"})
-        # Plant a 33x linear_attn RMS spike ONLY at L3 while experts have identical iso_sq across L2/L3/L4!
-        la_iso = 3.3e-3 if l == 3 else 1.0e-4
-        ex_iso = 5.0e-5
-        unit_iso[f"L{l}.linear_attn.in_proj_qkv"] = [la_iso, 0.00115]
-        unit_iso[f"L{l}.experts.down"] = [ex_iso, 0.00115]
-        unit_iso[f"L{l}.experts.gate_up"] = [ex_iso, 0.00115]
-        layer_iso[l] = la_iso + 2 * ex_iso
-
-    map_kl = {0: 0.06, 1: 0.05, 5: 0.02}
-    sub_map_kl = {
-        "attn": {0: 0.04, 1: 0.03, 5: 0.01},
-        "mlp": {0: 0.02, 1: 0.02, 5: 0.01},
-    }
-    # Chaotic saturation at L0: every single unit's direct_kl hits 0.05 (sum=0.10 > mlp map_kl 0.02)
-    # Linear regime at L1: direct_kl sums to 0.015 <= mlp map_kl 0.02 (must stay untouched!)
-    direct_kl = {
-        "L0.linear_attn.in_proj_qkv": 0.05,
-        "L0.experts.down": 0.05,
-        "L0.experts.gate_up": 0.05,
-        "L1.linear_attn.in_proj_qkv": 0.025,
-        "L1.experts.down": 0.008,
-        "L1.experts.gate_up": 0.007,
-    }
-
-    # Control (OLD single-gain without sublayer maps): L3 experts get crushed >10x vs L2/L4!
-    doc_old = auto_sensitivity._assemble_sensitivity_doc(
-        model_path="stub", rows=8, seq_len=64, seed=0, n_layers=n_layers, domains=["code"],
-        units_meta=units_meta,
-        unit_iso_sq_by_domain={"code": unit_iso},
-        layer_iso_sq_by_domain={"code": layer_iso},
-        layer_map_kl_by_domain={"code": map_kl},
-        direct_unit_kl_by_domain={"code": direct_kl},
-        layer_regimes=None, head_curve_by_domain=None, route_counts=None, expert_errors=None,
-        sublayer_map_kl_by_domain=None,
-    )
-    assert doc_old["units"]["L3.experts.down"]["t5"] < 0.15 * doc_old["units"]["L2.experts.down"]["t5"]
-
-    # Fixed (with sublayer_map_kl): L3 experts stay smoothly between L2 and L4 (zero 33x dilution)!
-    doc_new = auto_sensitivity._assemble_sensitivity_doc(
-        model_path="stub", rows=8, seq_len=64, seed=0, n_layers=n_layers, domains=["code"],
-        units_meta=units_meta,
-        unit_iso_sq_by_domain={"code": unit_iso},
-        layer_iso_sq_by_domain={"code": layer_iso},
-        layer_map_kl_by_domain={"code": map_kl},
-        direct_unit_kl_by_domain={"code": direct_kl},
-        layer_regimes=None, head_curve_by_domain=None, route_counts=None, expert_errors=None,
-        sublayer_map_kl_by_domain={"code": sub_map_kl},
-    )
-    assert doc_new["method"] == "rotated_standin_kl_fp32_submapinterp"
-    l2_e = doc_new["units"]["L2.experts.down"]["t5"]
-    l3_e = doc_new["units"]["L3.experts.down"]["t5"]
-    l4_e = doc_new["units"]["L4.experts.down"]["t5"]
-    assert l4_e <= l3_e <= l2_e, f"L3 expert should interpolate smoothly between L2 and L4: {l2_e}, {l3_e}, {l4_e}"
-    # Chaotic L0 direct_kl capped to mlp sublayer map_kl (0.02 total -> 0.01 each), while linear L1 stays exact!
-    assert abs(doc_new["units"]["L0.experts.down"]["t5"] + doc_new["units"]["L0.experts.gate_up"]["t5"] - 0.02) < 1e-6
-    assert abs(doc_new["units"]["L1.experts.down"]["t5"] - 0.008) < 1e-6
-    assert abs(doc_new["units"]["L1.experts.gate_up"]["t5"] - 0.007) < 1e-6
-
-
 # ------------------------------------------------------------------------------------------------- T1.3a: container.py
 def _build_mixed_records(seed: int = 31):
     """Build a realistic mix of FITQ records (packed non-split, packed split, plain8, exact, signs, table)."""
@@ -577,7 +246,10 @@ def _build_mixed_records(seed: int = 31):
         sym = torch.randint(0, 1 << cc.kS, (N // 16, K // 16, ns), generator=g)
         return hx.states_from_symbols(sym, cc.kS, cc.L)
 
-    def _rand_s_row(n: int):
+    def _rand_s_row_f32(n: int):
+        return (0.01 + 0.02 * torch.rand(n, generator=g)).float()
+
+    def _rand_s_row_f16(n: int):
         return (0.01 + 0.02 * torch.rand(n, generator=g)).half()
 
     def _rand_neg(n: int):
@@ -587,14 +259,14 @@ def _build_mixed_records(seed: int = 31):
         cc = _cc(code)
         return PackedTensor(
             name=name, layer=layer, shape=(N, K), code=cc.describe(), states=_rand_states(cc, N, K),
-            s_row=_rand_s_row(N), sign_in=sign_in, rot_in=rot_in,
+            s_row=_rand_s_row_f32(N), sign_in=sign_in, rot_in=rot_in,
             out_neg=_rand_neg(N) if rot_out > 1 else None, rot_out=rot_out, role=role,
         )
 
     def _plain(name, layer, N, K, sign_in=None, rot_in=1, rot_out=1, role="head"):
         return Plain8Tensor(
             name=name, layer=layer, shape=(N, K), u8=torch.randint(0, 256, (N, K), generator=g, dtype=torch.uint8),
-            s_row=_rand_s_row(N), sign_in=sign_in, rot_in=rot_in,
+            s_row=_rand_s_row_f32(N), sign_in=sign_in, rot_in=rot_in,
             out_neg=_rand_neg(N) if rot_out > 1 else None, rot_out=rot_out, role=role,
         )
 
@@ -614,7 +286,7 @@ def _build_mixed_records(seed: int = 31):
         return torch.cat(out, 1)
 
     def _table(name, kind, R, d, code=None):
-        s = _rand_s_row(R)
+        s = _rand_s_row_f16(R)
         if kind == "int8row":
             return TableRowsTensor(name, kind, (R, d), s, torch.randint(1, 256, (R, d), generator=g, dtype=torch.uint8))
         return TableRowsTensor(name, kind, (R, d), s, _rand_rows(code, R, d), code=_cc(code).describe(), role="table")
@@ -628,32 +300,32 @@ def _build_mixed_records(seed: int = 31):
         SignVector("L1.in.mlp.experts.0.down", _rand_neg(I), 16),
         SignVector("L1.in.mlp.experts.1.down", _rand_neg(I), 32),
         SignVector("HEAD.in.lm_head", _rand_neg(D), 64),
-        _packed(P + "0.self_attn.q_proj.weight", 0, "t3", 48, D, "L0.in.self_attn.q_proj", 64, 16, "attn"),
-        _packed(P + "0.self_attn.k_proj.weight", 0, "t3", 32, D, "L0.in.self_attn.q_proj", 64, 32, "attn"),
-        _packed(P + "0.self_attn.v_proj.weight", 0, "t4", 32, D, "L0.in.self_attn.q_proj", 64, 1, "attn"),
-        _packed(P + "0.mlp.gate_proj.weight", 0, "t4", I, D, "L0.in.mlp.gate_proj", 32, 32),
-        _packed(P + "0.mlp.up_proj.weight", 0, "t3", I, D, "L0.in.mlp.gate_proj", 32, 16),
-        _packed(P + "0.mlp.down_proj.weight", 0, "t4", D, I, "L0.in.mlp.down_proj", 32, 64),
-        _packed(P + "0.linear_attn.in_proj_qkv.weight", 0, "t3", 32, D, None, 1, 1, "deltanet"),
-        _packed(P + "1.mlp.experts.0.gate_up", 1, "t3", 2 * I, D, "L1.in.mlp.experts.gate_up", 64, 64, "expert"),
-        _packed(P + "1.mlp.experts.1.gate_up", 1, "t3", 2 * I, D, "L1.in.mlp.experts.gate_up", 64, 32, "expert"),
-        _packed(P + "1.mlp.experts.0.down", 1, "t3", D, I, "L1.in.mlp.experts.0.down", 16, 64, "expert"),
-        _packed(P + "1.mlp.experts.1.down", 1, "t3", D, I, "L1.in.mlp.experts.1.down", 32, 16, "expert"),
+        _packed(P + "0.self_attn.q_proj.weight", 0, "fq3", 48, D, "L0.in.self_attn.q_proj", 64, 16, "attn"),
+        _packed(P + "0.self_attn.k_proj.weight", 0, "fq3", 32, D, "L0.in.self_attn.q_proj", 64, 32, "attn"),
+        _packed(P + "0.self_attn.v_proj.weight", 0, "fq4", 32, D, "L0.in.self_attn.q_proj", 64, 1, "attn"),
+        _packed(P + "0.mlp.gate_proj.weight", 0, "fq4", I, D, "L0.in.mlp.gate_proj", 32, 32),
+        _packed(P + "0.mlp.up_proj.weight", 0, "fq3", I, D, "L0.in.mlp.gate_proj", 32, 16),
+        _packed(P + "0.mlp.down_proj.weight", 0, "fq4", D, I, "L0.in.mlp.down_proj", 32, 64),
+        _packed(P + "0.linear_attn.in_proj_qkv.weight", 0, "fq3", 32, D, None, 1, 1, "deltanet"),
+        _packed(P + "1.mlp.experts.0.gate_up", 1, "fq3", 2 * I, D, "L1.in.mlp.experts.gate_up", 64, 64, "expert"),
+        _packed(P + "1.mlp.experts.1.gate_up", 1, "fq3", 2 * I, D, "L1.in.mlp.experts.gate_up", 64, 32, "expert"),
+        _packed(P + "1.mlp.experts.0.down", 1, "fq3", D, I, "L1.in.mlp.experts.0.down", 16, 64, "expert"),
+        _packed(P + "1.mlp.experts.1.down", 1, "fq3", D, I, "L1.in.mlp.experts.1.down", 32, 16, "expert"),
         _plain("lm_head.weight", -1, 80, D, "HEAD.in.lm_head", 64, 1),
         _plain(P + "1.self_attn.o_proj.weight", 1, 32, D, None, 1, 16, "attn"),
         _table("model.language_model.embed_tokens.weight", "int8row", 40, 24),
         _table(P + "1.ple.ngram.shard_0.weight", "int8row", 24, 48),
-        _table(P + "1.ple.ngram.shard_1.weight", "packedrow", 8, 416, "t4"),
-        _table(P + "1.ple.ngram.shard_2.weight", "packedrow", 8, 160, "t4"),
-        _table(P + "1.ple.ngram.shard_3.weight", "packedrow", 4, 256, "t4"),
-        _table(P + "1.ple.ngram.shard_4.weight", "packedrow", 6, 512, "t4"),
+        _table(P + "1.ple.ngram.shard_1.weight", "packedrow", 8, 416, "fq4"),
+        _table(P + "1.ple.ngram.shard_2.weight", "packedrow", 8, 160, "fq4"),
+        _table(P + "1.ple.ngram.shard_3.weight", "packedrow", 4, 256, "fq4"),
+        _table(P + "1.ple.ngram.shard_4.weight", "packedrow", 6, 512, "fq4"),
         SignVector("MTP.in.mlp.experts.gate_up", _rand_neg(D), 64),
         SignVector("MTP.in.mlp.experts.0.down", _rand_neg(I), 32),
         SignVector("MTP.in.mlp.experts.1.down", _rand_neg(I), 32),
-        _packed("mtp.layers.0.mlp.experts.0.gate_up", -1, "t3", 2 * I, D, "MTP.in.mlp.experts.gate_up", 64, 64, "expert"),
-        _packed("mtp.layers.0.mlp.experts.1.gate_up", -1, "t3", 2 * I, D, "MTP.in.mlp.experts.gate_up", 64, 64, "expert"),
-        _packed("mtp.layers.0.mlp.experts.0.down", -1, "t3", D, I, "MTP.in.mlp.experts.0.down", 32, 64, "expert"),
-        _packed("mtp.layers.0.mlp.experts.1.down", -1, "t3", D, I, "MTP.in.mlp.experts.1.down", 32, 64, "expert"),
+        _packed("mtp.layers.0.mlp.experts.0.gate_up", -1, "fq3", 2 * I, D, "MTP.in.mlp.experts.gate_up", 64, 64, "expert"),
+        _packed("mtp.layers.0.mlp.experts.1.gate_up", -1, "fq3", 2 * I, D, "MTP.in.mlp.experts.gate_up", 64, 64, "expert"),
+        _packed("mtp.layers.0.mlp.experts.0.down", -1, "fq3", D, I, "MTP.in.mlp.experts.0.down", 32, 64, "expert"),
+        _packed("mtp.layers.0.mlp.experts.1.down", -1, "fq3", D, I, "MTP.in.mlp.experts.1.down", 32, 64, "expert"),
         _plain("mtp.fc.weight", -1, 32, D, None, 1, 1, "mtp"),
         ExactTensor(P + "0.input_layernorm.weight", torch.randn(D, generator=g).bfloat16(), "norm"),
         ExactTensor(P + "1.mlp.gate.weight", torch.randn(2, D, generator=g).bfloat16(), "router"),
@@ -661,9 +333,10 @@ def _build_mixed_records(seed: int = 31):
         ExactTensor("mtp.hash", torch.tensor([3, -5, 1 << 40]), "exact"),
         ExactTensor("flag", torch.tensor(True), "exact"),
     ]
+    c3 = _cc("fq3")
     meta = dict(
-        snapshot="1.0", names=hx.NAMES_01.as_dict(), code="t3", bits=3, keep=128, unit=0.02089974470436573,
-        centre=32347 / 256, end_rule="constrained", kernel="auto", seeds={"rotation": 7}, rotation={"rht": True},
+        snapshot="2.0-dev", names=hx.NAMES_01.as_dict(), code="fq3", bits=3, keep=int(c3.keep), unit=float(c3.unit),
+        centre=float(c3.centre), end_rule="constrained", kernel="auto", seeds={"rotation": 7}, rotation={"rht": True},
         recipe="test", text_id="none", converter_commit="test", model="synthetic", experts_per_token=1,
         num_experts=2, activation_route="a8", partial=None,
     )
@@ -708,15 +381,21 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
         torch.save(r, p)
         u_sources.append(p)
 
-    ref_path = tmp_path / "ref.fitq"
+    def _ckpt_sha(d: Path) -> str:
+        h = hashlib.sha256()
+        for fn in ("fitq_manifest.json", "model.safetensors"):
+            h.update((d / fn).read_bytes())
+        return h.hexdigest()
+
+    ref_path = tmp_path / "ref_ckpt"
+    ref_path.mkdir()
     w_ref = hx.DirectWriter(ref_path)
     with hx.WritePool(w_ref, u_sources, procs=2, threads=1) as pool:
         pool.plan(lambda _names: main_recs)
         w_ref.begin(dict(meta))
         pool.put(lambda _names: main_recs)
     info_ref = w_ref.finish()
-    ref_bytes = ref_path.read_bytes()
-    ref_sha = hashlib.sha256(ref_bytes).hexdigest()
+    ref_sha = _ckpt_sha(ref_path)
 
     # 2) Prepacked sources (with plan sidecars!) + pack_packed_matrix_u32 round-trip check
     pre_dir = tmp_path / "prepacked"
@@ -732,6 +411,7 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
                 pr = hx.pack_packed_matrix_u32(
                     r.name, r.layer, r.shape, r.code, u32_words, r.s_row,
                     r.sign_in, r.rot_in, r.out_neg, r.rot_out, role=r.role, stats=r.stats,
+                    tile_order=hx.TILE_ORDER_V2,
                 )
                 assert pr.name == name_e and pr.tensor_sha256 == pr.sha256
                 conv_rs.append(pr)
@@ -761,16 +441,17 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
         raise AssertionError("CPU bit-packing MUST NOT run on PrepackedRecord!")
 
     from fitq.format import header as hx_header, writer as hx_writer
-    p1_path = tmp_path / "pre_pool1.fitq"
+    p1_path = tmp_path / "pre_pool1_ckpt"
+    p1_path.mkdir()
     with monkeypatch.context() as mp:
         mp.setattr(hx, "load_source", _track_load)
         mp.setattr(hx_writer, "load_source", _track_load)
         mp.setattr(hx, "check_and_pack_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_rings", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_streams", _forbid_pack)
         mp.setattr(hx, "check_and_pack_split_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_split_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_split_rings", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_split_streams", _forbid_pack)
         w1 = hx.DirectWriter(p1_path)
         with hx.WritePool(w1, p_sources, procs=1, threads=1) as pool:
             pool.plan(lambda _names: pre_main)
@@ -780,12 +461,13 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
             pool.put(lambda _names: pre_main)
             assert load_calls[0] == len(p_sources), f"put() should load each source once, got {load_calls[0]}"
         info1 = w1.finish()
-    assert hashlib.sha256(p1_path.read_bytes()).hexdigest() == ref_sha
+    assert _ckpt_sha(p1_path) == ref_sha
     assert info1["signature"] == info_ref["signature"]
 
     # 4) WritePool with procs=2 (spawned workers), verify_prepacked=True AND verify_prepacked=False, and Writer spool!
     for procs, vpre in ((2, True), (2, False)):
-        pp = tmp_path / f"pre_pool{procs}_v{int(vpre)}.fitq"
+        pp = tmp_path / f"pre_pool{procs}_v{int(vpre)}_ckpt"
+        pp.mkdir()
         wp = hx.DirectWriter(pp, verify_prepacked=vpre)
         with hx.WritePool(wp, p_sources, procs=procs, threads=1) as pool:
             pool.plan(lambda _names: pre_main)
@@ -793,7 +475,7 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
             wp.begin(dict(meta))
             pool.put(lambda _names: pre_main)
         wp.finish()
-        assert hashlib.sha256(pp.read_bytes()).hexdigest() == ref_sha
+        assert _ckpt_sha(pp) == ref_sha
 
     # Also prove PrepackedRecord without sidecar still works with zero bit-packing and byte-identical output!
     noside_dir = tmp_path / "pre_noside"
@@ -808,27 +490,29 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
         p = noside_dir / f"table_{idx}.pt"
         hx.save_prepacked_source(p, r, write_sidecar=False)
         ns_sources.append(p)
-    ns_path = tmp_path / "pre_noside.fitq"
+    ns_path = tmp_path / "pre_noside_ckpt"
+    ns_path.mkdir()
     with monkeypatch.context() as mp:
         mp.setattr(hx, "check_and_pack_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_rings", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_streams", _forbid_pack)
         mp.setattr(hx, "check_and_pack_split_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_split_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_split_rings", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_split_streams", _forbid_pack)
         wns = hx.DirectWriter(ns_path)
         with hx.WritePool(wns, ns_sources, procs=1, threads=1) as pool:
             pool.plan(lambda _names: pre_main)
             wns.begin(dict(meta))
             pool.put(lambda _names: pre_main)
         wns.finish()
-    assert hashlib.sha256(ns_path.read_bytes()).hexdigest() == ref_sha
+    assert _ckpt_sha(ns_path) == ref_sha
 
     # Writer (spool) equivalence on PrepackedRecords
-    sp_path = tmp_path / "pre_spool.fitq"
+    sp_path = tmp_path / "pre_spool_ckpt"
+    sp_path.mkdir()
     all_pre = [hx.pack_record(r) for r in recs]
     hx.write(sp_path, all_pre, dict(meta), spool_dir=tmp_path)
-    assert hashlib.sha256(sp_path.read_bytes()).hexdigest() == ref_sha
+    assert _ckpt_sha(sp_path) == ref_sha
 
     # 5) Planted-fault RED controls
     # (a) Flip 1 byte in a PrepackedRecord payload between plan() and put() -> MUST fail with planned sha256!
@@ -836,7 +520,9 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
     import shutil
     shutil.copytree(pre_dir, bad_dir)
     bad_sources = [bad_dir / p.name for p in p_sources]
-    wb = hx.DirectWriter(tmp_path / "bad_flip.fitq")
+    bad_out = tmp_path / "bad_flip_ckpt"
+    bad_out.mkdir()
+    wb = hx.DirectWriter(bad_out)
     with pytest.raises(hx.HxFormatError, match="planned sha256"):
         try:
             with hx.WritePool(wb, bad_sources, procs=1, threads=1) as pool:
@@ -851,7 +537,7 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
                 pool.put(lambda _names: pre_main)
         finally:
             wb.abort()
-    assert not (tmp_path / "bad_flip.fitq").exists()
+    assert not (bad_out / "fitq_manifest.json").exists()
 
     # (b) Corrupt sidecar format -> HxFormatError
     bad_sc = tmp_path / "bad_sc"
@@ -893,424 +579,4 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
             pt_rec.sign_in, pt_rec.rot_in, pt_rec.out_neg, pt_rec.rot_out,
         )
 
-
-# ------------------------------------------------------------------------------------------------- Split MoE routing, warnings, RAM/VRAM guards
-def test_auto_route_rows_scaling_and_resolve():
-    """auto_route_rows scales cleanly across dense & MoE configs and _resolve_route_rows refuses bad values."""
-    # Dense (0 or 1 expert) -> base_rows
-    assert auto_sensitivity.auto_route_rows(0, 0) == 32
-    assert auto_sensitivity.auto_route_rows(1, 1) == 32
-    # Small/medium MoE -> stays at base_rows=32
-    assert auto_sensitivity.auto_route_rows(8, 2) == 32
-    assert auto_sensitivity.auto_route_rows(128, 8) == 32
-    # Large MoE -> scales to target >= 2048 mean routed tokens/expert at 1024 seq_len, capped at 256
-    assert auto_sensitivity.auto_route_rows(256, 8) == 64
-    assert auto_sensitivity.auto_route_rows(512, 10) == 103
-    assert auto_sensitivity.auto_route_rows(2048, 4) == 256
-    # Custom base_rows / cap
-    assert auto_sensitivity.auto_route_rows(256, 8, base_rows=16, cap=48) == 48
-
-    # _resolve_route_rows
-    assert auto_sensitivity._resolve_route_rows("auto", base_rows=32, n_experts=256, top_k=8) == 64
-    assert auto_sensitivity._resolve_route_rows(None, base_rows=32, n_experts=512, top_k=10) == 103
-    assert auto_sensitivity._resolve_route_rows("auto", base_rows=32, n_experts=0, top_k=0) == 32
-    assert auto_sensitivity._resolve_route_rows(48, base_rows=32, n_experts=128, top_k=8) == 48
-    assert auto_sensitivity._resolve_route_rows("96", base_rows=32, n_experts=128, top_k=8) == 96
-
-    # Planted RED controls: non-positive / non-integer / bool
-    for bad in (0, -4, "0", "-1", "bogus", True):
-        with pytest.raises(auto_sensitivity.AutoSensitivityError):
-            auto_sensitivity._resolve_route_rows(bad, base_rows=32, n_experts=64, top_k=8)
-
-
-def _make_moe_safetensors_headers(
-    mdir: Path, n_layers: int = 3, D: int = 32, I: int = 32, V: int = 64, n_experts: int = 4, top_k: int = 2,
-) -> None:
-    mdir.mkdir(parents=True, exist_ok=True)
-    cfg = {
-        "model_type": "qwen3_moe",
-        "hidden_size": D,
-        "intermediate_size": I,
-        "moe_intermediate_size": I,
-        "num_hidden_layers": n_layers,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 2,
-        "vocab_size": V,
-        "num_experts": n_experts,
-        "num_experts_per_tok": top_k,
-        "tie_word_embeddings": False,
-    }
-    (mdir / "config.json").write_text(json.dumps(cfg))
-    sd = {
-        "model.embed_tokens.weight": torch.zeros(V, D, dtype=torch.bfloat16),
-        "model.norm.weight": torch.ones(D, dtype=torch.bfloat16),
-        "lm_head.weight": torch.zeros(V, D, dtype=torch.bfloat16),
-    }
-    for l in range(n_layers):
-        p = f"model.layers.{l}."
-        sd[p + "self_attn.q_proj.weight"] = torch.zeros(D, D, dtype=torch.bfloat16)
-        sd[p + "self_attn.k_proj.weight"] = torch.zeros(D, D, dtype=torch.bfloat16)
-        sd[p + "self_attn.v_proj.weight"] = torch.zeros(D, D, dtype=torch.bfloat16)
-        sd[p + "self_attn.o_proj.weight"] = torch.zeros(D, D, dtype=torch.bfloat16)
-        sd[p + "mlp.gate.weight"] = torch.zeros(n_experts, D, dtype=torch.bfloat16)
-        sd[p + "mlp.experts.gate_up_proj"] = torch.zeros(n_experts, 2 * I, D, dtype=torch.bfloat16)
-        sd[p + "mlp.experts.down_proj"] = torch.zeros(n_experts, D, I, dtype=torch.bfloat16)
-    from safetensors.torch import save_file
-    save_file(sd, str(mdir / "model.safetensors"))
-
-
-class _RealMoEExpertsMod(nn.Module):
-    def __init__(self, E: int, D: int, I: int):
-        super().__init__()
-        self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D) * 0.05)
-        self.down_proj = nn.Parameter(torch.randn(E, D, I) * 0.05)
-
-    def forward(self, x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
-        # x: [B, S, D], top_k_index: [B, S, K], top_k_weights: [B, S, K]
-        B, S, D = x.shape
-        E, two_I, _ = self.gate_up_proj.shape
-        I = two_I // 2
-        out = torch.zeros_like(x)
-        flat_x = x.reshape(-1, D)
-        flat_idx = top_k_index.reshape(-1, top_k_index.shape[-1])
-        flat_w = top_k_weights.reshape(-1, top_k_weights.shape[-1])
-        flat_out = out.reshape(-1, D)
-        for e in range(E):
-            mask = flat_idx == e
-            if not bool(mask.any()):
-                continue
-            tok_pos, k_pos = torch.where(mask)
-            xe = flat_x[tok_pos]
-            gu = xe @ self.gate_up_proj[e].T
-            g, u = gu[:, :I], gu[:, I:]
-            ye = (F.silu(g) * u) @ self.down_proj[e].T
-            flat_out.index_add_(0, tok_pos, ye * flat_w[tok_pos, k_pos].unsqueeze(-1))
-        return out * 0.05
-
-
-class _RealMoEMlpMod(nn.Module):
-    def __init__(self, E: int, D: int, I: int, top_k: int):
-        super().__init__()
-        self.gate = nn.Linear(D, E, bias=False)
-        self.experts = _RealMoEExpertsMod(E, D, I)
-        self.top_k = top_k
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        logits = self.gate(x)
-        vals, idx = torch.topk(logits, k=self.top_k, dim=-1)
-        w = F.softmax(vals, dim=-1)
-        return self.experts(x, idx, w)
-
-
-class _RealMoEDecoderLayer(nn.Module):
-    def __init__(self, l_idx: int, E: int, D: int, I: int, top_k: int, attn_counter: list[int]):
-        super().__init__()
-        torch.manual_seed(400 + l_idx)
-        self.self_attn = _RealAttnMod(D, attn_counter)
-        self.mlp = _RealMoEMlpMod(E, D, I, top_k)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        a, _ = self.self_attn(x)
-        h = x + a
-        return h + self.mlp(h)
-
-
-def _make_fake_moe_arch(
-    n_layers: int = 3, E: int = 4, D: int = 32, I: int = 32, V: int = 64, top_k: int = 2,
-    sched: list[tuple[int, int]] | None = None, use_history: bool = False,
-):
-    attn_calls = [0]
-    build_calls: list[int] = []
-    hist_max_keys = [0]
-
-    class _MoEArch:
-        def __init__(self):
-            torch.manual_seed(31)
-            self._emb = nn.Embedding(V, D)
-            self._head = torch.randn(V, D) * 0.2
-            self._templates = [_RealMoEDecoderLayer(l, E, D, I, top_k, attn_calls) for l in range(n_layers)]
-            self.schedule = sched if sched is not None else [(l, 0) for l in range(n_layers)]
-            self.layer_types = ["full_attention"] * n_layers
-            self.read_pool = None
-
-        def embed(self, ids):
-            return self._emb(ids)
-
-        def read_layer(self, l: int, pool=None):
-            return {k: v.detach().clone() for k, v in self._templates[l].state_dict().items()}
-
-        def build_layer(self, l: int, raw: dict | None = None):
-            build_calls.append(l)
-            mod = _RealMoEDecoderLayer(l, E, D, I, top_k, attn_calls)
-            mod.load_state_dict(raw if raw is not None else self._templates[l].state_dict())
-            return mod
-
-        def layer_prefix(self, l: int):
-            return f"model.layers.{l}."
-
-        def experts(self, mod):
-            return mod.mlp.experts
-
-        def router(self, mod):
-            return mod.mlp.gate
-
-        def run_layer(self, mod, l, x, ids, app: int | None = None):
-            return mod(x)
-
-        def final(self, x):
-            return x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-
-        def head_weight(self):
-            return self._head
-
-        def logits(self, h, W):
-            return h @ W.T
-
-    if use_history:
-        class _HistMoEArch(_MoEArch):
-            def history_refs(self, app_idx: int):
-                refs = [app_idx]
-                if app_idx >= 2:
-                    refs.append(app_idx - 2)
-                return {"h": refs}
-
-            def history_pack(self, app_idx: int, sub: dict[int, torch.Tensor]):
-                hist_max_keys[0] = max(hist_max_keys[0], len(sub))
-                cur = sub[app_idx]
-                if app_idx >= 2 and (app_idx - 2) in sub:
-                    return cur + 0.05 * sub[app_idx - 2]
-                return cur
-
-            def history_out(self, y: torch.Tensor):
-                return y
-
-        return _HistMoEArch, build_calls, hist_max_keys
-
-    return _MoEArch, build_calls, hist_max_keys
-
-
-def test_split_moe_routing_pass_bit_exact_kl_exact_routes_and_zero_extra_spill(tmp_path, monkeypatch):
-    """Split MoE routing (max_rows=4, route_rows=8) produces:
-    (1) 100% bit-exact KL curves vs (max_rows=4, route_rows=4),
-    (2) 100% exact route_counts match vs single 8-row clean pass (with planted double-count / missing-row guards),
-    (3) zero extra hNNN.bin files written in clean_cache,
-    (4) works on looped has_history MoE too, and refuses mismatched route_rows clean_cache signature."""
-    import fitq.convert.arch as conv_arch
-
-    mdir = tmp_path / "m_moe"
-    _make_moe_safetensors_headers(mdir, n_layers=3, D=32, I=32, V=64, n_experts=4, top_k=2)
-    tdir = tmp_path / "t_moe"
-    tdir.mkdir()
-    g = torch.Generator().manual_seed(77)
-    torch.save(torch.randint(0, 64, (8, 8), generator=g, dtype=torch.long), tdir / "tokens.pt")
-    (tdir / "manifest.json").write_text(json.dumps({
-        "rows": 8,
-        "seq_len": 8,
-        "row_categories": ["code", "code", "code", "code", "chat", "chat", "chat", "chat"],
-    }))
-
-    # 1) Baseline KL (max_rows=4, route_rows=4)
-    ArchBase, _, _ = _make_fake_moe_arch(n_layers=3, E=4, D=32, I=32, V=64, top_k=2)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchBase())
-    res_4_4 = auto_sensitivity.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out_4_4", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-    )
-    doc_4_4 = res_4_4["document"]
-
-    # 2) Full 8-row clean reference (max_rows=8, route_rows=8)
-    Arch8, _, _ = _make_fake_moe_arch(n_layers=3, E=4, D=32, I=32, V=64, top_k=2)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: Arch8())
-    res_8_8 = auto_sensitivity.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out_8_8", device="cpu", max_rows=8, max_tokens=8, route_rows=8,
-    )
-    doc_8_8 = res_8_8["document"]
-
-    # 3) Split pass (max_rows=4, route_rows=8) WITH clean_cache_dir to verify zero extra hNNN.bin files!
-    cc_dir = tmp_path / "cc_split"
-    ArchSplit, build_split, _ = _make_fake_moe_arch(n_layers=3, E=4, D=32, I=32, V=64, top_k=2)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchSplit())
-    res_4_8 = auto_sensitivity.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out_4_8", device="cpu", max_rows=4, max_tokens=8, route_rows=8,
-        clean_cache_dir=cc_dir,
-    )
-    doc_4_8 = res_4_8["document"]
-
-    # (a) KL curves, layer_gains, domain_units, expert_errors are 100% BIT-IDENTICAL to (4, 4)!
-    assert doc_4_8["units"] == doc_4_4["units"]
-    assert doc_4_8["layer_gains"] == doc_4_4["layer_gains"]
-    assert doc_4_8["domain_units"] == doc_4_4["domain_units"]
-    assert doc_4_8["expert_errors"] == doc_4_4["expert_errors"]
-    assert doc_4_8["rows"] == 4 and doc_4_8["route_rows"] == 8
-    assert doc_4_4["rows"] == 4 and doc_4_4["route_rows"] == 4
-
-    # (b) route_counts match single 8-row pass EXACTLY (no double-counted or missing rows!)
-    assert doc_4_8["route_counts"] == doc_8_8["route_counts"]
-    # Exact token accounting guard: 8 rows x 8 tokens x top_k=2 = 128 routed hits per layer (64 code + 64 chat)
-    for l_key in ("0", "1", "2"):
-        assert sum(doc_4_8["route_counts"]["code"][l_key]) == 64
-        assert sum(doc_4_8["route_counts"]["chat"][l_key]) == 64
-        assert sum(doc_4_4["route_counts"]["code"][l_key]) == 32
-        assert sum(doc_4_4["route_counts"]["chat"][l_key]) == 32
-
-    # (c) Zero extra hNNN.bin files written in clean_cache (exact 4 files: h000..h003 + h_final_norm.bin, all 4 rows!)
-    h_bins = sorted(p.name for p in cc_dir.glob("h*.bin"))
-    assert h_bins == ["h000.bin", "h001.bin", "h002.bin", "h003.bin", "h_final_norm.bin"], h_bins
-    cmeta = json.loads((cc_dir / "clean_meta.json").read_text())
-    assert cmeta["signature"]["rows"] == 4 and cmeta["signature"]["route_rows"] == 8
-    for idx_k in ("0", "1", "2", "3"):
-        assert cmeta["entries"][idx_k]["shape"][0] == 4
-    # Fused non-looped pass built each layer ONCE (no 2x reload!)
-    assert build_split == [0, 1, 2], build_split
-
-    # (d) Planted-fault RED control: clean_cache signature mismatch when route_rows differs!
-    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="signature mismatch"):
-        auto_sensitivity.run_auto_sensitivity(
-            mdir, tdir, tmp_path / "out_bad_rr", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-            shard="1/2", clean_cache_dir=cc_dir,
-        )
-
-    # (e) Planted-fault RED control: double-count / overlapping extra indices guard in _load_calib_tokens_stratified_plan!
-    _, _, kl_i, _, _, ex_i = auto_sensitivity._load_calib_tokens_stratified_plan(tdir, max_rows=4, max_tokens=8, route_rows=8)
-    assert len(kl_i) == 4 and len(ex_i) == 4 and set(kl_i).isdisjoint(ex_i) and sorted(kl_i + ex_i) == list(range(8))
-
-    # (f) Looped + has_history MoE: split routing pass matches 8-row clean pass and keeps KL bit-exact!
-    loop_sched = [(0, 0), (1, 0), (1, 1), (2, 0)]
-    ArchH4, _, _ = _make_fake_moe_arch(n_layers=3, E=4, D=32, I=32, V=64, top_k=2, sched=loop_sched, use_history=True)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchH4())
-    res_h44 = auto_sensitivity.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out_h44", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-    )
-    ArchH8, _, _ = _make_fake_moe_arch(n_layers=3, E=4, D=32, I=32, V=64, top_k=2, sched=loop_sched, use_history=True)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchH8())
-    res_h88 = auto_sensitivity.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out_h88", device="cpu", max_rows=8, max_tokens=8, route_rows=8,
-    )
-    cc_loop = tmp_path / "cc_loop_split"
-    ArchHS, _, _ = _make_fake_moe_arch(n_layers=3, E=4, D=32, I=32, V=64, top_k=2, sched=loop_sched, use_history=True)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchHS())
-    res_h48 = auto_sensitivity.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out_h48", device="cpu", max_rows=4, max_tokens=8, route_rows=8,
-        clean_cache_dir=cc_loop,
-    )
-    assert res_h48["document"]["units"] == res_h44["document"]["units"]
-    assert res_h48["document"]["route_counts"] == res_h88["document"]["route_counts"]
-    assert sorted(p.name for p in cc_loop.glob("h*.bin")) == ["h000.bin", "h001.bin", "h002.bin", "h003.bin", "h004.bin", "h_final_norm.bin"]
-
-
-def test_cold_expert_coverage_warning_thresholds(capsys):
-    """Cold-expert coverage check warns loudly when >5% dead or >15% low-hit, and stays silent when healthy."""
-    # 1) Healthy: 2 layers x 20 experts = 40 slots, all >= 20 hits -> silent
-    healthy = {
-        "code": {"0": [15] * 20, "1": [12] * 20},
-        "chat": {"0": [10] * 20, "1": [10] * 20},
-    }
-    st_ok = auto_sensitivity._check_cold_expert_coverage(healthy, n_layers=2, n_experts=20)
-    err_ok = capsys.readouterr().err
-    assert st_ok is not None and not st_ok["warned"]
-    assert st_ok["zero_hit_count"] == 0 and st_ok["low_hit_count"] == 0
-    assert err_ok == ""
-
-    # 2) Dead experts > 5%: 3/40 = 7.5% have 0 hits -> WARNING to stderr with exact counts
-    dead_counts = {
-        "code": {"0": [0, 0, 0] + [20] * 17, "1": [20] * 20},
-        "chat": {"0": [0, 0, 0] + [20] * 17, "1": [20] * 20},
-    }
-    st_dead = auto_sensitivity._check_cold_expert_coverage(dead_counts, n_layers=2, n_experts=20)
-    err_dead = capsys.readouterr().err
-    assert st_dead is not None and st_dead["warned"]
-    assert st_dead["zero_hit_count"] == 3 and st_dead["low_hit_count"] == 3
-    assert "[fitq auto_sensitivity] WARNING:" in err_dead
-    assert "3/40" in err_dead and "7.5%" in err_dead
-
-    # 3) Zero dead experts, but >15% low-hit (<16 hits): 7/40 = 17.5% -> WARNING to stderr
-    low_counts = {
-        "code": {"0": [5] * 7 + [20] * 13, "1": [20] * 20},
-        "chat": {"0": [5] * 7 + [20] * 13, "1": [20] * 20},
-    }
-    st_low = auto_sensitivity._check_cold_expert_coverage(low_counts, n_layers=2, n_experts=20)
-    err_low = capsys.readouterr().err
-    assert st_low is not None and st_low["warned"]
-    assert st_low["zero_hit_count"] == 0 and st_low["low_hit_count"] == 7
-    assert "[fitq auto_sensitivity] WARNING:" in err_low
-    assert "7/40" in err_low and "17.5%" in err_low
-
-
-def test_available_host_ram_bytes_cgroup_and_looped_vram_reserve(tmp_path, monkeypatch):
-    """_available_host_ram_bytes takes conservative min(MemAvailable, cgroup v2, cgroup v1) and falls back to 8 GiB;
-    _looped_vram_reserve_gib returns 24 GiB on >=48 GiB cards and min(18, 0.40 * total) on smaller cards."""
-    gib = 1 << 30
-    mi = tmp_path / "meminfo"
-    mi.write_text("MemTotal:       262144000 kB\nMemFree:        100000000 kB\nMemAvailable:   134217728 kB\n")  # 128 GiB
-    v2_max = tmp_path / "v2_max"
-    v2_cur = tmp_path / "v2_cur"
-    v1_lim = tmp_path / "v1_lim"
-    v1_use = tmp_path / "v1_use"
-
-    # 1) MemAvailable only (cgroup v2 = "max", no v1) -> 128 GiB
-    v2_max.write_text("max\n")
-    v2_cur.write_text("1048576\n")
-    got_mi = auto_sensitivity._available_host_ram_bytes(
-        meminfo_path=mi, cgroup_v2_max=v2_max, cgroup_v2_cur=v2_cur,
-        cgroup_v1_lim=v1_lim, cgroup_v1_use=v1_use,
-    )
-    assert got_mi == 128 * gib
-
-    # 2) cgroup v2 tighter than MemAvailable (20 GiB max - 4 GiB current = 16 GiB < 128 GiB) -> 16 GiB!
-    v2_max.write_text(str(20 * gib) + "\n")
-    v2_cur.write_text(str(4 * gib) + "\n")
-    got_v2 = auto_sensitivity._available_host_ram_bytes(
-        meminfo_path=mi, cgroup_v2_max=v2_max, cgroup_v2_cur=v2_cur,
-        cgroup_v1_lim=v1_lim, cgroup_v1_use=v1_use,
-    )
-    assert got_v2 == 16 * gib
-
-    # 3) cgroup v1 tighter still (12 GiB limit - 2 GiB usage = 10 GiB) -> 10 GiB!
-    v1_lim.write_text(str(12 * gib) + "\n")
-    v1_use.write_text(str(2 * gib) + "\n")
-    got_v1 = auto_sensitivity._available_host_ram_bytes(
-        meminfo_path=mi, cgroup_v2_max=v2_max, cgroup_v2_cur=v2_cur,
-        cgroup_v1_lim=v1_lim, cgroup_v1_use=v1_use,
-    )
-    assert got_v1 == 10 * gib
-
-    # 4) All unavailable (non-Linux fallback) -> 8 GiB
-    got_fb = auto_sensitivity._available_host_ram_bytes(
-        meminfo_path=tmp_path / "none1", cgroup_v2_max=tmp_path / "none2", cgroup_v2_cur=tmp_path / "none3",
-        cgroup_v1_lim=tmp_path / "none4", cgroup_v1_use=tmp_path / "none5",
-    )
-    assert got_fb == 8 * gib
-
-    # 5) _looped_vram_reserve_gib across 64 GiB / 48 GiB / 24 GiB / 40 GiB cards
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (50 * gib, 64 * gib))
-    assert auto_sensitivity._looped_vram_reserve_gib(torch.device("cuda:0")) == 24.0
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (40 * gib, 48 * gib))
-    assert auto_sensitivity._looped_vram_reserve_gib(torch.device("cuda:0")) == 24.0
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (20 * gib, 24 * gib))
-    assert abs(auto_sensitivity._looped_vram_reserve_gib(torch.device("cuda:0")) - 9.6) < 1e-6
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (35 * gib, 40 * gib))
-    assert abs(auto_sensitivity._looped_vram_reserve_gib(torch.device("cuda:0")) - 16.0) < 1e-6
-
-
-def test_quantize_quality_max_moe_uses_route_rows_auto_not_rows_64(tmp_path, capsys):
-    """fitq quantize --quality max on 128-expert MoE emits --route-rows auto (no legacy --rows 64 hack)."""
-    from fitq import quantize
-
-    mdir = tmp_path / "m_moe128"
-    _make_moe_safetensors_headers(mdir, n_layers=2, D=32, I=32, V=64, n_experts=128, top_k=8)
-    tdir = tmp_path / "calib_pre"
-    tdir.mkdir()
-    torch.save(torch.randint(0, 64, (8, 16), dtype=torch.long), tdir / "tokens.pt")
-    (tdir / "manifest.json").write_text(json.dumps({"rows": 8, "base_rows": 8, "seq_len": 16}))
-
-    rc = quantize.main([
-        "--model", str(mdir), "--out", str(tmp_path / "out_moe"), "--text", str(tdir),
-        "--bpw", "4.0", "--quality", "max", "--device", "cpu", "--dry-run",
-    ])
-    assert rc == 0
-    plan = json.loads(capsys.readouterr().out)
-    sens = next(s for s in plan["stages"] if s["name"] == "sensitivity")
-    assert "--rows" not in sens["argv"]
-    assert "--route-rows" in sens["argv"]
-    assert sens["argv"][sens["argv"].index("--route-rows") + 1] == "auto"
 

@@ -1,0 +1,292 @@
+{
+  "format": "fitq-model/1",
+  "name": "ling3",
+  "describes": "Ling 3.2 Flash, alternating groups of seven KDA layers and one MLA layer with an MLA draft layer.",
+  "match": {
+    "model_type": [
+      "bailing_moe_v3_vl"
+    ]
+  },
+  "prefix": "model.",
+  "roles": [
+    {
+      "role": "mtp_experts",
+      "match": "^model\\.layers\\.72\\.mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "^model\\.layers\\.72\\.(eh_proj|attention\\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|dense)|mlp\\.shared_experts\\.(gate|up|down)_proj)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "^model\\.layers\\.72\\.",
+      "kind": "exact"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}attention\\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}attention\\.dense\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "linear_attn",
+      "match": "{layer}attention\\.(q|k|v)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "linear_attn",
+      "match": "{layer}attention\\.o_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "linear_gate",
+      "match": "{layer}attention\\.(b_proj|g_proj|f_proj)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attention\\.((q|k|v)_conv1d\\.weight|A_log|dt_bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}mlp\\.shared_experts\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "router",
+      "match": "{layer}mlp\\.gate\\.(weight|expert_bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(input_layernorm|post_attention_layernorm|attention\\.(q_a_layernorm|kv_a_layernorm|o_norm))\\.(weight|bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}word_embeddings\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    },
+    {
+      "role": "vision",
+      "match": "^(model\\.visual|linear_proj)\\.",
+      "kind": "exact"
+    }
+  ],
+  "linear_roles": {
+    "attention.q_a_proj": "attn",
+    "attention.q_b_proj": "attn",
+    "attention.kv_a_proj_with_mqa": "attn",
+    "attention.kv_b_proj": "attn",
+    "attention.o_proj": "linear_attn",
+    "attention.q_proj": "linear_attn",
+    "attention.k_proj": "linear_attn",
+    "attention.v_proj": "linear_attn",
+    "attention.b_proj": "linear_gate",
+    "mlp.gate_proj": "mlp",
+    "mlp.up_proj": "mlp",
+    "mlp.down_proj": "mlp",
+    "mlp.shared_experts.gate_proj": "shared",
+    "mlp.shared_experts.up_proj": "shared",
+    "mlp.shared_experts.down_proj": "shared",
+    "eh_proj": "mtp_fc",
+    "attention.dense": "attn",
+    "attention.f_proj": "linear_gate",
+    "attention.g_proj": "linear_gate"
+  },
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": [
+      "mlp.shared_experts.gate_proj",
+      "mlp.shared_experts.up_proj"
+    ]
+  },
+  "engine_groups": [
+    [
+      "attention.q_a_proj",
+      "attention.kv_a_proj_with_mqa"
+    ],
+    [
+      "attention.q_proj",
+      "attention.k_proj",
+      "attention.v_proj"
+    ],
+    [
+      "mlp.gate_proj",
+      "mlp.up_proj"
+    ],
+    [
+      "mlp.shared_experts.gate_proj",
+      "mlp.shared_experts.up_proj"
+    ]
+  ],
+  "engine_groups_note": "Projections reading the same input vector share one width and one rotated 8-bit activation.",
+  "budget": {
+    "groups": {
+      "attention.q_a_proj": "mla_in",
+      "attention.kv_a_proj_with_mqa": "mla_in",
+      "attention.q_b_proj": "mla_q",
+      "attention.kv_b_proj": "mla_kv",
+      "attention.o_proj": "attn_out",
+      "attention.q_proj": "la_in",
+      "attention.k_proj": "la_in",
+      "attention.v_proj": "la_in",
+      "mlp.gate_proj": "mlp_in",
+      "mlp.up_proj": "mlp_in",
+      "mlp.down_proj": "mlp_out",
+      "mlp.shared_experts.gate_proj": "sh_in",
+      "mlp.shared_experts.up_proj": "sh_in",
+      "mlp.shared_experts.down_proj": "sh_out",
+      "attention.dense": "attn_out"
+    },
+    "group_patterns": []
+  },
+  "architecture": {
+    "text_config": "text_config",
+    "moe": true,
+    "experts": {
+      "module": "mlp.experts",
+      "router": "mlp.gate",
+      "layout": "per_expert_checkpoint"
+    },
+    "routers": {
+      "LingRouter": "sigmoid_bias_group_topk_scaled"
+    },
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": {
+      "prefix": "model.layers.72.",
+      "marker": "model.layers.72.eh_proj.weight",
+      "layers_key": "num_nextn_predict_layers",
+      "layer_type": "mla",
+      "layers": [
+        1
+      ],
+      "kind": "ling3_mtp"
+    },
+    "inmemory": false,
+    "code_path": "ling3",
+    "transformers_module": null,
+    "classes": {
+      "layer": null,
+      "norm": null,
+      "rotary": null
+    },
+    "layer_types": {
+      "kda": null,
+      "mla": null
+    },
+    "default_layer_type": "kda",
+    "embedding": "word_embeddings.weight",
+    "fp32_params": [
+      "attention.A_log",
+      "attention.dt_bias",
+      "mlp.gate.expert_bias"
+    ]
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "num_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "num_nextn_predict_layers"
+    ]
+  },
+  "recipe": {
+    "rot_in_max": 1024
+  },
+  "recipe_note": "rot_in_max 1024 keeps input-rotation blocks compatible with multi-GPU tensor splits.",
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": "",
+    "turn_start": null,
+    "turn_end": "<|role_end|>",
+    "roles": {
+      "system": "<role>SYSTEM</role>",
+      "user": "<role>HUMAN</role>",
+      "assistant": "<role>ASSISTANT</role>",
+      "tool": "<role>OBSERVATION</role>"
+    },
+    "think_start": "<think>",
+    "think_end": "</think>",
+    "stop": [
+      "<|role_end|>"
+    ],
+    "thinking_switch": "enable_thinking"
+  },
+  "sampling": {
+    "thinking": {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "presence_penalty": 0.0},
+    "template_kwargs": {"enable_thinking": true},
+    "source": "Ling 3.2 Flash generation_config.json and chat template"
+  },
+  "memory": {
+    "kv_bytes_per_token": "(num_hidden_layers // layer_group_size + 1) * (kv_lora_rank + qk_rope_head_dim) * 2",
+    "kv_note": "BF16 latent + rotary key for MLA and draft layer.",
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "model.layers.72.",
+        "model.visual.",
+        "linear_proj."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "kv_replicated": true,
+    "state_gib_per_seq": 0.25762939453125,
+    "state_note": "63 KDA layers with 64 FP32 128x128 states and three BF16 8192-wide convolution histories of length four."
+  },
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [
+      ".attention.dense"
+    ],
+    "row_sharded": [],
+    "replicated": [
+      "eh_proj",
+      "attention.kv_a_proj_with_mqa",
+      "attention.q_a_proj",
+      "attention.b_proj",
+      "attention.g_proj",
+      "attention.f_proj"
+    ]
+  }
+}

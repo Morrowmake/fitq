@@ -1,0 +1,351 @@
+{
+  "format": "fitq-model/1",
+  "name": "glm_loop",
+  "describes": "GLM-5.4 743B. 78 physical layers run as 106: layers 26-53 run twice, the second time over the first pass's keys and values plus a 128-token window. MLA with 21 full DSA indexers and 57 shared selections, 3 dense MLPs then 75 MoE layers with top-8 of 256 sigmoid-routed experts and one shared expert. Layer 78 is the MTP drafter; 24-layer vision encoder.",
+  "match": {
+    "model_type": [
+      "glm_loop"
+    ]
+  },
+  "prefix": "model.language_model.",
+  "roles": [
+    {
+      "role": "mtp_experts",
+      "match": "^model\\.language_model\\.layers\\.78\\.mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "^model\\.language_model\\.layers\\.78\\.(eh_proj|self_attn\\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|o_proj|indexer\\.(wq_b|wk))|mlp\\.shared_experts\\.(gate|up|down)_proj)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "^model\\.language_model\\.layers\\.78\\.((enorm|hnorm|shared_head\\.norm|input_layernorm|post_attention_layernorm|self_attn\\.(q_a_layernorm|kv_a_layernorm|indexer\\.weights_proj))\\.weight|self_attn\\.indexer\\.k_norm\\.(weight|bias)|mlp\\.gate\\.(weight|e_score_correction_bias))$",
+      "kind": "exact"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.o_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "indexer",
+      "match": "{layer}self_attn\\.indexer\\.(wq_b|wk)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}self_attn\\.indexer\\.weights_proj\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}mlp\\.shared_experts\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}mlp\\.experts\\.\\d+\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "router",
+      "match": "{layer}mlp\\.gate\\.(weight|e_score_correction_bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "linear_gate",
+      "match": "^loop_region_gate_1_\\d+\\.(weight|bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}((input_layernorm|post_attention_layernorm|self_attn\\.(q_a_layernorm|kv_a_layernorm))\\.weight|self_attn\\.indexer\\.k_norm\\.(weight|bias))$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed_tokens\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    },
+    {
+      "role": "vision",
+      "match": "^model\\.visual\\.",
+      "kind": "exact"
+    }
+  ],
+  "linear_roles": {
+    "self_attn.q_a_proj": "attn",
+    "self_attn.q_b_proj": "attn",
+    "self_attn.kv_a_proj_with_mqa": "attn",
+    "self_attn.kv_b_proj": "attn",
+    "self_attn.o_proj": "attn",
+    "self_attn.indexer.wq_b": "indexer",
+    "self_attn.indexer.wk": "indexer",
+    "self_attn.indexer.weights_proj": "linear_gate",
+    "mlp.gate_proj": "mlp",
+    "mlp.up_proj": "mlp",
+    "mlp.down_proj": "mlp",
+    "mlp.shared_experts.gate_proj": "shared",
+    "mlp.shared_experts.up_proj": "shared",
+    "mlp.shared_experts.down_proj": "shared",
+    "eh_proj": "mtp_fc"
+  },
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": [
+      "mlp.shared_experts.gate_proj",
+      "mlp.shared_experts.up_proj"
+    ]
+  },
+  "engine_groups": [
+    [
+      "self_attn.q_a_proj",
+      "self_attn.kv_a_proj_with_mqa"
+    ],
+    [
+      "mlp.gate_proj",
+      "mlp.up_proj"
+    ],
+    [
+      "mlp.shared_experts.gate_proj",
+      "mlp.shared_experts.up_proj"
+    ]
+  ],
+  "engine_groups_note": "Projections reading the same input vector share one width and one rotated 8-bit activation.",
+  "budget": {
+    "groups": {
+      "self_attn.q_a_proj": "mla_in",
+      "self_attn.kv_a_proj_with_mqa": "mla_in",
+      "self_attn.q_b_proj": "mla_q",
+      "self_attn.kv_b_proj": "mla_kv",
+      "self_attn.o_proj": "attn_out",
+      "self_attn.indexer.wq_b": "idx",
+      "self_attn.indexer.wk": "idx",
+      "mlp.gate_proj": "mlp_in",
+      "mlp.up_proj": "mlp_in",
+      "mlp.down_proj": "mlp_out",
+      "mlp.shared_experts.gate_proj": "sh_in",
+      "mlp.shared_experts.up_proj": "sh_in",
+      "mlp.shared_experts.down_proj": "sh_out"
+    },
+    "group_patterns": []
+  },
+  "architecture": {
+    "code_path": "glm_loop",
+    "transformers_module": "transformers.models.glm_loop.modeling_glm_loop",
+    "classes": {
+      "layer": "GlmLoopDecoderLayer",
+      "norm": "GlmLoopRMSNorm",
+      "rotary": "GlmLoopRotaryEmbedding",
+      "inmemory_model": null
+    },
+    "text_config": "text_config",
+    "layer_types": {
+      "indexed_attention": "create_causal_mask"
+    },
+    "default_layer_type": "indexed_attention",
+    "layer_types_key": "indexer_types",
+    "moe": true,
+    "experts": {
+      "module": "mlp.experts",
+      "router": "mlp.gate",
+      "layout": "per_expert_checkpoint"
+    },
+    "routers": {
+      "GlmLoopTopkRouter": "sigmoid_bias_group_topk_scaled"
+    },
+    "fp32_params": [
+      "self_attn.indexer.weights_proj.weight"
+    ],
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": {
+      "prefix": "model.language_model.layers.78.",
+      "marker": "model.language_model.layers.78.eh_proj.weight",
+      "layers_key": "num_nextn_predict_layers",
+      "layer_type": "indexed_attention",
+      "layers": [
+        1
+      ],
+      "kind": "glm_layer_mtp"
+    },
+    "no_grad_linears": [
+      "self_attn.indexer.wq_b",
+      "self_attn.indexer.wk",
+      "self_attn.indexer.weights_proj"
+    ],
+    "inmemory": false,
+    "carry_stream": {
+      "kind": "loop_latents",
+      "loop_start_keys": [
+        "loop_prelude_layers"
+      ],
+      "loop_count_keys": [
+        "loop_layers"
+      ],
+      "loop_passes_keys": [
+        "loop_cycles"
+      ],
+      "default_carry_mult": 2,
+      "extra_width": "(get('loop_layers', 28) + 1) * (get('kv_lora_rank', 512) + get('qk_rope_head_dim', 64)) + 8 * 1024",
+      "extra_width_note": "latents per loop layer, plus one selection bit per position for up to 8192 tokens in 7 index groups and the current one"
+    },
+    "code_path_note": "fitq.convert.families.glm_loop.GlmLoopArch: the loop schedule (layer, pass), the carried first-pass latents and selections, and the loop gates",
+    "transformers_min": "5.28.0",
+    "loop_gate": "loop_region_gate_1_{cycle}"
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "n_routed_experts",
+      "num_local_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "num_nextn_predict_layers"
+    ]
+  },
+  "recipe": {
+    "rot_in_max": 1024
+  },
+  "recipe_note": "rot_in_max 1024 keeps input-rotation blocks compatible with multi-GPU tensor splits.",
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": "[gMASK]<sop>",
+    "turn_start": null,
+    "turn_end": null,
+    "roles": {
+      "system": "<|system|>",
+      "user": "<|user|>",
+      "assistant": "<|assistant|>",
+      "tool": "<|observation|>"
+    },
+    "roles_note": "a turn is its role token followed by the text, no end marker: the next role token (or <|endoftext|>) ends it",
+    "think_start": "<think>",
+    "think_end": "</think>",
+    "tool_call": {
+      "syntax": "glm_xml_args",
+      "start": "<tool_call>",
+      "end": "</tool_call>",
+      "arg_key": [
+        "<arg_key>",
+        "</arg_key>"
+      ],
+      "arg_value": [
+        "<arg_value>",
+        "</arg_value>"
+      ],
+      "tools_start": "<tools>",
+      "tools_end": "</tools>",
+      "response": [
+        "<tool_response>",
+        "</tool_response>"
+      ]
+    },
+    "stop": [
+      "<|endoftext|>",
+      "<|user|>",
+      "<|observation|>"
+    ],
+    "thinking_switch": null,
+    "thinking_note": "no thinking switch: the generation prompt always opens <think>; an assistant turn without reasoning is rendered <think></think>; clear_thinking (default false) drops the thinking of turns before the last user turn",
+    "effort_switch": {
+      "name": "reasoning_effort",
+      "values": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default": "max"
+    },
+    "effort_note": "the template renders '<|system|>Reasoning Effort: Low|High|Max' first; any value other than low / high gives Max"
+  },
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 0,
+      "presence_penalty": 0.0
+    },
+    "template_kwargs": {
+      "reasoning_effort": "max"
+    },
+    "source": "zai-org/GLM-5.4 generation_config.json and chat_template.jinja",
+    "think_max_new": 16384,
+    "think_max_len": 32768
+  },
+  "memory": {
+    "kv_bytes_per_token": "2 * ((num_hidden_layers + num_nextn_predict_layers) * (kv_lora_rank + qk_rope_head_dim) + (count('full') + num_nextn_predict_layers) * index_head_dim)",
+    "kv_bytes_per_token_check": {
+      "bytes": 96640,
+      "source": "BF16 MLA latents and RoPE on the 78 first-pass layers and the drafter, plus index keys on 22 full layers including MTP."
+    },
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "model.language_model.layers.78.",
+        "model.visual."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "kv_replicated": true,
+    "state_gib_per_seq": 0.0039,
+    "kv_note": "The second pass of layers 26-53 keeps a 128-token window per sequence (state_gib_per_seq), not a full-length cache.",
+    "applications": [
+      {
+        "layers": [
+          26,
+          53
+        ],
+        "count": 2
+      }
+    ]
+  },
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [],
+    "row_sharded": [
+      ".wq_b"
+    ],
+    "replicated": [
+      "eh_proj",
+      "self_attn.indexer.weights_proj",
+      "self_attn.indexer.wk",
+      "self_attn.kv_a_proj_with_mqa",
+      "self_attn.q_a_proj"
+    ]
+  }
+}

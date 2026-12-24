@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FITQ_DIR = ROOT / "fitq"
 
 ORCHESTRATION_FILES = (
-    FITQ_DIR / "budget" / "auto_sensitivity.py",
+    FITQ_DIR / "budget" / "fisher_sens.py",
     FITQ_DIR / "convert" / "driver.py",
     FITQ_DIR / "convert" / "hout.py",
     FITQ_DIR / "budget" / "automap.py",
@@ -29,7 +29,6 @@ MAX_FAMILY_CORE_LINES = 1500
 FAMILY_CORE_FILES = (
     FITQ_DIR / "convert" / "settings.py",
     FITQ_DIR / "convert" / "hf_generic.py",
-    FITQ_DIR / "convert" / "arch.py",
 )
 
 
@@ -113,7 +112,6 @@ def test_a8_module_has_clean_boundaries():
     ]
     assert def_files == ["fitq/convert/a8.py"], f"duplicate quantize_activation_a8 definitions: {def_files}"
     assert "fitq.convert.a8" in _imported_modules(FITQ_DIR / "eval.py")
-    assert "fitq.convert.a8" in _imported_modules(FITQ_DIR / "budget" / "auto_sensitivity.py")
 
 
 def test_single_source_of_truth_definitions_and_wiring():
@@ -147,21 +145,19 @@ def test_single_source_of_truth_definitions_and_wiring():
         ]
         assert def_files == ["fitq/budget/memory.py"], f"{sym} must be defined only in fitq/budget/memory.py: {def_files}"
 
-    # 4. solve.py is a thin backward-compatible shim over solver.py
-    solve_lines = len((FITQ_DIR / "budget" / "solve.py").read_text(encoding="utf-8").splitlines())
-    assert solve_lines <= 30, f"fitq/budget/solve.py should stay a thin shim (got {solve_lines} lines)"
-    assert "fitq.budget.solver" in _imported_modules(FITQ_DIR / "budget" / "solve.py")
+    # 4. Legacy solve.py shim removed; solver.py is the single budget solver module
+    assert not (FITQ_DIR / "budget" / "solve.py").exists()
+    assert (FITQ_DIR / "budget" / "solver.py").is_file()
 
     # 5. Required cross-file sharing wiring
     for rel, required_mod in (
-        ("fitq/budget/auto_sensitivity.py", "fitq.convert.runner"),
+        ("fitq/budget/fisher_sens.py", "fitq.convert.runner"),
         ("fitq/convert/hout.py", "fitq.convert.runner"),
         ("fitq/eval.py", "fitq.convert.runner"),
         ("fitq/convert/driver.py", "fitq.convert.runner"),
         ("fitq/convert/runtime/streamio.py", "fitq.convert.runner"),
         ("fitq/text/ingest.py", "fitq.text.schema"),
-        ("fitq/text/self_calib.py", "fitq.text.schema"),
-        ("fitq/budget/auto_sensitivity.py", "fitq.text.schema"),
+        ("fitq/budget/sens_clean.py", "fitq.text.schema"),
         ("fitq/eval.py", "fitq.text.schema"),
         ("fitq/quantize.py", "fitq.text.schema"),
         ("fitq/plan.py", "fitq.budget.solver"),
@@ -277,7 +273,7 @@ def _make_synthetic_archetype(model_dir: Path, kind: str) -> Path:
 
 
 @pytest.mark.parametrize("kind", ["dense", "moe", "looped_moe"])
-@pytest.mark.parametrize("mode", ["bpw", "vram"])
+@pytest.mark.parametrize("mode", ["bpw", "size"])
 def test_cross_command_budget_parity_plan_quantize_automap(tmp_path: Path, kind: str, mode: str):
     """plan.compute_plan, quantize._build_plan_with_automap, and automap.generate resolve identical budgets & maps."""
     from fitq import plan as plan_mod, quantize as quant_mod
@@ -287,18 +283,18 @@ def test_cross_command_budget_parity_plan_quantize_automap(tmp_path: Path, kind:
     cdir = _make_prebuilt_calib(tmp_path / f"calib_{kind}")
     out_dir = tmp_path / f"out_{kind}_{mode}"
 
-    common = ["--model", str(mdir), "--quality", "standard", "--allow-lowbit"]
+    common = ["--model", str(mdir)]
     if mode == "bpw":
         target_args = ["--bpw", "4.0"]
-        am_kw = {"bpw": 4.0, "quality": "standard", "allow_lowbit": True}
+        am_kw = {"bpw": 4.0, "fmt": "2.0-dev"}
     else:
-        target_args = ["--vram", "8", "--context", "4096"]
-        am_kw = {"vram_gib": 8.0, "context_tokens": 4096, "quality": "standard", "allow_lowbit": True}
+        target_args = ["--size", "0.01G"]
+        am_kw = {"target_gb": 0.01, "fmt": "2.0-dev"}
 
     p_args = plan_mod.parser().parse_args([*common, *target_args])
     p_res = plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_args))
 
-    q_args = quant_mod.parser().parse_args([*common, *target_args, "--out", str(out_dir), "--text", str(cdir), "--dry-run"])
+    q_args = quant_mod.parser().parse_args([*common, *target_args, "--out", str(out_dir), "--calib", str(cdir), "--dry-run"])
     q_plan, q_map = quant_mod._build_plan_with_automap(q_args)
 
     am_res = automap.generate(mdir, **am_kw)
@@ -307,7 +303,7 @@ def test_cross_command_budget_parity_plan_quantize_automap(tmp_path: Path, kind:
     q_sum = q_plan["auto_width_map"]
     a_sum = am_res["summary"]
 
-    for field in ("target_bpw", "predicted_bpw", "predicted_gb", "head_width", "needs_lowbit", "lowbit_params"):
+    for field in ("target_bpw", "predicted_bpw", "predicted_gb", "head_width"):
         assert p_sum[field] == a_sum[field], f"{kind}/{mode}: plan vs automap mismatch on {field}"
         assert q_sum[field] == a_sum[field], f"{kind}/{mode}: quantize vs automap mismatch on {field}"
     assert p_res["width_map"] == am_res["width_map"]
@@ -322,13 +318,11 @@ def test_cross_command_shared_refusal_gates(tmp_path: Path):
     cdir = _make_prebuilt_calib(tmp_path / "calib_refuse")
     out_dir = tmp_path / "out_refuse"
 
-    p_speed = plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--prefer-speed"])
-    with pytest.raises(plan_mod.PlanError, match="--prefer-speed"):
-        plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_speed))
-    with pytest.raises(quant_mod.QuantizeError, match="--prefer-speed"):
-        quant_mod.build_plan(quant_mod.parser().parse_args([
-            "--model", str(mdir), "--bpw", "4.0", "--prefer-speed", "--out", str(out_dir), "--text", str(cdir), "--dry-run",
-        ]))
+    # Removed --prefer-speed rejected by both plan and quantize parsers
+    with pytest.raises(SystemExit):
+        plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--prefer-speed"])
+    with pytest.raises(SystemExit):
+        quant_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--prefer-speed", "--out", str(out_dir)])
 
     p_multi = plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--target-gb", "1.0"])
     with pytest.raises(plan_mod.PlanError, match="at most one"):

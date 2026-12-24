@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Unit & planted-fault tests for --max-host-ram, layer.py dense dedup/live-VRAM offload, and model-agnostic history detection."""
+"""Unit & planted-fault tests for --max-host-ram, layer.py dense dedup/live-VRAM offload, and FP64 Gram helpers."""
 from __future__ import annotations
 
 import json
@@ -13,9 +13,7 @@ import torch
 import torch.nn as nn
 from safetensors.numpy import save_file
 
-from fitq import eval_shards as fq_eval_shards
 from fitq import quantize as fq_quantize
-from fitq.budget.probe_math import _default_stream_ram_cap_bytes
 from fitq.convert import layer as fq_layer
 from fitq.convert import runner as fq_runner
 
@@ -60,30 +58,33 @@ def test_max_host_ram_caps_available_ram_and_sens_stream_budget(tmp_path: Path, 
     monkeypatch.delenv("FITQ_MAX_HOST_RAM_BYTES", raising=False)
 
     # Sensitivity stream RAM cap honors both --max-host-ram and FITQ_SENS_STREAM_RAM_CAP_BYTES
+    def _stub_default_cap(avail: int, shards: int, **_kw) -> int:
+        return max(0, int(avail) // max(1, int(shards)) // 2)
+
     uncapped_s = fq_runner.resolve_sens_stream_ram_cap_bytes(
-        256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_default_stream_ram_cap_bytes,
+        256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_stub_default_cap,
     )
     capped_s = fq_runner.resolve_sens_stream_ram_cap_bytes(
-        256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_default_stream_ram_cap_bytes,
+        256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_stub_default_cap,
         max_host_ram_bytes=64 << 30,
     )
     assert capped_s < uncapped_s
     # Explicit FITQ_SENS_STREAM_RAM_CAP_BYTES tighter than --max-host-ram wins
     tight_env = fq_runner.resolve_sens_stream_ram_cap_bytes(
-        256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_default_stream_ram_cap_bytes,
+        256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_stub_default_cap,
         raw_env_cap=str(2 << 30), max_host_ram_bytes=64 << 30,
     )
     assert tight_env == 2 << 30
     # Explicit FITQ_SENS_STREAM_RAM_CAP_BYTES larger than --max-host-ram/shards is clamped by --max-host-ram
     clamped_env = fq_runner.resolve_sens_stream_ram_cap_bytes(
-        256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_default_stream_ram_cap_bytes,
+        256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_stub_default_cap,
         raw_env_cap=str(32 << 30), max_host_ram_bytes=64 << 30,
     )
     assert clamped_env == 16 << 30
     # Planted-fault RED control: invalid FITQ_SENS_STREAM_RAM_CAP_BYTES raises
     with pytest.raises(ValueError, match="FITQ_SENS_STREAM_RAM_CAP_BYTES"):
         fq_runner.resolve_sens_stream_ram_cap_bytes(
-            256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_default_stream_ram_cap_bytes,
+            256 << 30, 4, extra_per_shard_bytes=0, shm_cache_bytes=0, default_cap_fn=_stub_default_cap,
             raw_env_cap="not_an_int",
         )
 
@@ -125,8 +126,8 @@ def test_quantize_cli_max_host_ram_threads_into_plan_and_sensitivity_argv(tmp_pa
     }), encoding="utf-8")
 
     args = fq_quantize.parser().parse_args([
-        "--model", str(m), "--bpw", "4.0", "--quality", "max",
-        "--out", str(tmp_path / "out"), "--text", str(cdir),
+        "--model", str(m), "--bpw", "4.0", "--sensitivity-method", "fisher",
+        "--out", str(tmp_path / "out"), "--calib", str(cdir),
         "--max-host-ram", "64G", "--dry-run",
     ])
     plan = fq_quantize.build_plan(args)
@@ -138,7 +139,7 @@ def test_quantize_cli_max_host_ram_threads_into_plan_and_sensitivity_argv(tmp_pa
 
     # Planted-fault RED control: invalid --max-host-ram refuses with QuantizeError
     bad_args = fq_quantize.parser().parse_args([
-        "--model", str(m), "--bpw", "4.0", "--out", str(tmp_path / "out2"), "--text", str(cdir),
+        "--model", str(m), "--bpw", "4.0", "--out", str(tmp_path / "out2"), "--calib", str(cdir),
         "--max-host-ram", "nope", "--dry-run",
     ])
     with pytest.raises(fq_quantize.QuantizeError, match="--max-host-ram"):
@@ -168,10 +169,10 @@ def test_layer_classify_dense_linear_dedup_and_no_hardcoded_24576():
         def __init__(self):
             self.would = {}
 
-        def decide(self, role, cur, share, nbytes, numel, mapped=False):
+        def decide(self, role, cur, share, nbytes, numel, mapped=False, **kwargs):
             if share < 0.5:
                 return "exact", {"protected": "exact", "protect_from": "plain8", "protect_why": "tiny", "share": share, "delta_bytes": 0}
-            return "plain8", {"protected": "plain8", "protect_from": "t4", "protect_why": "floor", "share": share, "delta_bytes": 16}
+            return "plain8", {"protected": "plain8", "protect_from": "fq4", "protect_why": "floor", "share": share, "delta_bytes": 16}
 
     layer = _FakeLayer()
     hres = {
@@ -194,7 +195,6 @@ def test_layer_classify_dense_linear_dedup_and_no_hardcoded_24576():
     }
     ctx = types.SimpleNamespace(
         settings=None,
-        attn_plain8=False,
         choice_of=lambda role, unit: "plain8",
         protect=_FakeProtect(),
         width_choice={},
@@ -204,7 +204,7 @@ def test_layer_classify_dense_linear_dedup_and_no_hardcoded_24576():
         shared_expert_inputs=set(),
         experts_module="mlp.experts",
         in_rot_shared=False,
-        sign_groups={},
+        keep_orig=False,
     )
     st_fake = types.SimpleNamespace(
         linear_role=lambda name, l: "attn",
@@ -224,50 +224,6 @@ def test_layer_classify_dense_linear_dedup_and_no_hardcoded_24576():
     assert unit_q == "model.layers.0.self_attn.q_proj"
     assert ent_q is not None and ent_q["c"] == "plain8"
     assert pstat_q is not None and pstat_q["protect_why"] == "floor"
-
-
-def test_model_dir_uses_eager_or_history_via_settings_without_hardcoded_family(tmp_path: Path):
-    """_model_dir_uses_eager_or_history derives history from ModelSettings carry_stream (zero hardcoded family names)."""
-    mdir = tmp_path / "custom_attn_res"
-    mdir.mkdir()
-    (mdir / "config.json").write_text(json.dumps({
-        "model_type": "_custom_future_attn_res",
-        "num_hidden_layers": 8,
-        "hidden_size": 256,
-    }), encoding="utf-8")
-    prof_path = tmp_path / "custom_attn_res.json"
-    prof_path.write_text(json.dumps({
-        "format": "fitq-model/1",
-        "name": "_custom_future_attn_res",
-        "match": {"model_type": ["_custom_future_attn_res"]},
-        "prefix": "model.",
-        "roles": [],
-        "linear_roles": {},
-        "rounding": {"onesided": [], "shared_expert_inputs": []},
-        "engine_groups": [],
-        "budget": {"groups": {}, "group_patterns": []},
-        "architecture": {
-            "code_path": "decoder",
-            "transformers_module": None,
-            "classes": {},
-            "text_config": None,
-            "layer_types": {"full_attention": "create_causal_mask"},
-            "default_layer_type": "full_attention",
-            "moe": False,
-            "embedding": "embed_tokens.weight",
-            "final_norm": "norm.weight",
-            "head": "lm_head.weight",
-            "drafting": None,
-            "no_grad_linears": [],
-            "inmemory": False,
-            "carry_stream": {"kind": "attn_res"},
-        },
-        "config_keys": {"layers": ["num_hidden_layers"], "hidden_size": ["hidden_size"]},
-        "chat_template": {"file": None, "roles": {}, "tool_call": {}, "stop": []},
-        "sampling": {"thinking": None, "plain": None, "template_kwargs": {}, "source": "test"},
-        "memory": {"kv_bytes_per_token": "0", "state_gib_per_seq": 0.0, "runtime_base_gib": 1.0},
-    }), encoding="utf-8")
-    assert fq_eval_shards._model_dir_uses_eager_or_history(mdir, model_settings=prof_path) is True
 
 
 def test_fp64_gram_add_and_blocked_symmetrize_exact():

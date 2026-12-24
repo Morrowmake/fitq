@@ -147,12 +147,12 @@ def test_eval_cli_dump_flips_parity_zero_bit_when_omitted_and_zero_flip_control(
 
     rep_without = evaluate_checkpoint(
         orig_dir, q_pert, [str(tdir)], rows=4, seq_len=16,
-        activation="a16", device="cpu", dtype="fp32", teacher_noise=False, quiet=True,
+        activation="a16", device="cpu", dtype="fp32", quiet=True,
     )
     flips_p = tmp_path / "pert_flips.jsonl"
     rep_with = evaluate_checkpoint(
         orig_dir, q_pert, [str(tdir)], rows=4, seq_len=16,
-        activation="a16", device="cpu", dtype="fp32", teacher_noise=False, quiet=True,
+        activation="a16", device="cpu", dtype="fp32", quiet=True,
         dump_flips=flips_p,
     )
 
@@ -180,7 +180,7 @@ def test_eval_cli_dump_flips_parity_zero_bit_when_omitted_and_zero_flip_control(
     flips_zero = tmp_path / "zero_flips.jsonl"
     rep_zero = evaluate_checkpoint(
         orig_dir, q_exact, [str(tdir)], rows=4, seq_len=16,
-        activation="a16", device="cpu", dtype="fp32", teacher_noise=False, quiet=True,
+        activation="a16", device="cpu", dtype="fp32", quiet=True,
         dump_flips=flips_zero,
     )
     assert rep_zero["metrics"]["hc_flips"] == 0

@@ -91,11 +91,12 @@ def test_drafter_folder_output_and_verify(tmp_path: Path):
 
     names = {"layers": "model.layers.", "experts": "mlp.experts",
              "embedding": "model.embed_tokens.weight", "head": "lm_head.weight"}
-    tgt = tmp_path / "target.fitq"
+    tgt = tmp_path / "target_ckpt"
+    tgt.mkdir()
     hx.write(
         tgt,
         [ExactTensor(name="lm_head.weight", tensor=torch.ones(16, 16, dtype=torch.bfloat16), role="head")],
-        {"snapshot": "1.0", "partial": None, "names": names, "model": {"model_type": "qwen3", "config_sha256": "a" * 64}},
+        {"snapshot": "2.0-dev", "partial": None, "names": names, "model": {"model_type": "qwen3", "config_sha256": "a" * 64}},
         spool_dir=tmp_path,
     )
     dsrc = tmp_path / "dsrc"
@@ -115,8 +116,9 @@ def test_drafter_folder_output_and_verify(tmp_path: Path):
         "--linear", "plain8", "--device", "cpu",
     ])
     assert rc == 0
-    assert (out_folder / "drafter.fitq").is_file()
-    assert (out_folder / "drafter.fitq.sha256").is_file()
+    assert (out_folder / "fitq_manifest.json").is_file()
+    assert (out_folder / "model.safetensors").is_file()
+    assert (out_folder / "fitq_manifest.json.sha256").is_file()
     rec = verify_target(out_folder)
     assert rec["ok"] is True
     assert rec["is_drafter"] is True
@@ -247,8 +249,10 @@ def test_r2_c1_c2_driver_ends_too_scoping_and_finish_layer_down_proj():
     assert first_store is not None and first_load is not None
     assert first_store < first_load, f"ends_too loaded at L{first_load} before assigned at L{first_store}"
 
-    # C2: finish_layer SimpleNamespace must provide both gate_up_proj and down_proj
-    assert "down_proj=torch.empty(E, D, I, device=\"meta\")" in text
+    # C2: finish_layer commits saved MoE layers via _commit_moe_saved(..., E, I, I2, D, ...)
+    assert "_commit_moe_saved(" in text
+    moe_pipe_src = (Path(__file__).resolve().parents[1] / "fitq" / "convert" / "moe_pipe.py").read_text(encoding="utf-8")
+    assert "def commit_saved_moe_layer(" in moe_pipe_src
 
 
 def test_r2_c3_rotate_blocks_subblock_matches_full_v_matrix():
@@ -316,7 +320,7 @@ def test_r2_c4_deepseek_v41_engram_grad_and_thread_local():
 def test_r2_h5_grouped_experts_non_mult8_and_empty_and_grad():
     import torch.nn as nn
     import torch.nn.functional as F
-    from fitq.convert.arch import grouped_experts_forward
+    from fitq.convert.families import grouped_experts_forward
 
     class _DummyExperts(nn.Module):
         def __init__(self, E=4, D=16, I=12):
@@ -364,7 +368,6 @@ def test_r2_h6_settings_peek_reads_headers_only_json(tmp_path):
 
 
 def test_r2_h7_deepseek_v41_kv_bytes_per_token_and_extract_kv_spec():
-    from fitq.budget.memory import extract_kv_spec
     from fitq.convert.settings import DIR, load
 
     st = load(DIR / "deepseek_v41.json")
@@ -384,20 +387,16 @@ def test_r2_h7_deepseek_v41_kv_bytes_per_token_and_extract_kv_spec():
     }
     tc = cfg["text_config"]
     assert st.kv_bytes_per_token(tc) == 2560
-    spec = extract_kv_spec(cfg, st)
-    assert spec["kv_caches"] is None
-    assert spec["kv_bytes_per_token"]["bf16"] == 2560
-    assert spec["kv_replicated"] is True
 
 
 def test_r2_h8_encode_table_streamed_bit_exact():
-    from fitq.format.tables import encode_table_streamed, int6_rows, int8_rows
+    from fitq.format.tables import encode_table_streamed, int8_rows
 
     torch.manual_seed(7)
     E = torch.randn(100, 64, dtype=torch.float32)
     E[5].zero_()  # exercise SCALE_FLOOR inside chunked encoding too
 
-    for choice, ref_fn in (("int8row", int8_rows), ("int6row", int6_rows)):
+    for choice, ref_fn in (("int8row", int8_rows),):
         ref, _ = ref_fn("tbl.weight", E, role="table")
         got = encode_table_streamed(
             "tbl.weight", (100, 64),
@@ -416,8 +415,9 @@ def test_r2_h9_verify_32bit_sign_pad_negative_scale_and_source_files(tmp_path):
     from fitq.format.tables import TableRowsTensor
     from fitq.verify import VerifyError, verify_target
 
-    # 1. Negative finite FP16 scale must be ACCEPTED per SPEC §5.1-§5.3/§11.1
-    f_neg = tmp_path / "neg_scale.fitq"
+    # 1. Negative finite FP16 scale must be ACCEPTED per SPEC
+    f_neg = tmp_path / "neg_scale_ckpt"
+    f_neg.mkdir()
     rec_neg = TableRowsTensor(
         "model.embed_tokens.weight", "int8row", (4, 16),
         torch.tensor([-0.5, 0.25, -1.0, 0.125], dtype=torch.float16),
@@ -430,7 +430,7 @@ def test_r2_h9_verify_32bit_sign_pad_negative_scale_and_source_files(tmp_path):
         "embedding": "model.embed_tokens.weight",
         "head": "lm_head.weight",
     }
-    meta = {"snapshot": "1.0", "partial": None, "names": names_d, "model": {"model_type": "qwen3"}}
+    meta = {"snapshot": "2.0-dev", "partial": None, "names": names_d, "model": {"model_type": "qwen3"}}
     w = DirectWriter(f_neg, hx.Names.of(names_d))
     w.plan(rec_neg)
     w.begin(meta)
@@ -440,60 +440,45 @@ def test_r2_h9_verify_32bit_sign_pad_negative_scale_and_source_files(tmp_path):
     assert res["ok"] is True
 
     # 2. Non-zero unused pad bit in byte 2 of 32-bit sign word (n=16, divisible by 8, NOT 32!) must FAIL
-    f_sig = tmp_path / "bad_sign_pad.fitq"
+    f_sig = tmp_path / "bad_sign_pad_ckpt"
+    f_sig.mkdir()
     rec_sig = SignVector("L0.in.foo", torch.zeros(16, dtype=torch.bool), block=16)
     w2 = DirectWriter(f_sig, hx.Names.of(names_d))
     w2.plan(rec_sig)
     w2.begin(meta)
     w2.put(rec_sig)
     w2.finish()
-    # Patch bit 16 (byte 2) of the 4-byte sign word and recompute header + tensor sha so ONLY pad-bit check catches it
-    raw = bytearray(f_sig.read_bytes())
-    h_len = int.from_bytes(raw[8:16], "little")
-    base = 16 + h_len
-    hdr = json.loads(raw[16:base].decode("utf-8"))
+    # Patch bit 16 (byte 2) of the 4-byte sign word and recompute shard + tensor sha + manifest so ONLY pad-bit check catches it
+    import shutil
+
+    hdr = json.loads((f_sig / hx.MANIFEST_NAME).read_text(encoding="utf-8"))
     tname = next(iter(hdr["tensors"]))
-    off, nb = hdr["tensors"][tname]["parts"]["bits"]
-    assert nb == 4
-    raw[base + off + 2] = 0x01  # bit 16 is unused pad for n=16!
-    tsha = hashlib.sha256(bytes(raw[base + off : base + off + nb])).hexdigest()
-    hdr["meta"]["tensor_sha256"][tname] = tsha
-    if "signature" in hdr["meta"]:
-        hdr["meta"]["signature"] = "0" * 64
-    hdr_bytes = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    if "weights_sha256" in hdr["meta"]:
-        hdr["meta"]["weights_sha256"] = hx.stored_weights_sha256(hdr_bytes)
-        hdr_bytes = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    if "signature" in hdr["meta"]:
-        _, sig_hex = hx.stored_signature10(hdr_bytes)
-        hdr["meta"]["signature"] = sig_hex
-        hdr_bytes = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    pad_len = (-(16 + len(hdr_bytes))) % 64
-    hdr_bytes += b" " * pad_len
-    out_bytes = raw[:8] + len(hdr_bytes).to_bytes(8, "little") + hdr_bytes + raw[base:]
-    f_sig.write_bytes(bytes(out_bytes))
+    si = int(hdr["tensors"][tname]["shard"])
+    shard_meta = hdr["meta"]["shards"][si]
+    shard_path = f_sig / shard_meta["file"]
+    with open(shard_path, "rb") as sf:
+        doff, st_hdr, _ = hx.read_safetensors_header(sf, shard_path.stat().st_size, shard_path.name)
+    st_key = hdr["tensors"][tname]["parts"]["bits"]
+    b0, b1 = st_hdr[st_key]["data_offsets"]
+    assert (b1 - b0) == 4
+    raw = bytearray(shard_path.read_bytes())
+    raw[doff + b0 + 2] = 0x01  # bit 16 is unused pad for n=16!
+    shard_bytes = bytes(raw)
+    shard_path.write_bytes(shard_bytes)
+    shard_meta["sha256"] = hashlib.sha256(shard_bytes).hexdigest()
+    hdr["meta"]["tensor_sha256"][tname] = hashlib.sha256(shard_bytes[doff + b0 : doff + b1]).hexdigest()
+    new_meta = {k: v for k, v in hdr["meta"].items() if k not in ("weights_sha256", "signature")}
+    (f_sig / hx.MANIFEST_NAME).write_bytes(hx.header10_text(new_meta, hdr["tensors"]))
     with pytest.raises(VerifyError, match="unused sign pad bits"):
         verify_target(f_sig, require_folder_files=False)
 
-    # 3. Malformed meta.source_files must be rejected even on standalone .fitq (patch valid file header & re-sign)
-    f_bad_sf = tmp_path / "bad_sf.fitq"
-    raw3 = bytearray(f_neg.read_bytes())
-    h_len3 = int.from_bytes(raw3[8:16], "little")
-    base3 = 16 + h_len3
-    hdr3 = json.loads(raw3[16:base3].decode("utf-8"))
-    hdr3["meta"]["source_files"] = {"../escape.json": {"bytes": 1, "sha256": "0" * 64}}
-    if "signature" in hdr3["meta"]:
-        hdr3["meta"]["signature"] = "0" * 64
-    hb3 = json.dumps(hdr3, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    if "weights_sha256" in hdr3["meta"]:
-        hdr3["meta"]["weights_sha256"] = hx.stored_weights_sha256(hb3)
-        hb3 = json.dumps(hdr3, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    if "signature" in hdr3["meta"]:
-        _, sig3 = hx.stored_signature10(hb3)
-        hdr3["meta"]["signature"] = sig3
-        hb3 = json.dumps(hdr3, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    hb3 += b" " * ((-(16 + len(hb3))) % 64)
-    f_bad_sf.write_bytes(bytes(raw3[:8]) + len(hb3).to_bytes(8, "little") + hb3 + bytes(raw3[base3:]))
+    # 3. Malformed meta.source_files must be rejected even with require_folder_files=False (re-signed manifest)
+    f_bad_sf = tmp_path / "bad_sf_ckpt"
+    shutil.copytree(f_neg, f_bad_sf)
+    hdr3 = json.loads((f_bad_sf / hx.MANIFEST_NAME).read_text(encoding="utf-8"))
+    new_meta3 = {k: v for k, v in hdr3["meta"].items() if k not in ("weights_sha256", "signature")}
+    new_meta3["source_files"] = {"../escape.json": {"bytes": 1, "sha256": "0" * 64}}
+    (f_bad_sf / hx.MANIFEST_NAME).write_bytes(hx.header10_text(new_meta3, hdr3["tensors"]))
     with pytest.raises(VerifyError, match="source_files"):
         verify_target(f_bad_sf, require_folder_files=False)
 
@@ -565,16 +550,11 @@ def test_r2_medium_guards_prepacked_hout_ergo_pmvit_exact_stored_reader():
     assert "u" in ex_set and "u.weight" in ex_set
 
 
-def test_hout_expect_matches_fast_deltanet_kernels(tmp_path, monkeypatch):
-    """Stress-test catch: hout_expect() must call arith_record() so environments with
-    flash-linear-attention / causal-conv1d installed accept their own H_out manifests,
-    while still refusing mismatched kernel versions or sums/experts modes."""
-    from fitq.convert import hout as fitq_hout
+def test_hout_expect_matches_arithmetic(tmp_path):
     from fitq.convert.cli_args import hout_expect
     from fitq.convert.sources import HoutSource, InputError
 
-    fake_arith = {"experts": "off", "sums": "split", "fla": "0.6.0", "causal_conv1d": "1.7.0"}
-    monkeypatch.setattr(fitq_hout, "arith_record", lambda experts, sums="ieee": dict(fake_arith))
+    fake_arith = {"experts": "off", "sums": "split"}
 
     model_id = {"model_type": "qwen3_5_moe", "config_sha256": "a" * 64}
     rows_text = {"ids_sha256": "b" * 64, "rows": 16, "seq_len": 512}
@@ -589,19 +569,13 @@ def test_hout_expect_matches_fast_deltanet_kernels(tmp_path, monkeypatch):
         "files": {},
     }), encoding="utf-8")
 
-    # Same fast-kernel environment -> PASS
-    exp = hout_expect(model_id, rows_text, 0, 1, None, experts="off", sums="split")
+    # Same arithmetic -> PASS
+    exp = hout_expect(model_id, rows_text, 0, None, experts="off", sums="split")
     assert exp["arith"] == fake_arith
     src = HoutSource(hdir, legacy=False, expect=exp, experts_optional=False)
     assert src.manifest["arith"] == fake_arith
 
-    # Mismatched fla version -> REFUSE
-    monkeypatch.setattr(
-        fitq_hout,
-        "arith_record",
-        lambda experts, sums="ieee": {"experts": "off", "sums": "split", "fla": "0.5.0", "causal_conv1d": "1.7.0"},
-    )
-    exp_bad = hout_expect(model_id, rows_text, 0, 1, None, experts="off", sums="split")
+    exp_bad = hout_expect(model_id, rows_text, 0, None, experts="off", sums="ieee")
     with pytest.raises(InputError, match="arith"):
         HoutSource(hdir, legacy=False, expect=exp_bad, experts_optional=False)
 
@@ -640,25 +614,25 @@ def test_sampletext_builtin_verifier_text_and_coverage(tmp_path):
     tdir, tid = _make_pack(tmp_path / "calib", 4, "text")
     cdir, _ = _make_pack(tmp_path / "cov", 3, "coverage_pool", main_text_id=tid)
 
-    ids, trec = load_text(str(tdir), None, str(mdir), None)
+    ids, trec = load_text(str(tdir), str(mdir))
     assert ids.shape == (4, 16) and trec["text_id"] == tid
-    pool, crec = load_coverage(str(cdir), trec, ids, 4, str(mdir), None)
+    pool, crec = load_coverage(str(cdir), trec, ids, 4, str(mdir))
     assert pool.shape == (3, 16) and crec["rows"] == 3
 
     # Refusal: non-zero guard hit
     bad_g, _ = _make_pack(tmp_path / "bad_guard", 2, "text", guard_hits=1)
     with pytest.raises(InputError, match="guard"):
-        load_text(str(bad_g), None, str(mdir), None)
+        load_text(str(bad_g), str(mdir))
 
     # Refusal: wrong role (eval)
     bad_r, _ = _make_pack(tmp_path / "bad_role", 2, "eval")
     with pytest.raises(InputError, match="reserved"):
-        load_text(str(bad_r), None, str(mdir), None)
+        load_text(str(bad_r), str(mdir))
 
     # Refusal: mismatched main_text_id on coverage pool
     bad_c, _ = _make_pack(tmp_path / "bad_cov", 2, "coverage_pool", main_text_id="st1-deadbeef")
     with pytest.raises(InputError, match="belongs to text"):
-        load_coverage(str(bad_c), trec, ids, 4, str(mdir), None)
+        load_coverage(str(bad_c), trec, ids, 4, str(mdir))
 
     # ST-6: base_rows < rows on hx-sampletext/1 propagates into text record; omitted when absent
     assert "base_rows" not in trec
@@ -667,7 +641,7 @@ def test_sampletext_builtin_verifier_text_and_coverage(tmp_path):
     m_obj = json.loads(mp.read_text(encoding="utf-8"))
     m_obj["base_rows"] = 4
     mp.write_text(json.dumps(m_obj), encoding="utf-8")
-    _, trec_b = load_text(str(tdir_b), None, str(mdir), None)
+    _, trec_b = load_text(str(tdir_b), str(mdir))
     assert trec_b.get("base_rows") == 4
 
 
@@ -885,6 +859,8 @@ def test_default_corpora_gzip_ingest_and_auto_moe_coverage_sizing(tmp_path):
                     rec = {"category": cat, "text": f"{cat} sample {i} " + ("z" * 200)}
                 gz.write(json.dumps(rec) + "\n")
 
+    from fitq.text.schema import DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
+
     out_d = tmp_path / "packed"
     res = ti.ingest_calibration_text(
         [str(gz_p)],
@@ -893,7 +869,9 @@ def test_default_corpora_gzip_ingest_and_auto_moe_coverage_sizing(tmp_path):
         rows=20,
         extra_coverage_rows=20,
         seq_len=32,
-        domain_weights=dict(ti.DEFAULT_CALIB_DOMAIN_WEIGHTS),
+        pack_mode="single-doc",
+        target_tokens=0,
+        domain_weights=DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
         tokenizer=_StubTok(),
     )
     man = res["manifest"]
@@ -902,9 +880,9 @@ def test_default_corpora_gzip_ingest_and_auto_moe_coverage_sizing(tmp_path):
         "agentic": 8,
         "chat": 6,
         "code": 6,
-        "long_context": 5,
+        "long_context": 4,
         "multilingual": 6,
-        "stem": 5,
+        "stem": 6,
         "structured": 4,
     }
 
@@ -959,8 +937,8 @@ def test_gpu_bitstream_unpack_matches_cpu_bit_exact():
 
     N, K = 32, 32
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    for cname in ("t3", "t4", "t5", "t6"):
-        cc = code_choice(cname, snapshot="1.0")
+    for cname in ("fq1", "fq2", "fq3", "fq4", "fq5", "fq6"):
+        cc = code_choice(cname, snapshot="2.0-dev")
         ns = 256 // cc.V
         # Valid tail-biting rings (all-zero coarse + random fine nibbles for split)
         st = torch.zeros((N // 16, K // 16, ns), dtype=torch.int64)
@@ -1012,18 +990,18 @@ def test_unpack_fine_words_torch_parity_and_bad_pad_refusal():
 
 
 def test_eval_effective_batch_size_scaling(monkeypatch):
-    """_effective_batch_size respects explicit overrides and scales cleanly by free VRAM."""
+    """_effective_batch_size defaults to deterministic single-doc (1) regardless of free VRAM, honoring explicit overrides."""
     import fitq.eval as fe
 
     assert fe._effective_batch_size(6, 2048) == 6
-    assert fe._effective_batch_size(None, 2048, device=torch.device("cpu")) == 4
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cpu")) == 1
 
     monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 52 << 30)
-    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 16
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 1
     monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 30 << 30)
-    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 8
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 1
     monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 16 << 30)
-    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 4
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 1
 
 
 def test_qwen4_moe_settings_and_automap_source_files(tmp_path):
@@ -1076,7 +1054,7 @@ def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
     from fitq import quantize as fq
     from fitq.convert.driver import resolve_moe_cover_stop_at
 
-    # Synthetic MoE model with E=256, top_k=8, hidden_size=2048 -> _auto_moe_coverage_rows = 256 (> 128 base)
+    # Synthetic MoE model with E=256, top_k=8, hidden_size=2048 with automatic coverage
     m = tmp_path / "moe_256e"
     m.mkdir()
     (m / "config.json").write_text(
@@ -1119,17 +1097,15 @@ def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
         assert flag in argv, f"missing {flag} in {argv}"
         return argv[argv.index(flag) + 1]
 
-    # Case 1: Auto-sized coverage pool (128 base + 256 extra)
+    # Case 1: Auto-sized coverage pool (FITQ 2.0-dev default 512 base + 512 extra)
     a1 = fq.parser().parse_args(["--model", str(m), "--bpw", "4.0", "--out", str(tmp_path / "out1"), "--device", "cpu", "--dry-run"])
     plan1 = fq.build_plan(a1)
     ing1 = next(s for s in plan1["stages"] if s["name"] == "ingest")["config"]
     conv1 = next(s for s in plan1["stages"] if s["name"] == "convert")["argv"]
-    assert ing1["rows"] == 128 and ing1["extra_coverage_rows"] == 256
+    assert ing1["rows"] == 512 and ing1["extra_coverage_rows"] == 512
     cap1 = float(_arg_val(conv1, "--moe-cover-cap"))
     # Driver slicing formula: extra = int(round((cap - 1.0) * calib_n))
-    assert int(round((cap1 - 1.0) * 128)) == 256
-    # Planted control: default cap=2.0 would have truncated 256 -> 128!
-    assert int(round((2.0 - 1.0) * 128)) == 128 < 256
+    assert int(round((cap1 - 1.0) * ing1["rows"])) == ing1["extra_coverage_rows"]
     assert int(_arg_val(conv1, "--moe-cover-n")) == 4096
 
     # Case 2: Explicit --coverage-rows 300 with --calib-rows 128
@@ -1168,45 +1144,6 @@ def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
     assert resolve_moe_cover_stop_at(777, "auto", 2048) == 777
 
 
-def test_syav_fast_k2048_reachable_on_99kib_consumer_gpus(monkeypatch):
-    """Bug 2: syav_fast-eligible SyAv codes (t2/t2p5/t3) reach K=2048 on 99 KiB consumer GPUs,
-    while non-syav_fast modes retain the 1024 clamp below 115 KiB opt-in SMEM."""
-    import copy
-    import types
-    from fitq.format.codes import CodeChoice
-
-    def _mock_optin(optin_bytes: int):
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-        monkeypatch.setattr(
-            torch.cuda,
-            "get_device_properties",
-            lambda _dev: types.SimpleNamespace(shared_memory_per_block_optin=optin_bytes),
-        )
-
-    _mock_optin(99 * 1024)  # 101,376 bytes: sm_86 / sm_89 / sm_120 consumer GPUs
-    for cname in ("t2", "t2p5", "t3"):
-        pm = CodeChoice(cname, snapshot="1.0").pm
-        assert pm.syav_fast_ok() is True, f"{cname} must be syav_fast-eligible"
-        assert pm.fast32_max() == 2048, f"{cname} fast32_max must be 2048 on 99 KiB GPU"
-        assert pm.pass_kernel(2048) == "pmfast32", f"{cname} K=2048 must route to pmfast32 on 99 KiB GPU"
-
-    # Planted control 1: non-zero M2 disables syav_fast -> must stay clamped to 1024 on 99 KiB GPU
-    pm_ctrl = copy.deepcopy(CodeChoice("t2", snapshot="1.0").pm)
-    pm_ctrl.es5["M2"] = 0x1
-    assert pm_ctrl.syav_fast_ok() is False
-    assert pm_ctrl.fast32_max() == 1024
-    assert pm_ctrl.pass_kernel(2048) == "pm_viterbi"
-
-    # Same planted control reaches 2048 on >= 115 KiB datacenter GPU (e.g. 163 KiB sm_80)
-    _mock_optin(163 * 1024)
-    assert pm_ctrl.fast32_max() == 2048
-
-    # Planted control 2: sub-80 KiB GPU safely clamps even syav_fast codes to 1024
-    _mock_optin(64 * 1024)
-    assert CodeChoice("t2", snapshot="1.0").pm.fast32_max() == 1024
-
-
 def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp_path, monkeypatch):
     """Bug 3 + VRAM hygiene: fitq drafter defaults to unrotated plain8 (rot_in=1), memory.py/plan.py
     support plain8 drafter preset, and pmvit.clear_workspaces() safely clears loaded extensions."""
@@ -1219,11 +1156,12 @@ def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp
 
     names = {"layers": "model.layers.", "experts": "mlp.experts",
              "embedding": "model.embed_tokens.weight", "head": "lm_head.weight"}
-    tgt = tmp_path / "target.fitq"
+    tgt = tmp_path / "target_ckpt"
+    tgt.mkdir()
     hx.write(
         tgt,
         [ExactTensor(name="lm_head.weight", tensor=torch.ones(16, 16, dtype=torch.bfloat16), role="head")],
-        {"snapshot": "1.0", "partial": None, "names": names, "model": {"model_type": "qwen3", "config_sha256": "b" * 64}},
+        {"snapshot": "2.0-dev", "partial": None, "names": names, "model": {"model_type": "qwen3", "config_sha256": "b" * 64}},
         spool_dir=tmp_path,
     )
     dsrc = tmp_path / "dsrc"
@@ -1238,7 +1176,7 @@ def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp
     (dsrc / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"], "num_hidden_layers": 1}))
 
     # 1) Default CLI (no --linear, no --rot-in-max) -> unrotated plain8 (rot_in=1, zero SignVectors)
-    out_def = tmp_path / "drafter_default.fitq"
+    out_def = tmp_path / "drafter_default"
     assert fitq_drafter.main(["--model", str(dsrc), "--target", str(tgt), "--out", str(out_def), "--device", "cpu"]) == 0
     with hx.read(out_def) as f:
         assert f.meta["drafter"]["linear"] == "plain8"
@@ -1250,7 +1188,7 @@ def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp
     assert verify_target(out_def)["ok"] is True
 
     # 2) Explicit --rot-in-max 16 with plain8 -> rotated plain8 with SignVector
-    out_rot = tmp_path / "drafter_rot16.fitq"
+    out_rot = tmp_path / "drafter_rot16"
     assert fitq_drafter.main([
         "--model", str(dsrc), "--target", str(tgt), "--out", str(out_rot),
         "--rot-in-max", "16", "--device", "cpu",
@@ -1262,38 +1200,24 @@ def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp
         assert any(e["kind"] == "signs" for e in f.header["tensors"].values())
     assert verify_target(out_rot)["ok"] is True
 
-    # 3) Explicit --linear t6 -> rotated packed t6 (backwards-compatible)
-    out_t6 = tmp_path / "drafter_t6.fitq"
+    # 3) Explicit --linear fq6 -> rotated packed fq6 (FITQ 2.0)
+    out_fq6 = tmp_path / "drafter_fq6"
     assert fitq_drafter.main([
-        "--model", str(dsrc), "--target", str(tgt), "--out", str(out_t6),
-        "--linear", "t6", "--effort", "keep16", "--device", "cpu",
+        "--model", str(dsrc), "--target", str(tgt), "--out", str(out_fq6),
+        "--linear", "fq6", "--effort", "keep16", "--device", "cpu",
     ]) == 0
-    with hx.read(out_t6) as f:
-        assert f.meta["drafter"]["linear"] == "t6"
-        assert f.meta["rotation"]["rht"] is True and f.meta["rotation"]["had_block_in"] is None
+    with hx.read(out_fq6) as f:
+        assert f.meta["drafter"]["linear"] == "fq6"
+        assert f.meta["rotation"]["rht"] is True and f.meta["rotation"]["had_block_in"] == 128
         q_ent = f.header["tensors"]["layers.0.self_attn.q_proj.weight"]
-        assert q_ent["kind"] == "packed" and q_ent["code"] == "t6" and q_ent["rot_in"] == 32 and q_ent["sign_in"] is not None
-    assert verify_target(out_t6)["ok"] is True
+        assert q_ent["kind"] == "packed" and q_ent["code"] == "fq6" and q_ent["rot_in"] == 32 and q_ent["sign_in"] is not None
+    assert verify_target(out_fq6)["ok"] is True
 
-    # 4) memory.py plain8 drafter preset + plan.py CLI exposure
-    for hid, exp_plain8 in [(2048, 0.49 + 0.039), (4096, 1.25 + 0.039)]:
-        v_none = mem.drafter_footprint_gib("none", users=1, hidden_size=hid)
-        v_t6 = mem.drafter_footprint_gib("t6", users=1, hidden_size=hid)
-        v_p8 = mem.drafter_footprint_gib("plain8", users=1, hidden_size=hid)
-        v_bf = mem.drafter_footprint_gib("bf16", users=1, hidden_size=hid)
-        assert v_none == 0.0
-        assert abs(v_p8 - exp_plain8) < 1e-9
-        assert v_none < v_t6 < v_p8 < v_bf
-    a_plan = fq_plan.parser().parse_args(["--model", str(dsrc), "--drafter", "plain8"])
-    opts = fq_plan.parse_targeting_options(a_plan)
-    assert opts["drafter"] == "plain8"
-    assert "plain8" in fq_plan.parser().format_help()
-
-    # 5) clear_workspaces() invokes clear_workspace() on loaded extensions that have it and ignores others
+    # 4) clear_workspaces() invokes clear_workspace() on loaded extensions that have it and ignores others
     calls = []
     fake_with = types.SimpleNamespace(clear_workspace=lambda: calls.append("cleared"))
     fake_without = types.SimpleNamespace()
-    monkeypatch.setattr(rt_build, "_LOADED", {("hx_pmfast32", (8, 0)): fake_with, ("hx_pmvit", (8, 0)): fake_without})
+    monkeypatch.setattr(rt_build, "_LOADED", {("fitq2_v4_fused", (8, 0)): fake_with, ("fitq2_enc", (8, 0)): fake_without})
     assert pmvit.clear_workspaces() == 1
     assert calls == ["cleared"]
 
@@ -1319,7 +1243,7 @@ def test_r24_trellis_scale_floor_guard_allows_zero_and_refuses_amplified_nonzero
     from fitq.convert.trellis import _TileTrellisQuantizer
     from fitq.format.codes import CodeChoice
 
-    cc = CodeChoice("t4")
+    cc = CodeChoice("fq4")
 
     class _CpuT4GridCode:
         """Pure-CPU code matching t4's exact (q - 28.5) * unit quantization grid for unit testing."""
@@ -1386,198 +1310,36 @@ def test_r24_trellis_scale_floor_guard_allows_zero_and_refuses_amplified_nonzero
 
 
 def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsys):
-    """--quality max defaults to --effort 2x (propagating to mixed widthmap codes like t3),
-    while explicit --effort overrides it and --quality standard/fast stay unchanged."""
-    from safetensors.torch import save_file
+    """--effort is honored on fitq convert and width_choice resolves explicit/override efforts cleanly."""
     from fitq import plan as fq_plan, quantize as fq_quantize
     from fitq.convert import widthmap as fq_wm
     from fitq.format.codes import CodeChoice
 
-    # CLI help mentions --effort and 2x on max
-    assert "--effort" in fq_quantize.parser().format_help()
-    assert "2x" in fq_plan.parser().format_help()
+    assert fq_quantize.parser().parse_args(["--model", "m", "--out", "o", "--bpw", "4.0", "--effort", "2x"]).effort == "2x"
+    import re
+    assert "--personalize" in fq_plan.parser().format_help()
+    assert "--fast-conversion" in fq_plan.parser().format_help()
+    assert not re.search(r"--mode\b", fq_plan.parser().format_help())
+    assert not re.search(r"--preset\b", fq_plan.parser().format_help())
 
-    mdir = tmp_path / "tiny_q3"
-    mdir.mkdir()
-    (mdir / "config.json").write_text(json.dumps({
-        "model_type": "qwen3",
-        "architectures": ["Qwen3ForCausalLM"],
-        "num_hidden_layers": 2,
-        "hidden_size": 32,
-        "intermediate_size": 64,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 2,
-        "vocab_size": 64,
-    }), encoding="utf-8")
-    (mdir / "tokenizer.json").write_text("{}", encoding="utf-8")
-    (mdir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-    tensors = {
-        "model.embed_tokens.weight": torch.zeros(64, 32, dtype=torch.bfloat16),
-        "model.norm.weight": torch.ones(32, dtype=torch.bfloat16),
-        "lm_head.weight": torch.zeros(64, 32, dtype=torch.bfloat16),
-    }
-    for l in range(2):
-        p = f"model.layers.{l}."
-        for k, sh in [
-            ("self_attn.q_proj.weight", (32, 32)),
-            ("self_attn.k_proj.weight", (32, 32)),
-            ("self_attn.v_proj.weight", (32, 32)),
-            ("self_attn.o_proj.weight", (32, 32)),
-            ("mlp.gate_proj.weight", (64, 32)),
-            ("mlp.up_proj.weight", (64, 32)),
-            ("mlp.down_proj.weight", (32, 64)),
-        ]:
-            tensors[p + k] = torch.zeros(sh, dtype=torch.bfloat16)
-        tensors[p + "input_layernorm.weight"] = torch.ones(32, dtype=torch.bfloat16)
-        tensors[p + "post_attention_layernorm.weight"] = torch.ones(32, dtype=torch.bfloat16)
-    save_file(tensors, str(mdir / "model.safetensors"))
-
-    calib = tmp_path / "calib"
-    calib.mkdir()
-    torch.save(torch.zeros((2, 16), dtype=torch.int64), calib / "tokens.pt")
-    (calib / "manifest.json").write_text(json.dumps({"format": "fitq-calib-ingest/1", "rows": 2, "seq_len": 16}), encoding="utf-8")
-
-    def _run_dry(*extra: str) -> dict:
-        rc = fq_quantize.main([
-            "--model", str(mdir), "--out", str(tmp_path / "out"), "--text", str(calib),
-            "--bpw", "4.0", "--device", "cpu", "--dry-run", *extra,
-        ])
-        assert rc == 0
-        return json.loads(capsys.readouterr().out)
-
-    # 1. --quality max defaults to --effort 2x
-    p_max = _run_dry("--quality", "max")
-    conv_max = next(s["argv"] for s in p_max["stages"] if s["name"] == "convert")
-    assert p_max["effort"] == "2x"
-    assert "--effort" in conv_max and conv_max[conv_max.index("--effort") + 1] == "2x"
-
-    # 2. Explicit --effort 1x overrides --quality max default
-    p_max_ov = _run_dry("--quality", "max", "--effort", "1x")
-    conv_ov = next(s["argv"] for s in p_max_ov["stages"] if s["name"] == "convert")
-    assert p_max_ov["effort"] == "1x"
-    assert "--effort" in conv_ov and conv_ov[conv_ov.index("--effort") + 1] == "1x"
-
-    # 3. --quality standard and --quality fast do NOT emit --effort
-    for qtier in ("standard", "fast"):
-        p_tier = _run_dry("--quality", qtier)
-        conv_t = next(s["argv"] for s in p_tier["stages"] if s["name"] == "convert")
-        assert p_tier["effort"] is None
-        assert "--effort" not in conv_t
-
-    # 4. --quality max with --bpw 2.0 (--allow-lowbit -> t2) passes --effort 2x cleanly
-    #    (driver resolves t2->1x keep=2048 while mixed t2p5/t3 tensors in the widthmap get Arm C-constrained effort)
-    rc_t2 = fq_quantize.main([
-        "--model", str(mdir), "--out", str(tmp_path / "out_t2"), "--text", str(calib),
-        "--bpw", "2.0", "--allow-lowbit", "--quality", "max", "--device", "cpu", "--dry-run",
-    ])
-    assert rc_t2 == 0
-    p_t2 = json.loads(capsys.readouterr().out)
-    conv_t2 = next(s["argv"] for s in p_t2["stages"] if s["name"] == "convert")
-    assert "--effort" in conv_t2 and conv_t2[conv_t2.index("--effort") + 1] == "2x"
-
-    # 5. width_choice resolves default_effort_override="2x" via Arm C-constrained asymmetric table:
-    #    t2->2048, t2p5->1024, t3->512 (constrained), t3p5..t6->1024 dense, while respecting explicit :EFFORT pins
-    c4_1x = CodeChoice("t4", effort="1x")
+    # width_choice resolves default_effort_override="2x" while respecting explicit :EFFORT pins
+    c4_1x = CodeChoice("fq4", effort="1x")
     c3 = fq_wm.width_choice("3", c4_1x, None, "auto", default_effort_override="2x")
-    c3_pin = fq_wm.width_choice("3:1x", c4_1x, None, "auto", default_effort_override="2x")
+    c3_pin = fq_wm.width_choice("3:keep256", c4_1x, None, "auto", default_effort_override="2x")
     c2 = fq_wm.width_choice("2", c4_1x, None, "auto", default_effort_override="2x")
     c25 = fq_wm.width_choice("2.5", c4_1x, None, "auto", default_effort_override="2x")
     c35 = fq_wm.width_choice("3.5", c4_1x, None, "auto", default_effort_override="2x")
-    c5 = fq_wm.width_choice("t5", c4_1x, None, "auto", default_effort_override="2x")
-    c6 = fq_wm.width_choice("t6", c4_1x, None, "auto", default_effort_override="2x")
-    c4_pin = fq_wm.width_choice("4:2x", c4_1x, None, "auto", default_effort_override="2x")
-    assert c3.name == "t3" and c3.effort == "4x" and c3.keep == 512 and c3.end == "constrained"
-    assert c3_pin.name == "t3" and c3_pin.effort == "1x" and c3_pin.keep == 128
-    assert c2.name == "t2" and c2.effort == "1x" and c2.keep == 2048
-    assert c25.name == "t2p5" and c25.effort == "2x" and c25.keep == 1024
-    assert c35.name == "t3p5" and c35.effort == "1x" and c35.keep == 1024
-    assert c5.name == "t5" and c5.effort == "1x" and c5.keep == 1024
-    assert c6.name == "t6" and c6.effort == "1x" and c6.keep == 1024
-    assert c4_pin.name == "t4" and c4_pin.effort == "2x" and c4_pin.keep == 2048
-
-
-def test_format_9_3_signed_int8_and_syav_shift_add_exact_identity():
-    """FORMAT.md §9.3 implementer note: exact integer identity between int8 x uint8 and signed int8 x int8
-    (q ^ 0x80 with c256' = c256 - 32768, zero-op form for t3p5/t4, zero-bias form for plain8) plus
-    bit-exact SyAv RDNA2 shift-add lowering y * 0x11 == y + (y << 4) (mod 2^32)."""
-    from fitq.format.codes import CodeChoice
-
-    rng = np.random.default_rng(20261206)
-    a = rng.integers(-127, 128, size=(16, 256), dtype=np.int32)
-    sum_a = a.astype(np.int64).sum(axis=1)  # [16]
-
-    # (code_name, q_max, expected_c256, expected_c256_prime, supports_zero_op)
-    cases = [
-        ("t2", 255, 32347, -421, False),
-        ("t2p5", 255, 32347, -421, False),
-        ("t3", 255, 32347, -421, False),
-        ("t3p5", 42, 5376, -27392, True),
-        ("t4", 57, 7296, -25472, True),
-        ("t5", 229, 29312, -3456, False),
-        ("t6", 225, 28800, -3968, False),
-    ]
-    for name, q_max, c256, c256_prime, zero_op in cases:
-        cc = CodeChoice(name)
-        assert int(round(cc.centre * 256.0)) == c256
-        assert c256_prime == c256 - 32768
-
-        q_u8 = rng.integers(0, q_max + 1, size=(16, 256), dtype=np.uint8)
-        acc_u8 = (a.astype(np.int64) * q_u8.astype(np.int64)).sum(axis=1)
-        ref = 256 * acc_u8 - c256 * sum_a
-
-        # Universal q_s8 = i8(q ^ 0x80) = q - 128
-        q_s8_xor = np.bitwise_xor(q_u8, np.uint8(0x80)).view(np.int8)
-        assert np.array_equal(q_s8_xor.astype(np.int32), q_u8.astype(np.int32) - 128)
-        acc_s8_xor = (a.astype(np.int64) * q_s8_xor.astype(np.int64)).sum(axis=1)
-        got_xor = 256 * acc_s8_xor - c256_prime * sum_a
-        assert np.array_equal(got_xor, ref), f"{name}: XOR signed-int8 mismatch"
-
-        if zero_op:
-            # Zero-op form: q <= 127 directly reinterpreted as signed i8 with unchanged c256
-            q_s8_direct = q_u8.view(np.int8)
-            assert np.array_equal(q_s8_direct.astype(np.int32), q_u8.astype(np.int32))
-            acc_s8_direct = (a.astype(np.int64) * q_s8_direct.astype(np.int64)).sum(axis=1)
-            got_direct = 256 * acc_s8_direct - c256 * sum_a
-            assert np.array_equal(got_direct, ref), f"{name}: zero-op signed-int8 mismatch"
-
-    # plain8: c256' = 0 -> acc_s8 == acc_u8 - 128 * sum_a (no sum_a term!)
-    u8 = rng.integers(0, 256, size=(16, 256), dtype=np.uint8)
-    u_s8 = np.bitwise_xor(u8, np.uint8(0x80)).view(np.int8)
-    acc_p8_u = (a.astype(np.int64) * u8.astype(np.int64)).sum(axis=1) - 128 * sum_a
-    acc_p8_s = (a.astype(np.int64) * u_s8.astype(np.int64)).sum(axis=1)
-    assert np.array_equal(acc_p8_s, acc_p8_u)
-
-    # SyAv RDNA2 shift-add lowering: (r1 & 0x87878787) * 0x11 + r1 == y + (y << 4) + r1 (mod 2^32)
-    edge = np.array([0, 1, 0x7F7F7F7F, 0x80808080, 0x87878787, 0xFFFFFFFF], dtype=np.uint32)
-    rand_u32 = rng.integers(0, 1 << 32, size=10000, dtype=np.uint64).astype(np.uint32)
-    r1 = np.concatenate([edge, rand_u32])
-    y = r1 & np.uint32(0x87878787)
-    ref_syav = (y * np.uint32(0x11) + r1).astype(np.uint32)
-    shift_add = (y + (y << np.uint32(4)) + r1).astype(np.uint32)
-    assert np.array_equal(shift_add, ref_syav)
-
-
-def test_r10a_combine_domain_curves_worst_domain_blend():
-    from fitq.budget.auto_sensitivity import _combine_domain_curves
-
-    # Two equal-scale domains where u_spike is 3x more sensitive on domain B than domain A
-    doms = {
-        "a": {"u_flat": {"4": 1.0, "2": 4.0}, "u_spike": {"4": 1.0, "2": 4.0}},
-        "b": {"u_flat": {"4": 1.0, "2": 4.0}, "u_spike": {"4": 3.0, "2": 12.0}},
-    }
-    # Median of a = 1.0, median of b = 2.0 -> global_scale = 1.5
-    # For u_spike at w="2": norm_vals = [4.0/1.0 = 4.0, 12.0/2.0 = 6.0] -> mean=5.0, max=6.0
-    # Default max_weight=0.3 -> blend = 0.3*6.0 + 0.7*5.0 = 5.3 -> * 1.5 = 7.95
-    # Explicit max_weight=0.7 -> blend = 0.7*6.0 + 0.3*5.0 = 5.7 -> * 1.5 = 8.55
-    out_blend = _combine_domain_curves(doms, ["u_flat", "u_spike"])
-    out_blend70 = _combine_domain_curves(doms, ["u_flat", "u_spike"], max_weight=0.7)
-    out_mean = _combine_domain_curves(doms, ["u_flat", "u_spike"], max_weight=0.0)
-    assert out_blend["u_spike"]["2"] == pytest.approx(7.95, rel=1e-6)
-    assert out_blend70["u_spike"]["2"] == pytest.approx(8.55, rel=1e-6)
-    assert out_mean["u_spike"]["2"] == pytest.approx(7.50, rel=1e-6)
-    assert out_blend70["u_spike"]["2"] > out_blend["u_spike"]["2"] > out_mean["u_spike"]["2"]
-    with pytest.raises(ValueError):
-        _combine_domain_curves(doms, ["u_flat"], max_weight=1.5)
+    c5 = fq_wm.width_choice("fq5", c4_1x, None, "auto", default_effort_override="2x")
+    c6 = fq_wm.width_choice("fq6", c4_1x, None, "auto", default_effort_override="2x")
+    c4_pin = fq_wm.width_choice("4:keep2048", c4_1x, None, "auto", default_effort_override="2x")
+    assert c3.name == "fq3" and c3.effort == "1x" and c3.keep == 1024 and c3.end == "constrained"
+    assert c3_pin.name == "fq3" and c3_pin.effort == "keep256" and c3_pin.keep == 256
+    assert c2.name == "fq2" and c2.effort == "1x" and c2.keep == 1024
+    assert c25.name == "fq2p5" and c25.effort == "1x" and c25.keep == 1024
+    assert c35.name == "fq3p5" and c35.effort == "1x" and c35.keep == 1024
+    assert c5.name == "fq5" and c5.effort == "1x" and c5.keep == 1024
+    assert c6.name == "fq6" and c6.effort == "1x" and c6.keep == 1024
+    assert c4_pin.name == "fq4" and c4_pin.effort == "keep2048" and c4_pin.keep == 2048
 
 
 def test_pyproject_license_table_pep621_compat():
@@ -1739,21 +1501,6 @@ def test_pytorch_compat_max_smem_optin_fallback_and_pmvit_dispatch(monkeypatch):
         )
         assert compat.max_smem_optin(0) == want_bytes, f"cc=({maj},{min_}) expected {want_bytes}"
 
-    # Verify pmvit.PMCode.fast32_max() on simulated PyTorch < 2.7 + RTX 3090 (8, 6)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _dev: types.SimpleNamespace(major=8, minor=6),
-    )
-    for cname in ("t2", "t2p5", "t3"):
-        assert CodeChoice(cname, snapshot="1.0").pm.fast32_max() == 2048
-
-    # Planted control: non-syav_fast code MUST clamp to 1024 on (8, 6) even without shared_memory_per_block_optin
-    pm_ctrl = copy.deepcopy(CodeChoice("t2", snapshot="1.0").pm)
-    pm_ctrl.es5["M2"] = 0x1
-    assert pm_ctrl.syav_fast_ok() is False
-    assert pm_ctrl.fast32_max() == 1024
-
 
 def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     """Default --quality max behavior across every targeting flag combination in fitq plan and fitq quantize:
@@ -1827,115 +1574,73 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     # Compute exact feasible target_gb for tiny model
     a_probe = fq_plan.parser().parse_args(["--model", str(mdir), "--bpw", "4.0"])
     p_probe = fq_plan.compute_plan(mdir, fq_plan.parse_targeting_options(a_probe))
-    assert p_probe["quality"] == "max"
+    assert p_probe["summary"]["fitq_format"] == "2.0"
     feas_gb = f"{p_probe['summary']['disk_gb']:.6f}"
 
     def _run_q(*args: str, use_raw: bool = False) -> tuple[int, dict | None, str]:
         src = str(raw_txt) if use_raw else str(calib)
         rc = fq_quantize.main([
-            "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--text", src,
+            "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--calib", src,
             "--device", "cpu", "--dry-run", *args,
         ])
         cap = capsys.readouterr()
         doc = json.loads(cap.out) if rc == 0 and cap.out.strip() else None
         return rc, doc, cap.err
 
-    # 1. Omitted --quality + --bpw / --vram / --target-gb -> max + 2x + sensitivity + 256 dense rows + banner
+    # 1. Default FITQ 2.0 across --bpw / --target-gb (pure dense skips sensitivity; --sensitivity-method fisher runs it)
     for target_args in (
         ("--bpw", "4.0"),
-        ("--vram", "16GiB", "--context", "4k"),
         ("--target-gb", feas_gb),
     ):
         rc, doc, err = _run_q(*target_args, use_raw=True)
         assert rc == 0, f"{target_args}: err={err}"
         assert doc is not None
-        assert doc["quality"] == "max"
-        assert doc["effort"] == "2x"
+        assert doc["effort"] is None
         snames = [s["name"] for s in doc["stages"]]
-        assert snames == ["ingest", "sensitivity", "plan_map", "hout", "convert", "verify"]
-        ing = next(s["config"] for s in doc["stages"] if s["name"] == "ingest")
-        assert ing["rows"] == 256
+        assert snames == ["ingest", "hout", "convert", "verify"]
         conv = next(s["argv"] for s in doc["stages"] if s["name"] == "convert")
-        assert "--effort" in conv and conv[conv.index("--effort") + 1] == "2x"
         assert conv[conv.index("--rounding") + 1] == "twosided"
-        assert "quality=max (default" in err
-        assert "--quality standard" in err
 
-        # Same targeting flags in fitq plan default to quality=max
         rc_p = fq_plan.main(["--model", str(mdir), *target_args, "--json"])
         cap_p = capsys.readouterr()
         assert rc_p == 0, cap_p.err
-        pdoc = json.loads(cap_p.out)
-        assert pdoc["quality"] == "max"
+        assert json.loads(cap_p.out)["summary"]["fitq_format"] == "2.0"
 
-    # 2. Omitted --quality + --bits or --width-map -> fixed-width max (two-sided + 2x effort, NO sensitivity)
+    # 2. Fixed --bits or --width-map -> two-sided, NO sensitivity
     for fixed_args in (("--bits", "4"), ("--width-map", str(wmap_path))):
         rc, doc, err = _run_q(*fixed_args, use_raw=True)
         assert rc == 0, f"{fixed_args}: err={err}"
         assert doc is not None
-        assert doc["quality"] == "max"
-        assert doc["effort"] == "2x"
+        assert doc["effort"] is None
         snames = [s["name"] for s in doc["stages"]]
         assert snames == ["ingest", "hout", "convert", "verify"]
-        assert "sensitivity" not in snames and "plan_map" not in snames
         conv = next(s["argv"] for s in doc["stages"] if s["name"] == "convert")
-        assert "--effort" in conv and conv[conv.index("--effort") + 1] == "2x"
         assert conv[conv.index("--rounding") + 1] == "twosided"
-        assert "fixed --bits/--width-map" in err
-        assert "2x effort" in err
 
-    # Explicit --effort override respected on omitted --quality + --bits
     rc_ov, doc_ov, _ = _run_q("--bits", "4", "--effort", "1x")
     assert rc_ov == 0 and doc_ov is not None
     assert doc_ov["effort"] == "1x"
 
-    # Omitted --quality + --bits 2 --allow-lowbit emits asymmetric --effort 2x (driver maps t2->1x keep=2048 cleanly)
-    rc_b2, doc_b2, _ = _run_q("--bits", "2", "--allow-lowbit")
-    assert rc_b2 == 0 and doc_b2 is not None
-    assert doc_b2["quality"] == "max" and doc_b2["effort"] == "2x"
-
-    # fitq plan with omitted --quality + --bits 4 succeeds with quality=max (consistent with quantize)
     rc_pb = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
     cap_pb = capsys.readouterr()
     assert rc_pb == 0, cap_pb.err
-    assert json.loads(cap_pb.out)["quality"] == "max"
+    assert json.loads(cap_pb.out)["summary"]["fitq_format"] == "2.0"
 
-    # 3. Omitted --quality + --sensitivity DIR -> max + reuses --sensitivity + 2x effort (no sensitivity stage)
+    # 3. --sensitivity DIR -> reuses --sensitivity (no sensitivity stage)
     rc_s, doc_s, err_s = _run_q("--bpw", "4.0", "--sensitivity", str(sens_dir), use_raw=True)
     assert rc_s == 0, err_s
     assert doc_s is not None
-    assert doc_s["quality"] == "max"
-    assert doc_s["effort"] == "2x"
-    snames_s = [s["name"] for s in doc_s["stages"]]
-    assert snames_s == ["ingest", "hout", "convert", "verify"]
-    assert "reusing --sensitivity" in err_s
+    assert [s["name"] for s in doc_s["stages"]] == ["ingest", "hout", "convert", "verify"]
     assert doc_s["auto_width_map"]["allocation_source"] == "sensitivity_measured"
 
-    # fitq plan with omitted --quality + --sensitivity DIR succeeds cleanly with quality=max + alloc=sensitivity
     rc_ps = fq_plan.main(["--model", str(mdir), "--bpw", "4.0", "--sensitivity", str(sens_dir), "--json"])
     cap_ps = capsys.readouterr()
     assert rc_ps == 0, cap_ps.err
     ps_doc = json.loads(cap_ps.out)
-    assert ps_doc["quality"] == "max"
     assert ps_doc["summary"]["alloc"] == "sensitivity"
     assert ps_doc["summary"]["allocation_source"] == "sensitivity_measured"
 
-    # 4. Explicit --quality max + --bits / --width-map resolves cleanly (matches --help and omitted --quality);
-    #    --sensitivity DIR + --bits / --width-map is still refused loudly!
-    for exp_args in (
-        ("--bits", "4", "--quality", "max"),
-        ("--width-map", str(wmap_path), "--quality", "max"),
-    ):
-        rc_exp, doc_exp, err_exp = _run_q(*exp_args, use_raw=True)
-        assert rc_exp == 0, f"{exp_args}: err={err_exp}"
-        assert doc_exp is not None
-        assert doc_exp["quality"] == "max"
-        assert doc_exp["effort"] == "2x"
-        assert [s["name"] for s in doc_exp["stages"]] == ["ingest", "hout", "convert", "verify"]
-    rc_pexp = fq_plan.main(["--model", str(mdir), "--bits", "4", "--quality", "max", "--json"])
-    cap_pexp = capsys.readouterr()
-    assert rc_pexp == 0, cap_pexp.err
-    assert json.loads(cap_pexp.out)["quality"] == "max"
+    # 4. --sensitivity DIR + --bits / --width-map is refused loudly!
     for bad_sens in (
         ("--bits", "4", "--sensitivity", str(sens_dir)),
         ("--width-map", str(wmap_path), "--sensitivity", str(sens_dir)),
@@ -1948,23 +1653,32 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     assert rc_pbad == 2
     assert "--sensitivity DIR" in err_pbad and "cannot be combined with fixed" in err_pbad
 
-    # 5. Explicit --quality standard and --quality fast -> unchanged
-    rc_std, doc_std, err_std = _run_q("--bpw", "4.0", "--quality", "standard", use_raw=True)
-    assert rc_std == 0 and doc_std is not None
-    assert doc_std["quality"] == "standard"
-    assert doc_std["effort"] is None
-    assert [s["name"] for s in doc_std["stages"]] == ["ingest", "hout", "convert", "verify"]
-    assert next(s["config"] for s in doc_std["stages"] if s["name"] == "ingest")["rows"] == 128
-    conv_std = next(s["argv"] for s in doc_std["stages"] if s["name"] == "convert")
-    assert "--effort" not in conv_std and conv_std[conv_std.index("--rounding") + 1] == "twosided"
-    assert "quality=max (default" not in err_std
 
-    rc_fst, doc_fst, err_fst = _run_q("--bpw", "4.0", "--quality", "fast", use_raw=True)
-    assert rc_fst == 0 and doc_fst is not None
-    assert doc_fst["quality"] == "fast"
-    assert doc_fst["effort"] is None
-    assert [s["name"] for s in doc_fst["stages"]] == ["ingest", "convert", "verify"]
-    assert next(s["config"] for s in doc_fst["stages"] if s["name"] == "ingest")["rows"] == 128
-    conv_fst = next(s["argv"] for s in doc_fst["stages"] if s["name"] == "convert")
-    assert "--effort" not in conv_fst and conv_fst[conv_fst.index("--rounding") + 1] == "onesided"
-    assert "quality=max (default" not in err_fst
+@pytest.mark.parametrize("conv_tf32", [False, True])
+def test_disable_matmul_tf32_preserves_cudnn(conv_tf32):
+    from fitq.convert.runtime import compat
+
+    saved = compat.save_fp32_state()
+    previous = torch.get_float32_matmul_precision()
+    try:
+        if compat._has_fp32_precision_api():
+            want = "tf32" if conv_tf32 else "ieee"
+            torch.backends.cudnn.conv.fp32_precision = want
+            torch.backends.cudnn.rnn.fp32_precision = want
+            torch.set_float32_matmul_precision("high")
+            assert torch.get_float32_matmul_precision() == "high"
+            compat.disable_matmul_tf32()
+            assert torch.get_float32_matmul_precision() == "highest"
+            assert str(torch.backends.cudnn.conv.fp32_precision) == want
+            assert str(torch.backends.cudnn.rnn.fp32_precision) == want
+        else:
+            with torch.backends.cudnn.flags(allow_tf32=conv_tf32):
+                torch.set_float32_matmul_precision("high")
+                assert torch.backends.cuda.matmul.allow_tf32
+                compat.disable_matmul_tf32()
+                assert not torch.backends.cuda.matmul.allow_tf32
+                assert torch.get_float32_matmul_precision() == "highest"
+                assert torch.backends.cudnn.allow_tf32 is conv_tf32
+    finally:
+        torch.set_float32_matmul_precision(previous)
+        compat.restore_fp32_state(saved)

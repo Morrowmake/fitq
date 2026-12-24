@@ -1,0 +1,260 @@
+{
+  "format": "fitq-model/1",
+  "name": "muse_spark",
+  "describes": "Muse Spark Open 816B-A42B, 62 sparse decoder layers with sliding RoPE and full NoPE attention, gated residuals and top-8 latent SwiGLU experts. Audio retained exactly, vision uses the vision recipe.",
+  "match": {
+    "model_type": [
+      "muse_spark"
+    ]
+  },
+  "prefix": "model.language_model.",
+  "roles": [
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.(q|k|v|o|gate)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}mlp\\.(pre|post)_expert_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}mlp\\.experts\\.(gate_up_proj|down_proj)$",
+      "kind": "packed"
+    },
+    {
+      "role": "router",
+      "match": "{layer}mlp\\.gate\\.(weight|e_score_correction_bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}post_(attention|feedforward)_residual_gate\\.gate$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(input_layernorm|pre_feedforward_layernorm|post_feedforward_layernorm|mlp\\.pre_expert_norm|mlp\\.experts\\.post_expert_norm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed_tokens\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    },
+    {
+      "role": "vision",
+      "match": "^model\\.(vision_tower|vision_adapter|vision_projection)\\.",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "^model\\.audio_tower\\.",
+      "kind": "exact"
+    }
+  ],
+  "linear_roles": {
+    "self_attn.q_proj": "attn",
+    "self_attn.k_proj": "attn",
+    "self_attn.v_proj": "attn",
+    "self_attn.gate_proj": "attn",
+    "self_attn.o_proj": "attn",
+    "mlp.pre_expert_proj": "mlp",
+    "mlp.post_expert_proj": "mlp"
+  },
+  "rounding": {
+    "onesided": [
+      "self_attn.v_proj"
+    ],
+    "shared_expert_inputs": []
+  },
+  "engine_groups": [
+    [
+      "self_attn.q_proj",
+      "self_attn.k_proj",
+      "self_attn.v_proj",
+      "self_attn.gate_proj"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "self_attn.q_proj": "attn_in",
+      "self_attn.k_proj": "attn_in",
+      "self_attn.v_proj": "attn_in",
+      "self_attn.gate_proj": "attn_in",
+      "self_attn.o_proj": "attn_out",
+      "mlp.pre_expert_proj": "mlp_in",
+      "mlp.post_expert_proj": "mlp_out"
+    },
+    "group_patterns": []
+  },
+  "architecture": {
+    "code_path": "muse_spark",
+    "transformers_module": "transformers.models.muse_spark.modeling_muse_spark",
+    "classes": {
+      "layer": "MuseSparkTextDecoderLayer",
+      "norm": "MuseSparkRMSNorm",
+      "rotary": "MuseSparkTextRotaryEmbedding",
+      "inmemory_model": null
+    },
+    "text_config": "text_config",
+    "layer_types": {
+      "sliding_attention": "create_sliding_window_causal_mask",
+      "full_attention": "create_causal_mask"
+    },
+    "default_layer_type": "full_attention",
+    "moe": true,
+    "experts": {
+      "module": "mlp.experts",
+      "router": "mlp.gate",
+      "layout": "fused_gate_up",
+      "gated": true,
+      "post_norm": true,
+      "dispatch": "post_norm_f32"
+    },
+    "routers": {
+      "MuseSparkTopkRouter": "muse_spark_sigmoid"
+    },
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": null,
+    "no_grad_linears": [],
+    "inmemory": false,
+    "embed_norm": {
+      "class": "MuseSparkRMSNorm",
+      "with_scale": false
+    },
+    "nope_zero_theta_key": "layer_rope_theta",
+    "logit_scale_key": "output_multiplier",
+    "logit_softcap_key": "final_logit_softcapping",
+    "fp32_params": [
+      "mlp.gate.weight",
+      "mlp.gate.e_score_correction_bias",
+      "post_attention_residual_gate.gate",
+      "post_feedforward_residual_gate.gate"
+    ]
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "num_local_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "mtp_num_hidden_layers"
+    ],
+    "expert_hidden_size": [
+      "moe_hidden_size"
+    ]
+  },
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "turn_start": "<|start|>",
+    "turn_end": "<|eot|>",
+    "message_start": "<|message|>",
+    "message_end": "<|eom|>",
+    "roles": {
+      "system": "system",
+      "user": "user",
+      "assistant": "assistant",
+      "tool": "tool"
+    },
+    "think_start": "<|start|>assistant to=self<|message|>",
+    "think_end": "<|eom|>",
+    "tool_call": {
+      "syntax": "atem_xml",
+      "start": "<atem:function_calls>",
+      "end": "</atem:function_calls>",
+      "tools_start": "In this environment you have access to a set of tools",
+      "tools_end": "# Valid recipients:"
+    },
+    "stop": [
+      "<|eot|>",
+      "<|end_of_text|>"
+    ],
+    "thinking_switch": null,
+    "effort_switch": {
+      "name": "reasoning_effort",
+      "values": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default": "xhigh"
+    },
+    "template_kwargs_fixed": {
+      "current_date": "2026-11-17"
+    }
+  },
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "top_k": 64
+    },
+    "template_kwargs": {
+      "reasoning_effort": "xhigh",
+      "current_date": "2026-11-17"
+    },
+    "source": "generation_config.json and chat_template.jinja",
+    "think_max_new": 16384,
+    "think_max_len": 32768
+  },
+  "memory": {
+    "kv_bytes_per_token": "count('full_attention') * 2 * num_key_value_heads * head_dim * 2",
+    "kv_bytes_per_token_check": null,
+    "kv_fixed_note": "Sliding layers cache at most sliding_window tokens per sequence.",
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "model.vision_tower.",
+        "model.vision_adapter.",
+        "model.vision_projection.",
+        "model.audio_tower."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "cards": 8,
+    "card_gib": 64,
+    "card_after_load_gib": 62.6,
+    "reserve_gib": 2.0,
+    "load_overhead_gib": 1.0,
+    "scoring_cap_gib": 50.0,
+    "source": "[estimated, unverified draft] neutral defaults pending direct engine measurement",
+    "kv_replicated": false,
+    "state_gib_per_seq": 0.0
+  },
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [],
+    "row_sharded": [],
+    "replicated": [
+      "mlp.pre_expert_proj",
+      "mlp.post_expert_proj"
+    ]
+  }
+}

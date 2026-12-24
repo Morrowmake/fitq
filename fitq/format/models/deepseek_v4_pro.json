@@ -1,0 +1,306 @@
+{
+  "format": "fitq-model/1",
+  "name": "deepseek_v4_pro",
+  "describes": "DeepSeek-V4-Pro. Per-layer 128:1 and indexed overlapping 4:1 compressed attention, Sinkhorn hyper-connections, token-ID routing followed by sqrtsoftplus top-k, MXFP4 experts and FP8 projections.",
+  "match": {
+    "model_type": [
+      "deepseek_v4"
+    ],
+    "config_equals": {
+      "hidden_size": 7168,
+      "num_hidden_layers": 61,
+      "n_routed_experts": 384
+    }
+  },
+  "prefix": "",
+  "roles": [
+    {
+      "role": "mtp",
+      "match": "^mtp\\.\\d+\\.attn\\.(attn_sink|(kv_norm|q_norm)\\.weight|(wq_a|wq_b|wkv|wo_a|wo_b)\\.(weight|scale))$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "^mtp\\.\\d+\\.ffn\\.((experts\\.\\d+|shared_experts)\\.w[123]\\.(weight|scale)|gate\\.(weight|bias))$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "^mtp\\.\\d+\\.(hc_(attn|ffn|head)_(fn|scale|base)|((attn_|ffn_|main_)?norm|confidence_head\\.proj|markov_head\\.markov_w[12])\\.weight|main_proj\\.(weight|scale))$",
+      "kind": "exact"
+    },
+    {
+      "role": "mixer_final",
+      "match": "^hc_head_(fn|scale|base)$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attn\\.(indexer\\.)?compressor\\.ape$",
+      "kind": "exact"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}attn\\.(wq_a|wq_b|wkv|wo_a|wo_b|compressor\\.(wkv|wgate))\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "indexer",
+      "match": "{layer}attn\\.indexer\\.(wq_b|compressor\\.(wkv|wgate))\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attn\\.indexer\\.weights_proj\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attn\\.attn_sink$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(attn_norm|ffn_norm|attn\\.(q_norm|kv_norm|compressor\\.norm|indexer\\.compressor\\.norm))\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}ffn\\.shared_experts\\.(w1|w2|w3)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}ffn\\.experts\\.\\d+\\.(w1|w2|w3)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "router",
+      "match": "{layer}ffn\\.gate\\.(weight|bias|tid2eid)$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}hc_(attn|ffn)_(fn|base|scale)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "^norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "^embed\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^head\\.weight$",
+      "kind": "plain8"
+    }
+  ],
+  "linear_roles": {
+    "attn.wq_a": "attn",
+    "attn.wq_b": "attn",
+    "attn.wkv": "attn",
+    "attn.wo_a": "attn",
+    "attn.wo_b": "attn",
+    "attn.compressor.wkv": "attn",
+    "attn.compressor.wgate": "attn",
+    "attn.indexer.wq_b": "indexer",
+    "attn.indexer.weights_proj": "linear_gate",
+    "ffn.shared_experts.w1": "shared",
+    "ffn.shared_experts.w2": "shared",
+    "ffn.shared_experts.w3": "shared",
+    "attn.indexer.compressor.wkv": "indexer",
+    "attn.indexer.compressor.wgate": "indexer"
+  },
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": [
+      "ffn.shared_experts.w1",
+      "ffn.shared_experts.w3"
+    ]
+  },
+  "engine_groups": [
+    [
+      "attn.wq_a",
+      "attn.wkv"
+    ],
+    [
+      "attn.compressor.wkv",
+      "attn.compressor.wgate"
+    ],
+    [
+      "ffn.shared_experts.w1",
+      "ffn.shared_experts.w3"
+    ],
+    [
+      "attn.indexer.compressor.wkv",
+      "attn.indexer.compressor.wgate"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "attn.wq_a": "mla_in",
+      "attn.wkv": "mla_in",
+      "attn.wq_b": "mla_q",
+      "attn.wo_a": "attn_out_a",
+      "attn.wo_b": "attn_out_b",
+      "attn.compressor.wkv": "comp",
+      "attn.compressor.wgate": "comp",
+      "attn.indexer.wq_b": "idx",
+      "ffn.shared_experts.w1": "sh_in",
+      "ffn.shared_experts.w3": "sh_in",
+      "ffn.shared_experts.w2": "sh_out",
+      "attn.indexer.compressor.wkv": "idx_comp",
+      "attn.indexer.compressor.wgate": "idx_comp"
+    },
+    "group_patterns": []
+  },
+  "architecture": {
+    "code_path": "deepseek_v4_pro",
+    "transformers_module": null,
+    "classes": {
+      "layer": "DeepSeekV4ProBlock",
+      "norm": "RMSNormFP32",
+      "rotary": null,
+      "inmemory_model": null
+    },
+    "text_config": null,
+    "layer_types": {
+      "sliding_attention": "create_causal_mask",
+      "compressed_attention": "create_causal_mask"
+    },
+    "default_layer_type": "compressed_attention",
+    "moe": true,
+    "experts": {
+      "module": "ffn.experts",
+      "router": "ffn.gate",
+      "layout": "per_expert_checkpoint",
+      "gate_grad": "module",
+      "dispatch": "f32_loop"
+    },
+    "routers": {
+      "DeepSeekV4ProGate": "deepseek_v4_pro_sqrtsoftplus"
+    },
+    "embedding": "embed.weight",
+    "final_norm": "norm.weight",
+    "head": "head.weight",
+    "drafting": null,
+    "no_grad_linears": [
+      "attn.indexer.wq_b",
+      "attn.indexer.weights_proj",
+      "attn.indexer.compressor.wkv",
+      "attn.indexer.compressor.wgate"
+    ],
+    "inmemory": false,
+    "carry_stream": {
+      "kind": "custom_packed",
+      "hc_mult_keys": [
+        "hc_mult"
+      ]
+    },
+    "fp32_params": [
+      "attn.attn_sink",
+      "ffn.gate.bias",
+      "hc_attn_fn",
+      "hc_ffn_fn",
+      "hc_attn_base",
+      "hc_ffn_base",
+      "hc_attn_scale",
+      "hc_ffn_scale",
+      "attn.compressor.ape",
+      "attn.indexer.compressor.ape",
+      "attn.compressor.wkv.weight",
+      "attn.compressor.wgate.weight",
+      "attn.indexer.compressor.wkv.weight",
+      "attn.indexer.compressor.wgate.weight"
+    ],
+    "layer_types_key": "compress_ratios"
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "n_routed_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "num_nextn_predict_layers"
+    ]
+  },
+  "recipe": {
+    "rot_in_max": 1024
+  },
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": null,
+    "turn_start": null,
+    "turn_end": null,
+    "roles": {},
+    "think_start": "<think>",
+    "think_end": "</think>",
+    "tool_call": null,
+    "stop": [],
+    "thinking_switch": null,
+    "effort_switch": null
+  },
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "top_k": 0,
+      "presence_penalty": 0.0
+    },
+    "source": "DeepSeek-V4-Pro-0813 generation_config.json"
+  },
+  "memory": {
+    "kv_bytes_per_token": "count(4) * (head_dim + index_head_dim) * 2 // 4 + count(128) * head_dim * 2 // 128",
+    "kv_bytes_per_token_check": {
+      "bytes": 9848,
+      "source": "BF16 compressed KV and index caches at 30 indexed and 31 non-indexed layers. Sliding KV is fixed per sequence."
+    },
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "mtp."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "kv_replicated": true,
+    "state_gib_per_seq": 0.0074462890625
+  },
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [
+      ".wo_b",
+      ".w2"
+    ],
+    "row_sharded": [
+      ".wq_b",
+      ".wo_a",
+      ".w1",
+      ".w3"
+    ],
+    "replicated": [
+      "attn.compressor.wgate",
+      "attn.compressor.wkv",
+      "attn.indexer.weights_proj",
+      "attn.wkv",
+      "attn.wq_a",
+      "attn.indexer.compressor.wkv",
+      "attn.indexer.compressor.wgate"
+    ]
+  }
+}

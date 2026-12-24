@@ -13,11 +13,11 @@ import pytest
 import torch
 import torch.nn as nn
 
-from fitq.budget import auto_sensitivity as fq_sens
 from fitq.budget import automap
 from fitq.budget.probe_math import (
-    _probe_spec_for_unit,
-    _rotated_standin_detail,
+    PROBE_SPECS_20,
+    _rotated_standin_2d,
+    _rotated_standin_3d,
     _rotated_standin_multi_detail,
 )
 from fitq.convert import a8 as fq_a8
@@ -198,7 +198,7 @@ def test_hout_all_dense_skipped_and_min_bwd_layer(tmp_path):
     assert build_calls == [0, 1, 2, 2], f"expected fwd [0,1,2] + bwd [2] only, got {build_calls}"
     assert torch.load(out2 / "layer000.pt", map_location="cpu")["dense"] == {}
     assert torch.load(out2 / "layer001.pt", map_location="cpu")["dense"] == {}
-    d2 = torch.load(out2 / "layer002.pt", map_location="cpu")["dense"]
+    d2 = fq_hout.unpack_hout_record(torch.load(out2 / "layer002.pt", map_location="cpu"))["dense"]
     assert "proj" in d2 and tuple(d2["proj"].shape) == (16, 16)
 
 
@@ -285,7 +285,7 @@ def test_is_gram_psd_single_sync_and_hout_fp64_fallback_red_control(tmp_path, mo
             return contextlib.nullcontext()
 
     ref_out = fq_hout.build(_OneLayerArch(), ids, tmp_path / "ref", text=text, experts="off", sums="ieee", log=lambda *_: None)
-    H_ref = torch.load(ref_out / "layer000.pt", map_location="cpu")["dense"]["proj"]
+    H_ref = fq_hout.unpack_hout_record(torch.load(ref_out / "layer000.pt", map_location="cpu"))["dense"]["proj"]
 
     orig_gram_add = fq_hout._gram_add
     tripped_logs: list[str] = []
@@ -298,7 +298,7 @@ def test_is_gram_psd_single_sync_and_hout_fp64_fallback_red_control(tmp_path, mo
 
     monkeypatch.setattr(fq_hout, "_gram_add", _corrupt_gram_add)
     fb_out = fq_hout.build(_OneLayerArch(), ids, tmp_path / "fb", text=text, experts="off", sums="split", log=tripped_logs.append)
-    H_fb = torch.load(fb_out / "layer000.pt", map_location="cpu")["dense"]["proj"]
+    H_fb = fq_hout.unpack_hout_record(torch.load(fb_out / "layer000.pt", map_location="cpu"))["dense"]["proj"]
     assert any("is_gram_psd tripped" in m for m in tripped_logs), "planted non-PSD corruption must trigger FP64 fallback"
     assert fq_syrk.is_gram_psd(H_fb, 1e-3), "FP64 fallback Gram must be PSD"
     assert torch.allclose(H_fb.float(), H_ref.float(), rtol=1e-5, atol=1e-5)
@@ -354,13 +354,19 @@ def test_fused_2pt_standin_bit_exact_2d_and_3d():
     """_rotated_standin_multi_detail (fused lo+hi forward RHT + RNG) is bit-identical to separate calls."""
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(42)
-    _, qm_lo, cs_lo = _probe_spec_for_unit("experts", "lo")
-    _, qm_hi, cs_hi = _probe_spec_for_unit("experts", "hi")
+    qm_lo, cs_lo = PROBE_SPECS_20["fq2_eq"]
+    qm_hi, cs_hi = PROBE_SPECS_20["fq4_eq"]
 
     for shape in ((64, 64), (8, 32, 64)):
         W = torch.randn(shape, device=dev, dtype=torch.float32)
-        ref_lo = _rotated_standin_detail(W, seed=1337, rot_out=True, compute_dev=dev, qmax=qm_lo, clip_sigma=cs_lo)
-        ref_hi = _rotated_standin_detail(W, seed=1337, rot_out=True, compute_dev=dev, qmax=qm_hi, clip_sigma=cs_hi)
+        if W.ndim == 2:
+            r_lo = _rotated_standin_2d(W, seed=1337, rot_out=True, qmax=qm_lo, clip_sigma=cs_lo)
+            r_hi = _rotated_standin_2d(W, seed=1337, rot_out=True, qmax=qm_hi, clip_sigma=cs_hi)
+            ref_lo = (r_lo[0], r_lo[1], r_lo[2], None)
+            ref_hi = (r_hi[0], r_hi[1], r_hi[2], None)
+        else:
+            ref_lo = _rotated_standin_3d(W, seed=1337, rot_out=True, compute_dev=dev, qmax=qm_lo, clip_sigma=cs_lo)
+            ref_hi = _rotated_standin_3d(W, seed=1337, rot_out=True, compute_dev=dev, qmax=qm_hi, clip_sigma=cs_hi)
         fused_lo, fused_hi = _rotated_standin_multi_detail(
             W, [(qm_lo, cs_lo), (qm_hi, cs_hi)], seed=1337, rot_out=True, compute_dev=dev,
         )
@@ -368,199 +374,6 @@ def test_fused_2pt_standin_bit_exact_2d_and_3d():
         assert torch.equal(fused_hi[0], ref_hi[0])
         assert fused_lo[1] == ref_lo[1] and fused_lo[2] == ref_lo[2] and fused_lo[3] == ref_lo[3]
         assert fused_hi[1] == ref_hi[1] and fused_hi[2] == ref_hi[2] and fused_hi[3] == ref_hi[3]
-
-
-def test_assign_shard_work_lpt_and_singleton_dedup():
-    """_assign_shard_work co-locates singleton direct units with their anchor shard and covers every item once."""
-    units = []
-    for l in range(6):
-        units.append(automap.AllocUnit(uid=f"L{l}.attn.q", layer=l, role="attn", keys=(), numel=100, out_rows=16, importance=1.0))
-        units.append(automap.AllocUnit(uid=f"L{l}.attn.k", layer=l, role="attn", keys=(), numel=100, out_rows=16, importance=1.0))
-        units.append(automap.AllocUnit(uid=f"L{l}.experts.down", layer=l, role="experts", keys=(), numel=500, out_rows=16, importance=1.0, is_expert=True))
-        units.append(automap.AllocUnit(uid=f"L{l}.experts.gate_up", layer=l, role="experts", keys=(), numel=500, out_rows=16, importance=1.0, is_expert=True))
-    anchors = {0, 1, 3, 5}
-    direct = {0, 1, 5}
-    num_shards = 3
-    all_l, all_a, all_d = [], [], []
-    per_shard = []
-    for s in range(num_shards):
-        ml, ma, md = fq_sens._assign_shard_work(6, units, anchors, direct, s, num_shards, is_2pt=True)
-        all_l.extend(ml)
-        all_a.extend(ma)
-        all_d.extend(md)
-        per_shard.append((set(ml), set(ma), set(md)))
-    assert sorted(all_l) == list(range(6))
-    assert sorted(all_a) == sorted(anchors)
-    expected_direct = {u.uid for u in units if u.layer in direct}
-    assert sorted(all_d) == sorted(expected_direct)
-    # Every singleton direct unit on an anchor layer must sit on the SAME shard as its anchor!
-    for l in (0, 1, 5):
-        anc_s = next(s for s in range(num_shards) if l in per_shard[s][1])
-        assert f"L{l}.experts.down" in per_shard[anc_s][2]
-        assert f"L{l}.experts.gate_up" in per_shard[anc_s][2]
-
-
-def test_stream_kl_batched_exact_and_nonfinite_red_control():
-    """Batched single-sync _stream_kl_batched matches per-row computation and raises on NaN."""
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    torch.manual_seed(7)
-    arch = types.SimpleNamespace(logits=lambda h, W: torch.nn.functional.linear(h, W))
-    h_ref = torch.randn(4, 12, 16)
-    W = torch.randn(32, 16, device=dev)
-    t1 = h_ref + 0.05 * torch.randn_like(h_ref)
-    t2 = h_ref + 0.10 * torch.randn_like(h_ref)
-    got = fq_sens._stream_kl_batched(arch, h_ref, W, [t1, t2], dev, torch.float32, mode="hidden", chunk_tokens=5)
-    assert len(got) == 2 and all(len(r) == 4 for r in got)
-    for k, tgt in enumerate((t1, t2)):
-        for r in range(4):
-            lp0 = torch.nn.functional.log_softmax(arch.logits(h_ref[r : r + 1].to(dev), W), dim=-1)
-            lpq = torch.nn.functional.log_softmax(arch.logits(tgt[r : r + 1].to(dev), W), dim=-1)
-            ref_v = float((lp0.exp() * (lp0 - lpq)).sum(dtype=torch.float64).item()) / 12.0
-            assert abs(got[k][r] - max(0.0, ref_v)) < 1e-6
-    # RED control: NaN target raises AutoSensitivityError
-    t_nan = t1.clone()
-    t_nan[2, 3, 4] = float("nan")
-    with pytest.raises(fq_sens.AutoSensitivityError, match="non-finite"):
-        fq_sens._stream_kl_batched(arch, h_ref, W, [t_nan], dev, torch.float32, mode="hidden")
-
-
-def test_inverted_extra_routing_pass_single_layer_build_and_exact_counts(tmp_path, monkeypatch):
-    """Inverted _run_extra_routing_pass builds each layer ONCE per macro-batch (not N_rows/row_bs times) with exact route counts."""
-    torch.manual_seed(7)
-    n_layers, n_experts, D, V = 2, 4, 16, 32
-    emb_w = torch.randn(V, D)
-    head_w = torch.randn(V, D)
-    router_ws = [torch.randn(n_experts, D) for _ in range(n_layers)]
-
-    class _MockRouter(nn.Module):
-        def __init__(self, w):
-            super().__init__()
-            self.w = nn.Parameter(w.clone())
-
-        def forward(self, x):
-            logits = torch.nn.functional.linear(x, self.w)
-            topv, topi = torch.topk(logits, 2, dim=-1)
-            return torch.softmax(topv, dim=-1), topi
-
-    class _MockMoELayer(nn.Module):
-        def __init__(self, l_idx):
-            super().__init__()
-            self.attn = nn.Linear(D, D, bias=False)
-            self.gate = _MockRouter(router_ws[l_idx])
-            self.mlp = nn.Linear(D, D, bias=False)
-            with torch.no_grad():
-                self.attn.weight.copy_(torch.eye(D))
-                self.mlp.weight.copy_(torch.eye(D))
-
-        def forward(self, x):
-            h = self.attn(x)
-            _w, _idx = self.gate(h)
-            return self.mlp(h)
-
-    build_log: list[int] = []
-    layers = [_MockMoELayer(l) for l in range(n_layers)]
-
-    class _MockMoEArch:
-        dtype = torch.float32
-        tied = False
-
-        def __init__(self):
-            self.dev = torch.device("cpu")
-            self.embed_w = emb_w.clone()
-
-        def embed(self, x_ids):
-            return torch.nn.functional.embedding(x_ids, self.embed_w)
-
-        def build_layer(self, l):
-            build_log.append(l)
-            return layers[l]
-
-        def run_layer(self, lay, _l, x, _ids):
-            return lay(x)
-
-        def final(self, x):
-            return x
-
-        def head_weight(self):
-            return head_w
-
-        def logits(self, x, W):
-            return torch.nn.functional.linear(x, W)
-
-        def layer_prefix(self, l):
-            return f"layers.{l}."
-
-        def router(self, lay):
-            return lay.gate
-
-        def experts(self, _lay):
-            return None
-
-    # Create a tiny text dir with 12 rows (base max_rows=2, route_rows=10 -> 8 extra routing rows)
-    tdir = tmp_path / "text"
-    tdir.mkdir()
-    ids_all = torch.randint(0, V, (12, 8), dtype=torch.int64)
-    torch.save(ids_all, tdir / "tokens.pt")
-    (tdir / "manifest.json").write_text(json.dumps({
-        "rows": 12, "row_len": 8, "row_domains": ["code"] * 12,
-    }), encoding="utf-8")
-    mdir = tmp_path / "model"
-    mdir.mkdir()
-    (mdir / "config.json").write_text(json.dumps({"model_type": "dummy", "num_hidden_layers": n_layers}), encoding="utf-8")
-
-    units = [
-        automap.AllocUnit(uid=f"L{l}.attn", layer=l, role="attn", keys=(f"layers.{l}.attn.weight",), numel=D * D, out_rows=D, importance=1.0)
-        for l in range(n_layers)
-    ]
-    monkeypatch.setattr(automap, "inspect_model", lambda *_a, **_kw: {
-        "units": units, "lm_head_unit": None, "n_layers": n_layers,
-        "is_moe": True, "n_experts": n_experts, "topk": 2, "loop_passes": {}, "settings": None,
-    })
-    import fitq.convert.arch as fq_arch
-    monkeypatch.setattr(fq_arch, "load_arch", lambda *_a, **_kw: _MockMoEArch())
-    monkeypatch.setattr(fq_sens, "RoutingTap", _make_mock_routing_tap())
-
-    # Force small row_bs=2 and tiny stream RAM cap so defer_extra_routes=True exercises _run_extra_routing_pass directly!
-    # Old loop would call build_layer 4x per layer (8 extra rows / row_bs=2); inverted loop calls it 1x per layer!
-    monkeypatch.setenv("FITQ_SENS_STREAM_RAM_CAP_BYTES", "0")
-    res = fq_sens.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out", device="cpu", max_rows=2, max_tokens=8,
-        route_rows=10, clean_cache_dir=tmp_path / "cc", clean_only=True,
-    )
-    assert res["clean_only"] is True
-    assert build_log.count(0) <= 2 and build_log.count(1) <= 2, f"expected <=2 builds/layer, got {build_log}"
-    meta = json.loads((tmp_path / "cc" / "clean_meta.json").read_text(encoding="utf-8"))
-    rc_all = meta["route_counts"]
-    assert rc_all, "route_counts must be non-empty"
-    for l in range(n_layers):
-        # 10 rows * 8 tokens * top_k=2 = 160 routed token assignments per layer!
-        tot_l = sum(sum(dm.get(str(l), ())) for dm in rc_all.values())
-        assert tot_l == 10 * 8 * 2, f"layer {l}: expected 160 routed tokens, got {tot_l} ({rc_all})"
-
-
-def _make_mock_routing_tap():
-    class _Tap:
-        def __init__(self, arch, layer_mod):
-            self._idx = []
-            self._h = arch.router(layer_mod).register_forward_hook(lambda _m, _i, o: self._idx.append(o[1].detach()))
-
-        def reset_chunk(self):
-            self._idx.clear()
-
-        def accumulate(self, route_counts, l, doms, n_experts):
-            if not self._idx:
-                return
-            ti = self._idx[-1]
-            for r_i, d in enumerate(doms):
-                arr = route_counts.setdefault(d, {}).setdefault(str(l), [0] * n_experts)
-                bc = torch.bincount(ti[r_i].reshape(-1), minlength=n_experts).tolist()
-                for e_i in range(n_experts):
-                    arr[e_i] += int(bc[e_i])
-
-        def remove(self):
-            self._h.remove()
-
-    return _Tap
 
 
 # ---------------------------------------------------------------------------------------------------- Wave 1F: Eval & A8
@@ -712,13 +525,13 @@ def test_eval_fused_dual_pass_exact_and_single_layer_load():
         arch_seq, hx, lin_names, takes_app=False, schedule=[(0, 0), (1, 0)],
         ids=ids_1, score_mask=mask_1, text_info=ti_1, batch_size=2, logit_chunk=32,
         activation="a16", dev=dev, dt=torch.float32, dtype="fp32",
-        teacher_noise=False, teacher_noise_rows=0, quiet=True,
+        quiet=True,
     )
     r2_seq = fq_eval._run_eval_pass(
         arch_seq, hx, lin_names, takes_app=False, schedule=[(0, 0), (1, 0)],
         ids=ids_2, score_mask=mask_2, text_info=ti_2, batch_size=1, logit_chunk=32,
         activation="a16", dev=dev, dt=torch.float32, dtype="fp32",
-        teacher_noise=False, teacher_noise_rows=0, quiet=True,
+        quiet=True,
     )
     assert build_count[0] == 4
 
@@ -728,8 +541,8 @@ def test_eval_fused_dual_pass_exact_and_single_layer_load():
     r1_f, r2_f = fq_eval._run_eval_passes(
         arch_fused, hx, lin_names,
         pass_specs=[
-            {"ids": ids_1, "score_mask": mask_1, "text_info": ti_1, "batch_size": 2, "teacher_noise": False, "teacher_noise_rows": 0, "allow_oom": False},
-            {"ids": ids_2, "score_mask": mask_2, "text_info": ti_2, "batch_size": 1, "teacher_noise": False, "teacher_noise_rows": 0, "allow_oom": True},
+            {"ids": ids_1, "score_mask": mask_1, "text_info": ti_1, "batch_size": 2, "allow_oom": False},
+            {"ids": ids_2, "score_mask": mask_2, "text_info": ti_2, "batch_size": 1, "allow_oom": True},
         ],
         takes_app=False, schedule=[(0, 0), (1, 0)], logit_chunk=32,
         activation="a16", dev=dev, dt=torch.float32, dtype="fp32", quiet=True,

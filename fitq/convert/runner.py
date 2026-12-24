@@ -21,12 +21,19 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
 
-import torch
+from fitq._lazy import lazy_torch, lazy_torch_functional, lazy_torch_nn
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
-import torch.nn as nn
-import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+else:
+    torch: Any = lazy_torch()
+    nn: Any = lazy_torch_nn()
+    F: Any = lazy_torch_functional()
 
 _PROC_MEMINFO_PATH = Path("/proc/meminfo")
 _PROC_CGROUP_PATH = Path("/proc/self/cgroup")
@@ -38,20 +45,61 @@ _CGROUP_V1_LIM_PATH = _CGROUP_V1_MEM_ROOT / "memory.limit_in_bytes"
 _CGROUP_V1_USE_PATH = _CGROUP_V1_MEM_ROOT / "memory.usage_in_bytes"
 
 
-def _cgroup_headroom(lim_p: Path, cur_p: Path) -> int | None:
+def _reclaimable_file_cache_bytes(stat_p: Path) -> int | None:
+    """Reclaimable (clean) file page cache charged to the cgroup, from ``memory.stat``.
+
+    Prefers ``inactive_file`` (present in cgroup v1 and v2 memory.stat); falls back to
+    the v2 arithmetic ``file - file_dirty - file_writeback - shmem`` (v2's ``file``
+    counter includes tmpfs/shmem, which is swap-backed rather than drop-behind cache;
+    the file LRU lists behind the kernel's MemAvailable estimate exclude it). Returns
+    ``None`` when the
+    file is unreadable or none of the known field sets parse — callers then keep the
+    raw headroom. The kernel reclaims clean file cache before anonymous allocations
+    fail, so ``lim - (cur - clean)`` is the honest "can allocate" headroom under a
+    cache-heavy cgroup (``memory.current`` includes page cache).
+    """
+    try:
+        if not stat_p.is_file():
+            return None
+        fields: dict[str, int] = {}
+        for ln in stat_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = ln.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                fields.setdefault(parts[0], int(parts[1]))
+        if "inactive_file" in fields:
+            return max(0, fields["inactive_file"])
+        if all(k in fields for k in ("file", "file_dirty", "file_writeback")):
+            clean = fields["file"] - fields["file_dirty"] - fields["file_writeback"]
+            if "shmem" in fields:
+                clean -= fields["shmem"]
+            return max(0, clean)
+    except OSError:
+        pass
+    return None
+
+
+def _cgroup_headroom(lim_p: Path, cur_p: Path, stat_p: Path | None = None) -> int | None:
+    """Headroom under a cgroup memory limit; with ``stat_p``, discount reclaimable file cache.
+
+    Default (``stat_p=None``) is the historical raw ``max(0, lim - cur)`` byte-for-byte.
+    """
     try:
         if lim_p.is_file() and cur_p.is_file():
             raw_lim, raw_cur = lim_p.read_text(encoding="utf-8").strip(), cur_p.read_text(encoding="utf-8").strip()
             if raw_lim.isdigit() and raw_cur.isdigit():
                 lim, cur = int(raw_lim), int(raw_cur)
                 if 0 < lim < (1 << 60):
+                    if stat_p is not None:
+                        clean = _reclaimable_file_cache_bytes(stat_p)
+                        if clean is not None:
+                            return max(0, lim - max(0, cur - clean))
                     return max(0, lim - cur)
     except OSError:
         pass
     return None
 
 
-def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_name: str) -> list[int]:
+def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_name: str, stat_name: str | None = None) -> list[int]:
     """Collect headroom from ``leaf_dir`` up to ``root_dir`` (catches systemd scopes, Slurm jobs, and parent slices)."""
     out: list[int] = []
     try:
@@ -62,7 +110,8 @@ def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_na
     seen: set[Path] = set()
     while cur_dir not in seen:
         seen.add(cur_dir)
-        if (hr := _cgroup_headroom(cur_dir / lim_name, cur_dir / cur_name)) is not None:
+        stat_p = (cur_dir / stat_name) if stat_name else None
+        if (hr := _cgroup_headroom(cur_dir / lim_name, cur_dir / cur_name, stat_p)) is not None:
             out.append(hr)
         if cur_dir == root_res or cur_dir.parent == cur_dir:
             break
@@ -75,7 +124,7 @@ def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_na
 
 
 def _proc_self_cgroup_headrooms(
-    proc_cgroup_path: Path, v2_root: Path, v1_mem_root: Path,
+    proc_cgroup_path: Path, v2_root: Path, v1_mem_root: Path, stat_name: str | None = None,
 ) -> list[int]:
     """Parse ``/proc/self/cgroup`` and collect memory headroom along the process's actual v2/v1 cgroup ancestry."""
     out: list[int] = []
@@ -93,10 +142,10 @@ def _proc_self_cgroup_headrooms(
         rel = rel_raw.strip().lstrip("/")
         if controllers == "":
             leaf = (v2_root / rel) if rel else v2_root
-            out.extend(_walk_cgroup_headrooms(leaf, v2_root, "memory.max", "memory.current"))
+            out.extend(_walk_cgroup_headrooms(leaf, v2_root, "memory.max", "memory.current", stat_name))
         elif "memory" in controllers.split(","):
             leaf = (v1_mem_root / rel) if rel else v1_mem_root
-            out.extend(_walk_cgroup_headrooms(leaf, v1_mem_root, "memory.limit_in_bytes", "memory.usage_in_bytes"))
+            out.extend(_walk_cgroup_headrooms(leaf, v1_mem_root, "memory.limit_in_bytes", "memory.usage_in_bytes", stat_name))
     return out
 
 
@@ -149,8 +198,17 @@ def available_host_ram_bytes(
     fallback: int | None = 8 * (1 << 30),
     use_sysconf_fallback: bool = False,
     max_host_ram_bytes: int | None = None,
+    count_reclaimable_cache: bool = False,
 ) -> int | None:
-    """Return conservative available host RAM in bytes (min of /proc/meminfo, cgroup headroom, and optional user cap)."""
+    """Return conservative available host RAM in bytes (min of /proc/meminfo, cgroup headroom, and optional user cap).
+
+    With ``count_reclaimable_cache=True`` or ``FITQ_RAM_COUNT_RECLAIMABLE_CACHE=1`` the
+    cgroup terms discount reclaimable (clean) file page cache from ``memory.current`` (via
+    each cgroup's ``memory.stat``), so a cache-heavy cgroup no longer reads ~0 headroom while
+    MemAvailable is healthy. The default keeps the historical raw-charge semantics
+    byte-for-byte. Note the corrected value is honest about "can allocate" but optimistic
+    about allocation cost: consuming it forces reclaim of that cache.
+    """
     mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
     candidates: list[int] = []
     try:
@@ -164,19 +222,22 @@ def available_host_ram_bytes(
     except OSError:
         pass
     explicit_cg_paths = any(p is not None for p in (cgroup_v2_max, cgroup_v2_cur, cgroup_v1_lim, cgroup_v1_use))
+    count_reclaimable_cache = count_reclaimable_cache or count_reclaimable_cache_env()
     for lp, cp in (
         (_CGROUP_V2_MAX_PATH if cgroup_v2_max is None else Path(cgroup_v2_max),
          _CGROUP_V2_CUR_PATH if cgroup_v2_cur is None else Path(cgroup_v2_cur)),
         (_CGROUP_V1_LIM_PATH if cgroup_v1_lim is None else Path(cgroup_v1_lim),
          _CGROUP_V1_USE_PATH if cgroup_v1_use is None else Path(cgroup_v1_use)),
     ):
-        if (hr := _cgroup_headroom(lp, cp)) is not None:
+        stat_p = (lp.parent / "memory.stat") if count_reclaimable_cache else None
+        if (hr := _cgroup_headroom(lp, cp, stat_p)) is not None:
             candidates.append(hr)
     if (not explicit_cg_paths) or proc_cgroup_path is not None:
         candidates.extend(_proc_self_cgroup_headrooms(
             _PROC_CGROUP_PATH if proc_cgroup_path is None else Path(proc_cgroup_path),
             _CGROUP_V2_ROOT if cgroup_v2_root is None else Path(cgroup_v2_root),
             _CGROUP_V1_MEM_ROOT if cgroup_v1_mem_root is None else Path(cgroup_v1_mem_root),
+            "memory.stat" if count_reclaimable_cache else None,
         ))
     if not candidates and use_sysconf_fallback:
         try:
@@ -196,6 +257,17 @@ def available_host_ram_bytes(
         except ValueError:
             pass
     return min(candidates) if candidates else fallback
+
+
+def count_reclaimable_cache_env() -> bool:
+    """True when ``FITQ_RAM_COUNT_RECLAIMABLE_CACHE=1`` (opt-in; unset/0 keeps raw semantics).
+
+    Read by ``available_host_ram_bytes``, so every host-RAM budget sees the same number: on
+    a memory-capped cgroup whose ``memory.current`` is dominated by clean mmap'd source page
+    cache, the raw ``max(0, lim - cur)`` headroom reads ~0 (which clamps the pipeline window
+    to K=0 for the whole run), while MemAvailable is healthy.
+    """
+    return os.environ.get("FITQ_RAM_COUNT_RECLAIMABLE_CACHE", "").strip() == "1"
 
 
 def resolve_sens_stream_ram_cap_bytes(
@@ -231,7 +303,10 @@ def resolve_sens_stream_ram_cap_bytes(
 
 def host_ram_status_bytes(*, meminfo_path: Path | None = None) -> tuple[int | None, int | None, int | None]:
     """Return ``(used_bytes, total_bytes, avail_bytes)`` for host RAM (respecting cgroup caps)."""
-    avail = available_host_ram_bytes(meminfo_path=meminfo_path, fallback=None, use_sysconf_fallback=True)
+    avail = available_host_ram_bytes(
+        meminfo_path=meminfo_path, fallback=None, use_sysconf_fallback=True,
+        count_reclaimable_cache=count_reclaimable_cache_env(),
+    )
     total: int | None = None
     mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
     try:
@@ -402,6 +477,19 @@ def module_bytes(mod: nn.Module) -> int:
     return total
 
 
+@dataclass(frozen=True)
+class LayerSkipSpec:
+    """Original-checkpoint tensors and module params to omit when immediately overwritten (e.g. ref-cache eval)."""
+
+    skip_routed_experts: bool = False
+    skip_names: frozenset[str] = frozenset()
+    skip_params: frozenset[str] = frozenset()
+
+    @property
+    def active(self) -> bool:
+        return bool(self.skip_routed_experts or self.skip_names or self.skip_params)
+
+
 class LayerPrefetcher:
     """Background 1-layer-ahead safetensors prefetcher with optional VRAM-first + bounded-RAM loop cache.
 
@@ -413,6 +501,9 @@ class LayerPrefetcher:
         self, arch, *, dev: torch.device | None = None, raw_cache_cap_bytes: int = 0,
         priority_layers: set[int] | None = None, vram_reserve_gib: float = 18.0,
         read_threads: int = 0, thread_prefix: str = "fitq-prefetch",
+        async_blockfp: bool | None = None,
+        bfp_prefetch_kwargs: dict[str, Any] | None = None,
+        skip_fn: Callable[[int], LayerSkipSpec | None] | None = None,
     ):
         self.arch, self.enabled = arch, hasattr(arch, "read_layer")
         self._dev = dev
@@ -423,12 +514,39 @@ class LayerPrefetcher:
         self._vram_cache: dict[int, dict] = {}
         self._raw_cache: dict[int, dict] = {}
         self._raw_bytes = 0
+        self._skip_fn = skip_fn
+        read_sig = inspect.signature(arch.read_layer).parameters if self.enabled else {}
+        build_sig = inspect.signature(arch.build_layer).parameters if hasattr(arch, "build_layer") else {}
+        self._read_accepts_skip = ("skip_routed_experts" in read_sig and "skip_names" in read_sig)
+        self._build_accepts_skip = (
+            "skip_params" in build_sig and "skip_routed_experts" in build_sig and "skip_names" in build_sig
+        )
         self._own_read_pool: ThreadPoolExecutor | None = None
         if self.enabled and read_threads > 1 and getattr(arch, "read_pool", None) is None:
             self._own_read_pool = ThreadPoolExecutor(max_workers=int(read_threads), thread_name_prefix=f"{thread_prefix}-ck")
             arch.read_pool = self._own_read_pool
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_prefix) if self.enabled else None
         self._fut: dict[int, Any] = {}
+        self._fut_skip: dict[int, LayerSkipSpec | None] = {}
+        self._bfp_prefetch: Any | None = None
+        if self.enabled and self._raw_cap == 0 and async_blockfp is not False:
+            from fitq.convert.blockfp_prefetch import AsyncBlockFPPrefetcher, arch_has_blockfp, resolve_arch_device
+
+            bfp_kw = dict(bfp_prefetch_kwargs or {})
+            bfp_dev = resolve_arch_device(arch, dev)
+            allow_mock = bool(bfp_kw.get("allow_mock_device", False))
+            want_bfp = (
+                True
+                if async_blockfp is True
+                else (arch_has_blockfp(arch) and (allow_mock or (bfp_dev is not None and bfp_dev.type == "cuda")))
+            )
+            if want_bfp:
+                self._bfp_prefetch = AsyncBlockFPPrefetcher(
+                    arch,
+                    dev=bfp_dev,
+                    thread_prefix=f"{thread_prefix}-bfp",
+                    **bfp_kw,
+                )
 
     @staticmethod
     def _raw_nbytes(raw: dict) -> int:
@@ -471,26 +589,100 @@ class LayerPrefetcher:
             for k, v in raw.items()
         }
 
+    @property
+    def blockfp_prefetch(self):
+        return self._bfp_prefetch
+
+    def _resolve_skip(self, l: int) -> LayerSkipSpec | None:
+        if self._skip_fn is None or not (self._read_accepts_skip and self._build_accepts_skip):
+            return None
+        spec = self._skip_fn(int(l))
+        return spec if (spec is not None and spec.active) else None
+
+    def _read_layer_with_skip(self, l: int, spec: LayerSkipSpec | None):
+        pool = getattr(self.arch, "read_pool", None)
+        if spec is not None and self._read_accepts_skip:
+            return self.arch.read_layer(
+                l, pool, skip_routed_experts=spec.skip_routed_experts, skip_names=spec.skip_names,
+            )
+        return self.arch.read_layer(l, pool)
+
+    def _build_layer_with_skip(self, l: int, raw: dict | None, spec: LayerSkipSpec | None):
+        if spec is not None and self._build_accepts_skip:
+            return self.arch.build_layer(
+                l,
+                raw,
+                skip_routed_experts=spec.skip_routed_experts,
+                skip_names=spec.skip_names,
+                skip_params=spec.skip_params,
+            )
+        return self.arch.build_layer(l, raw) if raw is not None else self.arch.build_layer(l)
+
     def prefetch(self, nxt: int | None) -> None:
-        if not self.enabled or nxt is None or nxt in self._fut or self._is_cached(nxt):
+        if not self.enabled or nxt is None or self._is_cached(nxt):
             return
+        spec = self._resolve_skip(nxt)
+        if self._bfp_prefetch is not None and spec is None:
+            for k in list(self._fut):
+                if k != nxt:
+                    self._fut.pop(k).cancel()
+                    self._fut_skip.pop(k, None)
+            if nxt not in self._fut and self._bfp_prefetch.submit(nxt):
+                return
+        if nxt in self._fut:
+            if self._fut_skip.get(nxt) == spec:
+                return
+            self._fut.pop(nxt).cancel()
+            self._fut_skip.pop(nxt, None)
         assert self._io is not None
-        self._fut[nxt] = self._io.submit(self.arch.read_layer, nxt, getattr(self.arch, "read_pool", None))
+        self._fut_skip[nxt] = spec
+        self._fut[nxt] = self._io.submit(self._read_layer_with_skip, nxt, spec)
 
     def build(self, l: int, nxt: int | None = None):
+        want_spec = self._resolve_skip(l)
         if not self.enabled:
-            return self.arch.build_layer(l)
+            return self._build_layer_with_skip(l, None, want_spec)
+        if self._bfp_prefetch is not None and l not in self._fut:
+            mod, fallback_raw = self._bfp_prefetch.take(l)
+            if mod is not None:
+                for k in list(self._fut):
+                    if k != nxt:
+                        self._fut.pop(k).cancel()
+                        self._fut_skip.pop(k, None)
+                if nxt is not None:
+                    self.prefetch(nxt)
+                return mod
+            if fallback_raw is not None:
+                for k in list(self._fut):
+                    if k != nxt:
+                        self._fut.pop(k).cancel()
+                        self._fut_skip.pop(k, None)
+                mod = self.arch.build_layer(l, fallback_raw)
+                self._bfp_prefetch.observe_built_module(mod)
+                if nxt is not None:
+                    self.prefetch(nxt)
+                return mod
         cached = self._vram_cache.get(l)
         if cached is None:
             cached = self._raw_cache.get(l)
+        eff_spec = want_spec
         if cached is not None:
             raw = self._raw_for_build(cached)
+            eff_spec = None
         else:
             f = self._fut.pop(l, None)
-            raw = f.result() if f is not None else (
-                self.arch.read_layer(l, getattr(self.arch, "read_pool", None)) if self._raw_cap > 0 else None
-            )
-            if raw is not None:
+            f_spec = self._fut_skip.pop(l, None)
+            if f is not None and want_spec is None and f_spec is not None:
+                # Caller requires full weights but prefetched a skipped raw dict: discard and read full.
+                f.cancel()
+                f = None
+                f_spec = None
+            if f is not None:
+                raw = f.result()
+                eff_spec = f_spec
+            else:
+                raw = self._read_layer_with_skip(l, eff_spec) if (self._raw_cap > 0 and eff_spec is None) else None
+            if raw is not None and eff_spec is None:
                 self._maybe_cache(l, raw)
                 if l in self._vram_cache:
                     raw = self._raw_for_build(self._vram_cache[l])
@@ -499,28 +691,50 @@ class LayerPrefetcher:
         for k in list(self._fut):
             if k != nxt:
                 self._fut.pop(k).cancel()
+                self._fut_skip.pop(k, None)
+        if self._bfp_prefetch is not None and eff_spec is None:
+            mod = self.arch.build_layer(l, raw)
+            self._bfp_prefetch.observe_built_module(mod)
+            if nxt is not None:
+                self.prefetch(nxt)
+            return mod
         if nxt is not None:
             self.prefetch(nxt)
-        return self.arch.build_layer(l, raw)
+        return self._build_layer_with_skip(l, raw, eff_spec)
 
     def clear_cache(self) -> None:
+        if self._bfp_prefetch is not None:
+            self._bfp_prefetch.discard_pending()
         self._vram_cache.clear()
         self._raw_cache.clear()
         self._raw_bytes = 0
 
     def close(self) -> None:
-        for f in self._fut.values():
-            f.cancel()
-        self._fut.clear()
-        self.clear_cache()
-        if self._io is not None:
-            self._io.shutdown(wait=True)
-            self._io = None
-        if self._own_read_pool is not None:
-            self._own_read_pool.shutdown(wait=True)
-            if getattr(self.arch, "read_pool", None) is self._own_read_pool:
-                self.arch.read_pool = None
-            self._own_read_pool = None
+        try:
+            if self._bfp_prefetch is not None:
+                self._bfp_prefetch.close()
+        finally:
+            for f in self._fut.values():
+                f.cancel()
+            self._fut.clear()
+            self._fut_skip.clear()
+            self._vram_cache.clear()
+            self._raw_cache.clear()
+            self._raw_bytes = 0
+            if self._io is not None:
+                self._io.shutdown(wait=True)
+                self._io = None
+            if self._own_read_pool is not None:
+                self._own_read_pool.shutdown(wait=True)
+                if getattr(self.arch, "read_pool", None) is self._own_read_pool:
+                    self.arch.read_pool = None
+                self._own_read_pool = None
+
+    def __enter__(self) -> "LayerPrefetcher":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
 
 @dataclass(frozen=True)

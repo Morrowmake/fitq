@@ -7,7 +7,7 @@ quantization methods, or encoder/decoder software developed by Morrowmake
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 The FITQ binary format specification (FORMAT.md) and conformance vectors are
-separately licensed as noted in FORMAT.md and vectors/README.md.
+separately licensed as noted in FORMAT.md and vectors_v2/README.md.
 
 Third-Party Attributions
 ------------------------

@@ -87,7 +87,7 @@
     "group_patterns": []
   },
   "architecture": {
-    "code_path": "glimmer",
+    "code_path": "decoder",
     "transformers_module": "transformers.models.muse_glimmer.modeling_muse_glimmer",
     "classes": {
       "layer": "MuseGlimmerTextDecoderLayer",

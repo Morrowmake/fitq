@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Unit tests for FITQ 2.0-dev budget-matched probe brackets, dense dip shrinkage, and low-bit cliff verification."""
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+from fitq import plan as plan_mod, quantize as quant_mod
+from fitq.budget import automap, probe_math
+
+
+def _make_stub_dense_headers(root: Path, *, n_layers: int = 6, hidden: int = 256, inter: int = 512, vocab: int = 1024) -> Path:
+    mdir = root / "stub_dense"
+    mdir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_hidden_layers": n_layers,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": hidden // 4,
+        "vocab_size": vocab,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+    }
+    (mdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    hdr = {
+        "model.embed_tokens.weight": {"dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [0, 0]},
+        "model.norm.weight": {"dtype": "BF16", "shape": [hidden], "data_offsets": [0, 0]},
+        "lm_head.weight": {"dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [0, 0]},
+    }
+    for l in range(n_layers):
+        p = f"model.layers.{l}."
+        hdr[f"{p}input_layernorm.weight"] = {"dtype": "BF16", "shape": [hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}post_attention_layernorm.weight"] = {"dtype": "BF16", "shape": [hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}self_attn.q_proj.weight"] = {"dtype": "BF16", "shape": [hidden, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}self_attn.k_proj.weight"] = {"dtype": "BF16", "shape": [hidden // 2, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}self_attn.v_proj.weight"] = {"dtype": "BF16", "shape": [hidden // 2, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}self_attn.o_proj.weight"] = {"dtype": "BF16", "shape": [hidden, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}mlp.gate_proj.weight"] = {"dtype": "BF16", "shape": [inter, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}mlp.up_proj.weight"] = {"dtype": "BF16", "shape": [inter, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}mlp.down_proj.weight"] = {"dtype": "BF16", "shape": [hidden, inter], "data_offsets": [0, 0]}
+    hb = json.dumps(hdr).encode("utf-8")
+    (mdir / "model.safetensors").write_bytes(struct.pack("<Q", len(hb)) + hb)
+    return mdir
+
+
+def _make_real_tiny_dense_model(root: Path, *, n_layers: int = 4, hidden: int = 64, inter: int = 128, vocab: int = 128) -> Path:
+    from safetensors.torch import save_file
+
+    mdir = root / "real_tiny_dense"
+    mdir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_hidden_layers": n_layers,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": hidden // 4,
+        "vocab_size": vocab,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 256,
+        "tie_word_embeddings": False,
+        "torch_dtype": "float32",
+    }
+    (mdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    g = torch.Generator().manual_seed(42)
+    scale = 0.08
+    tensors: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": torch.randn((vocab, hidden), generator=g) * scale,
+        "model.norm.weight": torch.ones(hidden),
+        "lm_head.weight": torch.randn((vocab, hidden), generator=g) * scale,
+    }
+    for l in range(n_layers):
+        p = f"model.layers.{l}."
+        tensors[f"{p}input_layernorm.weight"] = torch.ones(hidden)
+        tensors[f"{p}post_attention_layernorm.weight"] = torch.ones(hidden)
+        tensors[f"{p}self_attn.q_proj.weight"] = torch.randn((hidden, hidden), generator=g) * scale
+        tensors[f"{p}self_attn.k_proj.weight"] = torch.randn((hidden // 2, hidden), generator=g) * scale
+        tensors[f"{p}self_attn.v_proj.weight"] = torch.randn((hidden // 2, hidden), generator=g) * scale
+        tensors[f"{p}self_attn.o_proj.weight"] = torch.randn((hidden, hidden), generator=g) * scale
+        # Make L2 MLP down_proj high-magnitude so low-bit quantization has strong real KL signal
+        m_scale = scale * (3.0 if l == 2 else 1.0)
+        tensors[f"{p}mlp.gate_proj.weight"] = torch.randn((inter, hidden), generator=g) * scale
+        tensors[f"{p}mlp.up_proj.weight"] = torch.randn((inter, hidden), generator=g) * scale
+        tensors[f"{p}mlp.down_proj.weight"] = torch.randn((hidden, inter), generator=g) * m_scale
+    save_file(tensors, str(mdir / "model.safetensors"))
+    return mdir
+
+
+def _make_calib(root: Path, *, rows: int = 4, seq_len: int = 32, vocab: int = 128) -> Path:
+    cdir = root / "calib"
+    cdir.mkdir(parents=True, exist_ok=True)
+    g = torch.Generator().manual_seed(7)
+    ids = torch.randint(1, vocab, (rows, seq_len), generator=g, dtype=torch.int64)
+    torch.save(ids, cdir / "tokens.pt")
+    (cdir / "manifest.json").write_text(json.dumps({
+        "format": "fitq-calib-ingest/1",
+        "rows": rows,
+        "base_rows": rows,
+        "seq_len": seq_len,
+        "row_domains": ["code", "stem", "chat", "code"][:rows],
+    }), encoding="utf-8")
+    return cdir
+
+
+def test_standin_probe_specs_match_fitq20_width_mse():
+    # Calibrated stand-in MSEs match codes_fitq20.json tightly across all low-bit & high-bit specs
+    w_mse_20 = probe_math.width_mse_map("2.0-dev")
+    g = torch.Generator().manual_seed(123)
+    x = torch.randn((128, 2048), generator=g, dtype=torch.float32)
+    x_std = x.std(dim=-1, unbiased=False, keepdim=True)
+    norm_sq = float(x.pow(2).sum(dtype=torch.float64).item())
+    for w_key in ("fq0p5", "fq0p75", "fq1", "fq1p75", "fq2", "fq2p5", "fq3", "fq4", "fq5", "fq6"):
+        qm, cs = probe_math.PROBE_SPECS_20[f"{w_key}_eq"]
+        s = (cs * x_std / qm).half().float().clamp_min(1e-30)
+        q = (x / s).round().clamp(-qm, qm) * s
+        realized = float((q - x).pow(2).sum(dtype=torch.float64).item()) / norm_sq
+        target = w_mse_20[w_key]
+        assert abs(realized - target) / target < 0.03, f"{w_key}: realized={realized:.6f} vs target={target:.6f}"
+
+    # Planted-fault RED: unknown format refused
+    with pytest.raises(ValueError, match="unsupported FITQ format"):
+        probe_math.width_mse_map("9.9")
+
+
+def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
+    mdir = _make_stub_dense_headers(tmp_path, n_layers=6)
+    info = automap.inspect_model(mdir, fmt="2.0-dev")
+    w_mse = automap.WIDTH_MSE_20
+
+    # Build a clean sensitivity doc where every layer has uniform sensitivity 1.0,
+    # EXCEPT L2.mlp.down_proj has a 20x noisy downward probe dip (0.05x) and L4 has a mild 0.5x dip.
+    units_doc = {}
+    for u in info["units"]:
+        mult = 0.05 if u.uid == "L2.mlp.down_proj" else (0.50 if u.uid == "L4.mlp.down_proj" else 1.0)
+        units_doc[u.uid] = {w: round(mult * w_mse[w], 10) for w in automap.WIDTH_ORDER_20}
+    sdir = tmp_path / "sens_dip"
+    sdir.mkdir()
+    (sdir / "sensitivity.json").write_text(json.dumps({
+        "format": "fitq-sensitivity/1",
+        "fitq_format": "2.0-dev",
+        "units": units_doc,
+    }), encoding="utf-8")
+
+    curves = automap._load_sensitivity_costs(sdir, info["units"], fmt="2.0-dev")
+    l2_before = curves["L2.mlp.down_proj"]["fq3"]
+    l4_before = curves["L4.mlp.down_proj"]["fq3"]
+    l3_before = curves["L3.mlp.down_proj"]["fq3"]
+
+    shrunk = automap.apply_dense_dip_shrinkage(curves, info["units"], fmt="2.0-dev")
+    assert "L2.mlp.down_proj" in shrunk
+    assert "L4.mlp.down_proj" not in shrunk
+    assert "L3.mlp.down_proj" not in shrunk
+    # 0.80 * 0.05 + 0.20 * 1.0 = 0.24x of neighbor median
+    assert abs(curves["L2.mlp.down_proj"]["fq3"] / l3_before - 0.24) < 1e-4
+    assert curves["L2.mlp.down_proj"]["fq3"] > l2_before * 4.0
+    assert curves["L4.mlp.down_proj"]["fq3"] == l4_before
+    assert curves["L3.mlp.down_proj"]["fq3"] == l3_before
+
+    # Verify automap.generate applies it automatically and raises L2's width strictly above an un-shrunk control
+    gen_shrunk = automap.generate(mdir, bpw=3.0, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
+    assert "L2.mlp.down_proj" in gen_shrunk["summary"]["dense_dip_shrunk_units"]
+    l2_w_shrunk = gen_shrunk["width_map"]["groups"]["model.layers.2.mlp.down_proj"]
+    # Compare against un-shrunk control (blend=0)
+    orig_apply = automap.apply_dense_dip_shrinkage
+    automap.apply_dense_dip_shrinkage = lambda *a, **k: {}  # type: ignore[assignment]
+    try:
+        gen_raw = automap.generate(mdir, bpw=3.0, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
+    finally:
+        automap.apply_dense_dip_shrinkage = orig_apply  # type: ignore[assignment]
+    l2_w_raw = gen_raw["width_map"]["groups"]["model.layers.2.mlp.down_proj"]
+    assert automap.WIDTH_BITS_20[l2_w_shrunk] > automap.WIDTH_BITS_20[l2_w_raw], (l2_w_shrunk, l2_w_raw)
+    assert automap.WIDTH_BITS_20[l2_w_shrunk] >= 1.5

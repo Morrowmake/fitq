@@ -98,107 +98,44 @@ def test_expert_source_auto_smart_default_and_fallback(monkeypatch):
         arch_no.configure_expert_offload(mode="auto", source="mmap")
 
 
-def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path):
+def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path, monkeypatch):
+    # This is a dry plan. Simulate a fixed device list independently of the test runner's allocation.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     mdir = _make_header_llama(tmp_path / "m")
     out = tmp_path / "out"
 
-    # Default --pack-mode is single-doc on fitq quantize; pack is opt-in for fast runs
-    a_def = fq_quantize.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--dry-run"])
+    # Default packing is always single-doc on fitq quantize; removed --pack-mode is rejected
+    a_def = fq_quantize.parser().parse_args([
+        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--dry-run",
+    ])
     plan_def = fq_quantize.build_plan(a_def)
     ing_def = next(s for s in plan_def["stages"] if s["name"] == "ingest")
     assert ing_def["config"]["pack_mode"] == "single-doc"
 
-    a_pk = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--pack-mode", "pack", "--dry-run",
-    ])
-    plan_pk = fq_quantize.build_plan(a_pk)
-    ing_pk = next(s for s in plan_pk["stages"] if s["name"] == "ingest")
-    assert ing_pk["config"]["pack_mode"] == "pack"
+    with pytest.raises(SystemExit):
+        fq_quantize.parser().parse_args([
+            "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--pack-mode", "pack", "--dry-run",
+        ])
 
-    # Ephemeral execution knobs (--expert-source, --stream-wave-size, --clean-shard off) wire cleanly
-    # and preserve identical plan_signature for safe crash-resume!
+    # Ephemeral execution knob (--expert-source) wires cleanly and preserves identical plan_signature!
     a_alt = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out),
-        "--expert-source", "copy", "--stream-wave-size", "4", "--clean-shard", "off", "--dry-run",
+        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1",
+        "--expert-source", "copy", "--dry-run",
     ])
     plan_alt = fq_quantize.build_plan(a_alt)
-    sens_alt = next(s for s in plan_alt["stages"] if s["name"] == "sensitivity")
     conv_alt = next(s for s in plan_alt["stages"] if s["name"] == "convert")
-    assert "--stream-wave-size" in sens_alt["argv"] and "4" in sens_alt["argv"]
     assert "--expert-source" in conv_alt["argv"] and "copy" in conv_alt["argv"]
     assert fq_quantize.plan_signature(plan_def) == fq_quantize.plan_signature(plan_alt)
 
-    # Explicit --clean-shard I/N wires into single-process sensitivity; invalid syntax refused
-    a_cs = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--clean-shard", "0/2", "--dry-run",
-    ])
-    plan_cs = fq_quantize.build_plan(a_cs)
-    sens_cs = next(s for s in plan_cs["stages"] if s["name"] == "sensitivity")
-    assert "--clean-shard" in sens_cs["argv"] and "0/2" in sens_cs["argv"]
-
-    with pytest.raises(fq_quantize.QuantizeError, match="--clean-shard"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--clean-shard", "3/2", "--dry-run",
-        ]))
-    with pytest.raises(fq_quantize.QuantizeError, match="--stream-wave-size"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--stream-wave-size", "0", "--dry-run",
-        ]))
-
-
-def test_preflight_summary_card_is_five_lines_with_disk_advisory(tmp_path: Path, monkeypatch):
-    mdir = _make_header_llama(tmp_path / "m_pf")
-    out = tmp_path / "out_pf"
-    plan = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--dry-run"])
-    )
-    plan["sizing"]["predicted_gb"] = 20.0
-
-    # Plenty of disk -> OK
-    monkeypatch.setattr(ux, "_probe_free_disk_bytes", lambda _p: int(100e9))
-    card_ok = ux.format_preflight_summary(
-        plan,
-        info={"n_layers": 32, "n_experts": 0},
-        smi_gpus={"0": (64 << 30, (8, 0))},
-    )
-    lines_ok = card_ok.splitlines()
-    assert len(lines_ok) == 5
-    assert "32 layers" in lines_ok[0] and "~20.0 GB" in lines_ok[0]
-    assert "64 GiB VRAM" in lines_ok[1]
-    assert "pack=pack" in lines_ok[2]
-    assert "Disk check: OK" in lines_ok[4]
-
-    card_sd = ux.format_preflight_summary(plan, info={"n_layers": 32}, pack_mode="single-doc")
-    assert "pack=single-doc" in card_sd.splitlines()[2]
-
-    # Tight disk -> upfront WARNING advising --low-disk
-    monkeypatch.setattr(ux, "_probe_free_disk_bytes", lambda _p: int(10e9))
-    card_warn = ux.format_preflight_summary(plan, info={"n_layers": 32})
-    lines_warn = card_warn.splitlines()
-    assert len(lines_warn) == 5
-    assert "Disk WARNING" in lines_warn[4] and "--low-disk" in lines_warn[4]
-
 
 def test_linear_attention_one_line_speedup_tip(monkeypatch):
-    import importlib.util
     from types import SimpleNamespace
 
-    orig_fs = importlib.util.find_spec
-
-    def _mock_specs(*, has_fla: bool, has_cc1d: bool):
-        def _fake(name: str, package=None):
-            if name == "fla":
-                return object() if has_fla else None
-            if name == "causal_conv1d":
-                return object() if has_cc1d else None
-            return orig_fs(name, package)
-        monkeypatch.setattr(importlib.util, "find_spec", _fake)
-
-    _mock_specs(has_fla=False, has_cc1d=False)
+    monkeypatch.delenv("FITQ_FAST_GDN", raising=False)
+    monkeypatch.setattr(ux, "_module_spec_present", lambda name: False)
     tip = fq_mem.linear_attention_dependency_warning(None, {"layer_types": ["linear_attention", "full_attention"]})
     assert tip is not None and "\n" not in tip
-    assert "flash-linear-attention" in tip and "causal-conv1d" in tip
-    assert "~5-6x" in tip and "~45%" in tip
+    assert "pip install triton" in tip
 
     # Generic conv1d / SSM / gated_delta / linear_attn / mamba config-key detection in ux.py
     for conv_cfg in (
@@ -207,24 +144,22 @@ def test_linear_attention_one_line_speedup_tip(monkeypatch):
         {"text_config": {"conv_kernel": 4, "num_hidden_layers": 24}},
     ):
         ctip = ux.format_fast_kernel_speedup_tip(None, conv_cfg)
-        assert ctip is not None and "\n" not in ctip and "causal-conv1d" in ctip
-    # Declarative conv_mask in ModelSettings (e.g. short-conv hybrid models) triggers causal-conv1d tip
+        assert ctip is not None and "\n" not in ctip and "pip install triton" in ctip
+    # Declarative conv_mask in ModelSettings (e.g. short-conv hybrid models) triggers pip install triton tip
     st_conv = SimpleNamespace(arch={"conv_mask": "create_recurrent_attention_mask"}, memory={})
     ctip_st = ux.format_fast_kernel_speedup_tip(st_conv, {"num_hidden_layers": 24})
-    assert ctip_st is not None and "\n" not in ctip_st and "causal-conv1d" in ctip_st
-    # Conv-only config stays silent once causal_conv1d is installed (even without fla)
-    _mock_specs(has_fla=False, has_cc1d=True)
+    assert ctip_st is not None and "\n" not in ctip_st and "pip install triton" in ctip_st
+    monkeypatch.setattr(ux, "_module_spec_present", lambda name: name == "triton")
     assert ux.format_fast_kernel_speedup_tip(None, {"conv_kernel": 4}) is None
     assert ux.format_fast_kernel_speedup_tip(st_conv, {"num_hidden_layers": 24}) is None
-    # Generic linear_attn / gated_delta / mamba keys include causal-conv1d and flash-linear-attention
-    _mock_specs(has_fla=False, has_cc1d=False)
+    monkeypatch.setattr(ux, "_module_spec_present", lambda name: False)
     for rec_cfg in (
         {"linear_attn_heads": 16},
         {"gated_delta_heads": 16},
         {"mamba_expand": 2},
     ):
         rtip = ux.format_fast_kernel_speedup_tip(None, rec_cfg)
-        assert rtip is not None and "\n" not in rtip and "causal-conv1d" in rtip and "flash-linear-attention" in rtip
+        assert rtip is not None and "\n" not in rtip and "pip install triton" in rtip
     # Plain standard transformer stays silent
     assert ux.format_fast_kernel_speedup_tip(None, {"num_hidden_layers": 32, "hidden_size": 4096}) is None
 

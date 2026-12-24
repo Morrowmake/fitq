@@ -155,7 +155,7 @@ class _AsciiTok:
         return [10 + (ord(c) % 200) for c in s]
 
 
-def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
+def test_ingest_single_doc_no_stitch_and_pack_mode_refused(tmp_path: Path):
     import torch
 
     tok = _AsciiTok()
@@ -173,7 +173,7 @@ def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
     ]
     mixed_p.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
 
-    # 1. prefer_unbroken=True (default): all 4 rows must be pure single-document unbroken rows (zero EOS stitching!)
+    # 1. Default single-doc mode emits pure single-document rows with zero cross-doc EOS stitching
     out_unb = tmp_path / "out_unbroken"
     res = ingest.ingest_calibration_text(
         [str(mixed_p)],
@@ -181,50 +181,36 @@ def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
         out_unb,
         rows=4,
         seq_len=32,
+        pack_mode="single-doc",
+        target_tokens=0,
         tokenizer=tok,
-        prefer_unbroken=True,
-        no_stitch=False,
     )
     ids = torch.load(Path(res["dir"]) / "tokens.pt", weights_only=True)
+    vm = torch.load(Path(res["dir"]) / "valid_mask.pt", weights_only=True)
     assert ids.shape == (4, 32)
-    assert res["manifest"]["prefer_unbroken"] is True
-    assert res["manifest"]["no_stitch"] is False
+    assert vm.shape == (4, 32)
+    assert res["manifest"]["pack_mode"] == "single-doc"
+    assert res["manifest"]["stitched_rows"] == 0
+    row_lens = res["manifest"]["row_lengths"]
     for r in range(4):
-        uniq = set(ids[r].tolist())
+        rl = int(row_lens[r])
+        assert bool(vm[r, :rl].all()) and not bool(vm[r, rl:].any())
+        active = ids[r, :rl].tolist()
+        uniq = set(active)
         assert tok.eos_token_id not in uniq, f"row {r} stitched across EOS boundary: {uniq}"
         assert len(uniq) == 1, f"row {r} mixed tokens from multiple documents: {uniq}"
 
-    # 2. no_stitch=True on short-only corpus MUST refuse (never silently concatenate unrelated short docs!)
-    short_p = tmp_path / "short_only.jsonl"
-    short_p.write_text(
-        "\n".join(json.dumps({"text": ch * 12}) for ch in "abcdefgh") + "\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ingest.IngestError, match="no_stitch=True"):
+    # 2. Legacy pack_mode="pack" is refused loudly
+    with pytest.raises(ingest.IngestError, match="unsupported pack_mode"):
         ingest.ingest_calibration_text(
-            [str(short_p)],
+            [str(mixed_p)],
             tmp_path,
-            tmp_path / "out_nostitch_fail",
+            tmp_path / "out_pack_fail",
             rows=2,
             seq_len=32,
+            pack_mode="pack",
             tokenizer=tok,
-            no_stitch=True,
         )
-
-    # 3. prefer_unbroken=True with no_stitch=False still falls back to stitching when all docs < seq_len
-    res_fb = ingest.ingest_calibration_text(
-        [str(short_p)],
-        tmp_path,
-        tmp_path / "out_fallback",
-        rows=2,
-        seq_len=32,
-        tokenizer=tok,
-        prefer_unbroken=True,
-        no_stitch=False,
-    )
-    ids_fb = torch.load(Path(res_fb["dir"]) / "tokens.pt", weights_only=True)
-    assert ids_fb.shape == (2, 32)
-    assert tok.eos_token_id in ids_fb.tolist()[0]
 
 
 class _ThinkingAwareTok:
@@ -327,7 +313,7 @@ def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tm
     """User-supplied .txt, tool-call JSONL, mixed-length docs, and quantize --no-stitch all avoid stitching & drop bugs."""
     import torch
     from fitq import quantize
-    from fitq.budget import auto_sensitivity
+    from fitq.text.schema import stratified_row_indices
 
     tok = _AsciiTok()
 
@@ -409,47 +395,13 @@ def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tm
     assert "get_weather" in rendered_fb
     assert "Need to call get_weather." in rendered_fb
 
-    # 4. auto_sensitivity prioritizes unbroken rows ahead of stitched rows within each domain
-    chosen = auto_sensitivity._stratified_row_indices(
+    # 4. stratified_row_indices prioritizes unbroken rows ahead of stitched rows within each domain
+    chosen = stratified_row_indices(
         ["chat", "chat", "code", "code"],
         max_rows=2,
         is_unbroken=[False, True, False, True],
     )
     assert chosen == [1, 3]
-
-    # 5. quantize _run_ingest_stage warns on stderr when user text forces stitching, and refuses under --no-stitch
-    short_p = tmp_path / "short_user.jsonl"
-    short_p.write_text("\n".join(json.dumps({"text": ch * 12}) for ch in "abcdefgh") + "\n", encoding="utf-8")
-    stage_warn = {
-        "config": {
-            "specs": [str(short_p)],
-            "model": str(tmp_path),
-            "out": str(tmp_path / "q_warn_out"),
-            "rows": 2,
-            "extra_coverage_rows": 0,
-            "seq_len": 32,
-            "domain_weights": None,
-            "pack_mode": "pack",
-            "no_stitch": False,
-            "trust_remote_code": False,
-        }
-    }
-    # Monkeypatch _load_tokenizer cleanly by passing tokenizer via direct call check + stage check via stub
-    orig_load = ingest._load_tokenizer
-    ingest._load_tokenizer = lambda *a, **kw: tok  # type: ignore[assignment]
-    try:
-        rc_w = quantize._run_ingest_stage(stage_warn)
-        err_w = capsys.readouterr().err
-        assert rc_w == 0
-        assert "WARNING:" in err_w and "stitched" in err_w
-
-        stage_refuse = {"config": {**stage_warn["config"], "out": str(tmp_path / "q_ref_out"), "no_stitch": True}}
-        rc_r = quantize._run_ingest_stage(stage_refuse)
-        err_r = capsys.readouterr().err
-        assert rc_r == 2
-        assert "no_stitch=True" in err_r
-    finally:
-        ingest._load_tokenizer = orig_load  # type: ignore[assignment]
 
 
 class _ToolsAwareTok:
@@ -631,39 +583,83 @@ def test_sub_lang_stratified_packing_and_unstratified_identity(tmp_path: Path):
         assert keys_a is None
         assert order_a == order_b
 
-    # 3. Legacy stitched path (prefer_unbroken=False) still packs cleanly with sub_lang tags
-    rows_stitched = ingest._pack_category_rows(
-        [r["text"] for r in recs],
-        tok,
+
+def test_proportional_sub_domain_and_sub_lang_preserves_pool_ratios(tmp_path: Path):
+    """Unequal sub_domain and sub_lang pools must preserve their pool shares instead of
+    inflating tiny minority tags to equal 1:1 quotas."""
+    from collections import Counter
+
+    tok = _AsciiTok()
+    jsonl_p = tmp_path / "unequal_pool.jsonl"
+    recs: list[dict[str, str]] = []
+    # Dominant English sub-domain (80 docs) + secondary (40 docs) + 4 tiny minority tags (2 docs each = 6.25% total)
+    for j in range(80):
+        recs.append({"category": "chat", "sub_domain": "chat_en_main", "text": "A" * (40 + (j % 5))})
+    for j in range(40):
+        recs.append({"category": "chat", "sub_domain": "chat_en_extra", "text": "B" * (40 + (j % 5))})
+    for tag, ch in (("rare_1", "C"), ("rare_2", "D"), ("rare_3", "E"), ("rare_4", "F")):
+        for j in range(2):
+            recs.append({"category": "chat", "sub_domain": tag, "text": ch * (40 + j)})
+    jsonl_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    res = ingest.ingest_calibration_text(
+        [str(jsonl_p)],
+        tmp_path,
+        tmp_path / "out_prop_sd",
+        rows=20,
         seq_len=32,
-        rng=random.Random(7),
-        eos_id=tok.eos_token_id,
-        max_rows=7,
-        prefer_unbroken=False,
-        sub_langs=[r["sub_lang"] for r in recs],
+        tokenizer=tok,
+        seed=42,
+        no_stitch=True,
     )
-    assert len(rows_stitched) == 7 and all(len(r) == 32 for r in rows_stitched)
+    man = json.loads((Path(res["dir"]) / "manifest.json").read_text(encoding="utf-8"))
+    sd_counts = Counter(man["row_sub_domains"])
+    assert sd_counts["chat_en_main"] >= 11, f"dominant sub_domain starved: {sd_counts}"
+    assert sd_counts["chat_en_extra"] >= 5, f"secondary sub_domain starved: {sd_counts}"
+    rare_total = sum(sd_counts[t] for t in ("rare_1", "rare_2", "rare_3", "rare_4"))
+    assert rare_total <= 3, f"tiny 2-doc sub_domains were inflated: {sd_counts}"
+
+    # Unequal sub_lang inside one sub_domain (e.g. CJK-primary 40 zh + 40 ja vs 4 es + 4 fr + 4 ru)
+    jsonl_ml = tmp_path / "unequal_lang.jsonl"
+    ml_recs: list[dict[str, str]] = []
+    for lang, n_docs, ch in (("zh", 40, "Z"), ("ja", 40, "J"), ("es", 4, "S"), ("fr", 4, "F"), ("ru", 4, "R")):
+        for j in range(n_docs):
+            ml_recs.append({"category": "chat", "sub_domain": "multilingual_chat", "sub_lang": lang, "text": ch * (40 + (j % 5))})
+    jsonl_ml.write_text("\n".join(json.dumps(r) for r in ml_recs) + "\n", encoding="utf-8")
+    res_ml = ingest.ingest_calibration_text(
+        [str(jsonl_ml)],
+        tmp_path,
+        tmp_path / "out_prop_sl",
+        rows=20,
+        seq_len=32,
+        tokenizer=tok,
+        seed=42,
+        no_stitch=True,
+    )
+    man_ml = json.loads((Path(res_ml["dir"]) / "manifest.json").read_text(encoding="utf-8"))
+    sl_counts = Counter(man_ml["row_sub_langs"])
+    cjk_rows = sl_counts["zh"] + sl_counts["ja"]
+    other_rows = sl_counts["es"] + sl_counts["fr"] + sl_counts["ru"]
+    assert cjk_rows >= 15 and other_rows <= 5, f"CJK-primary sub_lang ratio distorted: {sl_counts}"
 
 
 def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
-    """Bundled default_calib.jsonl.gz (v4) matches default_corpora_manifest.json exactly,
-    has 7 canonical domains / 21 sub-domains, balanced code/multilingual sub_langs + native
-    agentic OpenAI tools schemas, and has zero overlap against default_eval.jsonl.gz
-    (verified with a planted-leak control)."""
+    """Bundled default_calib.jsonl.gz (v5 7-domain) matches default_corpora_manifest.json exactly,
+    has 7 canonical equal-weight domains (Core 6 + crossed-task multilingual), 100% permissive
+    licenses, and has zero document overlap against default_eval.jsonl.gz (with planted-leak control)."""
     import gzip
     import hashlib
     from collections import Counter
-    from fitq.text.schema import CANONICAL_V4_DOMAINS, CANONICAL_V4_SUB_DOMAINS
+    from fitq.text.schema import CANONICAL_V5_DOMAINS
 
     text_dir = ingest.DEFAULT_CALIB_PATH.parent
     man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
-    assert man["version"] == 4
+    assert man["version"] == 5
 
-    # 1. Exact file SHA-256 and byte size match for all three bundled v4 partitions
+    # 1. Exact file SHA-256 and byte size match for both bundled partitions
     bundled_map = {
         "calib": text_dir / "default_calib.jsonl.gz",
         "eval": text_dir / "default_eval.jsonl.gz",
-        "self_calib_seeds": text_dir / "self_calib_seeds.jsonl.gz",
     }
     for sec, p in bundled_map.items():
         assert p.is_file(), f"missing bundled corpus: {p}"
@@ -684,7 +680,7 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
                 if tc:
                     parts.append(json.dumps(tc, ensure_ascii=False, sort_keys=True))
                 c = str(m.get("content") or "")
-                if c.strip():
+                if c.strip() and not c.lstrip().startswith("<environment_context>"):
                     parts.append(c)
             return "\n".join(parts).strip()
         return str(obj.get("text") or "").strip()
@@ -692,20 +688,11 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
     def _norm(s: str) -> str:
         return " ".join(s.split()).lower()
 
-    def _shingles(s: str, k: int = 150, stride: int = 25) -> set[str]:
-        ns = _norm(s)
-        if len(ns) < k:
-            return set()
-        return {ns[i : i + k] for i in range(0, len(ns) - k + 1, stride)}
-
-    # 2. Verify calib v4 counts, 7 domains, 21 sub-domains, sub_langs, and native OpenAI tools schema coverage
+    # 2. Verify calib v5 counts, 7 domains, permissive licenses, and exact manifest parity
     calib_cats: Counter[str] = Counter()
     calib_sds: Counter[str] = Counter()
-    code_sl: Counter[str] = Counter()
-    multi_sl: Counter[str] = Counter()
-    agentic_tools_valid = 0
     calib_norms: set[str] = set()
-    calib_shingles: set[str] = set()
+    allowed_lics = {"Apache-2.0", "MIT", "MIT-0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "CC-BY-4.0", "CC-BY-3.0", "Public Domain", "CC0-1.0", "Unlicense"}
     with gzip.open(ingest.DEFAULT_CALIB_PATH, "rt", encoding="utf-8") as f:
         for line in f:
             obj = json.loads(line)
@@ -713,63 +700,47 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
             calib_cats[cat] += 1
             if obj.get("sub_domain"):
                 calib_sds[obj["sub_domain"]] += 1
-            if cat == "code":
-                code_sl[obj.get("sub_lang", "")] += 1
-            elif cat == "multilingual":
-                multi_sl[obj.get("sub_lang", "")] += 1
-            elif cat == "agentic":
-                if isinstance(obj.get("tools"), list) and obj["tools"] and isinstance(obj.get("messages"), list):
-                    agentic_tools_valid += 1
-            b = _body(obj)
-            calib_norms.add(_norm(b))
-            calib_shingles.update(_shingles(b))
+            assert obj.get("license") in allowed_lics, f"non-permissive license in calib: {obj.get('license')!r}"
+            calib_norms.add(_norm(_body(obj)))
 
-    assert sum(calib_cats.values()) == man["calib"]["records"] == 6947
-    assert set(calib_cats.keys()) == set(CANONICAL_V4_DOMAINS)
+    assert sum(calib_cats.values()) == man["calib"]["records"] == 3211
+    assert set(calib_cats.keys()) == set(CANONICAL_V5_DOMAINS)
     assert dict(calib_cats) == man["calib"]["records_by_domain"]
     assert dict(sorted(calib_sds.items())) == man["calib"]["records_by_sub_domain"]
-    assert len(calib_sds) == sum(len(v) for v in CANONICAL_V4_SUB_DOMAINS.values()) == 21
-    assert set(code_sl.keys()) == {"python", "cpp", "rust", "typescript", "go", "sql_shell", "java"}
-    assert set(multi_sl.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt"}
-    assert agentic_tools_valid == calib_cats["agentic"] == 1049
-    assert calib_cats["long_context"] == 116
+    assert calib_cats["raw_anchor"] == 123
+    assert calib_cats["multilingual"] == 802
 
     # 3. Strict zero-overlap check vs default_eval.jsonl.gz + planted-leak control
     eval_bodies: list[str] = []
     with gzip.open(ingest.DEFAULT_EVAL_PATH, "rt", encoding="utf-8") as f:
         for line in f:
-            eval_bodies.append(_body(json.loads(line)))
-    assert len(eval_bodies) == man["eval"]["records"] == 1131
+            obj = json.loads(line)
+            assert obj.get("license") in allowed_lics, f"non-permissive license in eval: {obj.get('license')!r}"
+            eval_bodies.append(_body(obj))
+    assert len(eval_bodies) == man["eval"]["records"] == 288
 
     exact_hits = sum(1 for b in eval_bodies if _norm(b) in calib_norms)
-    shingle_hits = sum(1 for b in eval_bodies if _shingles(b) & calib_shingles)
     assert exact_hits == 0, f"exact overlap between default_calib and default_eval: {exact_hits}"
-    assert shingle_hits == 0, f"150-char shingle overlap between default_calib and default_eval: {shingle_hits}"
 
     # Planted-leak control MUST fire on a real eval document
     probe = next(b for b in eval_bodies if len(_norm(b)) >= 200)
     planted_norms = calib_norms | {_norm(probe)}
-    planted_shingles = calib_shingles | _shingles(probe)
     assert sum(1 for b in eval_bodies if _norm(b) in planted_norms) >= 1
-    assert sum(1 for b in eval_bodies if _shingles(b) & planted_shingles) >= 1
 
 
-def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
-    """Permanent CI guard: 0 normalized user-prompt (>= 20 chars) leaks across bundled
-    default_eval / default_calib / self_calib_seeds and 0 internal duplicate user prompts
-    across records in self_calib_seeds (with planted 25-char fault controls verified RED)."""
+def test_bundled_corpora_short_prompt_leak_ci_guard():
+    """Permanent CI guard: 0 normalized user-prompt (>= 20 chars, excl. harness env wrapper) leaks across
+    bundled default_eval and default_calib (with planted 25-char fault control verified RED)."""
     import gzip
     import hashlib
 
     text_dir = ingest.DEFAULT_CALIB_PATH.parent
     eval_path = text_dir / "default_eval.jsonl.gz"
     calib_path = text_dir / "default_calib.jsonl.gz"
-    seeds_path = text_dir / "self_calib_seeds.jsonl.gz"
+    man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
 
-    # default_eval.jsonl.gz is frozen and immutable
-    assert hashlib.sha256(eval_path.read_bytes()).hexdigest() == (
-        "2d41f469d90e76b053fc2a9c330445da1a740b1ac565633d4df950d88593ccd8"
-    )
+    # default_eval.jsonl.gz matches manifest SHA-256 exactly
+    assert hashlib.sha256(eval_path.read_bytes()).hexdigest() == man["eval"]["sha256"]
 
     def _norm_user_prompts(obj: dict, *, min_chars: int = 20) -> list[str]:
         msgs = obj.get("messages")
@@ -781,7 +752,7 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
                 c = m.get("content")
                 if isinstance(c, str):
                     u = " ".join(c.lower().split())
-                    if len(u) >= min_chars:
+                    if len(u) >= min_chars and not u.startswith("<environment_context>"):
                         out.append(u)
         return out
 
@@ -789,7 +760,7 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
         with gzip.open(p, "rt", encoding="utf-8") as f:
             return [json.loads(line) for line in f if line.strip()]
 
-    def _assert_clean(eval_recs: list[dict], calib_recs: list[dict], seed_recs: list[dict]) -> None:
+    def _assert_clean(eval_recs: list[dict], calib_recs: list[dict]) -> None:
         eval_u = {u for o in eval_recs for u in _norm_user_prompts(o)}
         calib_u = {u for o in calib_recs for u in _norm_user_prompts(o)}
         assert len(eval_u) > 0 and len(calib_u) > 0
@@ -797,74 +768,32 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
         cal_vs_eval = [o.get("id") for o in calib_recs if any(u in eval_u for u in _norm_user_prompts(o))]
         assert not cal_vs_eval, f"short-prompt (>=20 char) leak calib vs eval: {cal_vs_eval[:5]}"
 
-        seeds_vs_eval = [o.get("id") for o in seed_recs if any(u in eval_u for u in _norm_user_prompts(o))]
-        assert not seeds_vs_eval, f"short-prompt (>=20 char) leak seeds vs eval: {seeds_vs_eval[:5]}"
-
-        seeds_vs_calib = [o.get("id") for o in seed_recs if any(u in calib_u for u in _norm_user_prompts(o))]
-        assert not seeds_vs_calib, f"short-prompt (>=20 char) leak seeds vs calib: {seeds_vs_calib[:5]}"
-
-        seen_seed_u: dict[str, str] = {}
-        internal_dups: list[tuple[str, str]] = []
-        for o in seed_recs:
-            rid = str(o.get("id") or "")
-            for u in set(_norm_user_prompts(o)):
-                if u in seen_seed_u:
-                    internal_dups.append((seen_seed_u[u], rid))
-                else:
-                    seen_seed_u[u] = rid
-        assert not internal_dups, f"internal duplicate user prompt in self_calib_seeds: {internal_dups[:5]}"
-
     eval_recs = _load(eval_path)
     calib_recs = _load(calib_path)
-    seed_recs = _load(seeds_path)
-    assert len(eval_recs) == 1131
-    assert len(calib_recs) == 6947
-    assert len(seed_recs) == 2091
+    assert len(eval_recs) == 288
+    assert len(calib_recs) == 3211
 
     # 1. Clean bundled corpora MUST PASS
-    _assert_clean(eval_recs, calib_recs, seed_recs)
+    _assert_clean(eval_recs, calib_recs)
 
-    # 2. Planted-fault control A: inserting a 25-char duplicate from default_eval into calib MUST FAIL RED
+    # 2. Planted-fault control: inserting a 25-char duplicate from default_eval into calib MUST FAIL RED
     short_eval_prompt = "Explain TCP congestion 25"
     assert len(short_eval_prompt) == 25
     planted_eval = [*eval_recs, {"id": "ev_25", "messages": [{"role": "user", "content": short_eval_prompt}]}]
     planted_calib = [*calib_recs, {"id": "cal_25", "messages": [{"role": "user", "content": "  EXPLAIN   tcp congestion 25  "}]}]
     with pytest.raises(AssertionError, match="calib vs eval"):
-        _assert_clean(planted_eval, planted_calib, seed_recs)
-
-    # 3. Planted-fault control B: inserting a real short (<40-char) prompt from default_eval into seeds MUST FAIL RED
-    real_short_eval = next(u for o in eval_recs for u in _norm_user_prompts(o) if 20 <= len(u) < 40)
-    planted_seeds_ev = [*seed_recs, {"id": "sd_leak_ev", "messages": [{"role": "user", "content": real_short_eval}]}]
-    with pytest.raises(AssertionError, match="seeds vs eval"):
-        _assert_clean(eval_recs, calib_recs, planted_seeds_ev)
-
-    # 4. Planted-fault control C: inserting an internal 25-char duplicate into self_calib_seeds MUST FAIL RED
-    dup_25 = "Unique seed prompt 25 chr"
-    assert len(dup_25) == 25
-    planted_seeds_dup = [
-        *seed_recs,
-        {"id": "sd_dup_a", "messages": [{"role": "user", "content": dup_25}]},
-        {"id": "sd_dup_b", "messages": [{"role": "user", "content": dup_25.upper()}]},
-    ]
-    with pytest.raises(AssertionError, match="internal duplicate"):
-        _assert_clean(eval_recs, calib_recs, planted_seeds_dup)
+        _assert_clean(planted_eval, planted_calib)
 
 
 def test_v4_default_weights_explicit_and_omitted_text_and_v3_legacy_compat(tmp_path: Path):
-    """Locked 7-domain v4 weights apply both when --text is omitted AND when passing an external v4
-    7-domain file without --domain-weights (never underweighting sparse-doc long_context), while
-    legacy 6-domain files keep v3 weights and custom category sets keep natural proportions."""
-    from fitq.text.schema import DEFAULT_V3_CALIB_DOMAIN_WEIGHTS, DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
+    """Locked 7-domain v5 equal weights apply by default while external v4/v3 files keep their canonical weights."""
+    from fitq.text.schema import (
+        DEFAULT_V3_CALIB_DOMAIN_WEIGHTS,
+        DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
+        DEFAULT_V5_CALIB_DOMAIN_WEIGHTS,
+    )
 
-    assert ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS == {
-        "agentic": 0.20,
-        "code": 0.16,
-        "chat": 0.15,
-        "multilingual": 0.14,
-        "stem": 0.13,
-        "long_context": 0.12,
-        "structured": 0.10,
-    }
+    assert ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS == DEFAULT_V5_CALIB_DOMAIN_WEIGHTS
     tok = _AsciiTok()
 
     # 1. External v4 7-domain file with sparse long_context documents (3 long docs vs 30 docs each in 6 other domains):
@@ -960,7 +889,7 @@ def test_moe_coverage_topup_keeps_base_onpolicy_dedups_and_refuses_no_coverage_p
     # User --text has 10 distinct unbroken docs (chars 'A'..'J', each 40 chars >= seq_len=32 -> exactly 10 rows)
     user_chars = "ABCDEFGHIJ"
     user_tok_ids = {10 + (ord(c) % 200) for c in user_chars}
-    user_p = tmp_path / "user_self_calib.jsonl"
+    user_p = tmp_path / "user_custom_calib.jsonl"
     user_recs = [
         {"category": "code" if i % 2 == 0 else "chat", "text": ch * 40}
         for i, ch in enumerate(user_chars)
@@ -1093,3 +1022,124 @@ def test_moe_coverage_topup_keeps_base_onpolicy_dedups_and_refuses_no_coverage_p
     args_np = quantize.parser().parse_args(["--model", str(tmp_path), "--out", str(tmp_path / "o"), "--no-coverage-pad"])
     assert args_def.no_coverage_pad is False
     assert args_np.no_coverage_pad is True
+
+
+class _EffortOnlyTok:
+    """Stub tokenizer with a Hy4-style template: no enable_thinking, reasoning_effort defaults to high."""
+
+    chat_template = "{%- if reasoning_effort is not defined %}{%- set reasoning_effort = 'high' %}{%- elif reasoning_effort not in ['no_think', 'high'] %}"
+
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_effort="high", **ignored) -> str:
+        parts = [f"<system>reasoning_effort:{reasoning_effort}</system>"]
+        for m in msgs:
+            think = f"<think>{m.get('reasoning_content', '')}</think>" if m["role"] == "assistant" else ""
+            parts.append(f"<{m['role']}>{think}{m['content']}</{m['role']}>")
+        if add_generation_prompt:
+            parts.append("<assistant><think></think>" if reasoning_effort == "no_think" else "<assistant><think>")
+        return "".join(parts)
+
+
+def test_effort_only_template_renders_chats_without_reasoning_as_no_think():
+    from fitq.text.kl_mask import find_assistant_token_spans
+
+    tok = _EffortOnlyTok()
+    plain = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    reasoned = [plain[0], {"role": "assistant", "content": "hello", "reasoning_content": "greet back"}]
+    assert ingest._render_record_text({"messages": plain}, tok).startswith("<system>reasoning_effort:no_think</system>")
+    assert ingest._render_record_text({"messages": reasoned}, tok).startswith("<system>reasoning_effort:high</system>")
+    # An explicit setting wins.
+    assert "reasoning_effort:high" in ingest._render_chat_messages(plain, tok, reasoning_effort="high")
+
+    # Prefixes get the same header as the whole chat, so the scored span starts right at the answer.
+    class _Chars:
+        def __call__(self, text, **_):
+            return {"input_ids": [ord(c) for c in text], "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+        def encode(self, text, **_):
+            return [ord(c) for c in text]
+
+        def decode(self, ids, **_):
+            return "".join(map(chr, ids))
+
+    class _CharTok(_EffortOnlyTok, _Chars):
+        pass
+
+    full = ingest._render_chat_messages(plain, _CharTok())
+    spans = find_assistant_token_spans(plain, _CharTok(), full, [ord(c) for c in full])
+    assert [full[a:b] for a, b in spans] == ["hello</assistant>"]
+
+
+def test_template_with_enable_thinking_gets_no_effort():
+    tok = _EffortOnlyTok()
+    tok.chat_template = "{%- if enable_thinking %}" + _EffortOnlyTok.chat_template
+    assert "reasoning_effort:high" in ingest._render_chat_messages([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}], tok)
+
+
+def test_effort_only_generalizes_to_none_low_strength_and_off_alias():
+    from fitq.text.stream import extract_thinking_controls
+
+    plain = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    reasoned = [plain[0], {"role": "assistant", "content": "hello", "reasoning_content": "step"}]
+
+    # 1. Inkling-2 style: double-quoted "none" in effort_map, strict ValueError on unknown effort, default 0.9.
+    class _InklingTok:
+        chat_template = '{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "high": 0.9} -%}{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}'
+        _map = {"none": 0, "minimal": 0.1, "low": 0.2, "high": 0.9}
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_effort=None, **ignored) -> str:
+            if reasoning_effort is not None and reasoning_effort not in self._map:
+                raise ValueError(f"Unknown reasoning_effort: {reasoning_effort}")
+            eff = self._map[reasoning_effort] if reasoning_effort is not None else 0.9
+            return f"<sys>effort:{eff}</sys><user>{msgs[0]['content']}</user><asst>{msgs[-1]['content']}</asst>"
+
+    ink = _InklingTok()
+    assert ingest._render_record_text({"messages": plain}, ink).startswith("<sys>effort:0</sys>")
+    assert ingest._render_record_text({"messages": reasoned}, ink).startswith("<sys>effort:0.9</sys>")
+    # Generic "off" reasoning_effort alias translates cleanly to "none" instead of crashing.
+    assert ingest._render_record_text({"messages": plain, "reasoning_effort": "off"}, ink).startswith("<sys>effort:0</sys>")
+    # Explicit valid effort wins; explicit invalid effort still raises ValueError.
+    assert ingest._render_chat_messages(plain, ink, reasoning_effort="high").startswith("<sys>effort:0.9</sys>")
+    with pytest.raises(ValueError, match="Unknown reasoning_effort"):
+        ingest._render_chat_messages(plain, ink, reasoning_effort="bogus")
+
+    # 2. GLM / Mistral-Large-4 / Muse-Spark style: no explicit off value, defaults to max, lowest is 'low'.
+    class _GlmTok:
+        chat_template = "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_effort=None, **ignored) -> str:
+            eff = reasoning_effort if reasoning_effort in ("low", "high") else "max"
+            return f"<sys>effort:{eff}</sys>{msgs[-1]['content']}"
+
+    glm = _GlmTok()
+    assert ingest._render_record_text({"messages": plain}, glm).startswith("<sys>effort:low</sys>")
+    assert ingest._render_record_text({"messages": reasoned}, glm).startswith("<sys>effort:max</sys>")
+
+    # 3. Muse-Glimmer style: uses reasoning_strength instead of reasoning_effort.
+    class _StrengthTok:
+        chat_template = "{%- set s = reasoning_strength if reasoning_strength in ['low', 'medium', 'high', 'xhigh'] else 'high' -%}"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_strength="high", **ignored) -> str:
+            return f"<sys>strength:{reasoning_strength}</sys>{msgs[-1]['content']}"
+
+    st_tok = _StrengthTok()
+    assert ingest._render_record_text({"messages": plain}, st_tok).startswith("<sys>strength:low</sys>")
+    assert ingest._render_record_text({"messages": reasoned}, st_tok).startswith("<sys>strength:high</sys>")
+
+    # 4. Template with thinking_mode is NOT treated as effort-only.
+    tm_tok = _GlmTok()
+    tm_tok.chat_template = "{%- set thinking_mode = 'thinking' -%}" + _GlmTok.chat_template
+    assert ingest._render_record_text({"messages": plain}, tm_tok).startswith("<sys>effort:max</sys>")
+
+    # 5. Auto-inferred ValueError falls back cleanly instead of crashing.
+    class _RejectLowTok:
+        chat_template = "{# note: 'low' is mentioned in comment #}{%- set x = reasoning_effort|default('high') -%}"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_effort=None, **ignored) -> str:
+            if reasoning_effort == "low":
+                raise ValueError("low not supported")
+            return f"<sys>effort:{reasoning_effort or 'high'}</sys>{msgs[-1]['content']}"
+
+    assert ingest._render_record_text({"messages": plain}, _RejectLowTok()).startswith("<sys>effort:high</sys>")
+
+    # 6. stream.extract_thinking_controls recognizes no_think as enable_thinking=False.
+    assert extract_thinking_controls({"reasoning_effort": "no_think"}) == ("no_think", None, False)

@@ -95,65 +95,6 @@ def test_trellis_deferred_fnz_and_planted_fault_red():
             type(qb1).quantize_many([qb1, qb2], [W_ok1[:, :16], W_bad[:, :16]], [0, 0])
 
 
-def test_pmvit_trunc_rows_off_skips_cuda_compare():
-    """When TRUNC_RERUN == 'off', _trunc_rows must return None before evaluating status <= -100000."""
-    from fitq.convert.enc import pmvit
-    from fitq.format.codes import CodeChoice
-
-    pm = CodeChoice("t2", effort="1x", snapshot="1.0").pm
-
-    class _TrapStatus:
-        def __le__(self, other):
-            raise AssertionError("status <= -100000 must not be evaluated when TRUNC_RERUN == 'off'")
-
-    prev = pmvit.TRUNC_RERUN
-    try:
-        pmvit.TRUNC_RERUN = "off"
-        assert pm._trunc_rows(_TrapStatus(), "beam pass") is None
-    finally:
-        pmvit.TRUNC_RERUN = prev
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_cuda_pmvit_syav_fast_isfinite_skip_and_planted_fault_red():
-    """Skipping redundant host/device isfinite scan on syav_fast (t2/t2p5/t3) keeps bit-exactness on finite
-    targets AND keeps planted NaN / +Inf / -Inf controls RED (both direct, deferred, and under trunc_rerun)."""
-    from fitq.convert.enc import pmvit
-    from fitq.convert.enc.pmvit import KernelStatusError, deferred_status
-    from fitq.format.codes import CodeChoice
-
-    g = torch.Generator().manual_seed(20261211)
-    X = torch.randn(16, 64, 4, generator=g, dtype=torch.float32).cuda()
-    for cname, effort in (("t2", "keep256"), ("t2p5", "keep256"), ("t3", "keep256")):
-        cc_fast = CodeChoice(cname, effort=effort, kernel="auto", snapshot="1.0")
-        cc_ref = CodeChoice(cname, effort=effort, kernel="generic", snapshot="1.0")
-        assert cc_fast.pm.syav_fast_ok()
-        assert cc_fast.pm.pass_kernel() == "pmfast32"
-
-        st_fast = cc_fast.pm.encode(X, True)
-        st_ref = cc_ref.pm.encode(X, True)
-        assert torch.equal(st_fast, st_ref), f"{cname}: fast != generic"
-
-        for bad_val in (float("nan"), float("inf"), float("-inf")):
-            X_bad = X.clone()
-            X_bad[5, 37, 2] = bad_val
-            # Direct call -> KernelStatusError
-            with pytest.raises(KernelStatusError, match="non-finite"):
-                cc_fast.pm.encode(X_bad, True)
-            # Deferred status -> KernelStatusError on flush
-            with pytest.raises(KernelStatusError, match="non-finite"):
-                with deferred_status(every=32):
-                    cc_fast.pm.encode(X_bad, True)
-            # Even with TRUNC_RERUN='pm_viterbi', -999999 must NOT be rerouted as truncation
-            prev = pmvit.TRUNC_RERUN
-            try:
-                pmvit.TRUNC_RERUN = "pm_viterbi"
-                with pytest.raises(KernelStatusError, match="non-finite"):
-                    cc_fast.pm.encode(X_bad, True)
-            finally:
-                pmvit.TRUNC_RERUN = prev
-
-
 def test_twosided_ng1_batched_fit_and_precomputed_in_bit_exact():
     """Two-sided ng==1 fast path, batched fit_group in _lockstep, and precomputed_in sharing by id(H)
     are 0-bit identical to solo per-matrix rounding (both dense and 3D block-diagonal Hop), and planted
@@ -186,7 +127,7 @@ def test_twosided_ng1_batched_fit_and_precomputed_in_bit_exact():
 
     # Two-sided tests require CUDA kernels for packed codes unless we use CPU fake tile quantizer
     use_real_code = torch.cuda.is_available()
-    cc = CodeChoice("t4", effort="keep64", snapshot="1.0") if use_real_code else None
+    cc = CodeChoice("fq4", effort="keep64") if use_real_code else None
 
     def _mkq(name: str):
         return cc.quantizer(name) if use_real_code else _make_cpu_tile_quantizer(name)
@@ -224,7 +165,7 @@ def test_twosided_ng1_batched_fit_and_precomputed_in_bit_exact():
 
     # Planted overflow fault in 2nd matrix of batched _lockstep must raise ValueError naming the 2nd tensor
     W_ovf = Ws[1].clone()
-    W_ovf[0].fill_(1e6)  # RMS > fp16 max -> inf -> ValueError
+    W_ovf[0].fill_(float("inf"))  # non-finite row scale -> ValueError (fp32 & fp16 scales)
     with pytest.raises(ValueError, match=r"bad_second_proj"):
         round_items(
             [
@@ -283,9 +224,10 @@ def test_round_experts_code_sorted_tap_chunks_and_route_cache_bit_exact():
         tw1.feed(x, idx.long(), w, pw, call_idx=ci)
         tw2.feed(x, idx.long(), w, pw, call_idx=ci)
         twf.feed(x, idx.long(), w, pw)
+    rw1, rw2, rwf = tw1.result(), tw2.result(), twf.result()
     for k in ("Hall", "R", "Rd", "Ad", "gbar", "n"):
-        assert torch.equal(tw1.result()[k], twf.result()[k])
-        assert torch.equal(tw2.result()[k], twf.result()[k])
+        assert torch.equal(rw1[k], rwf[k])
+        assert torch.equal(rw2[k], rwf[k])
 
     # (b) Mixed-code round_experts: tap_chunk=4 (triggers code-sorting across 3 tap chunks) vs tap_chunk=12
     #     AND shared_down_hout two-sided (tests deduplicated rotate_hessian in post_sub + slim chunked down)
@@ -294,15 +236,15 @@ def test_round_experts_code_sorted_tap_chunks_and_route_cache_bit_exact():
     pfx = "model.layers.0."
     xm = "mlp.experts"
     if torch.cuda.is_available():
-        c_a = CodeChoice("t4", effort="keep64", snapshot="1.0")
-        c_b = CodeChoice("t3", effort="keep64", snapshot="1.0")
+        c_a = CodeChoice("fq4", effort="keep64")
+        c_b = CodeChoice("fq3", effort="keep64")
         c_c = "plain8"
-        c_d = "plain6"
+        c_d = "plain8"
     else:
         c_a = "plain8"
-        c_b = "plain6"
+        c_b = "plain8"
         c_c = "plain8"
-        c_d = "plain6"
+        c_d = "plain8"
     # Deliberately interleave codes across expert indices 0..11 so sorting reorders them!
     palette = [c_a, c_b, c_c, c_d]
     wmap = {}
@@ -356,7 +298,7 @@ def test_parallel_files_sha256_and_pack_record_exact_parity(tmp_path: Path):
     """Parallel files_sha256 and parallel save_prepacked_source/pack_record preserve exact hashes, order, and isolation."""
     from safetensors.torch import save_file
     from fitq.convert.ckpt import Checkpoint
-    from fitq.format.records import ExactTensor, Plain6Tensor, Plain8Tensor, SignVector
+    from fitq.format.records import ExactTensor, Plain8Tensor, SignVector
     from fitq.format.writer import pack_record, save_prepacked_source
 
     mdir = tmp_path / "model"
@@ -386,16 +328,12 @@ def test_parallel_files_sha256_and_pack_record_exact_parity(tmp_path: Path):
     g = torch.Generator().manual_seed(20261214)
     recs = []
     for i in range(8):
-        s_row = torch.ones(16, dtype=torch.float16) * (0.5 + 0.1 * i)
-        if i % 4 == 0:
+        s_row = torch.ones(16, dtype=torch.float32) * (0.5 + 0.1 * i)
+        if i % 3 == 0:
             recs.append(SignVector(key=f"L0.in.k{i}", neg=torch.randint(0, 2, (32,), generator=g, dtype=torch.bool), block=16))
-        elif i % 4 == 1:
+        elif i % 3 == 1:
             recs.append(Plain8Tensor(name=f"model.language_model.layers.0.p8_{i}.weight", layer=0, shape=(16, 32),
                                      u8=torch.randint(0, 256, (16, 32), generator=g, dtype=torch.uint8),
-                                     s_row=s_row, sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn"))
-        elif i % 4 == 2:
-            recs.append(Plain6Tensor(name=f"model.language_model.layers.0.p6_{i}.weight", layer=0, shape=(16, 32),
-                                     u6=torch.randint(0, 64, (16, 32), generator=g, dtype=torch.uint8),
                                      s_row=s_row, sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn"))
         else:
             recs.append(ExactTensor(name=f"model.language_model.layers.0.norm_{i}.weight",
@@ -436,7 +374,7 @@ def test_shared_chunk_store_adaptive_backoff(tmp_path: Path, monkeypatch):
     )
     for _ in range(6):
         store.wait_tick("t0000", ["e0000"])
-    assert slept == [0.1, 0.2, 0.4, 0.8, 1.0, 1.0]
+    assert slept == [0.02, 0.04, 0.08, 0.16, 0.25, 0.25]
     # Explicit poll_sec override still honored
     store.wait_tick("t0000", ["e0000"], poll_sec=0.25)
     assert slept[-1] == 0.25

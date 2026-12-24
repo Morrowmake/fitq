@@ -7,7 +7,7 @@
   3. All-zero dense linears in round_dense / protect.table / plan_dense_tasks / assemble_dense_tasks.
   4. Complete TP-sharded suffix tables in hadamard.py + CI audit of all fitq/format/models/*.json linear_roles.
   5. Qwen35Arch / DecoderArch.build_layer preserves native FP32 for A_log / dt_bias / e_score_correction_bias.
-  6. fitq quantize --low-disk / --keep-work / --defer-work-cleanup crash-resume plan_signature stability.
+  6. fitq quantize --low-disk-noresume / --keep-work / --defer-work-cleanup crash-resume plan_signature stability.
   7. automap.inspect_model applies Ergo BF16 transpose on shared_up/down_proj and non-blockfp up/down_proj.
   8. Consistent --quality max behavior with --bits / --width-map across plan.py and quantize.py.
   9. hout_run.py resolves segment="auto" and row_chunk="auto" via hout.chunk_plan / hout.segment_plan.
@@ -207,8 +207,9 @@ def test_bug1_eval_enters_ple_cache_per_layer(tmp_path, monkeypatch):
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps({"model_type": "fake_ple", "vocab_size": V}), encoding="utf-8")
 
-    # Minimal FITQ file with exact weights
-    fitq_path = tmp_path / "model.fitq"
+    # Minimal FITQ 2.0 checkpoint with exact weights
+    fitq_path = tmp_path / "model_ckpt"
+    fitq_path.mkdir(parents=True, exist_ok=True)
     names = Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight")
     w = DirectWriter(fitq_path, names)
     g = torch.Generator().manual_seed(7)
@@ -218,7 +219,7 @@ def test_bug1_eval_enters_ple_cache_per_layer(tmp_path, monkeypatch):
     recs.append(ExactTensor("lm_head.weight", head_w, "head"))
     for r in recs:
         w.plan(r)
-    w.begin({"snapshot": "1.0", "partial": None, "names": names.as_dict(), "model": {"model_type": "fake_ple"}})
+    w.begin({"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "model": {"model_type": "fake_ple"}})
     for r in recs:
         w.put(r)
     w.finish()
@@ -282,7 +283,7 @@ def test_bug1_eval_enters_ple_cache_per_layer(tmp_path, monkeypatch):
         def logits(self, h, W):
             return torch.nn.functional.linear(h, W)
 
-    from fitq.convert import arch as arch_mod
+    from fitq.convert import families as arch_mod
 
     fake_arch = _FakeArch()
     monkeypatch.setattr(arch_mod, "load_arch", lambda *a, **kw: fake_arch)
@@ -297,7 +298,6 @@ def test_bug1_eval_enters_ple_cache_per_layer(tmp_path, monkeypatch):
         device="cpu",
         dtype="fp32",
         batch_size=1,
-        teacher_noise=False,
         quiet=True,
     )
     assert res["metrics"]["kl_mean"] < 1e-6
@@ -494,10 +494,12 @@ def test_bug4_hadamard_tp_suffixes_and_all_model_jsons_classified():
         # MLA / latent down-projections & single-head KV/indexer keys
         "attn.wq_a",
         "attn.wkv",
+        "attn.indexer.wk",
         "attn.compressor.wkv",
         "attn.compressor.wgate",
         "self_attn.q_a_proj",
         "self_attn.kv_a_proj_with_mqa",
+        "self_attn.indexer.wk",
         "self_attn.indexer.index_qk_proj",
         # Small linear_gate / router / sink / conv-weight projections (exact or replicated)
         "attn.indexer.weights_proj",
@@ -572,7 +574,7 @@ def test_bug4_hadamard_tp_suffixes_and_all_model_jsons_classified():
 def test_bug5_decoder_arch_preserves_native_fp32_params():
     """Qwen35Arch / DecoderArch.build_layer preserves native FP32 for A_log, dt_bias, e_score_correction_bias
     while still casting regular linear weights to self.dtype (BF16)."""
-    from fitq.convert.arch import DecoderArch
+    from fitq.convert.families import DecoderArch
 
     class _FakeHybridLayer(nn.Module):
         def __init__(self):
@@ -629,7 +631,7 @@ def test_bug5_decoder_arch_preserves_native_fp32_params():
 
 # ---------------------------------------------------------------------------------------------------- Bug 6
 def test_bug6_quantize_low_disk_resume_signature_stable(tmp_path, capsys):
-    """Adding --low-disk (or toggling --keep-work) preserves fitq quantize plan_signature for crash-resume."""
+    """Adding --low-disk-noresume (or toggling --keep-work) preserves fitq quantize plan_signature for crash-resume."""
     from fitq import quantize as fq_quantize
 
     mdir = tmp_path / "m_sig"
@@ -677,7 +679,7 @@ def test_bug6_quantize_low_disk_resume_signature_stable(tmp_path, capsys):
         return json.loads(cap.out)
 
     p_def = _plan()
-    p_low = _plan("--low-disk")
+    p_low = _plan("--low-disk-noresume")
     p_keep = _plan("--keep-work")
     p_bits3 = _plan("--bits", "3")
 
@@ -686,11 +688,11 @@ def test_bug6_quantize_low_disk_resume_signature_stable(tmp_path, capsys):
     sig_keep = fq_quantize.plan_signature(p_keep)
     sig_b3 = fq_quantize.plan_signature(p_bits3)
 
-    assert sig_def == sig_low, "--low-disk must not break resume plan_signature"
+    assert sig_def == sig_low, "--low-disk-noresume must not break resume plan_signature"
     assert sig_def == sig_keep, "--keep-work must not break resume plan_signature"
-    # Confirm --low-disk IS still present in convert argv (just stripped from signature)
+    # Confirm --low-disk-noresume IS still present in convert argv (just stripped from signature)
     conv_low = next(s["argv"] for s in p_low["stages"] if s["name"] == "convert")
-    assert "--low-disk" in conv_low
+    assert "--low-disk-noresume" in conv_low
     # Planted-fault control: real quantization change MUST change signature
     assert sig_def != sig_b3
 
@@ -838,30 +840,26 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
     wm = tmp_path / "wm.json"
     wm.write_text(json.dumps({"format": "qf-widthmap/1", "groups": {"model.layers.0.mlp.down_proj": "3"}}), encoding="utf-8")
 
-    # fitq plan: omitted --quality == explicit --quality max
+    # fitq plan: fixed --bits runs deterministically
     rc1 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
     p_omit = json.loads(capsys.readouterr().out)
-    rc2 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--quality", "max", "--json"])
-    p_exp = json.loads(capsys.readouterr().out)
-    assert rc1 == 0 and rc2 == 0
-    assert p_omit["quality"] == "max" and p_exp["quality"] == "max"
-    assert p_omit["summary"] == p_exp["summary"]
+    assert rc1 == 0
+    assert p_omit["summary"]["fitq_format"] == "2.0"
 
-    # fitq quantize: omitted --quality == explicit --quality max (for both --bits and --width-map)
+    # fitq quantize: fixed --bits and --width-map use 2-sided hout and identical signature on --calib vs --text
     for base in (("--bits", "4"), ("--width-map", str(wm))):
         rqa = fq_quantize.main([
-            "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--text", str(calib),
+            "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--calib", str(calib),
             "--device", "cpu", "--dry-run", *base,
         ])
         qa = json.loads(capsys.readouterr().out)
         rqb = fq_quantize.main([
             "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--text", str(calib),
-            "--device", "cpu", "--dry-run", *base, "--quality", "max",
+            "--device", "cpu", "--dry-run", *base,
         ])
         qb = json.loads(capsys.readouterr().out)
         assert rqa == 0 and rqb == 0
-        assert qa["quality"] == qb["quality"] == "max"
-        assert qa["effort"] == qb["effort"] == "2x"
+        assert qa["effort"] == qb["effort"] is None
         assert [s["name"] for s in qa["stages"]] == [s["name"] for s in qb["stages"]] == ["hout", "convert", "verify"]
         assert fq_quantize.plan_signature(qa) == fq_quantize.plan_signature(qb)
 
@@ -869,7 +867,7 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
 # ---------------------------------------------------------------------------------------------------- Bug 9
 def test_bug9_hout_run_resolves_auto_segment_and_row_chunk(tmp_path, monkeypatch):
     """hout_run.main resolves segment='auto' and row_chunk='auto' via hout.chunk_plan / hout.segment_plan."""
-    from fitq.convert import hout, hout_run, arch as arch_mod
+    from fitq.convert import hout, hout_run, families as arch_mod
 
     ids_path = tmp_path / "ids.pt"
     torch.save(torch.zeros((4, 16), dtype=torch.int64), ids_path)
@@ -927,14 +925,16 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
     from fitq.budget import memory as mem
     from fitq.format.container import DirectWriter
     from fitq.format.header import Names
-    from fitq.format.records import ExactTensor
+    from fitq.format.records import ExactTensor, Plain8Tensor
     from fitq.verify import verify_target
 
-    # 1. Verify fitq.verify excludes mtp_fc, mtp_experts, AND mtp from text_gpu_vram_gib (even on legacy files!)
-    fitq_path = tmp_path / "mtp_fc_test.fitq"
+    # 1. Verify fitq.verify excludes mtp_fc, mtp_experts, AND mtp from text_gpu_vram_gib
+    fitq_path = tmp_path / "mtp_fc_test_ckpt"
+    fitq_path.mkdir(parents=True, exist_ok=True)
     trunk_t = torch.ones(256, 256, dtype=torch.bfloat16)  # 131,072 bytes
     mtp_fc_t = torch.ones(1024, 1024, dtype=torch.bfloat16)  # 2,097,152 bytes (16x trunk — unmistakable!)
-    mtp_ex_t = torch.ones(512, 512, dtype=torch.bfloat16)
+    mtp_ex_u8 = torch.full((512, 512), 129, dtype=torch.uint8)
+    mtp_ex_s = torch.ones(512, dtype=torch.float32)
     mtp_t = torch.ones(512, 512, dtype=torch.bfloat16)
 
     names = Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight")
@@ -942,12 +942,26 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
     recs = [
         ExactTensor("model.layers.0.self_attn.q_proj.weight", trunk_t, "attn"),
         ExactTensor("mtp.fc.weight", mtp_fc_t, "mtp_fc"),
-        ExactTensor("mtp.layers.0.mlp.experts.0.gate_proj.weight", mtp_ex_t, "mtp_experts"),
+        *(
+            Plain8Tensor(
+                f"mtp.layers.0.mlp.experts.0.{proj}_proj.weight",
+                layer=-1,
+                shape=(512, 512),
+                u8=mtp_ex_u8,
+                s_row=mtp_ex_s,
+                sign_in=None,
+                rot_in=1,
+                out_neg=None,
+                rot_out=1,
+                role="mtp_experts",
+            )
+            for proj in ("gate", "up", "down")
+        ),
         ExactTensor("mtp.layers.0.self_attn.q_proj.weight", mtp_t, "mtp"),
     ]
     for r in recs:
         w.plan(r)
-    w.begin({"snapshot": "1.0", "partial": None, "names": names.as_dict(), "model": {"model_type": "qwen3_5"}})
+    w.begin({"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "model": {"model_type": "qwen3_5"}})
     for r in recs:
         w.put(r)
     w.finish()
@@ -962,4 +976,6 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
 
     # 2. Verify assembly.py normalizes mtp_fc alongside mtp_experts to "mtp"
     assembly_src = (Path(__file__).resolve().parent.parent / "fitq" / "convert" / "assembly.py").read_text(encoding="utf-8")
-    assert 'role="mtp" if role in ("mtp_experts", "mtp_fc") else role' in assembly_src
+    assert 'exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role' in assembly_src
+    assert "_exact_stream(arch.ck, k, exact_role)" in assembly_src
+    assert "role=exact_role," in assembly_src

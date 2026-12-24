@@ -1,42 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Lossless header-only FITQ 1.0 patch utility (``fitq patch-header``).
+"""Lossless manifest-only FITQ 2.0 patch utility (``fitq patch-header``).
 
-Adds explicit ``meta.names`` (SPEC §4.2.3) to an existing FITQ 1.0 file that relied on the
-retired implicit Qwen default, and optionally scrubs legacy internal converter-history keys
-(``trunc_reruns``, ``repaired``, ``retabled``, ``coverage_layers``, ``search_swap``), while
-keeping every payload byte, ``meta.tensor_sha256``, ``meta.weights_sha256``, and external
-drafter binding 100% byte-identical.
+Updates explicit ``meta.names``, scrubs optional converter-history keys, or unpins a drafter
+manifest (``--unpin-drafter``) while keeping every safetensors shard byte, ``meta.tensor_sha256``,
+``meta.weights_sha256``, and external drafter binding 100% byte-identical.
 
-Never modifies or overwrites an existing source file: writes atomically to a new ``dst``
-file or model folder and verifies the output end-to-end before publishing.
+Never modifies or overwrites an existing source checkpoint: writes atomically to a new ``dst``
+model folder or ``fitq_manifest.json`` and verifies the output end-to-end before publishing.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
 
-from fitq.format import container as hx
+from fitq.format import header as hx
 
 CHUNK_BYTES = 1 << 26  # 64 MiB streaming copy chunks
 HISTORY_KEYS = ("trunc_reruns", "repaired", "retabled", "coverage_layers", "search_swap")
 
 _LAYER_PFX_RE = re.compile(r"^(.+?\.)(\d+)\.")
 _LAYER_BARE_RE = re.compile(r"^(layers\.)(\d+)\.")
-_EXPERT_MOD_RE = re.compile(r"^.+?\.\d+\.(.+?)\.\d+\.(?:gate_up|down)$")
+_EXPERT_MOD_RE = re.compile(r"^.+?\.\d+\.(.+?)\.\d+\.(?:gate_up|up|down)$")
 
 
 class PatchError(ValueError):
-    """Hard refusal from lossless header patching or post-patch verification."""
+    """Hard refusal from lossless manifest patching or post-patch verification."""
 
 
 def infer_names(tensors: dict) -> hx.Names:
-    """Infer explicit ``meta.names`` from the stored tensor records of a FITQ 1.0 file.
+    """Infer explicit ``meta.names`` from the stored tensor records of a FITQ 2.0 manifest.
 
     Refuses with ``PatchError`` if the decoder-layer prefix cannot be determined unambiguously.
     """
@@ -62,7 +61,6 @@ def infer_names(tensors: dict) -> hx.Names:
         if me and not name.startswith("mtp."):
             expert_mods.add(me.group(1))
 
-    # Drafter-only files (all records have role == "drafter")
     if not layer_pfxs:
         for name, rec in sorted(tensors.items()):
             if rec.get("kind") == "signs":
@@ -141,13 +139,13 @@ def patch_header(
     write_sha256: bool = False,
     corrupt_payload_byte: int | None = None,
 ) -> dict:
-    """Create a lossless header-patched copy of FITQ 1.0 ``src`` at new path ``dst``.
+    """Create a lossless manifest-patched copy of FITQ 2.0 ``src`` at new path ``dst``.
 
     Guarantees:
       - ``src`` is opened strictly read-only and never modified.
       - ``dst`` must not already exist.
-      - ``weights_sha256`` and every payload byte are verified 100% identical to ``src``.
-      - Full ``fitq.verify.verify_target`` runs on the output before atomic publish.
+      - ``weights_sha256`` and every safetensors shard byte are verified 100% identical to ``src``.
+      - Full ``fitq.verify.verify_target`` runs on the output before returning.
     """
     from fitq import verify as fitq_verify
 
@@ -158,36 +156,40 @@ def patch_header(
 
     is_folder = src_p.is_dir()
     try:
-        src_fitq = hx.resolve_weights_path(src_p)
+        src_manifest = hx.resolve_weights_path(src_p)
     except hx.HxFormatError as e:
         raise PatchError(str(e)) from None
-    if not src_fitq.is_file():
-        raise PatchError(f"{src_fitq}: FITQ file not found")
+    if not src_manifest.is_file():
+        raise PatchError(f"{src_manifest}: FITQ 2.0 manifest not found")
+    if not hx.is_v2_manifest_path(src_manifest):
+        raise PatchError(
+            f"{src_manifest}: expected FITQ 2.0 {hx.MANIFEST_NAME} (legacy FITQ 1.0 .fitq binaries are archived separately)"
+        )
 
-    src_size = src_fitq.stat().st_size
     try:
-        with open(src_fitq, "rb") as f:
-            src_H, hdr, src_text = hx._read_prefix_header_text(f, src_size, str(src_fitq))
+        src_H, hdr, src_text = hx.read_header_text(src_manifest)
     except (hx.HxFormatError, ValueError, OSError) as e:
-        raise PatchError(f"{src_fitq}: unreadable FITQ header: {e}") from None
+        raise PatchError(f"{src_manifest}: unreadable FITQ 2.0 manifest: {e}") from None
 
     meta = hdr["meta"]
     tensors = hdr["tensors"]
-    if meta.get("snapshot") != "1.0":
-        raise PatchError(f"{src_fitq}: expected FITQ 1.0 snapshot '1.0', got {meta.get('snapshot')!r}")
+    snap = meta.get("snapshot")
+    if snap not in ("2.0-dev", "2.0"):
+        raise PatchError(
+            f"{src_manifest}: expected FITQ 2.0 snapshot ('2.0-dev' or '2.0'), got {snap!r} "
+            f"(FITQ 1.0 is archived separately)"
+        )
 
-    # Verify source integrity metadata before patching
     try:
         stored_sig, comp_sig = hx.stored_signature10(src_text)
         if stored_sig != comp_sig:
-            raise PatchError(f"{src_fitq}: source header signature mismatch")
-        src_weights_sha = hx.stored_weights_sha256(src_text)
+            raise PatchError(f"{src_manifest}: source manifest signature mismatch")
+        src_weights_sha = hx.header_weights_sha256(hdr, src_text)
         if meta.get("weights_sha256") != src_weights_sha:
-            raise PatchError(f"{src_fitq}: source weights_sha256 mismatch")
+            raise PatchError(f"{src_manifest}: source weights_sha256 mismatch")
     except hx.HxFormatError as e:
-        raise PatchError(f"{src_fitq}: source header integrity error: {e}") from None
+        raise PatchError(f"{src_manifest}: source manifest integrity error: {e}") from None
 
-    # Resolve target meta.names
     if names is not None:
         resolved_names = names if isinstance(names, hx.Names) else hx.Names.of(names)
     elif meta.get("names") is not None:
@@ -195,7 +197,6 @@ def patch_header(
     else:
         resolved_names = infer_names(tensors)
 
-    # Build clean 1.0 meta without altering tensor_sha256 or tensors
     new_meta = {k: v for k, v in meta.items() if k not in ("signature", "weights_sha256")}
     new_meta["names"] = resolved_names.as_dict()
     scrubbed: list[str] = []
@@ -208,155 +209,149 @@ def patch_header(
     if unpin_drafter:
         dmeta = new_meta.get("drafter")
         if not isinstance(dmeta, dict) or not isinstance(dmeta.get("target"), dict):
-            raise PatchError(f"{src_fitq}: --unpin-drafter requires a drafter file with meta.drafter.target")
+            raise PatchError(f"{src_manifest}: --unpin-drafter requires a drafter manifest with meta.drafter.target")
         dtgt = dict(dmeta["target"])
         mtype = dtgt.get("model_type")
         csha = dtgt.get("config_sha256")
         if not isinstance(mtype, str) or not mtype or not isinstance(csha, str) or not hx._HEX64_RE.match(csha):
             raise PatchError(
-                f"{src_fitq}: cannot unpin drafter without valid meta.drafter.target.model_type and config_sha256"
+                f"{src_manifest}: cannot unpin drafter without valid meta.drafter.target.model_type and config_sha256"
             )
         if "weights_sha256" in dtgt:
             del dtgt["weights_sha256"]
             unpinned_drafter = True
         new_meta["drafter"] = dict(dmeta, target=dtgt)
 
-    new_text = hx.header10_text(new_meta, tensors)
-    out_weights_sha = hx.stored_weights_sha256(new_text)
+    new_text = hx.header10_text(new_meta, tensors, version=hx.FORMAT_VERSION_20)
+    new_hdr = json.loads(new_text.decode("ascii"))
+    out_weights_sha = hx.header_weights_sha256(new_hdr, new_text)
     if out_weights_sha != src_weights_sha:
         raise PatchError(
-            f"internal error: weights_sha256 changed during header patch "
+            f"internal error: weights_sha256 changed during manifest patch "
             f"({src_weights_sha[:16]} -> {out_weights_sha[:16]})"
         )
-    new_H = hx._padded_header_len(len(new_text))
 
-    if is_folder:
-        dst_p.mkdir(parents=True)
-        out_fitq = dst_p / src_fitq.name
-        # Copy all non-fitq sibling files (config.json, tokenizer*, fitq_stats.json, LICENSE, etc.)
-        for child in sorted(src_p.iterdir()):
+    src_folder = src_manifest.parent
+    if dst_p.name == hx.MANIFEST_NAME:
+        dst_folder = dst_p.parent
+        if dst_folder.resolve() == src_folder.resolve():
+            raise PatchError(f"{dst_p}: destination folder must differ from source folder")
+        created_folder = not dst_folder.exists()
+        dst_folder.mkdir(parents=True, exist_ok=True)
+        out_manifest = dst_p
+    else:
+        if dst_p.suffix == hx.FILE_EXT:
+            raise PatchError(
+                f"{dst_p}: FITQ 2.0 destination must be a model folder or {hx.MANIFEST_NAME}, not {hx.FILE_EXT}"
+            )
+        dst_folder = dst_p
+        created_folder = True
+        dst_folder.mkdir(parents=True)
+        out_manifest = dst_folder / hx.MANIFEST_NAME
+
+    tmp_manifest = dst_folder / (out_manifest.name + ".partial")
+    shards_meta = meta.get("shards") or []
+    shard_hash = hashlib.sha256()
+    total_payload_bytes = 0
+    copied_files: list[Path] = []
+    try:
+        for child in sorted(src_folder.iterdir()):
             if (
-                child.name.endswith(hx.FILE_EXT)
-                or child.name.endswith(hx.FILE_EXT + ".sha256")
+                child.name == hx.MANIFEST_NAME
+                or child.name == hx.MANIFEST_NAME + ".sha256"
                 or child.name.endswith(".partial")
             ):
                 continue
             if child.is_file():
-                shutil.copyfile(child, dst_p / child.name)
-    else:
-        if dst_p.suffix != hx.FILE_EXT:
-            raise PatchError(f"{dst_p}: output file must end with {hx.FILE_EXT}")
-        dst_p.parent.mkdir(parents=True, exist_ok=True)
-        out_fitq = dst_p
-
-    tmp_fitq = out_fitq.with_name(out_fitq.name + ".partial")
-    src_base = hx.PREFIX_BYTES + src_H
-    out_base = hx.PREFIX_BYTES + new_H
-    src_payload_hash = hashlib.sha256()
-    copied = 0
-    try:
-        with open(src_fitq, "rb") as fi, open(tmp_fitq, "wb") as fo:
-            fo.write(hx.FORMAT_MAGIC + hx.FORMAT_VERSION.to_bytes(4, "little") + new_H.to_bytes(8, "little"))
-            fo.write(new_text + b" " * (new_H - len(new_text)))
-            fi.seek(src_base)
-            while True:
-                buf = fi.read(CHUNK_BYTES)
-                if not buf:
-                    break
-                src_payload_hash.update(buf)
-                if corrupt_payload_byte is not None and copied <= corrupt_payload_byte < copied + len(buf):
-                    ba = bytearray(buf)
-                    ba[corrupt_payload_byte - copied] ^= 0xFF
-                    buf = bytes(ba)
-                fo.write(buf)
-                copied += len(buf)
+                dst_child = dst_folder / child.name
+                if dst_child.exists():
+                    raise PatchError(f"{dst_child}: destination sibling file already exists (refusing to overwrite)")
+                shutil.copyfile(child, dst_child)
+                copied_files.append(dst_child)
+        for si, sm in enumerate(shards_meta):
+            sp_dst = dst_folder / sm["file"]
+            if corrupt_payload_byte is not None and si == 0:
+                with open(sp_dst, "r+b") as fp:
+                    c_pos = int(sm.get("data_offset", 0)) + int(corrupt_payload_byte)
+                    fp.seek(c_pos)
+                    b0 = fp.read(1)
+                    if not b0:
+                        raise PatchError(f"corrupt_payload_byte {corrupt_payload_byte} out of range")
+                    fp.seek(c_pos)
+                    fp.write(bytes([b0[0] ^ 0xFF]))
+                    fp.flush()
+            s_sha, s_nb = _sha256_region(sp_dst, 0)
+            shard_hash.update(s_sha.encode("ascii"))
+            total_payload_bytes += s_nb
+        with open(tmp_manifest, "wb") as fo:
+            fo.write(new_text)
             fo.flush()
             os.fsync(fo.fileno())
-
-        src_payload_sha = src_payload_hash.hexdigest()
-        out_payload_sha, out_payload_bytes = _sha256_region(tmp_fitq, out_base)
-        if out_payload_bytes != copied or out_payload_sha != src_payload_sha:
-            raise PatchError(
-                f"payload mismatch after copy: src {src_payload_sha[:16]} ({copied} B) "
-                f"!= out {out_payload_sha[:16]} ({out_payload_bytes} B)"
-            )
-
-        # Verify patched file thoroughly (all tensor SHA-256s, header signature, weights_sha256, meta.names, scales)
+        os.replace(tmp_manifest, out_manifest)
         try:
             receipt = fitq_verify.verify_target(
-                tmp_fitq, write_sha256=False, check_payloads=True, require_folder_files=False
+                dst_folder if is_folder else out_manifest,
+                write_sha256=write_sha256,
+                check_payloads=True,
+                require_folder_files=is_folder,
             )
         except fitq_verify.VerifyError as e:
             raise PatchError(f"post-patch verification failed: {e}") from None
-
         if receipt["weights_sha256"] != src_weights_sha:
             raise PatchError(
                 f"post-patch weights_sha256 mismatch: {receipt['weights_sha256']} != {src_weights_sha}"
             )
-
-        os.replace(tmp_fitq, out_fitq)
-
-        # If folder mode, also run full folder verification (config, tokenizer, source_files, optional sha256 sidecar)
-        if is_folder:
-            try:
-                receipt = fitq_verify.verify_target(
-                    dst_p, write_sha256=write_sha256, check_payloads=False, require_folder_files=True
-                )
-            except fitq_verify.VerifyError as e:
-                raise PatchError(f"post-patch folder verification failed: {e}") from None
-        elif write_sha256:
-            receipt = fitq_verify.verify_target(
-                out_fitq, write_sha256=True, check_payloads=False, require_folder_files=False
-            )
-
         return {
             "ok": True,
-            "src": str(src_fitq),
-            "dst": str(out_fitq),
+            "src": str(src_manifest),
+            "dst": str(out_manifest),
             "weights_sha256": out_weights_sha,
             "weights_sha256_unchanged": out_weights_sha == src_weights_sha,
-            "payload_sha256": out_payload_sha,
-            "payload_bytes": out_payload_bytes,
+            "payload_sha256": shard_hash.hexdigest(),
+            "payload_bytes": total_payload_bytes,
             "header_bytes_before": src_H,
-            "header_bytes_after": new_H,
+            "header_bytes_after": len(new_text),
             "names": resolved_names.as_dict(),
             "scrubbed_keys": scrubbed,
             "unpinned_drafter": unpinned_drafter,
             "tensors_verified": receipt["tensors_total"],
         }
     except BaseException:
-        if tmp_fitq.exists():
-            try:
-                tmp_fitq.unlink()
-            except OSError:
-                pass
+        tmp_manifest.unlink(missing_ok=True)
+        if created_folder:
+            if dst_folder.exists():
+                shutil.rmtree(dst_folder, ignore_errors=True)
+        else:
+            out_manifest.unlink(missing_ok=True)
+            for cf in copied_files:
+                cf.unlink(missing_ok=True)
         raise
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="fitq patch-header",
-        description="Lossless header-only FITQ 1.0 patcher (adds explicit meta.names; preserves weights_sha256).",
+        description="Lossless manifest-only FITQ 2.0 patcher (updates meta.names / unpins drafter; preserves weights_sha256).",
     )
-    ap.add_argument("src", help="Source FITQ 1.0 file (.fitq) or model folder (read-only)")
-    ap.add_argument("dst", help="Destination FITQ 1.0 file (.fitq) or model folder (must not exist)")
+    ap.add_argument("src", help="Source FITQ 2.0 model folder or fitq_manifest.json (read-only)")
+    ap.add_argument("dst", help="Destination FITQ 2.0 model folder or fitq_manifest.json (must not exist)")
     ap.add_argument("--layers", default=None, help="Explicit meta.names.layers (e.g. model.language_model.layers.)")
     ap.add_argument("--experts", default=None, help="Explicit meta.names.experts (e.g. mlp.experts)")
     ap.add_argument("--embedding", default=None, help="Explicit meta.names.embedding")
     ap.add_argument("--head", default=None, help="Explicit meta.names.head")
-    ap.add_argument("--scrub-history", action="store_true", help="Also remove legacy internal converter-history keys")
+    ap.add_argument("--scrub-history", action="store_true", help="Also remove optional converter-history keys")
     ap.add_argument(
         "--unpin-drafter",
         action="store_true",
         help="Drop meta.drafter.target.weights_sha256 so a generic drafter pairs by (model_type, config_sha256)",
     )
-    ap.add_argument("--write-sha256", action="store_true", help="Write model.fitq.sha256 sidecar after verification")
+    ap.add_argument("--write-sha256", action="store_true", help="Write fitq_manifest.json.sha256 sidecar after verification")
     ap.add_argument(
         "--test-corrupt-payload",
         type=int,
         default=None,
         metavar="N",
-        help="TEST HOOK: flip payload byte N during copy (MUST fail verification and exit 1)",
+        help="TEST HOOK: flip shard payload byte N during copy (MUST fail verification and exit 1)",
     )
     a = ap.parse_args(argv)
     explicit = [a.layers, a.experts, a.embedding, a.head]
@@ -383,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
         f"PATCH-HEADER PASS: {res['src']} -> {res['dst']}\n"
         f"  weights_sha256: {res['weights_sha256']} (unchanged={res['weights_sha256_unchanged']})\n"
         f"  payload:        {res['payload_bytes']:,} B, sha256={res['payload_sha256'][:16]}...\n"
-        f"  header:         {res['header_bytes_before']} -> {res['header_bytes_after']} B\n"
+        f"  manifest:       {res['header_bytes_before']} -> {res['header_bytes_after']} B\n"
         f"  meta.names:     {res['names']}\n"
         f"  scrubbed_keys:  {res['scrubbed_keys']}"
     )

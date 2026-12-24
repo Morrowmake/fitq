@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 bot.dev Labs (contributed to FITQ)
-"""Apple Silicon Metal trellis encoder backend for FITQ 1.0 (PyTorch MPS).
+"""Apple Silicon Metal trellis encoder backend for FITQ 2.0 (PyTorch MPS).
 
-Provides bit-exact Metal implementations of all three FITQ 1.0 Viterbi encoder
-extensions (``hx_pmvit``, ``hx_pmfast32``, and ``hx_pmsplit``). Extensions are
-compiled on demand into a writable cache directory keyed by the SHA-256 of their
-Objective-C++ wrapper, Metal shaders, and build flags (mirroring
-``fitq.convert.runtime.build``), or prebuilt ahead of time with::
+Provides the unified Metal FITQ 2.0 encoder/decoder extension (``fitq2_enc``,
+covering all FITQ 2.0 ``fq`` codes). Extensions are compiled on demand into a
+writable cache directory keyed by the SHA-256 of their Objective-C++ wrapper,
+Metal shaders, and build flags (mirroring ``fitq.convert.runtime.build``), or
+prebuilt ahead of time with::
 
     python -m fitq.convert.enc.metal.build
 """
@@ -22,8 +22,14 @@ import sys
 import sysconfig
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import torch
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 HERE = Path(__file__).resolve().parent
 MACOSX_MIN = "15.0"
@@ -31,10 +37,10 @@ STAMP = "BUILT.json"
 
 # logical encoder name -> (pybind11 module name, .mm wrapper, tuple of .metal shaders [primary first])
 METAL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = {
-    "hx_pmvit": ("hx_pmvit_mps", "pm_viterbi_mps.mm", ("pm_viterbi.metal",)),
-    "hx_pmfast32": ("hx_pmfast32_mps", "pmfast32_mps.mm", ("pmfast32_mps.metal",)),
-    "hx_pmsplit": ("hx_pmsplit_mps", "pmsplit_mps.mm", ("pmsplit.metal", "pmsplit_fast.metal")),
+    "fitq2_enc": ("fitq2_enc_mps", "fitq2_viterbi_mps.mm", ("fitq2_viterbi.metal",)),
 }
+
+ALL_METAL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = METAL_KERNELS
 
 _LOADED: dict[str, object] = {}
 _LOAD_LOCK = threading.Lock()

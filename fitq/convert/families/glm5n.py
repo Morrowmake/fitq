@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
+import inspect
 import json
 
 import torch
@@ -15,6 +17,22 @@ import torch.nn.functional as F
 from fitq.convert.families._common import fill_module
 from fitq.convert.families.decoder import DecoderArch
 from fitq.convert.families.registry import register_family
+
+
+def _cache_kwarg_name(fn) -> str:
+    """Return ``'cache'`` on transformers >= 5.26 when ``past_key_values`` was renamed, else ``'past_key_values'``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return "past_key_values"
+    return "cache" if ("cache" in params and "past_key_values" not in params) else "past_key_values"
+
+
+def _call_mask_fn(fn, *, config, inputs_embeds: torch.Tensor):
+    """Call a transformers mask helper across both ``past_key_values`` (<=5.25) and ``cache`` (>=5.26)."""
+    kw: dict = {"config": config, "inputs_embeds": inputs_embeds, "attention_mask": None}
+    kw[_cache_kwarg_name(fn)] = None
+    return fn(**kw)
 
 
 class DraftLayer(nn.Module):
@@ -36,9 +54,10 @@ class DraftLayer(nn.Module):
 
     def forward(self, emb: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         x = self.eh_proj(torch.cat([self.enorm(emb), self.hnorm(h)], dim=-1))
+        cache_kw = {_cache_kwarg_name(self.self_attn.forward): None}
         a, _, top = self.self_attn(
             hidden_states=self.input_layernorm(x), attention_mask=mask,
-            past_key_values=None, prev_topk_indices=None,
+            prev_topk_indices=None, **cache_kw,
         )
         if top is not None:
             raise RuntimeError("drafting layer: its attention handed on a top-k (a 'shared' indexer after it)")
@@ -114,29 +133,81 @@ class Glm5NextArch(DecoderArch):
             d["trim"] = self.trim
         return d
 
-    def _fill(self, mod: nn.Module, raw: dict, where: str, layer_idx: int = -1) -> nn.Module:
-        mod, offload_names, chunk_size = fill_module(self, mod, raw, where)
+    def _fill(
+        self,
+        mod: nn.Module,
+        raw: dict,
+        where: str,
+        layer_idx: int = -1,
+        *,
+        pre_filled: set[str] | None = None,
+        plan_offload: bool = True,
+    ) -> nn.Module:
+        mod, offload_names, chunk_size = fill_module(
+            self, mod, raw, where, pre_filled=pre_filled, plan_offload=plan_offload
+        )
         self._bind_experts(mod, layer_idx, offload_names, chunk_size)
         return mod
 
-    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
-        raw = self.read_layer(l, self.read_pool) if raw is None else raw
+    def build_layer(
+        self,
+        l: int,
+        raw: dict | None = None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+        skip_params: set[str] | frozenset[str] | None = None,
+    ) -> nn.Module:
+        if skip_params:
+            return super().build_layer(
+                l, raw, skip_routed_experts=skip_routed_experts, skip_names=skip_names, skip_params=skip_params
+            )
+        raw = self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
-        return self._fill(layer, raw, f"layer {l}", layer_idx=l)
+        pre_filled = set(self.expert_tensor_names("")) if skip_routed_experts else None
+        return self._fill(
+            layer, raw, f"layer {l}", layer_idx=l, pre_filled=pre_filled, plan_offload=(not skip_routed_experts)
+        )
+
+    def _uses_compression_mask(self) -> bool:
+        """True on transformers >= 5.26.0 where ``glm5_next`` indexed_attention expects cumulative count masks."""
+        return hasattr(self.M, "create_compression_mask") or hasattr(self.M, "prepare_compression_groups")
+
+    def _resolve_compression_mask_fn(self):
+        fn = getattr(self.M, "create_compression_mask", None)
+        if fn is not None:
+            return fn
+        try:
+            return getattr(importlib.import_module("transformers.masking_utils"), "create_compression_mask", None)
+        except ImportError:
+            return None
+
+    def _build_mask_for_type(self, layer_type: str, fn_name: str, B: int, S: int, x: torch.Tensor) -> torch.Tensor:
+        if layer_type == "indexed_attention" and self._uses_compression_mask():
+            fn = self._resolve_compression_mask_fn()
+            if fn is not None:
+                m = _call_mask_fn(fn, config=self.tc, inputs_embeds=x)
+                if m is not None:
+                    return m
+            # Right-aligned cumulative valid-token counts [0, 1, ..., S] for unpadded sequences (transformers >= 5.26).
+            return torch.arange(0, S + 1, dtype=torch.long, device=self.dev).unsqueeze(0).expand(B, -1).contiguous()
+        fn = getattr(self.M, fn_name)
+        m = _call_mask_fn(fn, config=self.tc, inputs_embeds=x)
+        return (torch.ones(B, S, dtype=torch.bool, device=self.dev) if m is None else m).bool()
 
     def layer_kwargs(self, B: int, S: int) -> dict:
         key = (B, S)
         if key not in self._kw:
             x = torch.zeros(B, S, self.D, dtype=self.dtype, device=self.dev)
             pos = torch.arange(S, device=self.dev).unsqueeze(0)
+            cache_key = _cache_kwarg_name(self.Layer.forward)
             kw = {}
             for t, fn in self.st.arch["layer_types"].items():
-                m = getattr(self.M, fn)(config=self.tc, inputs_embeds=x, attention_mask=None, past_key_values=None)
-                m = (torch.ones(B, S, dtype=torch.bool, device=self.dev) if m is None else m).bool()
+                m = self._build_mask_for_type(t, fn, B, S, x)
                 kw[t] = dict(
                     attention_mask=m, position_ids=pos, position_embeddings=None,
-                    past_key_values=None, prev_topk_indices=None,
+                    prev_topk_indices=None, **{cache_key: None},
                 )
             self._kw = {key: kw}
         return self._kw[key]
@@ -176,7 +247,10 @@ class Glm5NextArch(DecoderArch):
         tc_m.layer_types = list(self.tc.layer_types) + ["indexed_attention"]
         tc_m.mlp_layer_types = list(self.tc.mlp_layer_types) + ["sparse"]
         tc_m.indexer_types = list(self.tc.indexer_types) + ["full"]
-        moe = any(k.startswith(self.st.experts_module + ".") for k in raw)
+        moe = (
+            any(k.startswith(self.st.experts_module + ".") for k in raw)
+            or any(k.startswith(self.st.experts_module + ".") for k in (raw.get("_shared_experts") or ()))
+        )
         with torch.device("meta"):
             m = DraftLayer(self.M, tc_m, L, moe)
         return self._fill(m, raw, "drafting layer", layer_idx=L)
@@ -184,5 +258,7 @@ class Glm5NextArch(DecoderArch):
     def run_mtp(self, m, h_final: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         emb = F.embedding(ids[:, 1:].to(self.dev), self.embed_w)
         h = h_final[:, :-1].to(self.dev)
-        mask = torch.ones(h.shape[0], h.shape[1], dtype=torch.bool, device=self.dev)
+        B, S = h.shape[0], h.shape[1]
+        fn_name = self.st.arch["layer_types"].get("indexed_attention", "create_recurrent_attention_mask")
+        mask = self._build_mask_for_type("indexed_attention", fn_name, B, S, h)
         return m(emb, h, mask)

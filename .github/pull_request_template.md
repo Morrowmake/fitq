@@ -11,7 +11,7 @@
 <!-- Fill in the section(s) matching your track; see CONTRIBUTING.md for full details. -->
 
 ### Track 1 (Speed / Memory / Kernel)
-- **0-bit exact parity:** <!-- e.g. torch.equal / max_abs == 0.0 on N > 0 tiles vs reference, or identical model.fitq SHA-256 -->
+- **0-bit exact parity:** <!-- e.g. torch.equal / max_abs == 0.0 on N > 0 tiles vs reference, or identical fitq_manifest.json / weights_sha256 -->
 - **Real hardware measurement:** <!-- GPU model, toolkit, paired interleaved A/B wall-time ratio (not <1% noise) -->
 - **Multi-arch safety:** <!-- CUDA sm_80+/sm_120/sm_121, consumer 99 KiB SMEM, ROCm/HIP Wave32, Apple MPS -->
 
@@ -31,6 +31,6 @@
 - [ ] Reviewed **Already Tested & Disproved** in `CONTRIBUTING.md`
 - [ ] No silent fallbacks (invalid inputs / NaN / mismatched options fail loudly)
 - [ ] Included unit test(s) with at least one planted-fault control
-- [ ] `python3 check_spec.py FORMAT.md` & `--plant-fault` verified (if format/decoder touched)
+- [ ] `python3 check_spec_20.py` & `--plant-fault` verified (if format/decoder touched)
 - [ ] `pytest` passes cleanly (state exact pass/skip counts and hardware used)
-- [ ] `FORMAT.md` v1.0 binary compatibility preserved
+- [ ] FITQ 2.0 binary compatibility preserved (`fitq_manifest.json` + sharded safetensors layout)

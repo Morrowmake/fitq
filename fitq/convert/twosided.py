@@ -16,12 +16,21 @@ scales actually used, so the file writer stores exactly what the rounding chose.
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 
 import torch
 
+from fitq.convert.cholesky import (
+    AsyncCholeskyPrefetcher,
+    CholeskyPrefetcher,
+    copy_to_cpu_pinned,
+    copy_to_gpu_pinned,
+    should_use_cpu_cholesky,
+)
 from fitq.convert.rounding import (
     HessianError,
+    _cuda_avail_bytes,
     _cuda_batch_chunk_size,
     _prepare_hessians_batch_fp64,
     hinv_chol,
@@ -29,6 +38,7 @@ from fitq.convert.rounding import (
     is_oom_error,
     ldlq,
     ldlq_multi,
+    precompute_ldlq,
     prepare_hessian,
 )
 
@@ -56,20 +66,24 @@ def prepare_hout(Ho: torch.Tensor, damp_out: float) -> torch.Tensor:
     """Dense output factor: symmetrised, dead outputs (diag <= 0) decoupled, normalised to mean diagonal 1 over
     LIVE outputs FIRST (matching prepare_hessian so dead channels never wash out small live Fisher entries), then
     dead diagonals set to 1.0, plus damp_out * I (fp64)."""
-    if not bool(torch.isfinite(Ho).all()):
-        raise HessianError("prepare_hout: output Hessian contains NaN or Inf")
     Ho = Ho.to(dtype=torch.float64, copy=True)
+    in_fin = torch.isfinite(Ho).all()
     Ho = (Ho + Ho.T).mul_(0.5)
-    dead = torch.diagonal(Ho) <= 0
-    live = ~dead
-    if bool(dead.any()):
+    diag = torch.diagonal(Ho)
+    dead = diag <= 0
+    fin_ok, has_dead = torch.stack([in_fin, dead.any()]).tolist()
+    if not fin_ok:
+        raise HessianError("prepare_hout: output Hessian contains NaN or Inf")
+    if has_dead:
         Ho[dead, :] = 0.0
         Ho[:, dead] = 0.0
-    if bool(live.any()):
-        Ho /= torch.diagonal(Ho)[live].mean()
-    if bool(dead.any()):
+        live = ~dead
+        if bool(live.any()):
+            Ho /= diag[live].mean()
         Ho[dead, dead] = 1.0
-    Ho.diagonal().add_(damp_out)
+    elif diag.numel() > 0:
+        Ho /= diag.contiguous().mean()
+    diag.add_(damp_out)
     if not bool(torch.isfinite(Ho).all()):
         raise HessianError("prepare_hout: prepared output Hessian is non-finite")
     return Ho
@@ -79,17 +93,24 @@ def prepare_hout_blocks(Hb: torch.Tensor, damp_out: float) -> torch.Tensor:
     """Block-diagonal output statistics Hb [nb, b, b] of one matrix (routed experts: 128-row blocks): symmetrised,
     dead outputs decoupled, normalised to mean diagonal 1 over LIVE outputs FIRST, then dead diagonals set to 1.0,
     plus damp_out * I (fp64)."""
-    if not bool(torch.isfinite(Hb).all()):
-        raise HessianError("prepare_hout_blocks: output Hessian blocks contain NaN or Inf")
-    H = 0.5 * (Hb.double() + Hb.double().transpose(-1, -2))
+    Hb64 = Hb.double()
+    in_fin = torch.isfinite(Hb64).all()
+    H = (Hb64 + Hb64.transpose(-1, -2)).mul_(0.5)
+    del Hb64
     dg = torch.diagonal(H, dim1=-2, dim2=-1)                      # [nb, b]
     dead = dg <= 0
-    live = ~dead
-    keep = live.double()
-    H = H * keep.unsqueeze(-1) * keep.unsqueeze(-2)
-    if bool(live.any()):
-        H = H / dg[live].mean()
-    H = H + torch.diag_embed(dead.double())
+    fin_ok, has_dead = torch.stack([in_fin, dead.any()]).tolist()
+    if not fin_ok:
+        raise HessianError("prepare_hout_blocks: output Hessian blocks contain NaN or Inf")
+    if has_dead:
+        live = ~dead
+        keep = live.double()
+        H = H * keep.unsqueeze(-1) * keep.unsqueeze(-2)
+        if bool(live.any()):
+            H = H / dg[live].mean()
+        H = H + torch.diag_embed(dead.double())
+    elif dg.numel() > 0:
+        H = H / dg.contiguous().mean()
     out = H + damp_out * torch.eye(H.shape[-1], dtype=H.dtype, device=H.device)
     if not bool(torch.isfinite(out).all()):
         raise HessianError("prepare_hout_blocks: prepared output Hessian blocks are non-finite")
@@ -122,30 +143,33 @@ def precompute_twosided_in(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Precompute shared input-side two-sided LDLQ factors ``(dead, Ui, Uibinv_rev, Ui3_rev)`` once for an input
     Hessian ``H`` shared across multiple two-sided projections (0-bit identical to per-job ``_Job.__init__``)."""
-    if not bool(torch.isfinite(H).all()):
-        raise HessianError(f"{what}: input Hessian contains NaN or Inf")
     Hc = H.to(dtype=torch.float64, copy=True)
+    in_fin = torch.isfinite(Hc).all()
     Hc = (Hc + Hc.T).mul_(0.5)
-    dead = torch.diagonal(Hc) <= 0
-    live = ~dead
-    if bool(dead.any()):
+    diag = torch.diagonal(Hc)
+    dead = diag <= 0
+    fin_ok, has_dead = torch.stack([in_fin, dead.any()]).tolist()
+    if not fin_ok:
+        raise HessianError(f"{what}: input Hessian contains NaN or Inf")
+    if has_dead:
         Hc[dead, :] = 0.0
         Hc[:, dead] = 0.0
-    mean_live = torch.diagonal(Hc)[live].mean() if bool(live.any()) else torch.tensor(1.0, dtype=Hc.dtype, device=Hc.device)
-    Hc.diagonal().add_(damp * mean_live)
-    if bool(dead.any()):
+        live = ~dead
+        mean_live = diag[live].mean() if bool(live.any()) else torch.tensor(1.0, dtype=Hc.dtype, device=Hc.device)
+    else:
+        mean_live = diag.contiguous().mean() if diag.numel() > 0 else torch.tensor(1.0, dtype=Hc.dtype, device=Hc.device)
+    diag.add_(damp * mean_live)
+    if has_dead:
         Hc[dead, dead] = 1.0
     if not bool(torch.isfinite(Hc).all()):
         raise HessianError(f"{what}: damped Hessian is non-finite")
-    Ui64 = hinv_chol(Hc, f"{what}: input Hessian")
+    Ui = hinv_chol(Hc, f"{what}: input Hessian", out_dtype=torch.float32, _assume_finite=True)
     del Hc
-    Ui = Ui64.float()
-    del Ui64
     n = int(Ui.shape[0])
     if n % d != 0:
         raise ValueError(f"{what}: input width {n} is not divisible by block_cols {d}")
     Uibinv = _diag_block_inv(Ui, d)
-    if not (torch.isfinite(Ui).all() and torch.isfinite(Uibinv).all()):
+    if not torch.isfinite(Uibinv).all():
         raise ValueError(f"{what}: non-finite two-sided input Hessian factor")
     Uibinv_rev = Uibinv.flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
     del Uibinv
@@ -159,7 +183,7 @@ def _precompute_twosided_in_chunk_try(
     """Run batched two-sided input prep + Cholesky + block inversion for one memory-bounded chunk."""
     B = len(Hs)
     Hc, dead = _prepare_hessians_batch_fp64(Hs, damp, labels)
-    Us = hinv_chol_batch(Hc, [f"{w}: input Hessian" for w in labels], out_dtype=torch.float32)
+    Us = hinv_chol_batch(Hc, [f"{w}: input Hessian" for w in labels], out_dtype=torch.float32, _assume_finite=True)
     del Hc
     n = int(Us.shape[1])
     if n % d != 0:
@@ -169,9 +193,9 @@ def _precompute_twosided_in_chunk_try(
     eye_d = torch.eye(d, device=Us.device, dtype=Us.dtype).expand(B, nb, d, d).contiguous()
     Uibinv_all = torch.linalg.solve_triangular(Ub, eye_d, upper=True)
     del Ub, eye_d
-    if not (bool(torch.isfinite(Us).all()) and bool(torch.isfinite(Uibinv_all).all())):
+    if not bool(torch.isfinite(Uibinv_all).all()):
         for i in range(B):
-            if not (bool(torch.isfinite(Us[i]).all()) and bool(torch.isfinite(Uibinv_all[i]).all())):
+            if not bool(torch.isfinite(Uibinv_all[i]).all()):
                 raise ValueError(f"{labels[i]}: non-finite two-sided input Hessian factor")
     out = []
     for i in range(B):
@@ -238,7 +262,10 @@ def precompute_twosided_in_batch(
 class _Job:
     """One matrix of a two-sided LDLQ run: precomputation, per-wavefront targets (prepare) and feedback (finish)."""
 
-    def __init__(self, W, H, Hop, q, damp, tr, what, precomputed_in=None, precomputed_out=None):
+    def __init__(
+        self, W, H, Hop, q, damp, tr, what, precomputed_in=None, precomputed_out=None, pending=None,
+        *, defer_uoa: bool = False,
+    ):
         W = W.float()
         m, n = W.shape
         q.fit(W, H)
@@ -251,7 +278,10 @@ class _Job:
                 dead, Ui = precomputed_in
             else:
                 raise ValueError(f"{what}: precomputed_in must be a 2-tuple or 4-tuple, got len {len(precomputed_in)}")
-            if not bool(torch.isfinite(W).all()):
+            weight_ok = torch.isfinite(W).all()
+            if pending is not None:
+                pending.append((what, [weight_ok]))
+            elif not bool(weight_ok):
                 raise ValueError(f"{what}: weight matrix contains non-finite values")
             if tuple(dead.shape) != (n,) or tuple(Ui.shape) != (n, n):
                 raise ValueError(
@@ -262,13 +292,16 @@ class _Job:
             Ui = Ui.to(device=W.device, dtype=torch.float32)
         else:
             Hd, W = prepare_hessian(H, W, damp)
-            Ui = hinv_chol(Hd, f"{what}: input Hessian", out_dtype=torch.float32)
+            Ui = hinv_chol(Hd, f"{what}: input Hessian", out_dtype=torch.float32, _assume_finite=True)
             del Hd
         self.blk_size: int | None = None
-        if Hop.dim() == 3:
-            nb, blk, blk2 = Hop.shape
+        out_ref = precomputed_out if precomputed_out is not None else Hop
+        if out_ref is None:
+            raise ValueError(f"{what}: two-sided rounding requires Hop or precomputed_out")
+        if out_ref.dim() == 3:
+            nb, blk, blk2 = out_ref.shape
             if nb * blk != m or blk != blk2:
-                raise ValueError(f"{what}: block-diagonal output factor shape {tuple(Hop.shape)} != {m}x{m}")
+                raise ValueError(f"{what}: block-diagonal output factor shape {tuple(out_ref.shape)} != {m}x{m}")
             Uo_blk = (
                 precomputed_out.to(device=W.device, dtype=torch.float32)
                 if precomputed_out is not None
@@ -317,7 +350,10 @@ class _Job:
                     f"{what}: precomputed_in reversed factor shapes "
                     f"{(tuple(pre_uibinv_rev.shape), tuple(pre_ui3_rev.shape))} != expected {((self.C, d, d), (self.C, d, n))}"
                 )
-            if not (uo_fin and torch.isfinite(self.Uobinv_T).all() and torch.isfinite(Ui).all()
+            if pending is not None:
+                pending[-1][1].extend((uo_fin, torch.isfinite(self.Uobinv_T).all(), torch.isfinite(Ui).all(),
+                                       torch.isfinite(pre_uibinv_rev).all(), torch.isfinite(pre_ui3_rev).all()))
+            elif not (uo_fin and torch.isfinite(self.Uobinv_T).all() and torch.isfinite(Ui).all()
                     and torch.isfinite(pre_uibinv_rev).all() and torch.isfinite(pre_ui3_rev).all()):
                 raise ValueError(f"{what}: non-finite two-sided Hessian factor")
             self.Uibinv_rev = pre_uibinv_rev if pre_uibinv_rev.device == W.device else pre_uibinv_rev.to(W.device)
@@ -342,6 +378,7 @@ class _Job:
         self.Q = torch.empty_like(W)
         self.W4 = W.view(self.R, tr, self.C, d)
         self.Q4 = self.Q.view(self.R, tr, self.C, d)
+        self._Uo_raw: torch.Tensor | None = None
         if self.blk_size is not None:
             # Sparse block-diagonal path: keep [R, tr, blk] (32x smaller than dense [R, tr, m], zero off-block FLOPs)
             nb, blk = Uo_blk.shape[0], self.blk_size
@@ -356,6 +393,13 @@ class _Job:
             )
             self.UoA_all_rev = None
             del Uo_blk, uo_b
+        elif defer_uoa:
+            # Defer UoA_all_rev packing so batched lockstep packs straight from Uo -> [R, B, tr, m] without a per-job copy.
+            self._Uo_raw = Uo
+            self.UoA_all_rev = None
+            self.UoA_blk = None
+            self.UoA_blk_rev = None
+            del Uo
         else:
             # Pre-reverse Uo along block-row axis while preserving exact inner strides of UoA = Uo.view(m, R, tr)[:kmax, a_sl, :].permute(1, 2, 0)
             # so prepare() computes bmm(UoA_rev, Gc_asc).flip(0) with zero-copy Gc_asc (eliminates ~500 GB/linear of Gm[:, c, :] copies, 0 ULP diff).
@@ -374,6 +418,54 @@ class _Job:
         self.ar = torch.arange(tr, device=W.device) if need_ar else None
         self.ar_R = torch.arange(self.R, device=W.device) if need_ar else None
         self.states = None
+        self._upd_buf: torch.Tensor | None = None
+        self._ts_ext = None
+        self._ts_uoa_cm: bool = False
+        self._gm_col: torch.Tensor | None = None
+
+    def _ensure_uoa(self) -> None:
+        """Materialize ``UoA_all_rev`` lazily when falling back from batched lockstep to scalar ``_Job``."""
+        if self.blk_size is not None or self.UoA_all_rev is not None or self._Uo_raw is None:
+            return
+        Uo = self._Uo_raw
+        self._Uo_raw = None
+        col_major = Uo.stride(0) == 1
+        uo_p = Uo.view(self.m, self.R, self.tr).permute(1, 2, 0).flip(0)
+        del Uo
+        if col_major:
+            self.UoA_all_rev = uo_p.contiguous()
+        else:
+            self.UoA_all_rev = uo_p.transpose(-1, -2).contiguous().transpose(-1, -2)
+        del uo_p
+
+    def _enable_cuda_ts(self) -> None:
+        """Enable fused deterministic CUDA wavefront kernels on scalar ``_Job`` when eligible.
+
+        Guarantees 0-bit identical FP32 accumulation between mixed-shape / solo ``_Job`` lockstep
+        and homogeneous ``run_batched_lockstep`` across 1-GPU vs multi-GPU and VRAM batching splits.
+        """
+        if (
+            self._ts_ext is not None
+            or self.blk_size is not None
+            or self.ng != 1
+            or self.d != 16
+            or self.tr != 16
+            or not self._w_row_major
+            or not self.W.is_cuda
+            or self.R > 65535
+            or self.C > 65535
+        ):
+            return
+        from fitq.convert.twosided_batched import _cuda_twosided_ops
+
+        ts_ext = _cuda_twosided_ops(self.W.device)
+        if ts_ext is None:
+            return
+        self._ensure_uoa()
+        self._ts_ext = ts_ext
+        self._ts_uoa_cm = self.UoA_all_rev.stride(-2) == 1
+        # Zero-copy reinterpretation of zero-initialized contiguous [m, n] Gm as [C, 1, m, d] Gm_col.
+        self._gm_col = self.Gm.view(self.C, 1, self.m, self.d)
 
     def _blk_bmm_groups(self, a_indices: list[int], g_indices: list[int], ng: int, G: int) -> torch.Tensor:
         """Compute [len(a_indices), tr, G] block-diagonal Uo @ Gm for scale-group fits using only <= blk rows per tile."""
@@ -488,20 +580,33 @@ class _Job:
         c_lo = s - a1
         a_sl = slice(a0, a1 + 1)
         use_blk = self.blk_size is not None
+        ts_ext = self._ts_ext
         UoA_rev = None
         kmax = 0
-        if not use_blk:
+        if not use_blk and ts_ext is None:
             a_rev_sl = slice(R - 1 - a1, R - a0)
             kmax = (a1 + 1) * tr  # U_o[:, r] is zero below row block r
             UoA_rev = self.UoA_all_rev[a_rev_sl, :, :kmax]  # [T, tr, kmax] in reversed a order (a1..a0), zero-copy!
         Xg_defer = None
         if s < R:
+            r_start = s * tr
             if use_blk:
                 Fg = self._blk_bmm_groups([s], [0], 1, self.n)
+                Xg = (self.W[r_start:r_start + tr].unsqueeze(0) - Fg).reshape(-1, self.n)
+            elif ts_ext is not None:
+                if s == 0:
+                    Xg = self.W[:tr]
+                else:
+                    Xg = ts_ext.twosided_step1_fg(
+                        self.W[r_start:r_start + tr].unsqueeze(0),
+                        self.UoA_all_rev[R - 1 - s].unsqueeze(0),
+                        self._gm_col,
+                        r_start,
+                        self._ts_uoa_cm,
+                    ).reshape(tr, self.n)
             else:
                 Fg = torch.bmm(UoA_rev[0:1], self.Gm[:kmax].unsqueeze(0))  # [1, tr, n]
-            r_start = s * tr
-            Xg = (self.W[r_start:r_start + tr].unsqueeze(0) - Fg).reshape(-1, self.n)
+                Xg = (self.W[r_start:r_start + tr].unsqueeze(0) - Fg).reshape(-1, self.n)
             if defer_fit:
                 Xg_defer = Xg
             else:
@@ -514,7 +619,18 @@ class _Job:
                         if k not in self.state:
                             self.state[k] = torch.zeros(self.m, 1, device=dev, dtype=v.dtype)
                         self.state[k][r_start:r_start + tr, 0] = v[:, 0]
-        X = self._wavefront_target(a0, a1, c_hi, c_lo, s, use_blk, UoA_rev, kmax)
+        if ts_ext is not None:
+            X = ts_ext.twosided_step2_wavefront(
+                self.W.view(R, 1, tr, self.n),
+                self.UoA_all_rev.unsqueeze(1),
+                self._gm_col,
+                a0,
+                c_hi,
+                a1 + 1 - a0,
+                self._ts_uoa_cm,
+            ).squeeze(1)
+        else:
+            X = self._wavefront_target(a0, a1, c_hi, c_lo, s, use_blk, UoA_rev, kmax)
         c_rev_sl = slice(C - 1 - c_hi, C - c_lo)
         self.cur = (s, a0, a1, c_hi, c_lo, a_sl, c_rev_sl)
         if defer_fit:
@@ -627,24 +743,66 @@ class _Job:
             return
         # Preserve exact col-major cuBLAS strides when X is col-major; reuse fused row-major diff when contiguous.
         err = diff if (diff is not None and X.is_contiguous()) else (X - Qt)
+        if self._ts_ext is not None:
+            c_rev0 = self.C - 1 - c_hi
+            E = self._ts_ext.twosided_step5_compute_e(
+                self.Uobinv_T.unsqueeze(1),
+                err.contiguous(),
+                self.Uibinv_rev.unsqueeze(1),
+                a0,
+                c_rev0,
+                T,
+            )
+            self._ts_ext.twosided_step5_feedback(E, self.Ui3_rev[c_rev_sl], self._gm_col, a0, c_hi, T)
+            return
         E = torch.bmm(torch.bmm(self.Uobinv_T[a_sl], err), self.Uibinv_rev[c_rev_sl])  # [T, tr, d]
         n_lo = c_min * self.d
-        upd = torch.bmm(E, self.Ui3_rev[c_rev_sl, :, n_lo:])  # [T, tr, n - n_lo] (zero-copy view!)
-        self.Gm.view(self.R, self.tr, self.n)[a_sl, :, n_lo:] += upd
+        Gm_v = self.Gm.view(self.R, self.tr, self.n)
+        if _ENABLE_TRI_FINISH and T >= 64 and (self.n - n_lo) >= 2048:
+            # Upper-triangular Ui3_rev[c, :, :c*d] == 0: split wavefront into P sub-chunks with tighter n_lo_k.
+            # Keeps K=16 and col-major inner strides (1, d) unchanged -> 0-bit identical to unchunked bmm.
+            P = 16 if T >= 256 else (8 if T >= 128 else 4)
+            max_chunk_t = (T + P - 1) // P
+            if self._upd_buf is None or self._upd_buf.shape[0] < max_chunk_t:
+                self._upd_buf = torch.empty((max_chunk_t, self.tr, self.n), dtype=self.W.dtype, device=self.W.device)
+            c_rev0 = self.C - 1 - c_hi
+            for k in range(P):
+                t0 = (T * k) // P
+                t1 = (T * (k + 1)) // P
+                if t0 >= t1:
+                    continue
+                n_lo_k = (c_hi - (t1 - 1)) * self.d
+                out_k = self._upd_buf[: t1 - t0, :, : self.n - n_lo_k]
+                torch.bmm(E[t0:t1], self.Ui3_rev[c_rev0 + t0 : c_rev0 + t1, :, n_lo_k:], out=out_k)
+                Gm_v[a0 + t0 : a0 + t1, :, n_lo_k:].add_(out_k)
+        else:
+            upd = torch.bmm(E, self.Ui3_rev[c_rev_sl, :, n_lo:])  # [T, tr, n - n_lo] (zero-copy view!)
+            Gm_v[a_sl, :, n_lo:] += upd
 
 
-# Lockstep groups of one two-sided round: 1 (default) keeps the full batch together on one CUDA stream so
-# fused trellis encoders (syav_fused / pmsplit_q2_fused / pmsplit_sm12x) and batched wavefront GEMMs saturate
-# all SMs without halving batch sizes (measured 1.32x-2.03x faster than PIPE_GROUPS=2 across dense and MoE).
-# Explicit PIPE_GROUPS > 1 remains supported for concurrent multi-stream pipelining (identical result).
+_ENABLE_TRI_FINISH = True
+_ENABLE_BATCHED_2S = True
+
+
+# Keep the full lockstep batch together on one CUDA stream so fused trellis encoders and batched wavefront
+# GEMMs saturate all SMs without halving batch sizes.
 PIPE_GROUPS = 1
-_STREAMS: dict = {}
 
 
 def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
     """wavefronts of `jobs` in lockstep: wavefront s of every matrix quantised in one call of jobs[0]'s quantiser"""
     from fitq.convert.enc import pmvit
     from fitq.convert.trellis import AsyncAmpGuard, _TileTrellisQuantizer
+    from fitq.convert.twosided_batched import can_batch_twosided_jobs, run_batched_lockstep
+
+    if _ENABLE_BATCHED_2S and can_batch_twosided_jobs(jobs):
+        run_batched_lockstep(jobs, tr, in_pipelined=in_pipelined)
+        return
+    for j in jobs:
+        if hasattr(j, "_ensure_uoa"):
+            j._ensure_uoa()
+        if hasattr(j, "_enable_cuda_ts"):
+            j._enable_cuda_ts()
 
     q0 = jobs[0].q
     d = jobs[0].d
@@ -763,40 +921,6 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
                 q0._amp_segments = None
 
 
-def _pipelined(groups, tr: int):
-    """_lockstep of every group at once, one CUDA stream and host thread per group; the caller's stream waits for all"""
-    import threading
-    dev = groups[0][0].W.device
-    main = torch.cuda.current_stream(dev)
-    # one persistent stream per (card, group): the caching allocator keeps freed blocks per stream
-    streams = [_STREAMS.setdefault((dev.index, i), torch.cuda.Stream(dev)) for i in range(len(groups))]
-    errs: list = []
-
-    def work(g, stream):
-        try:
-            with torch.cuda.device(dev), torch.cuda.stream(stream):
-                _lockstep(g, tr, in_pipelined=True)
-        except BaseException as e:   # re-raised in the caller's thread
-            errs.append(e)
-
-    for st in streams:
-        st.wait_stream(main)   # the jobs' precomputation (made on the caller's stream) first
-    th = [threading.Thread(target=work, args=(g, st), name=f"ldlq2-{i}") for i, (g, st) in
-          enumerate(zip(groups, streams))]
-    for t in th:
-        t.start()
-    for t in th:
-        t.join()
-    for st in streams:
-        main.wait_stream(st)
-    if errs:
-        raise errs[0]
-    for g, st in zip(groups, streams):   # results made on the side streams, read on the caller's stream
-        for j in g:
-            for t in (j.Q, j.states, *j.state.values()):
-                t.record_stream(main)
-
-
 def _quantizer_group_key(q):
     """Canonical value-equality grouping key for lockstep batching (independent of CodeChoice object identity)."""
     fn = getattr(q, "batch_key", None)
@@ -805,48 +929,51 @@ def _quantizer_group_key(q):
     return type(q)
 
 
-def _partition_pipe_groups(jobs: list[_Job], ng: int, shared_in_keys: list[int | None]) -> list[list[_Job]]:
-    """Partition two-sided jobs into ``<= ng`` balanced lockstep groups while keeping identical-shape sibling
-    projections that share an input Hessian (e.g. dense ``gate_proj`` + ``up_proj``, ``k_proj`` + ``v_proj``)
-    in the SAME group so they stay fused in lockstep instead of splitting across streams."""
-    units: list[list[int]] = []
-    pair_map: dict[tuple[int, int, int], list[int]] = {}
-    for i, j in enumerate(jobs):
-        sk = shared_in_keys[i]
-        if sk is not None:
-            pkey = (sk, j.m, j.n)
-            grp = pair_map.get(pkey)
-            if grp is None:
-                grp = [i]
-                pair_map[pkey] = grp
-                units.append(grp)
-            else:
-                grp.append(i)
-        else:
-            units.append([i])
-    units.sort(key=lambda u: -sum(jobs[i].W.numel() for i in u))
-    bins: list[list[_Job]] = [[] for _ in range(ng)]
-    loads = [0] * ng
-    for u in units:
-        g = min(range(ng), key=lambda k: (loads[k], k))
-        for i in u:
-            bins[g].append(jobs[i])
-            loads[g] += jobs[i].W.numel()
-    return [b for b in bins if b]
+def _contiguous_stack_view(tensors: list[torch.Tensor]) -> torch.Tensor | None:
+    """Return a zero-copy ``[B, D, D]`` view when ``tensors`` are already contiguous slices of one backing buffer."""
+    B = len(tensors)
+    if B == 0:
+        return None
+    t0 = tensors[0]
+    if t0.dim() != 2 or not t0.is_contiguous():
+        return None
+    m, n = int(t0.shape[0]), int(t0.shape[1])
+    if m == 0 or n == 0:
+        return None
+    stride_b = m * n
+    elem_b = t0.element_size()
+    base_ptr = t0.data_ptr()
+    stor_ptr = t0.untyped_storage().data_ptr()
+    dev, dt = t0.device, t0.dtype
+    for i in range(1, B):
+        ti = tensors[i]
+        if (
+            ti.device != dev
+            or ti.dtype != dt
+            or ti.shape != (m, n)
+            or not ti.is_contiguous()
+            or ti.untyped_storage().data_ptr() != stor_ptr
+            or ti.data_ptr() != base_ptr + i * stride_b * elem_b
+        ):
+            return None
+    return torch.as_strided(t0, size=(B, m, n), stride=(stride_b, n, 1))
 
 
 def _batch_hinv_out2_chunk_try(entries: list[tuple[int, torch.Tensor, str]]) -> list[tuple[int, torch.Tensor]]:
-    stacked = torch.stack([e[1] for e in entries], dim=0)
+    mats = [e[1] for e in entries]
+    stacked = _contiguous_stack_view(mats)
+    if stacked is None:
+        stacked = torch.stack(mats, dim=0)
     Uos = hinv_chol_batch(stacked, [e[2] for e in entries], out_dtype=torch.float32)
     del stacked
-    # Preserve column-major inner stride (1, m) on each detached output slice
-    res = []
-    for i, (oid, _, _) in enumerate(entries):
-        u_i = torch.empty(Uos.shape[1:], dtype=Uos.dtype, device=Uos.device).transpose(-1, -2)
-        u_i.copy_(Uos[i])
-        res.append((oid, u_i))
+    m = int(Uos.shape[1])
+    # Zero-copy slice handoff when Uos already carries col-major inner stride (1, m).
+    if Uos.stride(-2) == 1 and (m <= 1 or Uos.stride(-1) == m):
+        return [(oid, Uos[i]) for i, (oid, _, _) in enumerate(entries)]
+    cm_buf = torch.empty(Uos.shape, dtype=Uos.dtype, device=Uos.device).transpose(-1, -2)
+    cm_buf.copy_(Uos)
     del Uos
-    return res
+    return [(oid, cm_buf[i]) for i, (oid, _, _) in enumerate(entries)]
 
 
 def _batch_hinv_out3_chunk_try(
@@ -877,6 +1004,7 @@ def _batch_precompute_ldlq2_multi(
     for sp in specs_list:
         W_sp, H_sp, Hop_sp, q_sp, what_sp = sp[0], sp[1], sp[2], sp[3], sp[4]
         pin = sp[5] if len(sp) > 5 else None
+        pout = sp[6] if len(sp) > 6 else None
         d_sp = getattr(q_sp, "block_cols", 16)
         if pin is None and id(H_sp) not in seen_in:
             seen_in.add(id(H_sp))
@@ -888,7 +1016,7 @@ def _batch_precompute_ldlq2_multi(
                 and H_sp.shape[0] % d_sp == 0
             ):
                 in_groups.setdefault((H_sp.device, int(H_sp.shape[0]), d_sp), []).append((id(H_sp), H_sp, what_sp))
-        if id(Hop_sp) not in seen_out:
+        if pout is None and Hop_sp is not None and id(Hop_sp) not in seen_out:
             seen_out.add(id(Hop_sp))
             if Hop_sp.device.type == "cuda":
                 if Hop_sp.dim() == 2 and Hop_sp.shape[0] == Hop_sp.shape[1] == W_sp.shape[0]:
@@ -947,8 +1075,7 @@ def _batch_precompute_ldlq2_multi(
             out_bytes = len(entries) * nb_o * blk_o * blk_o * 4
             # Effective per-entry FP64 budget is nb_o blocks of size blk_o x blk_o
             mat_b = max(1, nb_o * blk_o * blk_o * 8)
-            from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
-            avail_b = _cap_mem_get_info(dev_o)[0]
+            avail_b = _cuda_avail_bytes(dev_o)
             usable = max(0, int(0.65 * avail_b) - out_bytes)
             chunk_b = max(1, min(len(entries), usable // max(1, int(4.5 * mat_b))))
             for s0 in range(0, len(entries), chunk_b):
@@ -982,57 +1109,93 @@ def _batch_precompute_ldlq2_multi(
     return batched_in, batched_out
 
 
-def ldlq2_multi(specs, damp: float, tr: int = 16):
-    """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
-    one quantiser (same code; per-row scale state passed along); with PIPE_GROUPS > 1 the matrices are dealt into
-    that many lockstep groups run concurrently (_pipelined; identical result). specs: list of (W, H_in, H_out prepared
-    (fp64, see prepare_hout / prepare_hout_blocks), q, what[, precomputed_in]). Returns per matrix (Q fp32, states [R, C, nsteps]
-    int64, row scales [m] fp32)."""
-    specs_list = list(specs)
-    shared_in_keys: list[int | None] = []
-    # Track shared input-Hessian identity (precomputed_in or repeated id(H)) for sibling dense pairing
-    h_counts: dict[int, int] = {}
-    for sp in specs_list:
-        hid = id(sp[1])
-        h_counts[hid] = h_counts.get(hid, 0) + 1
-    for sp in specs_list:
-        pin = sp[5] if len(sp) > 5 else None
-        if pin is not None:
-            shared_in_keys.append(id(pin[1]))
-        elif h_counts.get(id(sp[1]), 0) >= 2:
-            shared_in_keys.append(id(sp[1]))
-        else:
-            shared_in_keys.append(None)
+def _can_batch_validation(specs, inputs, outputs):
+    if len(specs) < 2 or not specs[0][0].is_cuda:
+        return False
+    from fitq.convert.trellis import _TileTrellisQuantizer
+    w, _, hop, q = specs[0][:4]
+    out0 = specs[0][6] if (len(specs[0]) > 6 and specs[0][6] is not None) else outputs.get(id(hop))
+    if out0 is None:
+        return False
+    for sp in specs:
+        factors = inputs.get(id(sp[1]))
+        out = sp[6] if (len(sp) > 6 and sp[6] is not None) else outputs.get(id(sp[2]))
+        if ((len(sp) > 5 and sp[5] is not None) or factors is None or len(factors) != 4
+                or out is None or sp[0].shape != w.shape or out.shape != out0.shape
+                or type(sp[3]) is not type(q) or type(q).__module__ != "fitq.format.codes"
+                or not isinstance(q, _TileTrellisQuantizer)
+                or any(t is None or t.device != w.device for t in (sp[0], sp[1], *factors, out))):
+            return False
+    return True
 
+
+def _check_pending(pending):
+    if not pending:
+        return
+    # Construction can throw after the weight check but before factor checks.
+    flags = torch.stack([torch.stack(row + [row[0]] * (6 - len(row))) for _, row in pending]).cpu().tolist()
+    for (what, _), row in zip(pending, flags):
+        if not row[0]:
+            raise ValueError(f"{what}: weight matrix contains non-finite values")
+        if not all(row[1:]):
+            raise ValueError(f"{what}: non-finite two-sided Hessian factor")
+
+
+def _downcast_or_drop_hop_for_refit(items: list) -> None:
+    """Downcast FP64 ``Hop`` -> FP32 (or drop when ``srow_refit`` is off) after FP64 Cholesky finishes.
+
+    ``refit_row_scales`` and ``batch_refit_twosided_scales`` immediately cast ``H_out`` to FP32, so
+    releasing FP64 ``Hop`` before ``_lockstep`` halves live ``Hop`` VRAM with 0-bit parity.
+    """
+    for it in items:
+        hop = it.Hop
+        if hop is None:
+            continue
+        q = it.q
+        need_refit = bool(getattr(q, "fp32_scales", False) and getattr(q, "srow_refit", False))
+        if not need_refit:
+            it.Hop = None
+        elif hop.dtype == torch.float64 and hop.dim() == 2 and hop.shape[0] <= 16384:
+            it.Hop = hop.to(dtype=torch.float32)
+        elif hop.dtype == torch.float64 and hop.dim() == 2 and hop.shape[0] > 16384:
+            it.Hop = None
+
+
+def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = False, _release_hop_items=None):
+    """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
+    one quantiser (same code; per-row scale state passed along). specs: list of (W, H_in, H_out prepared
+    (fp64, see prepare_hout / prepare_hout_blocks), q, what[, precomputed_in[, precomputed_out]]). Returns per matrix
+    (Q fp32, states [R, C, nsteps] int64, row scales [m] fp32)."""
+    specs_list = list(specs)
     batched_in, batched_out = _batch_precompute_ldlq2_multi(specs_list, damp)
 
     jobs = []
-    for i in range(len(specs_list)):
-        sp = specs_list[i]
-        specs_list[i] = None
-        pin = sp[5] if (len(sp) > 5 and sp[5] is not None) else batched_in.get(id(sp[1]))
-        pout = batched_out.get(id(sp[2]))
-        jobs.append(_Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=pin, precomputed_out=pout))
-        del sp, pin, pout
+    pending = [] if _can_batch_validation(specs_list, batched_in, batched_out) else None
+    defer_uoa = bool(specs_list and specs_list[0][0].is_cuda)
+    try:
+        for i in range(len(specs_list)):
+            sp = specs_list[i]
+            specs_list[i] = None
+            pin = sp[5] if (len(sp) > 5 and sp[5] is not None) else batched_in.get(id(sp[1]))
+            pout = sp[6] if (len(sp) > 6 and sp[6] is not None) else (batched_out.get(id(sp[2])) if sp[2] is not None else None)
+            jobs.append(
+                _Job(
+                    sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4],
+                    precomputed_in=pin, precomputed_out=pout, pending=pending, defer_uoa=defer_uoa,
+                )
+            )
+            del sp, pin, pout
+    finally:
+        _check_pending(pending)
     batched_in.clear()
     batched_out.clear()
     del specs_list
+    if _release_hop_items is not None:
+        _downcast_or_drop_hop_for_refit(_release_hop_items)
     k0 = _quantizer_group_key(jobs[0].q)
     for j in jobs[1:]:
         assert _quantizer_group_key(j.q) == k0 and j.d == jobs[0].d
-    peak_tiles = sum(min(j.R, j.C) for j in jobs)
-    if jobs[0].W.is_cuda and peak_tiles >= 1024:
-        ng = min(PIPE_GROUPS, len(jobs))
-    else:
-        ng = 1
-    if ng <= 1:
-        _lockstep(jobs, tr)
-    else:
-        groups = _partition_pipe_groups(jobs, ng, shared_in_keys)
-        if len(groups) <= 1:
-            _lockstep(groups[0], tr)
-        else:
-            _pipelined(groups, tr)
+    _lockstep(jobs, tr, in_pipelined=_in_multistream)
     return [(j.Q, j.states, j.state["s"][:, 0].clone()) for j in jobs]
 
 
@@ -1077,6 +1240,7 @@ class Item:
     group: str | None = None
     precomputed_in: tuple[torch.Tensor, ...] | None = None
     consume_w: bool = False
+    precomputed_out: torch.Tensor | None = None
 
 
 @dataclass
@@ -1099,13 +1263,27 @@ class _Capture:
         self.states = None
         self.u8 = None
         orig = q.quantize
+        self._previous = {key: vars(q)[key] for key in ("quantize", "_capture") if key in vars(q)}
 
         def quantize(Wb, b0):
             out = orig(Wb, b0)
             self.record(Wb, b0)
             return out
 
+        quantize._fitq_capture_wrap = orig
         q.quantize = quantize
+        q._capture = self
+
+    def close(self):
+        if self._previous is None:
+            return
+        for key in ("quantize", "_capture"):
+            if key in self._previous:
+                setattr(self.q, key, self._previous[key])
+            else:
+                vars(self.q).pop(key, None)
+        self._previous = None
+        self.states = self.u8 = self.q = None
 
     def record(self, Wb, b0):
         q, m, n = self.q, self.m, self.n
@@ -1133,72 +1311,13 @@ def _row_scales(q, m):
     return s.reshape(m).float().clone()
 
 
-# --block-order (study arm L1; off by default): the order in which LDLQ visits the 16-column blocks of the
-# packed (tile-trellis) matrices. storage = 0, 1, ... (the decided recipe); input = descending strength, strength of
-# block b = sum of diag(H_in) over its 16 columns (ties: lower index first). The rounding runs on the permuted
-# matrix; Q and the tile states are put back in storage order, so nothing stored changes form (every tile is its own
-# tail-biting stream at its own place, SPEC 5.1). Set once per process by fitq.convert.driver main (recipe key `block_order`
-# when not storage).
-BLOCK_ORDERS = ("storage", "input")
-BLOCK_ORDER = "storage"
-
-
-def input_block_order(H: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """(blocks, cols) on the CPU: the 16-column blocks of input statistics H [n, n] in descending diag(H) sum (stable:
-    ties keep ascending index) and the column permutation they give."""
-    blocks = torch.argsort(torch.diagonal(H).reshape(-1, 16).sum(1).cpu(), descending=True, stable=True)
-    return blocks, (blocks[:, None] * 16 + torch.arange(16)).flatten()
-
-
-def _round_input_order(items: list[Item], damp: float, lazy: int, log) -> dict[str, Result]:
-    """round_items with --block-order input: every tile-trellis item rounded on its column-permuted W and H (items
-    sharing one H share one permuted copy, so stacked groups stay stacked), results back in storage order; other
-    items (plain 8-bit) unchanged."""
-    from fitq.convert.trellis import _TileTrellisQuantizer
-    perm, hp, pit = {}, {}, []
-    for it in items:
-        if not isinstance(it.q, _TileTrellisQuantizer):
-            pit.append(it)
-            continue
-        if id(it.H) not in hp:
-            blocks, cols = input_block_order(it.H)
-            ch = cols.to(it.H.device)
-            hp[id(it.H)] = (blocks, cols, it.H[ch][:, ch])
-        blocks, cols, Hp = hp[id(it.H)]
-        perm[it.name] = (blocks, cols)
-        pit.append(replace(it, W=it.W[:, cols.to(it.W.device)], H=Hp, precomputed_in=None, consume_w=True))
-    del hp
-    out = _round_storage_order(pit, damp, lazy, log)
-    del pit
-    for name, (blocks, cols) in perm.items():
-        inv, binv = torch.empty_like(cols), torch.empty_like(blocks)
-        inv[cols] = torch.arange(cols.numel())
-        binv[blocks] = torch.arange(blocks.numel())
-        r = out[name]
-        r.Q = r.Q[:, inv.to(r.Q.device)]
-        r.states = r.states[:, binv.to(r.states.device)]
-    return out
-
-
 @torch.no_grad()
-def round_items(items: list[Item], damp: float, lazy: int = 128, log=None, order: str | None = None
-                ) -> dict[str, Result]:
-    """Rounds every item: the two-sided ones (Hop given) in lockstep (one quantiser call per wavefront), then the
-    one-sided ones (stacked per group when row-separable). Returns {name: Result}. order: the LDLQ block order of the
-    tile-trellis items (BLOCK_ORDERS; None = BLOCK_ORDER, the --block-order of the run)."""
-    order = order or BLOCK_ORDER
-    if order not in BLOCK_ORDERS:
-        raise ValueError(f"block order {order!r}: one of {BLOCK_ORDERS}")
-    if order == "input":
-        return _round_input_order(items, damp, lazy, log)
-    return _round_storage_order(items, damp, lazy, log)
-
-
-def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict[str, Result]:
-    """round_items in storage order (the decided recipe)."""
+def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> dict[str, Result]:
+    """Rounds every item in storage order: the two-sided ones (Hop given) in lockstep (one quantiser call per
+    wavefront), then the one-sided ones (stacked per group when row-separable). Returns {name: Result}."""
     out: dict[str, Result] = {}
-    two = [it for it in items if it.Hop is not None]
-    one = [it for it in items if it.Hop is None]
+    two = [it for it in items if it.Hop is not None or it.precomputed_out is not None]
+    one = [it for it in items if it.Hop is None and it.precomputed_out is None]
     # Deduplicate input-side Cholesky + reversed block inverses across two-sided projections sharing the same H tensor
     # (e.g. q/k/v or gate/up sharing rotated Hq in round_dense): 0-bit identical and reduces peak VRAM.
     h_counts: dict[int, int] = {}
@@ -1211,29 +1330,8 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
     by_code: dict = {}
     for it in two:
         by_code.setdefault(_quantizer_group_key(it.q), []).append(it)
-    try:
-        for part in by_code.values():
-            t0 = time.time()
-            specs = []
-            for it in part:
-                pin = it.precomputed_in
-                if pin is None:
-                    hid = id(it.H)
-                    if h_counts.get(hid, 0) >= 2:
-                        if hid not in pre_in_cache:
-                            d_it = getattr(it.q, "block_cols", 16)
-                            if d_it == 16 and it.H.dim() == 2 and it.H.shape[0] % d_it == 0:
-                                pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
-                        pin = pre_in_cache.get(hid)
-                specs.append((it.W, it.H, it.Hop, it.q, it.name, pin))
-                it.Hop = None
-            res = ldlq2_multi(specs, damp=damp)
-            dt = time.time() - t0
-            ntot = sum(it.W.numel() for it in part)
-            for it, (Q, states, s) in zip(part, res):
-                out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
-    finally:
-        pre_in_cache.clear()
+    parts = list(by_code.values())
+
     units: list[list[Item]] = []
     for it in one:
         it_key = _quantizer_group_key(it.q)
@@ -1263,56 +1361,362 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
                 b.append(u)
         else:
             batches.append([u])
-    res: dict[str, Result] = {}
-    for b in batches:
-        t0 = time.time()
-        jobs, caps, job_inplace = [], [], []
-        for u in b:
-            if len(u) == 1:
-                W = u[0].W
-                can_inplace = bool(u[0].consume_w)
+
+    # Multi-stream concurrent dispatch for independent under-saturated by_code groups and two/one overlap
+    # (0-bit identical: every group runs the exact same arithmetic on its own persistent CUDA stream).
+    from fitq.convert.pipe_accel import (
+        estimate_one_batch_metrics,
+        estimate_two_part_metrics,
+        multistream_pack_enabled,
+        plan_multistream_waves,
+        run_multistream_wave,
+    )
+
+    n_groups_total = len(parts) + len(batches)
+    use_ms = False
+    ms_waves: list[list[dict]] = []
+    ms_dev: torch.device | None = None
+    if n_groups_total >= 2 and multistream_pack_enabled() and items and items[0].W.is_cuda:
+        dev0 = items[0].W.device
+        if all(it.W.device == dev0 for it in items):
+            sm_cnt = max(1, int(torch.cuda.get_device_properties(dev0).multi_processor_count))
+            max_grid = 4 * sm_cnt
+            ms_tasks: list[dict] = []
+            for pi, part in enumerate(parts):
+                pt, ev = estimate_two_part_metrics(part)
+                for it_p in part:
+                    if it_p.Hop is None and it_p.precomputed_out is not None:
+                        ev += int(it_p.precomputed_out.numel()) * 4
+                ms_tasks.append({"kind": "two", "idx": pi, "part": part, "peak_tiles": pt, "est_vram": ev})
+            for bi, b in enumerate(batches):
+                pt, ev = estimate_one_batch_metrics(b)
+                ms_tasks.append({"kind": "one", "idx": bi, "batch": b, "peak_tiles": pt, "est_vram": ev})
+            ms_waves = plan_multistream_waves(
+                ms_tasks,
+                max_grid=max_grid,
+                avail_vram_bytes=_cuda_avail_bytes(dev0),
+            )
+            if any(len(w) >= 2 for w in ms_waves):
+                use_ms = True
+                ms_dev = dev0
+
+    if use_ms and ms_dev is not None:
+        # Precompute shared two-sided input Cholesky factors on the main stream so side streams read them safely.
+        for it in two:
+            if it.precomputed_in is None:
+                hid = id(it.H)
+                if h_counts.get(hid, 0) >= 2 and hid not in pre_in_cache:
+                    d_it = getattr(it.q, "block_cols", 16)
+                    if d_it == 16 and it.H.dim() == 2 and it.H.shape[0] % d_it == 0:
+                        pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
+        global_w_ptrs: dict[int, int] = {}
+        for it in items:
+            p = it.W.data_ptr()
+            global_w_ptrs[p] = global_w_ptrs.get(p, 0) + 1
+
+        def _exec_ms_task(task: dict, *, in_ms: bool) -> dict[str, Result]:
+            t0 = time.time()
+            local_out: dict[str, Result] = {}
+            if task["kind"] == "two":
+                part = task["part"]
+                specs = []
+                for it in part:
+                    pin = it.precomputed_in if it.precomputed_in is not None else pre_in_cache.get(id(it.H))
+                    specs.append((it.W, it.H, it.Hop, it.q, it.name, pin, it.precomputed_out))
+                res_t = ldlq2_multi(specs, damp=damp, _in_multistream=in_ms, _release_hop_items=part)
+                dt = time.time() - t0
+                ntot = sum(it.W.numel() for it in part)
+                from fitq.convert.expert_batch import batch_refit_twosided_scales
+
+                refit_out = batch_refit_twosided_scales(part, res_t)
+                for it, (_Q0, states, _s0), (Q, s) in zip(part, res_t, refit_out):
+                    it.Hop = None
+                    it.precomputed_out = None
+                    local_out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
+                return local_out
+
+            b = task["batch"]
+            with ExitStack() as stack:
+                jobs, caps, job_inplace = [], [], []
+                for u in b:
+                    if len(u) == 1:
+                        W = u[0].W
+                        can_inplace = bool(u[0].consume_w) and global_w_ptrs.get(W.data_ptr(), 0) == 1
+                    else:
+                        W = torch.cat([it.W for it in u])
+                        can_inplace = True
+                    caps.append(_Capture(u[0].q, *W.shape))
+                    stack.callback(caps[-1].close)
+                    jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
+                    job_inplace.append(can_inplace)
+                if len(jobs) == 1:
+                    W, H, q, what = jobs[0]
+                    Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=None, inplace=job_inplace[0])]
+                else:
+                    cls = type(jobs[0][2])
+                    cap_of = {id(c.q): c for c in caps}
+
+                    def quantize_many(qs, wbs, cols):
+                        outs = cls.quantize_many(qs, wbs, cols)
+                        for q, wb, col in zip(qs, wbs, cols):
+                            cap_of[id(q)].record(wb, col)
+                        return outs
+
+                    quantize_many._fitq_default_capture = cap_of
+                    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
+                dt = time.time() - t0
+                ntot = sum(j[0].numel() for j in jobs)
+                for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
+                    m, n = W.shape
+                    s_all = _row_scales(q, m)
+                    r0 = 0
+                    for it in u:
+                        mi = it.W.shape[0]
+                        local_out[it.name] = Result(
+                            Q=Q[r0:r0 + mi],
+                            s=s_all[r0:r0 + mi],
+                            states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
+                            u8=None if cap.u8 is None else cap.u8[r0:r0 + mi],
+                            sec=dt * mi * n / ntot,
+                        )
+                        r0 += mi
+            return local_out
+
+        def _ms_inputs(task: dict) -> list[torch.Tensor]:
+            ts: list[torch.Tensor] = []
+            if task["kind"] == "two":
+                for it in task["part"]:
+                    ts.extend([it.W, it.H])
+                    if it.Hop is not None:
+                        ts.append(it.Hop)
+                    if it.precomputed_out is not None:
+                        ts.append(it.precomputed_out)
+                    pin = it.precomputed_in if it.precomputed_in is not None else pre_in_cache.get(id(it.H))
+                    if pin is not None:
+                        ts.extend(pin)
             else:
-                W = torch.cat([it.W for it in u])
-                can_inplace = True
-            caps.append(_Capture(u[0].q, *W.shape))
-            jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
-            job_inplace.append(can_inplace)
-        # Never mutate in-place if two jobs in the same lockstep batch alias the same storage.
-        if len(jobs) > 1:
-            ptr_counts: dict[int, int] = {}
-            for jW, _, _, _ in jobs:
-                p = jW.data_ptr()
-                ptr_counts[p] = ptr_counts.get(p, 0) + 1
-            job_inplace = [
-                flag and ptr_counts.get(jW.data_ptr(), 0) == 1
-                for flag, (jW, _, _, _) in zip(job_inplace, jobs)
-            ]
-        if len(jobs) == 1:
-            W, H, q, what = jobs[0]
-            Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, inplace=job_inplace[0])]
-        else:
-            cls = type(jobs[0][2])
-            cap_of = {id(c.q): c for c in caps}
+                for u in task["batch"]:
+                    for it in u:
+                        ts.extend([it.W, it.H])
+            return ts
 
-            def quantize_many(qs, wbs, cols):
-                outs = cls.quantize_many(qs, wbs, cols)
-                for q, wb, col in zip(qs, wbs, cols):
-                    cap_of[id(q)].record(wb, col)
-                return outs
+        def _ms_outputs(res_d: dict[str, Result]) -> list[torch.Tensor]:
+            ts: list[torch.Tensor] = []
+            for r in res_d.values():
+                for t in (r.Q, r.s, r.states, r.u8):
+                    if t is not None:
+                        ts.append(t)
+            return ts
 
-            Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
-        dt = time.time() - t0
-        ntot = sum(j[0].numel() for j in jobs)
-        for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
-            m, n = W.shape
-            s_all = _row_scales(q, m)
-            r0 = 0
+        all_res: dict[str, Result] = {}
+        try:
+            for wave in ms_waves:
+                if len(wave) == 1:
+                    all_res.update(_exec_ms_task(wave[0], in_ms=False))
+                else:
+                    all_res.update(
+                        run_multistream_wave(
+                            wave,
+                            ms_dev,
+                            lambda t: _exec_ms_task(t, in_ms=True),
+                            _ms_inputs,
+                            _ms_outputs,
+                        )
+                    )
+        finally:
+            pre_in_cache.clear()
+        for part in parts:
+            for it in part:
+                out[it.name] = all_res[it.name]
+        for u in units:
             for it in u:
-                mi = it.W.shape[0]
-                res[it.name] = Result(Q=Q[r0:r0 + mi], s=s_all[r0:r0 + mi],
-                                      states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
-                                      u8=None if cap.u8 is None else cap.u8[r0:r0 + mi], sec=dt * mi * n / ntot)
-                r0 += mi
+                out[it.name] = all_res[it.name]
+        return out
+
+    prefetcher: AsyncCholeskyPrefetcher | None = None
+    prefetched_hids: set[int] = set()
+    prefetched_oids: set[int] = set()
+
+    def _submit_prefetch_for_part(next_part: list[Item]) -> None:
+        nonlocal prefetcher
+        for nit in next_part:
+            if nit.precomputed_in is None:
+                nhid = id(nit.H)
+                if nhid not in pre_in_cache and nhid not in prefetched_hids:
+                    d_n = getattr(nit.q, "block_cols", 16)
+                    if (
+                        d_n == 16
+                        and nit.H.device.type == "cuda"
+                        and nit.H.dim() == 2
+                        and nit.H.shape[0] % d_n == 0
+                        and should_use_cpu_cholesky(nit.H.device, int(nit.H.shape[0]), for_async_prefetch=True)
+                    ):
+                        if prefetcher is None:
+                            prefetcher = AsyncCholeskyPrefetcher(max_workers=1, max_inflight=2, device=nit.H.device)
+                        est_in_b = int(nit.H.numel()) * 4
+                        if prefetcher.can_prefetch(est_in_b, device=nit.H.device):
+                            h_cpu = copy_to_cpu_pinned(nit.H.detach())
+                            if prefetcher.submit(
+                                ("in", nhid), precompute_twosided_in, h_cpu, damp, d_n, nit.name,
+                                est_vram_bytes=est_in_b, device=nit.H.device,
+                            ):
+                                prefetched_hids.add(nhid)
+            if nit.precomputed_out is None and nit.Hop is not None and nit.Hop.dim() == 2:
+                noid = id(nit.Hop)
+                if (
+                    noid not in prefetched_oids
+                    and nit.Hop.device.type == "cuda"
+                    and should_use_cpu_cholesky(nit.Hop.device, int(nit.Hop.shape[0]), for_async_prefetch=True)
+                ):
+                    if prefetcher is None:
+                        prefetcher = AsyncCholeskyPrefetcher(max_workers=1, max_inflight=2, device=nit.Hop.device)
+                    if prefetcher.submit_dense_hinv(
+                        ("out", noid), nit.Hop, what=f"{nit.name}: output factor",
+                        out_dtype=torch.float32, target_device=nit.Hop.device, err_cls=HessianError,
+                    ):
+                        prefetched_oids.add(noid)
+
+    try:
+        for pi, part in enumerate(parts):
+            t0 = time.time()
+            specs = []
+            for it in part:
+                pin = it.precomputed_in
+                if pin is None:
+                    hid = id(it.H)
+                    if hid in pre_in_cache:
+                        pin = pre_in_cache[hid]
+                    elif hid in prefetched_hids and prefetcher is not None:
+                        dead_c, ui_c, uib_c, _ui3_c = prefetcher.get(("in", hid))
+                        prefetched_hids.discard(hid)
+                        dev_h = it.H.device
+                        ui_d = copy_to_gpu_pinned(ui_c, dev_h, col_major=True)
+                        d_i = getattr(it.q, "block_cols", 16)
+                        nb_i = int(ui_d.shape[0]) // d_i
+                        uib_d = copy_to_gpu_pinned(uib_c, dev_h, col_major=True)
+                        ui3_d = ui_d.view(nb_i, d_i, int(ui_d.shape[0])).flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+                        pin = (dead_c.to(dev_h), ui_d, uib_d, ui3_d)
+                        if h_counts.get(hid, 0) >= 2:
+                            pre_in_cache[hid] = pin
+                    elif h_counts.get(hid, 0) >= 2:
+                        d_it = getattr(it.q, "block_cols", 16)
+                        if d_it == 16 and it.H.dim() == 2 and it.H.shape[0] % d_it == 0:
+                            pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
+                        pin = pre_in_cache.get(hid)
+                pout = it.precomputed_out
+                if pout is None and it.Hop is not None:
+                    oid = id(it.Hop)
+                    if oid in prefetched_oids and prefetcher is not None:
+                        pout = prefetcher.get(("out", oid))
+                        prefetched_oids.discard(oid)
+                specs.append((it.W, it.H, it.Hop, it.q, it.name, pin, pout))
+            if pi + 1 < len(parts):
+                _submit_prefetch_for_part(parts[pi + 1])
+            res = ldlq2_multi(specs, damp=damp, _release_hop_items=part)
+            dt = time.time() - t0
+            ntot = sum(it.W.numel() for it in part)
+            from fitq.convert.expert_batch import batch_refit_twosided_scales
+
+            refit_out = batch_refit_twosided_scales(part, res)
+            for it, (_Q0, states, _s0), (Q, s) in zip(part, res, refit_out):
+                it.Hop = None
+                it.precomputed_out = None
+                out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
+        pre_in_cache.clear()
+    res: dict[str, Result] = {}
+    one_prefetcher: AsyncCholeskyPrefetcher | None = None
+    one_prefetched: set[int] = set()
+
+    def _submit_one_prefetch(next_idx: int) -> None:
+        nonlocal one_prefetcher
+        if next_idx >= len(batches) or next_idx in one_prefetched:
+            return
+        nb_next = batches[next_idx]
+        if len(nb_next) != 1:
+            return
+        u0 = nb_next[0][0]
+        H_next = u0.H
+        d_next = getattr(u0.q, "block_cols", 1)
+        if (
+            H_next.device.type == "cuda"
+            and H_next.dim() == 2
+            and H_next.shape[0] == H_next.shape[1]
+            and H_next.shape[0] % d_next == 0
+            and should_use_cpu_cholesky(H_next.device, int(H_next.shape[0]), for_async_prefetch=True)
+        ):
+            if one_prefetcher is None:
+                one_prefetcher = AsyncCholeskyPrefetcher(max_workers=1, max_inflight=1, device=H_next.device)
+            lbl = "+".join(it.name for it in nb_next[0])
+            if one_prefetcher.submit_dense_ldlq(
+                next_idx, H_next, damp, d_next, lbl, target_device=H_next.device, err_cls=HessianError,
+            ):
+                one_prefetched.add(next_idx)
+
+    try:
+        for bi, b in enumerate(batches):
+            t0 = time.time()
+            with ExitStack() as stack:
+                jobs, caps, job_inplace = [], [], []
+                for u in b:
+                    if len(u) == 1:
+                        W = u[0].W
+                        can_inplace = bool(u[0].consume_w)
+                    else:
+                        W = torch.cat([it.W for it in u])
+                        can_inplace = True
+                    caps.append(_Capture(u[0].q, *W.shape))
+                    stack.callback(caps[-1].close)
+                    jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
+                    job_inplace.append(can_inplace)
+                # Never mutate in-place if two jobs in the same lockstep batch alias the same storage.
+                if len(jobs) > 1:
+                    ptr_counts: dict[int, int] = {}
+                    for jW, _, _, _ in jobs:
+                        p = jW.data_ptr()
+                        ptr_counts[p] = ptr_counts.get(p, 0) + 1
+                    job_inplace = [
+                        flag and ptr_counts.get(jW.data_ptr(), 0) == 1
+                        for flag, (jW, _, _, _) in zip(job_inplace, jobs)
+                    ]
+                pre_one = None
+                if len(jobs) == 1 and bi in one_prefetched and one_prefetcher is not None:
+                    pre_one = one_prefetcher.get(bi)
+                    one_prefetched.discard(bi)
+                if bi + 1 < len(batches):
+                    _submit_one_prefetch(bi + 1)
+                if len(jobs) == 1:
+                    W, H, q, what = jobs[0]
+                    Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=pre_one, inplace=job_inplace[0])]
+                else:
+                    cls = type(jobs[0][2])
+                    cap_of = {id(c.q): c for c in caps}
+
+                    def quantize_many(qs, wbs, cols):
+                        outs = cls.quantize_many(qs, wbs, cols)
+                        for q, wb, col in zip(qs, wbs, cols):
+                            cap_of[id(q)].record(wb, col)
+                        return outs
+
+                    quantize_many._fitq_default_capture = cap_of
+                    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
+                dt = time.time() - t0
+                ntot = sum(j[0].numel() for j in jobs)
+                for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
+                    m, n = W.shape
+                    s_all = _row_scales(q, m)
+                    r0 = 0
+                    for it in u:
+                        mi = it.W.shape[0]
+                        res[it.name] = Result(Q=Q[r0:r0 + mi], s=s_all[r0:r0 + mi],
+                                              states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
+                                              u8=None if cap.u8 is None else cap.u8[r0:r0 + mi], sec=dt * mi * n / ntot)
+                        r0 += mi
+    finally:
+        if one_prefetcher is not None:
+            one_prefetcher.close()
     for u in units:   # the items' order (callers write records in it)
         for it in u:
             out[it.name] = res[it.name]

@@ -357,7 +357,7 @@ def _pack_nvfp4(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tens
 @pytest.mark.parametrize("mode", ["mxfp4", "mxfp8"])
 def test_ergo_packed_read_build_layer_exact(tmp_path: Path, mode: str):
     """ErgoArch stages MXFP4 & MXFP8 experts compactly in read_layer and matches BlockSource bit-for-bit in build_layer."""
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from tests.test_ergo_family import _make_synthetic_ergo_dir
 
     dev = _dev()
@@ -544,7 +544,7 @@ def test_inkling2_small_packed_read_build_layer_exact(tmp_path: Path, kind: str)
 
 def test_deepseek_v41_shared_helper_mxfp4_and_fp8_2d_exact(tmp_path: Path):
     """DeepSeekV41Arch uses the shared GPU-LUT helper for both MXFP4 experts and 2D FP8 dense/MLA/shared weights."""
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
 
     dev = _dev()
@@ -585,7 +585,7 @@ def test_deepseek_v41_shared_helper_mxfp4_and_fp8_2d_exact(tmp_path: Path):
 
 def test_decoder_arch_per_expert_and_glm5n_fill_exact(tmp_path: Path):
     """DecoderArch.read_layer + Qwen35Arch.build_layer + Glm5NextArch._fill handle per-expert & fused PackedBlockFP bit-exact."""
-    from fitq.convert.arch import DecoderArch
+    from fitq.convert.families import DecoderArch
     from fitq.convert.ckpt import Checkpoint
     from fitq.convert.families.glm5n import Glm5NextArch
     from tests.test_ergo_family import _pack_mxfp4

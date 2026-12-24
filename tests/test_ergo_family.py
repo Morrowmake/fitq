@@ -257,7 +257,7 @@ def test_ergo_real_scale_headers_classification_and_plan(tmp_path):
 
 def test_ergo_arch_forward_and_mxfp4_parity(tmp_path):
     """ErgoArch loads both BF16 and MXFP4 checkpoints, runs dense + MoE layers, and matches reference math."""
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.widthmap import units
     from fitq.format.blockfp import mxfp4_values
 

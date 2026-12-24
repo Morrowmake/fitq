@@ -47,15 +47,15 @@ def test_helper_layout_and_values():
 
 def test_upload_call_sites_use_the_helper():
     cap = _src("capture.py")
-    assert "self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)" in cap
+    assert "self._gu_sub = expert_to_device(_slice_experts(ex.gate_up_proj, self.ids), dev, non_blocking=True)" in cap
     assert "gu = F.linear(x, expert_to_device(w, x.device))" in cap
     assert "gu = F.linear(x, w)" not in cap
-    assert cap.count("gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)") == 2
+    assert cap.count("gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)") == 2
     assert "self.ex.gate_up_proj[self.ids[j0:j1]].to(" not in cap
 
     common = _src("families/_common.py")
-    assert common.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 4
-    assert common.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 4
+    assert common.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 7
+    assert common.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 7
     assert "ex.gate_up_proj[c0:c1].to(dev" not in common
     assert "ex.down_proj[c0:c1].to(dev" not in common
     assert "F.linear(hidden_states[t], expert_to_device(ex.gate_up_proj[e], hidden_states.device))" in common
@@ -63,14 +63,18 @@ def test_upload_call_sites_use_the_helper():
 
     # Audit Trap #2: all 3 offloaded upload sites in hout.py MUST go through expert_to_device
     hout_src = _src("hout.py")
-    assert hout_src.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 3
-    assert hout_src.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 3
+    assert hout_src.count("gu_c, dn_c = _expert_chunk(ex, c0, c1, dev)") == 2
+    assert "gu, dn = _expert_chunk(ex, a, b, r.x.device)" in _src("hout_rows.py")
+    assert hout_src.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 1
+    assert hout_src.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 1
     assert "ex.gate_up_proj[c0:c1].to(dev" not in hout_src
     assert "ex.down_proj[c0:c1].to(dev" not in hout_src
 
     layer = _src("layer.py")
-    assert "Wp = expert_to_device((ex.down_proj[e] if down else" in layer
-    assert "I:]))), dev, torch.float32)" in layer
+    post_fast = _src("expert_post_fast.py")
+    assert "Ws.append(expert_to_device(src, dev, torch.float32))" in post_fast
+    assert "ex.down_proj[e].to(" not in layer and "ex.down_proj[e].to(" not in post_fast
+    assert "ex.gate_up_proj[e].to(" not in layer and "ex.gate_up_proj[e].to(" not in post_fast
 
 
 def test_shared_hout_upload_is_not_guarded():

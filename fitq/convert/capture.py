@@ -13,10 +13,12 @@ import io
 import os
 import queue
 import shutil
+import sys
 import threading
 import time
 from enum import Enum
 from pathlib import Path
+from typing import Iterable
 
 import torch
 import torch.nn as nn
@@ -37,6 +39,96 @@ def _mm32(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return mm_f32(x, w.T)
 
 
+def _resolve_projection_valid_mask(
+    valid_mask: torch.Tensor | None,
+    x: torch.Tensor,
+    X: torch.Tensor,
+    *,
+    caller: str,
+    name: str,
+) -> torch.Tensor | None:
+    """Align a token-level ``valid_mask`` with a linear input ``x`` (exact, repeated, or sequence-compressed)."""
+    if valid_mask is None:
+        return None
+    vm = valid_mask.reshape(-1).to(dtype=torch.bool)
+    if vm.numel() == X.shape[0]:
+        return vm
+    k = X.shape[0] // max(vm.numel(), 1)
+    if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
+        return vm.repeat_interleave(k)
+    # Sequence-compressed projections (e.g. DeepSeek-V4.1 indexer wk with stride-r pooling):
+    # input is [B, S // r, D] while valid_mask has B * S tokens.
+    r = vm.numel() // max(X.shape[0], 1)
+    if (
+        x.dim() >= 3
+        and r > 1
+        and r * X.shape[0] == vm.numel()
+        and x.shape[0] * x.shape[1] == X.shape[0]
+        and (valid_mask.dim() < 2 or valid_mask.shape[0] == x.shape[0])
+    ):
+        return vm.reshape(X.shape[0], r).any(dim=-1)
+    raise RuntimeError(f"{caller}: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
+
+
+_ALWAYS_EXACT_SKIP_SUFFIXES = (".gate", ".shared_expert_gate", ".block_inject_weight", ".sparse_indexer_w")
+_ALWAYS_EXACT_SKIP_ROOTS = frozenset({"gate", "shared_expert_gate", "block_inject_weight", "sparse_indexer_w"})
+
+
+def _argv_may_quantize_optional_linear_gate() -> bool:
+    """True when CLI argv explicitly requests width-map or optional linear_gate quantization."""
+    argv = sys.argv[1:]
+    for i, tok in enumerate(argv):
+        if tok == "--width-map" or tok.startswith("--width-map="):
+            return True
+        if tok.startswith("--role-code=") and "linear_gate" in tok:
+            return True
+        if tok == "--role-code" and i + 1 < len(argv) and "linear_gate" in argv[i + 1]:
+            return True
+    return False
+
+
+def _is_default_exact_skip_linear(name: str, *, skip_weights_proj: bool) -> bool:
+    if name in _ALWAYS_EXACT_SKIP_ROOTS or name.endswith(_ALWAYS_EXACT_SKIP_SUFFIXES):
+        return True
+    if skip_weights_proj and (name == "weights_proj" or name.endswith(".weights_proj")):
+        return True
+    return False
+
+
+def _detect_repeated_block_mult(X: torch.Tensor, *, expected_m: int | None = None) -> int | None:
+    """Return ``m in (4, 2)`` when ``X [N, m*d]`` consists of ``m`` identical repeated ``d``-wide blocks.
+
+    Exploits ``(1_m x_0)^T (1_m x_0) = 1_{m x m} (x) (X_0^T X_0)`` (exact Block-Kronecker Gram,
+    16x fewer FP64 FLOPs for 4x-repeated L0 hyper-connection streams).
+    """
+    N, D = int(X.shape[0]), int(X.shape[1])
+    if N == 0 or D < 16:
+        return None
+    candidates = (expected_m,) if expected_m is not None else (4, 2)
+    for m in candidates:
+        if m is None or D % m != 0:
+            continue
+        d = D // m
+        xb = X.view(N, m, d)
+        # Fast 1-row reject (< 5 us) before scanning all N rows.
+        if not bool(torch.equal(xb[0, 0], xb[0, 1])):
+            continue
+        if bool((xb[:, 1:] == xb[:, :1]).all().item()):
+            return m
+    return None
+
+
+def _add_kronecker_block_(dst: torch.Tensor, h_small: torch.Tensor, m: int) -> None:
+    """In-place ``dst += 1_{m x m} (x) h_small`` transferring ``h_small`` once if devices differ."""
+    d = int(h_small.shape[0])
+    src = h_small.to(device=dst.device, dtype=dst.dtype) if (h_small.device != dst.device or h_small.dtype != dst.dtype) else h_small
+    for bi in range(m):
+        r0, r1 = bi * d, (bi + 1) * d
+        for bj in range(m):
+            c0, c1 = bj * d, (bj + 1) * d
+            dst[r0:r1, c0:c1].add_(src)
+
+
 class HessianHooks:
     """Accumulates E[x x^T] for every distinct linear input of a layer. Linears consuming the same input tensor (q/k/v,
     gate/up, DeltaNet in_proj_*) share one Hessian keyed by the first linear's name ('leader').
@@ -49,8 +141,21 @@ class HessianHooks:
     reused by a later module inside the same forward call. Hard check: the leader map must be identical in every forward
     call."""
 
-    def __init__(self, layer: nn.Module):
+    def __init__(
+        self,
+        layer: nn.Module,
+        *,
+        skip_gram_names: Iterable[str] | None = None,
+        skip_exact_gram: bool = True,
+    ):
         self.lin = {n: m for n, m in layer.named_modules() if isinstance(m, nn.Linear)}
+        if skip_gram_names is not None:
+            self._skip_gram: set[str] = set(skip_gram_names)
+        elif skip_exact_gram:
+            skip_wp = not _argv_may_quantize_optional_linear_gate()
+            self._skip_gram = {n for n in self.lin if _is_default_exact_skip_linear(n, skip_weights_proj=skip_wp)}
+        else:
+            self._skip_gram = set()
         self.leader: dict[str, str] = {}
         self.H: dict[str, torch.Tensor] = {}
         self.n: dict[str, int] = {}
@@ -59,6 +164,12 @@ class HessianHooks:
         self._call_tok_2d: int = 0
         self._seen: list[tuple[torch.Tensor, str]] = []   # this call's inputs (held alive) and their leaders
         self._call: dict[str, str] = {}
+        self._psd_checked: set[str] = set()
+        self._force_fp64: set[str] = set()
+        self._kronecker_m: dict[str, int] = {}
+        self._vm_cache_id: int | None = None
+        self._vm_act_n: int = 0
+        self._vm_dev_cache: dict[tuple, torch.Tensor] = {}
         # --position-weights (fitq.convert.posw): sqrt of the per-token weights of the current call, flattened in the input's
         # row order [batch * seq]; None = unweighted (the decided recipe, unchanged arithmetic)
         self.w: torch.Tensor | None = None
@@ -68,15 +179,18 @@ class HessianHooks:
         self.handles = [m.register_forward_hook(self._hook(n)) for n, m in self.lin.items()]
 
     def _resolve_valid_mask(self, x: torch.Tensor, X: torch.Tensor, name: str) -> torch.Tensor | None:
-        if self.valid_mask is None:
-            return None
-        vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
-        if vm.numel() == X.shape[0]:
-            return vm
-        k = X.shape[0] // max(vm.numel(), 1)
-        if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
-            return vm.repeat_interleave(k)
-        raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
+        return _resolve_projection_valid_mask(self.valid_mask, x, X, caller="HessianHooks", name=name)
+
+    def _valid_mask_active_count(self) -> int:
+        vm = self.valid_mask
+        if vm is None:
+            return 0
+        vid = id(vm)
+        if self._vm_cache_id != vid:
+            self._vm_cache_id = vid
+            self._vm_act_n = int(vm.reshape(-1).bool().sum().item())
+            self._vm_dev_cache.clear()
+        return self._vm_act_n
 
     def _set(self, name: str, lead: str):
         if name in self._call or (name in self.leader and self.leader[name] != lead):
@@ -91,7 +205,7 @@ class HessianHooks:
                 return
             x = inp[0]
             if self.valid_mask is not None:
-                n_act = int(self.valid_mask.reshape(-1).bool().sum().item())
+                n_act = self._valid_mask_active_count()
                 if x.dim() >= 3:
                     self._call_tok_3d = max(self._call_tok_3d, n_act)
                 elif x.dim() == 2:
@@ -102,6 +216,18 @@ class HessianHooks:
                 self._call_tok_2d = max(self._call_tok_2d, int(x.shape[0]))
             if self._seen and self._seen[-1][0] is x:
                 self._set(name, self._seen[-1][1])
+                return
+            if name in self._skip_gram:
+                # Unshared exact linear (router / weights_proj / block_inject): record leader & active token
+                # count without shadowing subsequent quantized linears or running wasted syrk_gram FLOPs.
+                self._set(name, name)
+                X_ex = x.reshape(-1, x.shape[-1])
+                vm_ex = self._resolve_valid_mask(x, X_ex, name)
+                n_rows = int(vm_ex.sum().item()) if vm_ex is not None else int(X_ex.shape[0])
+                if name not in self.H:
+                    self.H[name] = torch.ones((1, 1), dtype=torch.float64, device="cpu")
+                    self.n[name] = 0
+                self.n[name] += n_rows
                 return
             self._seen.append((x, name))
             self._set(name, name)
@@ -117,7 +243,11 @@ class HessianHooks:
                                        f"weights (a linear whose input is not rows of tokens)")
                 w = w.repeat_interleave(k)
             if vm is not None:
-                vm_dev = vm.to(X.device)
+                vm_key = (id(self.valid_mask), int(X.shape[0]), X.device)
+                vm_dev = self._vm_dev_cache.get(vm_key)
+                if vm_dev is None:
+                    vm_dev = vm.to(X.device)
+                    self._vm_dev_cache[vm_key] = vm_dev
                 X = X[vm_dev]
                 if w is not None:
                     w = w[vm.to(w.device)]
@@ -130,7 +260,44 @@ class HessianHooks:
                 X = X.float() * w.to(X.device, torch.float32)[:, None]
             from fitq.convert.syrk import syrk_gram
 
-            h = syrk_gram(X)
+            kron_m = self._kronecker_m.get(name)
+            if kron_m is not None:
+                if _detect_repeated_block_mult(X, expected_m=kron_m) is None:
+                    self._kronecker_m.pop(name, None)
+                    kron_m = None
+            elif name not in self._psd_checked or name in self._force_fp64:
+                kron_m = _detect_repeated_block_mult(X)
+                if kron_m is not None:
+                    self._kronecker_m[name] = kron_m
+                    self._force_fp64.add(name)
+                    self._psd_checked.add(name)
+
+            if kron_m is not None:
+                D_full = int(X.shape[1])
+                d_sub = D_full // kron_m
+                h_small = syrk_gram(X[:, :d_sub].contiguous(), psd_tol=None, out_dtype=torch.float64)
+                if name not in self.H:
+                    acc_dev = (
+                        torch.device("cpu")
+                        if wide_fp64_to_host(h_small.device, D_full, fp64_matrices=1)
+                        else h_small.device
+                    )
+                    self.H[name] = torch.zeros((D_full, D_full), dtype=torch.float64, device=acc_dev)
+                    self.n[name] = 0
+                _add_kronecker_block_(self.H[name], h_small, kron_m)
+                del h_small
+                self.n[name] += X.shape[0]
+                return
+
+            if name in self._force_fp64:
+                h = syrk_gram(X, psd_tol=None, out_dtype=torch.float64)
+            elif name in self._psd_checked:
+                h = syrk_gram(X, psd_tol=None)
+            else:
+                h = syrk_gram(X)
+                self._psd_checked.add(name)
+                if h.dtype == torch.float64 and X.dtype != torch.float64:
+                    self._force_fp64.add(name)
             if name not in self.H:
                 acc_dev = (
                     torch.device("cpu")
@@ -156,6 +323,8 @@ class HessianHooks:
         self._call_tok_2d = 0
         self._seen = []
         self._call = {}
+        self._vm_cache_id = None
+        self._vm_dev_cache.clear()
 
     def total_tokens(self) -> int:
         return self.n_tok + (self._call_tok_3d if self._call_tok_3d > 0 else self._call_tok_2d)
@@ -164,6 +333,8 @@ class HessianHooks:
         for h in self.handles:
             h.remove()
         self._seen = []          # the last call's held inputs
+        self._vm_cache_id = None
+        self._vm_dev_cache.clear()
 
     def result(self) -> dict:
         from fitq.convert.syrk import is_gram_psd
@@ -233,10 +404,18 @@ class UpstreamTap:
     The error is that of the earlier layers only (layer granularity: the layer's own linears are original in both
     passes). Used by layer.round_dense (Activation Denoising, arXiv 2610.07522, Thm 1, with eta the measured error)."""
 
-    def __init__(self, layer: nn.Module, leader: dict, layer_t: nn.Module | None = None):
+    def __init__(
+        self,
+        layer: nn.Module,
+        leader: dict,
+        layer_t: nn.Module | None = None,
+        *,
+        force_fp64: set[str] | None = None,
+    ):
         """layer_t (--upstream-stages input): the module the 'xt' pass runs (the layer with its already rounded
         linears decoded in); None: `layer` itself (the layer's own linears original in both passes)"""
         self.leaders = sorted(set(leader.values()))
+        self._force_fp64: set[str] = force_fp64 if force_fp64 is not None else set()
         self.handles = []
         for mod in (layer,) if layer_t is None or layer_t is layer else (layer, layer_t):
             lin = {n: m for n, m in mod.named_modules() if isinstance(m, nn.Linear)}
@@ -260,14 +439,8 @@ class UpstreamTap:
         def f(mod, inp):
             x = inp[0]
             X = x.reshape(-1, x.shape[-1])
-            if self.valid_mask is not None:
-                vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
-                if vm.numel() != X.shape[0]:
-                    k = X.shape[0] // max(vm.numel(), 1)
-                    if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
-                        vm = vm.repeat_interleave(k)
-                    else:
-                        raise RuntimeError(f"UpstreamTap: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
+            vm = _resolve_projection_valid_mask(self.valid_mask, x, X, caller="UpstreamTap", name=name)
+            if vm is not None:
                 X = X[vm.to(X.device)]
             if self._state == _TapState.PASS_X:
                 if name in self.X:
@@ -291,14 +464,24 @@ class UpstreamTap:
                 self.C[name] = torch.zeros((width, width), dtype=torch.float64, device=acc_dev)
                 self.N[name] = torch.zeros_like(self.C[name])
                 self.n[name] = 0
-            # Transfer each FP32 product separately so accumulation stays FP64 in call order
+            # Transfer each product separately so accumulation stays FP64 in call order
             # without keeping two wide GPU products live simultaneously.
-            c = _mm32(X0.T.contiguous(), Et)
-            self.C[name].add_(c.to(self.C[name].device))
-            del c
-            nn_ = _mm32(Et, Et)
-            self.N[name].add_(nn_.to(self.N[name].device))
-            del nn_, Et, E, X0
+            if name in self._force_fp64:
+                x0_64 = X0.double()
+                e_64 = (X.double() - x0_64)
+                c = x0_64.T @ e_64
+                self.C[name].add_(c.to(self.C[name].device))
+                del c, x0_64
+                nn_ = e_64.T @ e_64
+                self.N[name].add_(nn_.to(self.N[name].device))
+                del nn_, e_64, Et, E, X0
+            else:
+                c = _mm32(X0.T.contiguous(), Et)
+                self.C[name].add_(c.to(self.C[name].device))
+                del c
+                nn_ = _mm32(Et, Et)
+                self.N[name].add_(nn_.to(self.N[name].device))
+                del nn_, Et, E, X0
             self.n[name] += X.shape[0]
             if self._allow_stop and not self.X:
                 raise _StopForward()
@@ -367,9 +550,24 @@ class UpstreamTap:
         self.X.clear()
         self._state = _TapState.REMOVED
 
-    def result(self) -> dict:
-        return {k: {"C": (self.C[k] / max(1, self.n[k])).float().cpu(), "N": (self.N[k] / max(1, self.n[k])).float().cpu()}
-                for k in self.C}
+    def result(self, h_n: dict | None = None, *, keep_fp64: set[str] | None = None) -> dict:
+        out = {}
+        for k in self.C:
+            denom = max(1, int(self.n[k]), int(h_n.get(k, 0)) if h_n else 0)
+            c64 = self.C[k] / denom
+            n64 = self.N[k] / denom
+            if keep_fp64 and k in keep_fp64:
+                out[k] = {"C": c64.cpu(), "N": n64.cpu()}
+            else:
+                out[k] = {"C": c64.float().cpu(), "N": n64.float().cpu()}
+        return out
+
+
+class _RecordedCallList(list):
+    """In-memory recorded expert call list carrying optional MoE coverage top-up metadata."""
+
+    topup_start: int | None = None
+    topup_quota: int | None = None
 
 
 class ExpertRecorder:
@@ -384,18 +582,160 @@ class ExpertRecorder:
     per_call: every recorded call's routed tokens per expert (the coverage file's counts without reading the calls
     back: a spilled layer's base calls were re-read from the disk for them)."""
 
-    def __init__(self, ex, inputs: bool = True, spill: Path | None = None):
-        self.ex, self.calls = ex, ([] if spill is None else SpilledCalls(spill))
+    def __init__(
+        self,
+        ex,
+        inputs: bool = True,
+        spill: Path | None = None,
+        *,
+        online: bool | None = None,
+        ad_cap: int = 0,
+    ):
+        from fitq.convert.expert_tap_fast import OnlineExpertTap, should_enable_online_etap
+
+        ad_cap_i = int(ad_cap)
+        if ad_cap_i < 0:
+            raise ValueError(f"ExpertRecorder: ad_cap must be >= 0, got {ad_cap!r}")
+        self.ex, self.calls = ex, (_RecordedCallList() if spill is None else SpilledCalls(spill))
+        self.ad_cap = ad_cap_i
         self.w: torch.Tensor | None = None
         self.valid_mask: torch.Tensor | None = None
         E = ex.gate_up_proj.shape[0]
-        self.counts, self.ntok, self.stop_at = torch.zeros(E, dtype=torch.long), 0, None
+        self.counts, self.ntok, self._stop_at = torch.zeros(E, dtype=torch.long), 0, None
+        self.topup_start: int | None = None
         self.per_call: list[torch.Tensor] = []
         self.on = True   # False: a forward call that is not recorded (the fused correction pass on x~)
+        self._online_spill = spill
+        self._in_capshard = False
+        self._spill_this_call = False
+        self._spill_counts_lb: torch.Tensor | None = None
+        self._replay_pool = False
+        self._on_stop_at_cb = None
+        self._online = (
+            OnlineExpertTap(ex, ad_cap=ad_cap_i)
+            if should_enable_online_etap(ex, inputs=inputs, spill=spill, online=online)
+            else None
+        )
         fwd = ex.forward
 
+        def _append_raw_call(hs_use, idx_use, wt_use, w_use) -> torch.Tensor:
+            idx = idx_use.detach().to(torch.int32).cpu()
+            if not inputs:
+                call, src = (None, idx, None), (None, idx_use, None)
+            elif w_use is None:
+                call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu())
+                src = (hs_use, idx_use, wt_use)
+            else:
+                if w_use.numel() != hs_use.shape[0]:
+                    raise RuntimeError(f"ExpertRecorder: {hs_use.shape[0]} expert-input tokens, "
+                                       f"{w_use.numel()} position weights")
+                call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu(),
+                        w_use.detach().to(torch.float32).cpu())
+                src = (hs_use, idx_use, wt_use, w_use)
+            if isinstance(self.calls, SpilledCalls):
+                # a host copy of its own (a card's tensors): the shard is written behind the forward; an element
+                # that IS the caller's tensor (a CPU run) is written at once, before the caller can change it
+                self.calls.append(call, behind=not any(c is not None and c.data_ptr() == s.data_ptr()
+                                                       for c, s in zip(call, src)))
+            else:
+                self.calls.append(call)
+            return torch.bincount(idx.reshape(-1).long(), minlength=E)[:E]
+
         def f(hidden_states, top_k_index, top_k_weights, *args, **kw):
-            if self.on and (self.stop_at is None or int(self.counts.min()) < self.stop_at):
+            if self.on and (self._stop_at is None or int(self.counts.min()) < self._stop_at):
+                is_topup = self._stop_at is not None
+                topup_mask = (
+                    (self.counts < int(self._stop_at))
+                    if (is_topup and not self._in_capshard)
+                    else None
+                )
+                if self._online is not None and not (is_topup and self._replay_pool):
+                    hook_res: dict = {"called": False, "n_e": None}
+
+                    def _tap_hook(hs_in, x_r, h_r, tok, wts, counts_t, offs):
+                        hook_res["called"] = True
+                        hook_res["n_e"] = self._online.feed_from_dispatch(
+                            hs_in, x_r, h_r, tok, wts, counts_t, offs,
+                            pw=self.w, valid_mask=self.valid_mask,
+                            topup_mask=topup_mask, topup_only=is_topup,
+                        )
+
+                    ex._fitq_online_tap_hook = _tap_hook
+                    try:
+                        out = fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
+                    finally:
+                        ex._fitq_online_tap_hook = None
+
+                    hs_use, idx_use, wt_use, w_use = hidden_states, top_k_index, top_k_weights, self.w
+                    if self.valid_mask is not None:
+                        vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+                        if vm.numel() != hidden_states.shape[0]:
+                            raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
+                                               f"{vm.numel()} valid_mask entries")
+                        vm_dev = vm.to(hidden_states.device)
+                        hs_use = hidden_states[vm_dev]
+                        if hs_use.shape[0] == 0:
+                            return out
+                        idx_use = top_k_index[vm_dev]
+                        wt_use = top_k_weights[vm_dev]
+                        if w_use is not None:
+                            if w_use.numel() != hidden_states.shape[0]:
+                                raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
+                                                   f"{w_use.numel()} position weights")
+                            w_use = w_use[vm.to(w_use.device)]
+
+                    if hook_res["called"]:
+                        n_e = hook_res["n_e"]
+                    else:
+                        n_e = self._online.feed_fallback(
+                            hs_use, idx_use.long(), wt_use, pw=w_use,
+                            topup_mask=topup_mask, topup_only=is_topup,
+                        )
+                    if self._spill_this_call:
+                        # Compact pool spills BEFORE D2H & disk write: keep only rows routed to experts
+                        # whose verified lower-bound count is still < stop_at (slashes pool NVMe writes 5-10x).
+                        spilled_compact = False
+                        if (
+                            inputs
+                            and is_topup
+                            and self._stop_at is not None
+                            and isinstance(self.calls, SpilledCalls)
+                            and hs_use.shape[0] > 0
+                        ):
+                            lb = self._spill_counts_lb if self._spill_counts_lb is not None else self.counts
+                            elig_dev = (lb < int(self._stop_at)).to(device=idx_use.device)
+                            used_dev = elig_dev[idx_use.long()].any(dim=1)
+                            if not bool(used_dev.all().item()):
+                                x_c = hs_use[used_dev].detach().cpu()
+                                idx_c = idx_use.detach().to(torch.int32).cpu()
+                                wt_c = wt_use.detach().cpu()
+                                used_c = used_dev.detach().to(device="cpu", dtype=torch.bool)
+                                if w_use is None:
+                                    pw_c = None
+                                    behind = not any(
+                                        c.data_ptr() == s.data_ptr()
+                                        for c, s in ((x_c, hs_use), (idx_c, idx_use), (wt_c, wt_use))
+                                    )
+                                else:
+                                    if w_use.numel() != hs_use.shape[0]:
+                                        raise RuntimeError(
+                                            f"ExpertRecorder: {hs_use.shape[0]} expert-input tokens, "
+                                            f"{w_use.numel()} position weights"
+                                        )
+                                    pw_c = w_use.detach().to(torch.float32).cpu()
+                                    behind = not any(
+                                        c.data_ptr() == s.data_ptr()
+                                        for c, s in ((x_c, hs_use), (idx_c, idx_use), (wt_c, wt_use), (pw_c, w_use))
+                                    )
+                                self.calls.append_compact(x_c, idx_c, wt_c, pw_c, used_c, behind=behind)
+                                spilled_compact = True
+                        if not spilled_compact:
+                            _append_raw_call(hs_use, idx_use, wt_use, w_use)
+                    self.per_call.append(n_e)
+                    self.counts += n_e
+                    self.ntok += int(hs_use.shape[0])
+                    return out
+
                 hs_use, idx_use, wt_use, w_use = hidden_states, top_k_index, top_k_weights, self.w
                 if self.valid_mask is not None:
                     vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
@@ -413,27 +753,9 @@ class ExpertRecorder:
                         w_use = w_use[vm.to(w_use.device)]
                     if hs_use.shape[0] == 0:
                         return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
-                idx = idx_use.detach().to(torch.int32).cpu()
-                if not inputs:
-                    call, src = (None, idx, None), (None, idx_use, None)
-                elif w_use is None:
-                    call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu())
-                    src = (hs_use, idx_use, wt_use)
-                else:
-                    if w_use.numel() != hs_use.shape[0]:
-                        raise RuntimeError(f"ExpertRecorder: {hs_use.shape[0]} expert-input tokens, "
-                                           f"{w_use.numel()} position weights")
-                    call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu(),
-                            w_use.detach().to(torch.float32).cpu())
-                    src = (hs_use, idx_use, wt_use, w_use)
-                if isinstance(self.calls, SpilledCalls):
-                    # a host copy of its own (a card's tensors): the shard is written behind the forward; an element
-                    # that IS the caller's tensor (a CPU run) is written at once, before the caller can change it
-                    self.calls.append(call, behind=not any(c is not None and c.data_ptr() == s.data_ptr()
-                                                           for c, s in zip(call, src)))
-                else:
-                    self.calls.append(call)
-                n_e = torch.bincount(idx.reshape(-1).long(), minlength=E)[:E]
+                n_e = _append_raw_call(hs_use, idx_use, wt_use, w_use)
+                if topup_mask is not None:
+                    n_e = n_e * topup_mask.to(dtype=n_e.dtype)
                 self.per_call.append(n_e)
                 self.counts += n_e
                 self.ntok += hs_use.shape[0]
@@ -442,8 +764,29 @@ class ExpertRecorder:
         self._fwd = fwd
         ex.forward = f
 
+    @property
+    def stop_at(self):
+        return self._stop_at
+
+    @stop_at.setter
+    def stop_at(self, val):
+        if val is not None and self.topup_start is None:
+            self.topup_start = len(self.per_call)
+        self._stop_at = val
+        if val is not None and hasattr(self.calls, "topup_quota"):
+            self.calls.topup_start = self.topup_start
+            self.calls.topup_quota = int(val)
+        cb = self._on_stop_at_cb
+        if cb is not None and val is not None:
+            cb(val)
+
     def remove(self):
         self.ex.forward = self._fwd
+        if hasattr(self.ex, "_fitq_online_tap_hook"):
+            self.ex._fitq_online_tap_hook = None
+        if self._online is not None and not self._in_capshard:
+            self.calls = self._online.to_precomputed(n_calls=len(self.per_call), spill_dir=self._online_spill)
+            self._online = None
 
 
 SPILL_FORMAT = "fitq.calls-spill/2"   # the calls file (<transient>/capture/L###.calls.pt) as a shard index
@@ -499,7 +842,7 @@ class SpilledCalls:
 
     WRITE_AHEAD = 2
 
-    def __init__(self, dir: Path, shards: list | None = None):
+    def __init__(self, dir: Path, shards: list | None = None, *, topup_start: int | None = None, topup_quota: int | None = None):
         self.dir = Path(dir)
         self._shards = [] if shards is None else shards
         self._n = len(self._shards)    # calls appended (queued ones included): the next shard's number
@@ -508,6 +851,8 @@ class SpilledCalls:
         self._err: BaseException | None = None
         self._state = _SpillState.OPEN
         self._verified: set[str] = set()
+        self.topup_start: int | None = topup_start
+        self.topup_quota: int | None = topup_quota
 
     def __enter__(self):
         return self
@@ -520,7 +865,7 @@ class SpilledCalls:
         self.flush()
         return self._shards
 
-    def _write(self, name: str, call: tuple) -> None:
+    def _write(self, name: str, call: tuple, extra_meta: dict | None = None) -> None:
         from fitq.convert.runtime.atomic import atomic_write_bytes
 
         buf = io.BytesIO()
@@ -528,8 +873,10 @@ class SpilledCalls:
         data = buf.getbuffer()
         atomic_write_bytes(self.dir / name, data)
         alg = _default_shard_digest_algo()
-        self._shards.append({"file": name, "bytes": data.nbytes, alg: shard_digest(data, algo=alg),
-                             "parts": _parts(call)})
+        entry = {"file": name, "bytes": data.nbytes, alg: shard_digest(data, algo=alg), "parts": _parts(call)}
+        if extra_meta:
+            entry.update(extra_meta)
+        self._shards.append(entry)
         del data, buf
 
     def _writer(self) -> None:
@@ -551,20 +898,38 @@ class SpilledCalls:
             self._state = _SpillState.FAILED
             raise RuntimeError(f"{self.dir}: writing a spilled expert call failed") from self._err
 
-    def append(self, call: tuple, behind: bool = False) -> None:
+    def _enqueue_write(self, call: tuple, *, behind: bool = False, extra_meta: dict | None = None) -> None:
         self._raise()
         self._state = _SpillState.OPEN
         name = f"c{self._n:06d}.pt"
         self._n += 1
         if not behind:
             self.flush()
-            self._write(name, call)
+            self._write(name, call, extra_meta)
             return
         if self._th is None:
             self._q = queue.Queue(maxsize=self.WRITE_AHEAD)
             self._th = threading.Thread(target=self._writer, name="spillwriter", daemon=True)
             self._th.start()
-        self._q.put((name, call))
+        self._q.put((name, call, extra_meta))
+
+    def append(self, call: tuple, behind: bool = False) -> None:
+        self._enqueue_write(call, behind=behind, extra_meta=None)
+
+    def append_compact(
+        self,
+        x_compact: torch.Tensor,
+        idx: torch.Tensor,
+        weights: torch.Tensor,
+        pw: torch.Tensor | None,
+        used_mask: torch.Tensor,
+        *,
+        behind: bool = False,
+    ) -> None:
+        """Spill a row-compacted pool call storing only ``x[used_mask]`` plus ``used_mask`` on disk."""
+        call = (x_compact, idx, weights, used_mask) if pw is None else (x_compact, idx, weights, pw, used_mask)
+        meta = {"compact_rows": int(idx.shape[0]), "compact_has_pw": pw is not None}
+        self._enqueue_write(call, behind=behind, extra_meta=meta)
 
     def flush(self, *, raise_on_error: bool = True) -> None:
         """every queued shard written and in the list (the writer thread ends; a later append starts another)"""
@@ -582,7 +947,8 @@ class SpilledCalls:
     def __len__(self) -> int:
         return len(self.shards)
 
-    def __iter__(self):
+    def iter_compact(self):
+        """Yield ``(raw_call, is_compact, compact_has_pw)`` with full shard integrity verification and zero expansion."""
         from fitq.convert.runtime.streamio import read_file
         scratch: list = []
         dir_key = str(self.dir.resolve())
@@ -611,15 +977,44 @@ class SpilledCalls:
                 call = torch.load(p, mmap=True, weights_only=False)
             if _parts(call) != s["parts"]:
                 raise RuntimeError(f"{p}: spilled expert call's shapes / dtypes differ from its index entry")
-            yield call
+            yield call, ("compact_rows" in s), bool(s.get("compact_has_pw", False))
             del call
+
+    def __iter__(self):
+        for call, is_compact, has_pw in self.iter_compact():
+            if not is_compact:
+                yield call
+                continue
+            if has_pw:
+                x_c, idx, weights, pw, used = call
+            else:
+                x_c, idx, weights, used = call
+                pw = None
+            T = int(idx.shape[0])
+            x_full = torch.zeros((T, int(x_c.shape[1])), dtype=x_c.dtype)
+            if int(x_c.shape[0]) > 0:
+                x_full[used] = x_c
+            yield (x_full, idx, weights) if pw is None else (x_full, idx, weights, pw)
 
     def write_index(self, p: Path) -> None:
         """the calls file p as this shard list's index (atomic; the shard directory named relative to p's)"""
-        idx = {"format": SPILL_FORMAT, "dir": os.path.relpath(self.dir, p.parent), "calls": len(self.shards),
-               "shards": self.shards}
-        torch.save(idx, p.with_name(p.name + ".tmp"))
-        os.replace(p.with_name(p.name + ".tmp"), p)
+        idx = {
+            "format": SPILL_FORMAT,
+            "dir": os.path.relpath(self.dir, p.parent),
+            "calls": len(self.shards),
+            "shards": self.shards,
+        }
+        if self.topup_start is not None:
+            idx["topup_start"] = int(self.topup_start)
+        if self.topup_quota is not None:
+            idx["topup_quota"] = int(self.topup_quota)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        try:
+            torch.save(idx, tmp)
+            os.replace(tmp, p)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def _parts(call: tuple) -> list:
@@ -627,19 +1022,27 @@ def _parts(call: tuple) -> list:
 
 
 def load_calls(p: Path):
-    """A calls file (<transient>/capture/L###.calls.pt): the list of recorded calls, or (--capture-spill) its shard
-    index as a SpilledCalls over the same calls in the same order. A shard missing or of another size:
+    """A calls file (<transient>/capture/L###.calls.pt): the list of recorded calls, (--capture-spill) its shard
+    index as a SpilledCalls, or (online ExpertTap) PrecomputedExpertGrams. A shard/binary missing or of another size:
     FileNotFoundError (the layer was finished and its shards deleted after the index was read)."""
+    from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT, PrecomputedExpertGrams
+
     obj = torch.load(p, weights_only=False)
     if not isinstance(obj, dict):
         return obj
+    if obj.get("format") == ONLINE_GRAM_FORMAT:
+        return PrecomputedExpertGrams.from_index(obj, Path(p).parent)
     if obj.get("format") != SPILL_FORMAT:   # reject legacy or incompatible shard index formats
         raise RuntimeError(f"{p}: shard index format {obj.get('format')!r}, this converter reads {SPILL_FORMAT!r}")
     d = Path(p).parent / obj["dir"]
     for s in obj["shards"]:
         if (d / s["file"]).stat().st_size != s["bytes"]:
             raise FileNotFoundError(f"{d / s['file']}: {s['bytes']} bytes indexed, another size on disk")
-    return SpilledCalls(d, obj["shards"])
+    return SpilledCalls(
+        d, obj["shards"],
+        topup_start=obj.get("topup_start"),
+        topup_quota=obj.get("topup_quota"),
+    )
 
 
 def spill_dir(cap: Path, name: str) -> Path:
@@ -652,7 +1055,10 @@ def spill_dir(cap: Path, name: str) -> Path:
 
 def drop_spill(cap: Path, name: str) -> None:
     """every shard directory of step `name` (the step is assembled; its calls file is deleted first)"""
+    from fitq.convert.expert_tap_fast import cleanup_etap_shm_loc
+
     for d in Path(cap).glob(f"{name}.spill.*"):
+        cleanup_etap_shm_loc(d)
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -675,6 +1081,65 @@ def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None)
     return ex.act_fn(g) * u
 
 
+def _slice_experts(t: torch.Tensor, ids: list[int]) -> torch.Tensor:
+    """Zero-copy slice ``t[e0:e1]`` when ``ids`` is a contiguous range, else gather ``t[ids]``."""
+    if ids and ids[-1] - ids[0] + 1 == len(ids) and all(ids[k] == ids[0] + k for k in range(len(ids))):
+        return t[ids[0] : ids[-1] + 1]
+    return t[ids]
+
+
+class CompactTail:
+    """After the spill reader verifies a call, transfer only rows needed by any eligible expert.
+
+    Reads write-time compacted shards directly (zero expansion back to [T, D]) while validating
+    fail-closed that every runtime-eligible token row was preserved at write time.
+    """
+
+    def __init__(self, source):
+        self.source = source
+
+    def __iter__(self):
+        counts = self.source.n.clone()
+        tc = self.source.tail_calls
+        if hasattr(tc, "iter_compact"):
+            raw_it = tc.iter_compact()
+        else:
+            raw_it = ((c, False, False) for c in tc)
+        for call, is_compact, has_pw in raw_it:
+            if is_compact:
+                if has_pw:
+                    x_c, idx, weights, pw, write_used = call
+                else:
+                    x_c, idx, weights, write_used = call
+                    pw = None
+                if idx.ndim != 2 or idx.shape != weights.shape or write_used.shape != (idx.shape[0],):
+                    raise RuntimeError("invalid compact tail routing shape")
+                ids = idx.long()
+                if ((ids < 0) | (ids >= len(counts))).any():
+                    raise RuntimeError("invalid tail expert index")
+                eligible = counts < self.source.topup_quota
+                used = eligible[ids].any(1)
+                if (used & ~write_used).any():
+                    raise RuntimeError("compact pool shard missing required eligible row")
+                counts.add_(torch.bincount(ids.flatten(), minlength=len(counts)) * eligible)
+                mapping = used.long().cumsum(0) - 1
+                x_out = x_c if torch.equal(used, write_used) else x_c[used[write_used]]
+                yield x_out, idx, weights, pw, mapping
+            else:
+                x, idx, weights, *position = call
+                if idx.ndim != 2 or idx.shape[0] != x.shape[0] or idx.shape != weights.shape:
+                    raise RuntimeError("invalid tail routing shape")
+                ids = idx.long()
+                if ((ids < 0) | (ids >= len(counts))).any():
+                    raise RuntimeError("invalid tail expert index")
+                eligible = counts < self.source.topup_quota
+                used = eligible[ids].any(1)
+                counts.add_(torch.bincount(ids.flatten(), minlength=len(counts)) * eligible)
+                # Preserve original token ordinals, slot order and unmodified position weights.
+                mapping = used.long().cumsum(0) - 1
+                yield x[used], idx, weights, position[0] if position else None, mapping
+
+
 class ExpertTap:
     """Expert Hessian ingredients over the recorded calls:
     Hall = E_t[x x^T], R_e = (1/N) sum_t g_te x x^T, Ad_e = E_t[a_e a_e^T], Rd_e = (1/N) sum_t g_te a_e a_e^T, gbar_e,
@@ -684,10 +1149,14 @@ class ExpertTap:
     stays the routed-token count. Calls without weights take the unchanged arithmetic; a mix is refused."""
 
     def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None, device=None,
-                 route_cache: dict | None = None):
+                 route_cache: dict | None = None, ad_cap: int = 0):
+        ad_cap_i = int(ad_cap)
+        if ad_cap_i < 0:
+            raise ValueError(f"ExpertTap: ad_cap must be >= 0, got {ad_cap!r}")
         self.ex = ex
         self.ids = [int(e) for e in subset]
         self._route_cache = route_cache
+        self.ad_cap = ad_cap_i
         E, D = len(self.ids), ex.gate_up_proj.shape[2]
         gated = getattr(ex, "_experts_gated", True)
         I = ex.down_proj.shape[2] if hasattr(ex, "down_proj") else (ex.gate_up_proj.shape[1] // (2 if gated else 1))
@@ -700,11 +1169,21 @@ class ExpertTap:
         self.Hall = None if cached_hall is not None else torch.zeros(D, D, device=dev, dtype=torch.float64)
         self.gsum = torch.zeros(E, device=dev, dtype=torch.float64)
         self.n = torch.zeros(E, device=dev, dtype=torch.long)
+        self.app_n = torch.zeros(E, device=dev, dtype=torch.long)   # application-local counts (independent of load_state for looped models)
+        self.ad_tok = torch.zeros(E, dtype=torch.long)
+        self.ad_wsum: torch.Tensor | None = None
+        self._has_ad_counts: bool = ad_cap_i > 0
+        self._ad_eligible: list[bool] | None = None
         self.N = 0
         self.Wsum = None      # sum of the position weights fed (None: unweighted calls)
         self._offloaded = (ex.gate_up_proj.device != dev)
         self._gu_sub: torch.Tensor | None = None
         self._gu_chunk = max(1, E)
+        from fitq.convert.expert_tap_fast import BufferedGramAccum, can_batch_down_input
+
+        self._can_batch_dn = bool(dev.type == "cuda" and can_batch_down_input(ex))
+        self._r_buf = BufferedGramAccum(E, D) if (dev.type == "cuda" and E > 0 and D >= 512) else None
+        self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
         if self._offloaded and E > 0:
             single_gu_b = int(ex.gate_up_proj[0].numel()) * int(ex.gate_up_proj.element_size())
             chunk_budget = min(2 << 30, int(getattr(ex, "_offload_chunk_budget_bytes", 4 << 30)))
@@ -714,7 +1193,7 @@ class ExpertTap:
             else:
                 max_stage = max(1, chunk_budget // max(1, single_gu_b))
             if E <= max_stage:
-                self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)
+                self._gu_sub = expert_to_device(_slice_experts(ex.gate_up_proj, self.ids), dev, non_blocking=True)
                 self._gu_chunk = E
             else:
                 self._gu_chunk = max(1, max_stage)
@@ -749,7 +1228,7 @@ class ExpertTap:
         tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
         # Keep routing indices on device while cache stays small (<= 128 MiB), else stage on CPU (still 0 GPU->CPU syncs on reuse).
         cur_bytes = sum(t[0].numel() * t[0].element_size() + t[1].numel() * t[1].element_size()
-                        for t in self._route_cache.values() if t[0].device == self.dev)
+                        for t in self._route_cache.values() if isinstance(t, tuple) and t[0].device == self.dev)
         item_bytes = tok_all.numel() * tok_all.element_size() + w_all.numel() * w_all.element_size()
         if cur_bytes + item_bytes <= (128 << 20):
             self._route_cache[call_idx] = (tok_all, w_all, counts, offs)
@@ -757,8 +1236,96 @@ class ExpertTap:
             self._route_cache[call_idx] = (tok_all.cpu(), w_all.cpu(), counts, offs)
         return tok_all, w_all, counts, offs
 
+    def _feed_group(self, x, tok_all, w_all, counts, offs, j0: int, j1: int, gu_src, *, pw=None, sp=None, pw_sum: float | None = None, topup_quota: int | None = None):
+        """Process experts ``j0..j1`` using batched ``down_input`` and buffered FP32 Gram updates when on CUDA."""
+        from fitq.convert.expert_tap_fast import batched_down_inputs, down_group_size
+
+        is_topup = topup_quota is not None
+        n_grp = j1 - j0
+        if self._can_batch_dn and n_grp >= 2 and not is_topup:
+            i2 = int(self.ex.gate_up_proj.shape[1])
+            g_step = down_group_size(int(x.shape[0]), i2, n_grp)
+        else:
+            g_step = 1
+        r_buf, rd_buf = self._r_buf, self._rd_buf
+        n_tok_x = int(x.shape[0])
+        ad_elig = self._ad_eligible if (not is_topup and self.ad_cap > 0) else None
+
+        def _accum_r(j: int, xr: torch.Tensor) -> None:
+            if r_buf is not None:
+                r_buf.add(j, xr, self.R)
+            else:
+                self.R[j].add_(_gram(xr))
+
+        def _accum_rd(j: int, ar: torch.Tensor) -> None:
+            if rd_buf is not None:
+                rd_buf.add(j, ar, self.Rd)
+            else:
+                self.Rd[j].add_(_gram(ar))
+
+        for b0 in range(0, n_grp, g_step):
+            b1 = min(n_grp, b0 + g_step)
+            jb0, jb1 = j0 + b0, j0 + b1
+            all_want_ad = ad_elig is None or all(ad_elig[j] for j in range(jb0, jb1))
+            if g_step > 1 and (b1 - b0) >= 2 and all_want_ad:
+                if gu_src is not None:
+                    w_grp = gu_src[b0:b1]
+                else:
+                    w_grp = _slice_experts(self.ex.gate_up_proj, self.ids[jb0:jb1])
+                a_grp = batched_down_inputs(self.ex, x, w_grp)
+            else:
+                a_grp = None
+            for k_loc, j in enumerate(range(jb0, jb1)):
+                e = self.ids[j]
+                if is_topup and not self._eligible[j]:
+                    continue
+                c = counts[e]
+                tk = sw = None
+                if c:
+                    s0 = offs[e]
+                    tk = tok_all[s0:s0 + c]
+                    w = w_all[s0:s0 + c] if pw is None else (w_all[s0:s0 + c] * pw[tk])
+                    sw = w.sqrt()[:, None]
+                    if self._tail_rows is not None:
+                        tk = self._tail_rows[tk]
+                    _accum_r(j, x[tk].float() * sw)
+                    self.gsum[j] += w.sum().double()
+                    self.n[j] += c
+                    self.app_n[j] += c
+                if not is_topup:
+                    want_ad = ad_elig is None or ad_elig[j]
+                    if want_ad:
+                        a = a_grp[k_loc] if a_grp is not None else down_input(
+                            self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
+                        )
+                        self.Ad[j].add_(_gram(a if sp is None else (a.float() * sp)))
+                        if self._has_ad_counts:
+                            self.ad_tok[j] += n_tok_x
+                            if pw_sum is not None:
+                                if self.ad_wsum is None:
+                                    self.ad_wsum = torch.zeros(len(self.ids), dtype=torch.float64)
+                                self.ad_wsum[j] += pw_sum
+                        if c:
+                            _accum_rd(j, a[tk].float() * sw)
+                    elif c:
+                        a_routed = down_input(
+                            self.ex, x[tk], e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
+                        )
+                        _accum_rd(j, a_routed.float() * sw)
+                elif c:
+                    a_routed = down_input(
+                        self.ex, x[tk], e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
+                    )
+                    _accum_rd(j, a_routed.float() * sw)
+            del a_grp
+
     @torch.no_grad()
-    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None):
+    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None, topup_quota: int | None = None, tail_rows=None):
+        self._tail_rows = tail_rows
+        if tail_rows is not None and (valid_mask is not None or topup_quota is None or len(tail_rows) != len(top_k_index)):
+            raise RuntimeError("incompatible compact tail")
+        if topup_quota is not None:
+            self._eligible = (self.app_n < int(topup_quota)).tolist()
         if valid_mask is not None:
             vm = valid_mask.reshape(-1).to(dtype=torch.bool)
             if vm.numel() != x.shape[0]:
@@ -771,104 +1338,87 @@ class ExpertTap:
                 pw = pw[vm.to(pw.device)]
             if x.shape[0] == 0:
                 return
-        if (pw is None) != (self.Wsum is None) and self.N:
+        is_topup = topup_quota is not None
+        if not is_topup and (pw is None) != (self.Wsum is None) and self.N:
             raise RuntimeError("ExpertTap: calls with and without position weights mixed")
+        self._ad_eligible = (self.n < self.ad_cap).cpu().tolist() if (not is_topup and self.ad_cap > 0) else None
         if pw is not None:
-            return self._feed_w(x, top_k_index, top_k_weights, pw, call_idx=call_idx)
-        self.N += x.shape[0]
-        if self.Hall is not None:
-            self.Hall.add_(_gram(x))
+            return self._feed_w(x, top_k_index, top_k_weights, pw, call_idx=call_idx, topup_quota=topup_quota)
+        if not is_topup:
+            self.N += x.shape[0]
+            if self.Hall is not None:
+                self.Hall.add_(_gram(x))
         tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
-            gu_sub = self._gu_sub
-            for j, e in enumerate(self.ids):
-                c = counts[e]
-                if c:
-                    s0 = offs[e]
-                    tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c]
-                    sw = w.sqrt()[:, None]
-                    self.R[j].add_(_gram(x[tk].float() * sw))
-                    self.gsum[j] += w.sum().double()
-                    self.n[j] += c
-                a = down_input(self.ex, x, e, w_gu=(gu_sub[j] if gu_sub is not None else None))
-                self.Ad[j].add_(_gram(a))
-                if c:
-                    self.Rd[j].add_(_gram(a[tk].float() * sw))
+            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub, topup_quota=topup_quota)
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
-            gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)
-            for k, j in enumerate(range(j0, j1)):
-                e = self.ids[j]
-                c = counts[e]
-                if c:
-                    s0 = offs[e]
-                    tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c]
-                    sw = w.sqrt()[:, None]
-                    self.R[j].add_(_gram(x[tk].float() * sw))
-                    self.gsum[j] += w.sum().double()
-                    self.n[j] += c
-                a = down_input(self.ex, x, e, w_gu=gu_c[k])
-                self.Ad[j].add_(_gram(a))
-                if c:
-                    self.Rd[j].add_(_gram(a[tk].float() * sw))
+            gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
+            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c, topup_quota=topup_quota)
             del gu_c
 
-    def _feed_w(self, x, top_k_index, top_k_weights, pw, *, call_idx: int | None = None):
-        if pw.numel() != x.shape[0]:
-            raise RuntimeError(f"ExpertTap: {x.shape[0]} tokens, {pw.numel()} position weights")
+    def _feed_w(self, x, top_k_index, top_k_weights, pw, *, call_idx: int | None = None, topup_quota: int | None = None):
+        if pw.numel() != top_k_index.shape[0]:
+            raise RuntimeError(f"ExpertTap: {top_k_index.shape[0]} tokens, {pw.numel()} position weights")
+        is_topup = topup_quota is not None
         pw = pw.float()
-        self.N += x.shape[0]
-        self.Wsum = (self.Wsum or 0.0) + float(pw.double().sum())
         sp = pw.sqrt()[:, None]
-        if self.Hall is not None:
-            self.Hall.add_(_gram(x.float() * sp))
+        pw_sum: float | None = None
+        if not is_topup:
+            self.N += x.shape[0]
+            pw_sum = float(pw.double().sum())
+            self.Wsum = (self.Wsum or 0.0) + pw_sum
+            if self.Hall is not None:
+                self.Hall.add_(_gram(x.float() * sp))
         tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
-            gu_sub = self._gu_sub
-            for j, e in enumerate(self.ids):
-                c = counts[e]
-                if c:
-                    s0 = offs[e]
-                    tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c] * pw[tk]
-                    sw = w.sqrt()[:, None]
-                    self.R[j].add_(_gram(x[tk].float() * sw))
-                    self.gsum[j] += w.sum().double()
-                    self.n[j] += c
-                a = down_input(self.ex, x, e, w_gu=(gu_sub[j] if gu_sub is not None else None))
-                self.Ad[j].add_(_gram(a.float() * sp))
-                if c:
-                    self.Rd[j].add_(_gram(a[tk].float() * sw))
+            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub, pw=pw, sp=sp, pw_sum=pw_sum, topup_quota=topup_quota)
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
-            gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)
-            for k, j in enumerate(range(j0, j1)):
-                e = self.ids[j]
-                c = counts[e]
-                if c:
-                    s0 = offs[e]
-                    tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c] * pw[tk]
-                    sw = w.sqrt()[:, None]
-                    self.R[j].add_(_gram(x[tk].float() * sw))
-                    self.gsum[j] += w.sum().double()
-                    self.n[j] += c
-                a = down_input(self.ex, x, e, w_gu=gu_c[k])
-                self.Ad[j].add_(_gram(a.float() * sp))
-                if c:
-                    self.Rd[j].add_(_gram(a[tk].float() * sw))
+            gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
+            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c, pw=pw, sp=sp, pw_sum=pw_sum, topup_quota=topup_quota)
             del gu_c
+
+    def _flush_gram_buffers(self) -> None:
+        if self._r_buf is not None:
+            self._r_buf.flush_all(self.R)
+        if self._rd_buf is not None:
+            self._rd_buf.flush_all(self.Rd)
 
     def result(self) -> dict:
+        if self.R is None:
+            raise RuntimeError("ExpertTap.result() already consumed")
+        self._flush_gram_buffers()
+        self._r_buf = None
+        self._rd_buf = None
         self._gu_sub = None
         N = max(self.N, 1) if self.Wsum is None else self.Wsum
-        hall_out = self._cached_hall if self._cached_hall is not None else (self.Hall / N).float()
-        return {"Hall": hall_out, "R": (self.R / N).float(), "Rd": (self.Rd / N).float(),
-                "Ad": (self.Ad / N).float(), "gbar": (self.gsum / N).float(), "n": self.n.cpu(), "ntok": self.N,
+        if self._cached_hall is not None:
+            hall_out = self._cached_hall
+            self.Hall = None
+        else:
+            hall_out = self.Hall.div_(N).float()
+            self.Hall = None
+        R_out = self.R.div_(N).float()
+        self.R = None
+        Rd_out = self.Rd.div_(N).float()
+        self.Rd = None
+        if self._has_ad_counts:
+            if self.Wsum is None:
+                ad_denom = self.ad_tok.to(device=self.dev, dtype=torch.float64).clamp_min(1.0).view(-1, 1, 1)
+            else:
+                ws = self.ad_wsum if self.ad_wsum is not None else torch.full((len(self.ids),), float(self.Wsum), dtype=torch.float64)
+                ad_denom = ws.to(device=self.dev, dtype=torch.float64).clamp_min(1e-30).view(-1, 1, 1)
+            Ad_out = self.Ad.div_(ad_denom).float()
+        else:
+            Ad_out = self.Ad.div_(N).float()
+        self.Ad = None
+        gbar_out = self.gsum.div_(N).float()
+        self.gsum = None
+        return {"Hall": hall_out, "R": R_out, "Rd": Rd_out,
+                "Ad": Ad_out, "gbar": gbar_out, "n": self.n.cpu(), "ntok": self.N,
                 "experts": self.ids}
 
     def load_state(self, state: dict, *, hall_state: dict | None = None) -> None:
@@ -888,6 +1438,12 @@ class ExpertTap:
         self.Ad.copy_(unpack_sym_f64(state["Ad"], I, device=self.dev) if packed else state["Ad"].to(self.dev, torch.float64))
         self.gsum.copy_(state["gsum"].to(self.dev, torch.float64))
         self.n.copy_(state["n"].to(self.dev, torch.long))
+        if state.get("ad_tok") is not None:
+            self.ad_tok.copy_(state["ad_tok"].to(dtype=torch.long))
+            self._has_ad_counts = True
+        if state.get("ad_wsum") is not None:
+            self.ad_wsum = state["ad_wsum"].to(dtype=torch.float64).clone()
+            self._has_ad_counts = True
         self.N = int(state["N"])
         self.Wsum = None if state.get("Wsum") is None else float(state["Wsum"])
         if self.Hall is not None:
@@ -903,6 +1459,7 @@ class ExpertTap:
 
     def save_state(self, *, packed_triu: bool = True, include_hall: bool = True, meta: dict | None = None) -> dict:
         """Snapshot exact FP64 accumulators to CPU (upper-triangle packed by default for 2x smaller storage)."""
+        self._flush_gram_buffers()
         out = {
             "format": ETAP_ACCUM_FORMAT,
             "experts": list(self.ids),
@@ -910,18 +1467,22 @@ class ExpertTap:
             "I": int(self.Rd.shape[-1]),
             "packed_triu": bool(packed_triu),
             "Hall": (
-                (pack_sym_f64(self.Hall.cpu()) if packed_triu else self.Hall.cpu().clone())
+                (_packed_snapshot(self.Hall) if packed_triu else self.Hall.cpu().clone())
                 if (include_hall and self.Hall is not None)
                 else None
             ),
-            "R": pack_sym_f64(self.R.cpu()) if packed_triu else self.R.cpu().clone(),
-            "Rd": pack_sym_f64(self.Rd.cpu()) if packed_triu else self.Rd.cpu().clone(),
-            "Ad": pack_sym_f64(self.Ad.cpu()) if packed_triu else self.Ad.cpu().clone(),
+            "R": _packed_snapshot(self.R) if packed_triu else self.R.cpu().clone(),
+            "Rd": _packed_snapshot(self.Rd) if packed_triu else self.Rd.cpu().clone(),
+            "Ad": _packed_snapshot(self.Ad) if packed_triu else self.Ad.cpu().clone(),
             "gsum": self.gsum.cpu().clone(),
             "n": self.n.cpu().clone(),
             "N": int(self.N),
             "Wsum": self.Wsum,
         }
+        if self._has_ad_counts:
+            out["ad_tok"] = self.ad_tok.cpu().clone()
+            if self.ad_wsum is not None:
+                out["ad_wsum"] = self.ad_wsum.cpu().clone()
         if meta:
             out.update(meta)
         return out
@@ -934,16 +1495,47 @@ class ExpertTap:
             "format": ETAP_ACCUM_FORMAT,
             "D": int(self.Hall.shape[-1]),
             "packed_triu": bool(packed_triu),
-            "Hall": pack_sym_f64(self.Hall.cpu()) if packed_triu else self.Hall.cpu().clone(),
+            "Hall": _packed_snapshot(self.Hall) if packed_triu else self.Hall.cpu().clone(),
             "N": int(self.N),
             "Wsum": self.Wsum,
         }
+        if self._has_ad_counts:
+            out["ad_tok"] = self.ad_tok.cpu().clone()
+            if self.ad_wsum is not None:
+                out["ad_wsum"] = self.ad_wsum.cpu().clone()
         if meta:
             out.update(meta)
         return out
 
 
 ETAP_ACCUM_FORMAT = "fitq-etap-accum/1"
+
+
+def _packed_snapshot(x):
+    if not x.is_cuda:
+        return pack_sym_f64(x)
+    from fitq.convert.hout_fast import pack_sym_triu_fast
+    n = x.shape[-1]
+    out = torch.empty((*x.shape[:-2], n*(n+1)//2), dtype=torch.float64)
+    for dst, src in zip(out.view(-1, out.shape[-1]), x.view(-1, n, n)):
+        dst.copy_(pack_sym_triu_fast(src))
+    return out
+
+
+def _tap_identity(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _read_tap(path, identity):
+    if _tap_identity(path) != identity:
+        raise RuntimeError(f"{path}: loop ExpertTap changed during accumulation")
+    with path.open("rb") as f:
+        zipped = f.read(4) == b"PK\x03\x04"
+    obj = torch.load(path, weights_only=False, map_location="cpu", mmap=zipped)
+    if _tap_identity(path) != identity:
+        raise RuntimeError(f"{path}: loop ExpertTap replaced while reading")
+    return obj
 
 
 def pack_sym_f64(m: torch.Tensor) -> torch.Tensor:
@@ -970,6 +1562,36 @@ def unpack_sym_f64(triu: torch.Tensor, n: int, device=None) -> torch.Tensor:
     return out
 
 
+def _estimate_etap_chunk_bytes(ex, n_experts_chunk: int) -> int:
+    """Estimate GPU/host memory footprint of one ``ExpertTap`` chunk (R, Rd, Ad FP64 + buffers)."""
+    c = max(1, int(n_experts_chunk))
+    d = int(ex.gate_up_proj.shape[2])
+    gated = getattr(ex, "_experts_gated", True)
+    inter = int(ex.down_proj.shape[2]) if hasattr(ex, "down_proj") else (int(ex.gate_up_proj.shape[1]) // (2 if gated else 1))
+    # R [C, D, D] + Rd [C, I, I] + Ad [C, I, I] in FP64 (8B) plus ~25% headroom for BufferedGramAccum & staging.
+    return int(c * (d * d + 2 * inter * inter) * 10)
+
+
+def _etap_group_budget_bytes(dev: torch.device, *, free_vram_override: int | None = None) -> int:
+    """Memory budget for grouping multiple ``ExpertTap`` chunks into a single pass over spilled calls."""
+    env_raw = os.environ.get("FITQ_LOOP_ETAP_GROUP_GIB", "").strip()
+    if env_raw:
+        try:
+            return max(0, int(float(env_raw) * (1 << 30)))
+        except ValueError:
+            pass
+    if dev.type != "cuda":
+        return 2 << 30
+    if free_vram_override is not None:
+        free_v = max(0, int(free_vram_override))
+    else:
+        try:
+            free_v = int(torch.cuda.mem_get_info(dev)[0])
+        except Exception:
+            free_v = 8 << 30
+    return min(14 << 30, max(1 << 30, int(free_v * 0.45)))
+
+
 def accumulate_loop_etap(
     ex,
     rec_calls,
@@ -981,13 +1603,17 @@ def accumulate_loop_etap(
     prev_apps: list[int],
     app_idx: int,
     packed_triu: bool = True,
+    ad_cap: int = 0,
 ) -> int:
     """Run ``ExpertTap`` online over one looped pass's calls and atomically accumulate FP64 stats per tap chunk.
 
+    Groups as many pending tap chunks as fit safely in VRAM so spilled call shards are streamed from disk
+    and over PCIe once per group instead of once per chunk (0-bit identical FP64 accumulators).
     Crash-resume idempotent: if ``hall.pt`` or ``t{c0:04d}.pt`` already records ``prev_apps + [app_idx]`` with
     matching ``sig`` and ``experts``, that chunk is skipped; any other state raises ``RuntimeError``.
     Returns total bytes stored across ``etap_dir``.
     """
+    from concurrent.futures import ThreadPoolExecutor
     from fitq.convert.runtime.atomic import atomic_torch_save
     from fitq.convert.runtime.streamio import calls_on
 
@@ -1010,13 +1636,14 @@ def accumulate_loop_etap(
     elif prev_apps:
         raise RuntimeError(f"{hall_p}: missing prior loop ExpertTap Hall accumulator for apps {prev_apps}")
 
-    route_cache: dict = {}
-    dummy_hall = torch.empty(0, device=device)
+    # Validate existing chunks and collect only pending chunks to accumulate.
+    pending: list[tuple[int, list[int], Path, tuple | None]] = []
     for c0, es_tap, _keys in tap_plans:
         tp = etap_dir / f"t{c0:04d}.pt"
         prev_chunk = None
         if tp.is_file():
-            c_obj = torch.load(tp, weights_only=False)
+            identity = _tap_identity(tp)
+            c_obj = _read_tap(tp, identity)
             if (
                 c_obj.get("format") != ETAP_ACCUM_FORMAT
                 or c_obj.get("sig") != sig
@@ -1024,32 +1651,82 @@ def accumulate_loop_etap(
             ):
                 raise RuntimeError(f"{tp}: incompatible loop ExpertTap chunk (sig/format/experts mismatch)")
             if c_obj.get("apps") == want_apps:
+                del c_obj
                 continue
             if c_obj.get("apps") != list(prev_apps):
                 raise RuntimeError(f"{tp}: expected apps {prev_apps} or {want_apps}, got {c_obj.get('apps')}")
-            prev_chunk = c_obj
+            prev_chunk = identity
+            del c_obj
         elif prev_apps:
             raise RuntimeError(f"{tp}: missing prior loop ExpertTap chunk for apps {prev_apps}")
+        pending.append((c0, es_tap, tp, prev_chunk))
 
-        need_hall = not hall_done
-        tap = ExpertTap(
-            ex,
-            es_tap,
-            cached_hall=(None if need_hall else dummy_hall),
-            device=device,
-            route_cache=route_cache,
-        )
-        if prev_chunk is not None:
-            tap.load_state(prev_chunk, hall_state=(prev_hall if need_hall else None))
+    dev = torch.device(device)
+    budget_b = _etap_group_budget_bytes(dev)
+    groups: list[list[tuple[int, list[int], Path, tuple | None]]] = []
+    cur_grp: list[tuple[int, list[int], Path, tuple | None]] = []
+    cur_b = 0
+    for item in pending:
+        est_b = _estimate_etap_chunk_bytes(ex, len(item[1]))
+        if cur_grp and cur_b + est_b > budget_b:
+            groups.append(cur_grp)
+            cur_grp = []
+            cur_b = 0
+        cur_grp.append(item)
+        cur_b += est_b
+    if cur_grp:
+        groups.append(cur_grp)
+
+    route_cache: dict = {}
+    dummy_hall = torch.empty(0, device=device)
+    meta = {"sig": sig, "apps": want_apps}
+    _t_quota = getattr(rec_calls, "topup_quota", None)
+    _t_start = getattr(rec_calls, "topup_start", None)
+
+    for grp in groups:
+        taps: list[tuple[ExpertTap, Path, bool]] = []
+        for c0, es_tap, tp, prev_chunk in grp:
+            need_hall = not hall_done and not any(nh for _, _, nh in taps)
+            tap = ExpertTap(
+                ex,
+                es_tap,
+                cached_hall=(None if need_hall else dummy_hall),
+                device=device,
+                route_cache=route_cache,
+                ad_cap=ad_cap,
+            )
+            if prev_chunk is not None:
+                tap.load_state(_read_tap(tp, prev_chunk), hall_state=(prev_hall if need_hall else None))
+            taps.append((tap, tp, need_hall))
+
         for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, device)):
-            tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
-        meta = {"sig": sig, "apps": want_apps}
-        # Save hall.pt before t{c0}.pt so a crash between the two still replays only this chunk without duplicating Hall.
-        if need_hall:
-            atomic_torch_save(tap.save_hall_state(packed_triu=packed_triu, meta=meta), hall_p)
-            hall_done = True
-        atomic_torch_save(tap.save_state(packed_triu=packed_triu, include_hall=False, meta=meta), tp)
-        del tap, prev_chunk
+            idx_l = idx.long()
+            pw0 = pw[0] if pw else None
+            _q_eff = _t_quota if (_t_quota is not None and _t_start is not None and ci >= _t_start) else None
+            for tap, _tp, _nh in taps:
+                tap.feed(x, idx_l, w, pw0, call_idx=ci, topup_quota=_q_eff)
+
+        # Save hall.pt synchronously BEFORE any t{c0}.pt so a crash between the two never duplicates Hall.
+        for tap, _tp, need_hall in taps:
+            if need_hall:
+                atomic_torch_save(tap.save_hall_state(packed_triu=packed_triu, meta=meta), hall_p)
+                hall_done = True
+
+        with ThreadPoolExecutor(max_workers=min(2, max(1, len(taps))), thread_name_prefix="fitq-etap-save") as pool:
+            futs = []
+            for tap, tp, _nh in taps:
+                st_cpu = tap.save_state(packed_triu=packed_triu, include_hall=False, meta=meta)
+                futs.append(pool.submit(atomic_torch_save, st_cpu, tp))
+                del tap, st_cpu
+                if len(futs) >= 2:
+                    futs.pop(0).result()
+            for f in futs:
+                f.result()
+        taps.clear()
+        del grp[:]
+        if dev.type == "cuda" and len(groups) > 1:
+            torch.cuda.empty_cache()
+
     route_cache.clear()
     return sum(p.stat().st_size for p in etap_dir.glob("*.pt"))
 
@@ -1101,7 +1778,16 @@ def shrink_alpha(n: torch.Tensor, N: int) -> torch.Tensor:
 EXPERT_STATS = ("blend", "routed", "all")
 
 
-def expert_hessians(eres: dict, pos: list[int], down: bool, eps: float, N: int, device, mode: str = "blend"):
+def _read_stats(src, pos, device, borrow):
+    if (borrow and pos and src.is_contiguous() and src.device == torch.device(device)
+            and pos[0] >= 0 and pos[-1] < len(src) and list(pos) == list(range(pos[0], pos[0]+len(pos)))):
+        view = src.narrow(0, pos[0], len(pos))
+        if view.data_ptr() % 256 == 0:
+            return view
+    return src[pos].to(device)
+
+
+def expert_hessians(eres: dict, pos: list[int], down: bool, eps: float, N: int, device, mode: str = "blend", *, borrow=False):
     """(quantisation H_e, routed metric R_e) for the experts at positions `pos` of the tap result, [C, n, n] fp32:
     blend (default): H_e = alpha R_e / gbar_e + (1 - alpha + eps) A, alpha = n_e / (n_e + N) (coverage blend;
     A = Hall, for down Ad_e: every token of the layer through expert e); routed (--expert-stats routed): alpha = 1,
@@ -1109,8 +1795,8 @@ def expert_hessians(eres: dict, pos: list[int], down: bool, eps: float, N: int, 
     (EXL3's way): alpha = 0, H_e = (1 + eps) A."""
     if mode not in EXPERT_STATS:
         raise ValueError(f"expert statistics {mode!r}: one of {EXPERT_STATS}")
-    R = (eres["Rd"] if down else eres["R"])[pos].to(device)
-    A = eres["Ad"][pos].to(device) if down else eres["Hall"].to(device).expand(len(pos), -1, -1)
+    R = _read_stats(eres["Rd"] if down else eres["R"], pos, device, borrow)
+    A = _read_stats(eres["Ad"], pos, device, borrow) if down else eres["Hall"].to(device).expand(len(pos), -1, -1)
     gbar = eres["gbar"][pos].to(device).view(-1, 1, 1)
     Rg = R / gbar.clamp_min(1e-30)
     Rg.masked_fill_(~(gbar > 0), 0.0)   # = torch.where(gbar > 0, R / gbar, 0) (also for NaN gbar), no extra temporaries

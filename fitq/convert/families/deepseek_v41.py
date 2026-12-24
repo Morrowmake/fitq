@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import re
 import types
 from dataclasses import dataclass
@@ -23,16 +22,25 @@ from fitq.convert.families._common import (
     HostTableCache,
     RMSNormFP32,
     ThreadLocalSlot,
+    apply_rotary_emb_pairs,
+    engram_hash_ngrams,
+    engram_ngram_multipliers,
     fill_module,
     grouped_experts_forward,
     materialize_mxfp4_experts,
     next_prime,
+    precompute_freqs_cis,
+    read_ckpt_rows_f32,
     read_layer_tensors,
     stack_per_expert_tensors,
     topk_lowest,
 )
 from fitq.convert.families.base import FamilyAdapter
 from fitq.convert.families.registry import register_family, register_router
+from fitq.convert.runtime.compat import bmm_f32
+
+
+_MX_READ_CHUNK = 16
 
 
 # ---------------------------------------------------------------------------------------------------- Pure-PyTorch primitives
@@ -40,25 +48,13 @@ def _precompute_freqs_cis(
     dim: int, seqlen: int, original_seq_len: int, base: float,
     factor: float, beta_fast: float, beta_slow: float, device,
 ) -> torch.Tensor:
-    freqs = 1.0 / (float(base) ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / float(dim)))
-    if original_seq_len > 0:
-        def _corr(rotations: float) -> float:
-            return dim * math.log(original_seq_len / (rotations * 2.0 * math.pi)) / (2.0 * math.log(float(base)))
-
-        low = max(math.floor(_corr(beta_fast)), 0)
-        high = min(math.ceil(_corr(beta_slow)), dim - 1)
-        ramp = ((torch.arange(dim // 2, dtype=torch.float32, device=device) - low) / max(high - low, 1e-3)).clamp(0, 1)
-        smooth = 1.0 - ramp
-        freqs = freqs / float(factor) * (1.0 - smooth) + freqs * smooth
-    angles = torch.outer(torch.arange(seqlen, dtype=torch.float32, device=device), freqs)
-    return torch.polar(torch.ones_like(angles), angles)
+    return precompute_freqs_cis(
+        dim, seqlen, base, device,
+        original_seq_len=original_seq_len, factor=factor, beta_fast=beta_fast, beta_slow=beta_slow,
+    )
 
 
-def _apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
-    xc = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
-    fc = freqs_cis.conj() if inverse else freqs_cis
-    fc = fc.view(1, xc.size(1), xc.size(-1)) if xc.ndim == 3 else fc.view(1, xc.size(1), 1, xc.size(-1))
-    return torch.view_as_real(xc * fc).flatten(-2).to(x.dtype)
+_apply_rotary_emb = apply_rotary_emb_pairs
 
 
 def _hc_split_sinkhorn(
@@ -76,24 +72,149 @@ def _hc_split_sinkhorn(
     return pre, post, comb
 
 
-def _sparse_attn_pytorch(
-    q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, topk_idxs: torch.Tensor, softmax_scale: float,
+def _bmm_f32_chunked(a: torch.Tensor, b: torch.Tensor, *, max_batch: int = 65535) -> torch.Tensor:
+    """Run ``bmm_f32(a, b)`` respecting CUDA batched GEMM ``gridDim.z <= 65535``."""
+    nb = int(a.shape[0])
+    if nb <= max_batch:
+        return bmm_f32(a, b)
+    out = torch.empty((nb, int(a.shape[1]), int(b.shape[2])), dtype=torch.float32, device=a.device)
+    for i0 in range(0, nb, max_batch):
+        i1 = min(nb, i0 + max_batch)
+        out[i0:i1] = bmm_f32(a[i0:i1], b[i0:i1])
+    return out
+
+
+def _sparse_attn_chunk(
+    q_c: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, idx_c: torch.Tensor, softmax_scale: float,
 ) -> torch.Tensor:
-    bsz, seqlen, n_heads, head_dim = q.shape
-    k_sel = topk_idxs.shape[-1]
-    if k_sel == 0:
-        return torch.zeros_like(q)
-    valid = topk_idxs >= 0
-    flat_idx = topk_idxs.clamp_min(0).long().reshape(bsz, seqlen * k_sel)
-    kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, seqlen, k_sel, head_dim)
-    scores = torch.einsum("bshd,bskd->bshk", q.float(), kv_sel.float()) * float(softmax_scale)
+    bsz, q_len, n_heads, head_dim = q_c.shape
+    k_sel = idx_c.shape[-1]
+    valid = idx_c >= 0
+    flat_idx = idx_c.clamp_min(0).long().reshape(bsz, q_len * k_sel)
+    kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, q_len, k_sel, head_dim)
+    nb = bsz * q_len
+    q_3d = q_c.reshape(nb, n_heads, head_dim)
+    kv_3d = kv_sel.reshape(nb, k_sel, head_dim)
+    if kv_3d.dtype != q_3d.dtype:
+        kv_3d = kv_3d.to(q_3d.dtype)
+    need_grad = bool(torch.is_grad_enabled() and (q_c.requires_grad or kv.requires_grad or attn_sink.requires_grad))
+    if not need_grad:
+        scores = _bmm_f32_chunked(q_3d, kv_3d.transpose(1, 2)).view(bsz, q_len, n_heads, k_sel) * float(softmax_scale)
+    else:
+        scores = torch.bmm(q_3d.float(), kv_3d.float().transpose(1, 2)).view(bsz, q_len, n_heads, k_sel) * float(softmax_scale)
     valid_m = valid.unsqueeze(2)
     scores = scores.masked_fill(~valid_m, float("-inf"))
     row_max = scores.amax(dim=-1, keepdim=True).clamp_min(-1e30)
     exp_s = torch.where(valid_m, torch.exp(scores - row_max), torch.zeros_like(scores))
     sink_exp = torch.exp(attn_sink.float().view(1, 1, n_heads, 1) - row_max)
-    probs = (exp_s / (exp_s.sum(dim=-1, keepdim=True) + sink_exp)).to(q.dtype)
-    return torch.einsum("bshk,bskd->bshd", probs, kv_sel)
+    probs = (exp_s / (exp_s.sum(dim=-1, keepdim=True) + sink_exp)).to(q_c.dtype)
+    probs_3d = probs.reshape(nb, n_heads, k_sel)
+    if not need_grad:
+        return _bmm_f32_chunked(probs_3d, kv_3d).to(q_c.dtype).view(bsz, q_len, n_heads, head_dim)
+    return torch.bmm(probs_3d, kv_3d).view(bsz, q_len, n_heads, head_dim)
+
+
+def _sparse_attn_q_chunk(
+    bsz: int, seqlen: int, n_heads: int, head_dim: int, k_sel: int, *, device=None, free_vram_override: int | None = None,
+) -> int:
+    """Choose query chunk length keeping ``_sparse_attn_chunk`` VRAM safe (512 MiB on <=24 GB, up to 2 GiB on >=48 GB)."""
+    # Peak per query token across fwd/bwd: kv_sel (2B+4B) + scores/masked/exp_s (3*4B) + probs (2B) ~= bsz*k_sel*(6*D + 14*H).
+    per_q = max(1, int(bsz) * int(k_sel) * (6 * int(head_dim) + 14 * int(n_heads)))
+    target_b = 512 << 20
+    free_b = free_vram_override
+    if free_b is None and device is not None:
+        try:
+            dev_obj = torch.device(device)
+            if dev_obj.type == "cuda" and torch.cuda.is_available():
+                free_b = int(torch.cuda.mem_get_info(dev_obj)[0])
+        except Exception:
+            free_b = None
+    if free_b is not None and free_b >= (28 << 30):
+        target_b = max(512 << 20, min(2048 << 20, int(free_b) // 16))
+    return max(1, min(int(seqlen), int(target_b // per_q)))
+
+
+class _ChunkedSparseAttnFn(torch.autograd.Function):
+    """Query-chunked sparse attention with O(q_chunk * k_sel * head_dim) VRAM in both fwd & bwd."""
+
+    @staticmethod
+    def forward(
+        ctx, q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor,
+        topk_idxs: torch.Tensor, softmax_scale: float, q_chunk: int,
+    ) -> torch.Tensor:
+        seqlen = q.shape[1]
+        out = torch.empty_like(q)
+        with torch.no_grad():
+            for s0 in range(0, seqlen, q_chunk):
+                s1 = min(seqlen, s0 + q_chunk)
+                out[:, s0:s1] = _sparse_attn_chunk(q[:, s0:s1], kv, attn_sink, topk_idxs[:, s0:s1], softmax_scale)
+        ctx.save_for_backward(q, kv, attn_sink, topk_idxs)
+        ctx.softmax_scale = float(softmax_scale)
+        ctx.q_chunk = int(q_chunk)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, kv, attn_sink, topk_idxs = ctx.saved_tensors
+        need_q, need_kv, need_sink = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        gq = torch.empty_like(q) if need_q else None
+        gkv = torch.zeros_like(kv, dtype=torch.float32) if need_kv else None
+        gsink = torch.zeros_like(attn_sink, dtype=torch.float32) if need_sink else None
+        seqlen = q.shape[1]
+        q_chunk = ctx.q_chunk
+        scale = ctx.softmax_scale
+        for s0 in range(0, seqlen, q_chunk):
+            s1 = min(seqlen, s0 + q_chunk)
+            q_c = q[:, s0:s1].detach().requires_grad_(need_q)
+            kv_c = kv.detach().requires_grad_(need_kv)
+            sink_c = attn_sink.detach().requires_grad_(need_sink)
+            req = [t for t, flag in ((q_c, need_q), (kv_c, need_kv), (sink_c, need_sink)) if flag]
+            if not req:
+                continue
+            with torch.enable_grad():
+                o_c = _sparse_attn_chunk(q_c, kv_c, sink_c, topk_idxs[:, s0:s1], scale)
+                grads = torch.autograd.grad(o_c, req, grad_out[:, s0:s1])
+            gi = 0
+            if need_q:
+                gq[:, s0:s1] = grads[gi]
+                gi += 1
+            if need_kv:
+                gkv.add_(grads[gi].float())
+                gi += 1
+            if need_sink:
+                gsink.add_(grads[gi].float())
+            del q_c, kv_c, sink_c, o_c, grads
+        if gkv is not None and gkv.dtype != kv.dtype:
+            gkv = gkv.to(kv.dtype)
+        if gsink is not None and gsink.dtype != attn_sink.dtype:
+            gsink = gsink.to(attn_sink.dtype)
+        return gq, gkv, gsink, None, None, None
+
+
+def _sparse_attn_pytorch(
+    q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, topk_idxs: torch.Tensor, softmax_scale: float,
+    *, q_chunk: int | None = None,
+) -> torch.Tensor:
+    bsz, seqlen, n_heads, head_dim = q.shape
+    k_sel = topk_idxs.shape[-1]
+    if k_sel == 0 or seqlen == 0:
+        return torch.zeros_like(q)
+    qc = (
+        int(q_chunk)
+        if (q_chunk is not None and int(q_chunk) > 0)
+        else _sparse_attn_q_chunk(bsz, seqlen, n_heads, head_dim, k_sel, device=q.device)
+    )
+    if torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad or attn_sink.requires_grad):
+        if qc < seqlen:
+            return _ChunkedSparseAttnFn.apply(q, kv, attn_sink, topk_idxs, float(softmax_scale), qc)
+        return _sparse_attn_chunk(q, kv, attn_sink, topk_idxs, float(softmax_scale))
+    if qc >= seqlen:
+        return _sparse_attn_chunk(q, kv, attn_sink, topk_idxs, float(softmax_scale))
+    out = torch.empty_like(q)
+    for s0 in range(0, seqlen, qc):
+        s1 = min(seqlen, s0 + qc)
+        out[:, s0:s1] = _sparse_attn_chunk(q[:, s0:s1], kv, attn_sink, topk_idxs[:, s0:s1], float(softmax_scale))
+    return out
 
 
 def _get_window_topk_idxs(window_size: int, bsz: int, seqlen: int, device) -> torch.Tensor:
@@ -113,21 +234,26 @@ def _select_candidate_blocks(logits: torch.Tensor, compress_lens: torch.Tensor, 
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
 
-def _encode_topk_pair(idxs: torch.Tensor, index_topk: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+def _encode_topk_pair(
+    idxs: torch.Tensor, index_topk: int, dtype: torch.dtype, *, max_valid_index: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     bsz, seqlen, k_cur = idxs.shape
     padded = idxs.new_full((bsz, seqlen, index_topk), -1)
     if k_cur > 0:
         padded[:, :, :k_cur] = idxs[:, :, :index_topk]
     shifted = (padded + 1).clamp_min(0)
-    if int(shifted.max().item()) >= (1 << 14):
-        raise ValueError(f"DeepSeek-V4.1 carry stream supports sequence lengths up to 16382 (got max index {int(padded.max().item())})")
+    # Skip synchronous GPU->CPU .item() stall when caller statically bounds max index < 16383
+    if max_valid_index is None or int(max_valid_index) >= ((1 << 14) - 1):
+        if int(shifted.max().item()) >= (1 << 14):
+            raise ValueError(f"DeepSeek-V4.1 carry stream supports sequence lengths up to 16382 (got max index {int(padded.max().item())})")
     return (shifted & 0x7F).to(dtype), (shifted >> 7).to(dtype)
 
 
 def _decode_topk_pair(lo: torch.Tensor, hi: torch.Tensor, k_eff: int) -> torch.Tensor:
     if k_eff <= 0:
         return torch.empty(lo.size(0), lo.size(1), 0, dtype=torch.int32, device=lo.device)
-    return ((hi[:, :, :k_eff].float().round().to(torch.int32) << 7) | lo[:, :, :k_eff].float().round().to(torch.int32)) - 1
+    # Values in [0, 127] are exact integers in BF16/FP16/FP32 -> direct int32 cast avoids FP32 round buffers
+    return ((hi[:, :, :k_eff].to(torch.int32) << 7) | lo[:, :, :k_eff].to(torch.int32)) - 1
 
 
 # ---------------------------------------------------------------------------------------------------- Engram host hash state
@@ -193,9 +319,8 @@ class _EngramHasher:
         flat = [[p for per_ngram in layer for p in per_ngram] for layer in layout.primes]
         self.offsets = np.array([np.cumsum([0, *sizes[:-1]]) for sizes in flat], dtype=np.int64)
         self.primes = np.array(layout.primes, dtype=np.int64)
-        bound = max(1, (np.iinfo(np.int64).max // max(1, comp_vocab)) // 2)
         self.multipliers = np.stack([
-            np.random.default_rng(10007 * lid).integers(low=0, high=bound, size=(layout.max_ngram_size,), dtype=np.int64) * 2 + 1
+            engram_ngram_multipliers(10007 * lid, layout.max_ngram_size, comp_vocab)
             for lid in layout.layer_ids
         ], axis=0)
 
@@ -248,18 +373,10 @@ class _EngramHasher:
     def hash_layer(self, input_ids: torch.Tensor, layer_hash_idx: int) -> np.ndarray:
         ids_np = input_ids.detach().cpu().numpy().astype(np.int64, copy=False)
         comp = self.token_map[np.clip(ids_np, 0, len(self.token_map) - 1)]
-        bsz, seqlen = comp.shape
-        pos = np.broadcast_to(np.arange(seqlen, dtype=np.int64)[None, :], (bsz, seqlen))
-        toks = [
-            np.where(pos < shift, self.pad_id, np.take_along_axis(comp, np.maximum(pos - shift, 0), axis=1))
-            for shift in range(self.layout.max_ngram_size)
-        ]
-        prods = np.stack(toks, axis=-1) * self.multipliers[layer_hash_idx][None, None, :]
-        rolling, hashes = prods[..., 0], []
-        for i in range(1, self.layout.max_ngram_size):
-            rolling = np.bitwise_xor(rolling, prods[..., i])
-            hashes.append(rolling[..., None] % self.primes[layer_hash_idx, i - 1][None, None, :])
-        return np.concatenate(hashes, axis=-1) + self.offsets[layer_hash_idx][None, None, :]
+        return engram_hash_ngrams(
+            comp, self.pad_id, self.layout.max_ngram_size,
+            self.multipliers[layer_hash_idx], self.primes[layer_hash_idx], self.offsets[layer_hash_idx],
+        )
 
 
 # ---------------------------------------------------------------------------------------------------- Layer modules
@@ -344,13 +461,41 @@ class DeepSeekV41Indexer(nn.Module):
         if comp_len == 0:
             return torch.empty(bsz, seqlen, 0, dtype=torch.int32, device=x.device), index_k_full
 
-        scores = (torch.einsum("bshd,btd->bsht", q.float(), index_k_full[:, :comp_len].float()).relu() * weights.float().unsqueeze(-1)).sum(dim=2)
-        compress_lens = (torch.arange(1, seqlen + 1, device=x.device) // ratio).unsqueeze(-1)
-        scores = scores.masked_fill(torch.arange(comp_len, device=x.device) >= compress_lens, float("-inf"))
-        if self.uses_candidates and comp_len > self.candidate_topk_blocks * self.candidate_block_size:
-            scores = scores.masked_fill(~_select_candidate_blocks(scores, compress_lens, self.candidate_topk_blocks, self.candidate_block_size), float("-inf"))
-        idxs = scores.topk(min(self.index_topk, comp_len), dim=-1, sorted=False).indices.sort(dim=-1).values
-        return torch.where(idxs < compress_lens, idxs + offset, -1).int(), index_k_full
+        # Index selection produces non-differentiable int32 indices; compute scores under no_grad in query chunks
+        # using Tensor-Core bmm_f32 (FP32 accumulation) so long sequences never retain multi-GiB buffers.
+        with torch.no_grad():
+            ik_d = index_k_full[:, :comp_len].detach()
+            q_d = q.detach()
+            if ik_d.dtype != q_d.dtype:
+                ik_d = ik_d.to(q_d.dtype)
+            ik_t = ik_d.transpose(1, 2)
+            w_d = weights.detach()
+            per_q = max(1, int(bsz) * int(self.n_heads) * int(comp_len) * 4)
+            q_chk = max(1, min(int(seqlen), int((256 << 20) // per_q)))
+            if q_chk >= seqlen:
+                dots = bmm_f32(
+                    q_d.reshape(bsz, seqlen * self.n_heads, self.index_head_dim), ik_t,
+                ).view(bsz, seqlen, self.n_heads, comp_len)
+                scores = (dots.relu_() * w_d.float().unsqueeze(-1)).sum(dim=2)
+            else:
+                scores = torch.empty((bsz, seqlen, comp_len), dtype=torch.float32, device=x.device)
+                for s0 in range(0, seqlen, q_chk):
+                    s1 = min(seqlen, s0 + q_chk)
+                    ql = s1 - s0
+                    dots = bmm_f32(
+                        q_d[:, s0:s1].reshape(bsz, ql * self.n_heads, self.index_head_dim), ik_t,
+                    ).view(bsz, ql, self.n_heads, comp_len)
+                    scores[:, s0:s1] = (dots.relu_() * w_d[:, s0:s1].float().unsqueeze(-1)).sum(dim=2)
+            compress_lens = (torch.arange(1, seqlen + 1, device=x.device) // ratio).unsqueeze(-1)
+            scores = scores.masked_fill(torch.arange(comp_len, device=x.device) >= compress_lens, float("-inf"))
+            if self.uses_candidates and comp_len > self.candidate_topk_blocks * self.candidate_block_size:
+                scores = scores.masked_fill(
+                    ~_select_candidate_blocks(scores, compress_lens, self.candidate_topk_blocks, self.candidate_block_size),
+                    float("-inf"),
+                )
+            idxs = scores.topk(min(self.index_topk, comp_len), dim=-1, sorted=False).indices.sort(dim=-1).values
+            out_idxs = torch.where(idxs < compress_lens, idxs + offset, -1).int()
+        return out_idxs, index_k_full
 
 
 class DeepSeekV41Attention(nn.Module):
@@ -404,7 +549,7 @@ class DeepSeekV41Attention(nn.Module):
             latent = self.compressor(x) if self.is_kv_source else None
             if self.is_index_source:
                 comp_idxs, out_shared_ik = self.indexer(x, qr, latent, shared_index_k, freqs_cis, offset=0)
-                out_lo, out_hi = _encode_topk_pair(comp_idxs, self.index_topk, x.dtype)
+                out_lo, out_hi = _encode_topk_pair(comp_idxs, self.index_topk, x.dtype, max_valid_index=max(0, comp_len - 1))
             else:
                 comp_idxs = _decode_topk_pair(shared_topk_lo, shared_topk_hi, min(self.index_topk, comp_len))
             if latent is not None and comp_len > 0:
@@ -476,6 +621,8 @@ class DeepSeekV41SharedExpert(nn.Module):
 class DeepSeekV41Experts(nn.Module):
     """Fused routed experts [E, 2*I, D] (gate=w1, up=w3) + [E, D, I] (down=w2) with clamped SwiGLU."""
 
+    independent_probe_tail = True
+
     def __init__(self, tc):
         super().__init__()
         self.num_experts = int(tc.n_routed_experts)
@@ -504,10 +651,12 @@ class DeepSeekV41MoE(nn.Module):
         self.experts = DeepSeekV41Experts(tc)
         self.shared_experts = DeepSeekV41SharedExpert(tc)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, prepared=None) -> torch.Tensor:
         shape = x.shape
-        _, topk_weights, topk_indices = self.gate(x.reshape(-1, shape[-1]))
-        routed = self.experts(x.reshape(-1, shape[-1]), topk_indices, topk_weights).view(*shape)
+        if prepared is None:
+            _, weights, indices = self.gate(x.reshape(-1, shape[-1]))
+            prepared = (x.reshape(-1, shape[-1]), indices, weights)
+        routed = self.experts(*prepared).view(*shape)
         return routed + self.shared_experts(x)
 
 
@@ -589,7 +738,7 @@ class DeepSeekV41Block(nn.Module):
     def forward(
         self, h: torch.Tensor, pre_mix: torch.Tensor, freqs_cis: torch.Tensor,
         shared_kv: torch.Tensor, shared_index_k: torch.Tensor,
-        shared_topk_lo: torch.Tensor, shared_topk_hi: torch.Tensor,
+        shared_topk_lo: torch.Tensor, shared_topk_hi: torch.Tensor, *, prepare_hout=False,
     ):
         if self.engram is not None:
             h = self.engram(h)
@@ -601,7 +750,15 @@ class DeepSeekV41Block(nn.Module):
         h = self.hc_post(x, residual, attn_post, attn_comb)
         residual = h
         ffn_pre, ffn_post, ffn_comb = self._hc_mixes(h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base)
-        h = self.hc_post(self.ffn(self.ffn_norm(self.hc_pre(h, attn_pre))), residual, ffn_post, ffn_comb)
+        normalized = self.ffn_norm(self.hc_pre(h, attn_pre))
+        if prepare_hout:
+            flat = normalized.reshape(-1, normalized.shape[-1])
+            _, weights, indices = self.ffn.gate(flat)
+            return (normalized.reshape_as(flat), indices, weights), (normalized, residual, ffn_post, ffn_comb, ffn_pre,
+                                              shared_kv, shared_index_k, shared_topk_lo, shared_topk_hi)
+        ffn_out = self.ffn(normalized)
+        del normalized
+        h = self.hc_post(ffn_out, residual, ffn_post, ffn_comb)
         return h, ffn_pre, shared_kv, shared_index_k, shared_topk_lo, shared_topk_hi
 
 
@@ -611,6 +768,7 @@ class DeepSeekV41Arch(FamilyAdapter):
     """DeepSeek-V4.1-Flash streaming adapter (packs 4-stream HC + pre_mix + shared KV/indexer into carry width W)."""
 
     CODE_PATH = "deepseek_v41"
+    supports_packed_hout = True
     expert_source_mmap_ok = False   # read_layer restacks / dequantizes per-expert checkpoint tensors
     _FP32_PARAMS = FP32_PARAMS = frozenset({
         "attn.attn_sink", "ffn.gate.bias", "ffn.gate.bias_vl",
@@ -683,13 +841,9 @@ class DeepSeekV41Arch(FamilyAdapter):
 
     def _fetch_engram_rows_np(self, layer_id: int, uniq: np.ndarray) -> np.ndarray:
         name = f"{self.layer_prefix(layer_id)}engram.embed.weight"
-        bfp = self.ck.blockfp(name)
-        if bfp is not None:
-            return bfp.values(rows=uniq)
-        raw = np.array(self.ck.memmap(name)[uniq])
-        if self.ck.dtype(name) == "BF16":
-            return torch.from_numpy(raw).view(torch.bfloat16).float().numpy()
-        return raw.astype(np.float32, copy=False)
+        return read_ckpt_rows_f32(self.ck, name, uniq)
+
+    eval_engram_lookup = True
 
     def _gather_engram_rows(self, layer_id: int, hash_ids: np.ndarray) -> torch.Tensor:
         bsz, seqlen, n_cols = hash_ids.shape
@@ -735,10 +889,87 @@ class DeepSeekV41Arch(FamilyAdapter):
         from fitq.format.blockfp_gpu import dequant_mxfp4_batch
         return dequant_mxfp4_batch(data_list, scale_list, device=self.dev, dtype=self.dtype)
 
-    def read_layer(self, l: int, pool=None) -> dict:
+    def prepopulate_shared_experts(self, l: int, store, *, compute_device: str = "cpu") -> bool:
+        """Pre-populate ``L{l:03d}.bin`` in ``store`` via multi-threaded CPU MXFP4 unpack (0 GPU contention)."""
+        if store is None or store.has_layer(l):
+            return False
+        p = self.layer_prefix(l)
+        rx = re.compile(r"^ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
+        mx_handles: dict[str, dict[int, object]] = {}
+        for k in self.layer_names(l):
+            loc = k[len(p) :]
+            m = rx.match(loc)
+            if not m:
+                continue
+            bfp = self.ck.blockfp(k)
+            if bfp is None or bfp.kind != "mxfp4":
+                return False
+            mx_handles.setdefault(m.group(2), {})[int(m.group(1))] = bfp
+        if not {"w1", "w2", "w3"}.issubset(mx_handles):
+            return False
+        E = len(mx_handles["w2"])
+        if E <= 0 or any(sorted(d) != list(range(E)) for d in mx_handles.values()):
+            return False
+
+        from concurrent.futures import ThreadPoolExecutor
+        import os as _os
+        from fitq.convert.shared_experts import SharedTensorSpec
+        from fitq.format.blockfp_gpu import dequant_mxfp4
+
+        I, D = int(self.tc.moe_intermediate_size), int(self.D)
+        gu_name, dn_name = "ffn.experts.gate_up_proj", "ffn.experts.down_proj"
+        specs = [
+            SharedTensorSpec(gu_name, (E, 2 * I, D), self.dtype),
+            SharedTensorSpec(dn_name, (E, D, I), self.dtype),
+        ]
+        n_workers = max(1, min(12, (_os.cpu_count() or 2) // 4, E))
+
+        def _populate_cpu(dst: dict[str, torch.Tensor]) -> None:
+            gu_dst, dn_dst = dst[gu_name], dst[dn_name]
+
+            def _do_expert(e: int) -> None:
+                d1, s1, _ = mx_handles["w1"][e].raw_bytes()
+                d3, s3, _ = mx_handles["w3"][e].raw_bytes()
+                d2, s2, _ = mx_handles["w2"][e].raw_bytes()
+                # Copy FP32 directly into BF16 memmap dst (skips extra per-expert BF16 temp allocation, bit-exact).
+                gu_dst[e, :I].copy_(dequant_mxfp4(d1, s1, device=compute_device, dtype=None))
+                gu_dst[e, I:].copy_(dequant_mxfp4(d3, s3, device=compute_device, dtype=None))
+                dn_dst[e].copy_(dequant_mxfp4(d2, s2, device=compute_device, dtype=None))
+
+            if n_workers <= 1:
+                for e in range(E):
+                    _do_expert(e)
+            else:
+                with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="mx-prepop") as ex:
+                    for _ in ex.map(_do_expert, range(E)):
+                        pass
+
+        _, created = store.get_or_create(f"L{int(l):03d}", specs, _populate_cpu)
+        return bool(created)
+
+    def read_layer(
+        self,
+        l: int,
+        pool=None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+    ) -> dict:
         p = self.layer_prefix(l)
         names = [k for k in self.layer_names(l) if not k.endswith("engram.embed.weight")]
+        if skip_names:
+            names = [k for k in names if k not in skip_names]
         rx = re.compile(r"^ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
+        if skip_routed_experts:
+            skip_k = set(self.expert_tensor_names(p))
+            dense_names = [k for k in names if k not in skip_k and not rx.match(k[len(p) :])]
+            return read_layer_tensors(self.ck, p, dense_names, pool=pool)
+        shared_ex = None if getattr(self, "_packed_hout", False) else self._try_open_shared_experts(l)
+        if shared_ex is not None:
+            dense_names = [k for k in names if not rx.match(k[len(p) :])]
+            raw = read_layer_tensors(self.ck, p, dense_names, pool=pool)
+            raw["_shared_experts"] = shared_ex
+            return raw
         mx_names, rest_names = [], []
         for k in names:
             loc = k[len(p) :]
@@ -749,56 +980,159 @@ class DeepSeekV41Arch(FamilyAdapter):
                 rest_names.append(k)
         raw = read_layer_tensors(self.ck, p, rest_names, pool=pool)
         if mx_names:
-            def _rd(item):
-                loc, bfp = item
-                d, s, _ = bfp.raw_bytes()
-                return loc, d, s
+            shared_store = getattr(self, "shared_expert_store", None)
+            if shared_store is not None or len(mx_names) > 3 * _MX_READ_CHUNK:
+                # Keep handles through prefetch. The builder reads at most two ranges,
+                # and only the lock winner reads any expert bytes when sharing.
+                mx_handles: dict[str, dict[int, object]] = {}
+                for loc, bfp in mx_names:
+                    m = rx.match(loc)
+                    mx_handles.setdefault(m.group(2), {})[int(m.group(1))] = bfp
+                if not {"w1", "w2", "w3"}.issubset(mx_handles):
+                    raise KeyError(f"layer {l}: mxfp4 ffn.experts missing w1/w2/w3 (got {sorted(mx_handles)})")
+                E = len(mx_handles["w2"])
+                if any(sorted(d) != list(range(E)) for d in mx_handles.values()):
+                    raise KeyError(f"layer {l}: mxfp4 ffn.experts indices are not 0..{E - 1}")
+                raw["_mxfp4_experts_lazy"] = {w: [mx_handles[w][e] for e in range(E)] for w in ("w1", "w3", "w2")}
+            else:
+                def _rd(item):
+                    loc, bfp = item
+                    d, s, _ = bfp.raw_bytes()
+                    return loc, d, s
 
-            items_out = list(pool.map(_rd, mx_names)) if pool is not None else [_rd(it) for it in mx_names]
-            mx_parts: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]] = {}
-            for loc, d, s in items_out:
-                m = rx.match(loc)
-                mx_parts.setdefault(m.group(2), {})[int(m.group(1))] = (d, s)
-            if not {"w1", "w2", "w3"}.issubset(mx_parts):
-                raise KeyError(f"layer {l}: mxfp4 ffn.experts missing w1/w2/w3 (got {sorted(mx_parts)})")
-            E = len(mx_parts["w2"])
-            if any(sorted(d) != list(range(E)) for d in mx_parts.values()):
-                raise KeyError(f"layer {l}: mxfp4 ffn.experts indices are not 0..{E - 1}")
-            raw["_mxfp4_experts"] = {w: [mx_parts[w][e] for e in range(E)] for w in ("w1", "w3", "w2")}
+                items_out = list(pool.map(_rd, mx_names)) if pool is not None else [_rd(it) for it in mx_names]
+                mx_parts: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]] = {}
+                for loc, d, s in items_out:
+                    m = rx.match(loc)
+                    mx_parts.setdefault(m.group(2), {})[int(m.group(1))] = (d, s)
+                if not {"w1", "w2", "w3"}.issubset(mx_parts):
+                    raise KeyError(f"layer {l}: mxfp4 ffn.experts missing w1/w2/w3 (got {sorted(mx_parts)})")
+                E = len(mx_parts["w2"])
+                if any(sorted(d) != list(range(E)) for d in mx_parts.values()):
+                    raise KeyError(f"layer {l}: mxfp4 ffn.experts indices are not 0..{E - 1}")
+                raw["_mxfp4_experts"] = {w: [mx_parts[w][e] for e in range(E)] for w in ("w1", "w3", "w2")}
         stack_per_expert_tensors(raw, "ffn.experts", l, proj_map={"w1": "gate", "w3": "up", "w2": "down"})
         return raw
 
     def expert_blocks(self, l: int) -> dict:
         return {}
 
-    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
+    def build_layer(
+        self,
+        l: int,
+        raw: dict | None = None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+        skip_params: set[str] | frozenset[str] | None = None,
+    ) -> nn.Module:
+        if skip_params:
+            raw = (
+                self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts, skip_names=skip_names)
+                if raw is None
+                else raw
+            )
+            if "_mxfp4_experts" not in raw and "_mxfp4_experts_lazy" not in raw:
+                with torch.device("meta"):
+                    layer = self.new_layer(l)
+                layer, offload_names, chunk_size = self._plan_and_fill_skipped_layer(
+                    layer,
+                    l,
+                    raw,
+                    skip_params,
+                    optional_zeros=("ffn.gate.bias_vl",),
+                    layer_tag=f"L{int(l):03d}",
+                )
+                self._bind_experts(layer, l, offload_names, chunk_size)
+                self.patch_layer(layer, l)
+                return layer
+        if skip_routed_experts and not skip_params:
+            raw = self.read_layer(l, self.read_pool, skip_routed_experts=True) if raw is None else raw
+            with torch.device("meta"):
+                layer = self.new_layer(l)
+            pre_filled = set(self.expert_tensor_names(""))
+            layer, _, _ = fill_module(
+                self, layer, raw, f"layer {l}",
+                optional_zeros=("ffn.gate.bias_vl",), plan_offload=False,
+                pre_filled=pre_filled, layer_tag=f"L{int(l):03d}",
+            )
+            self._bind_experts(layer, l, set(), None)
+            self.patch_layer(layer, l)
+            return layer
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
-        mx_exp = raw.get("_mxfp4_experts")
-        clean_raw = {k: v for k, v in raw.items() if k != "_mxfp4_experts"}
+        mx_lazy = raw.get("_mxfp4_experts_lazy")
+        mx_exp = mx_lazy if mx_lazy is not None else raw.get("_mxfp4_experts")
+        is_lazy = mx_lazy is not None
+        shared_pre = raw.get("_shared_experts") if isinstance(raw.get("_shared_experts"), dict) else None
+        clean_raw = {k: v for k, v in raw.items() if k not in ("_mxfp4_experts", "_mxfp4_experts_lazy")}
+        with torch.device("meta"):
+            layer = self.new_layer(l)
+        meta_params = dict(layer.named_parameters())
+        uninit_dense = (
+            {n for n in skip_params if n in meta_params and n not in clean_raw and not (shared_pre and n in shared_pre)}
+            if skip_params
+            else set()
+        )
         if mx_exp is not None:
             E_mx, I_mx = len(mx_exp["w2"]), int(self.tc.moe_intermediate_size)
-            plan_raw = dict(clean_raw)
+            plan_raw = {k: v for k, v in clean_raw.items() if k != "_shared_experts"}
+            for n in uninit_dense:
+                plan_raw[n] = meta_params[n]
             plan_raw["ffn.experts.gate_up_proj"] = torch.empty((E_mx, 2 * I_mx, self.D), device="meta", dtype=self.dtype)
             plan_raw["ffn.experts.down_proj"] = torch.empty((E_mx, self.D, I_mx), device="meta", dtype=self.dtype)
             offload_names, chunk_size = self._plan_layer_offload(plan_raw, f"layer {l}")
         else:
-            offload_names, chunk_size = self._plan_layer_offload(clean_raw, f"layer {l}")
-        with torch.device("meta"):
-            layer = self.new_layer(l)
+            plan_raw = {k: v for k, v in clean_raw.items() if k != "_shared_experts"}
+            if shared_pre:
+                plan_raw.update(shared_pre)
+            for n in uninit_dense:
+                plan_raw[n] = meta_params[n]
+            offload_names, chunk_size = self._plan_layer_offload(plan_raw, f"layer {l}")
         pre_filled: set[str] = set()
-        if mx_exp is not None:
+        pair = {"ffn.experts.gate_up_proj", "ffn.experts.down_proj"}
+        if (mx_exp is not None and getattr(self, "_packed_hout", False) and pair <= offload_names
+                and chunk_size and self.dtype == torch.bfloat16):
+            # Only grouped H_out reads this layer. Leave shape-only parameters on meta.
+            from fitq.convert.hout_mxfp4 import PackedExperts
+            layer.ffn.experts._packed_source = PackedExperts(
+                mx_exp, lazy=is_lazy, inter=int(self.tc.moe_intermediate_size), hidden=self.D,
+                count=int(layer.ffn.experts.num_experts), store=getattr(self, "shared_expert_store", None),
+                tag=f"L{int(l):03d}",
+            )
+            pre_filled = pair
+        elif mx_exp is not None:
             pre_filled = materialize_mxfp4_experts(
                 mx_exp, layer, offload_names, self.dev, self.dtype, self._dequant_mxfp4_batch,
                 f"layer {l}", inter_dim=int(self.tc.moe_intermediate_size), hidden_dim=self.D,
+                shared_store=getattr(self, "shared_expert_store", None),
+                shared_shard=getattr(self, "shared_expert_shard", None),
+                layer_tag=f"L{int(l):03d}",
+                lazy=is_lazy, read_pool=self.read_pool, chunk_size=_MX_READ_CHUNK,
             )
+        uninit_dense -= pre_filled
         layer, _, _ = fill_module(
             self, layer, clean_raw, f"layer {l}",
             optional_zeros=("ffn.gate.bias_vl",), plan_offload=False,
-            pre_filled=pre_filled, offload_override=(offload_names, chunk_size),
+            pre_filled=(pre_filled | uninit_dense), offload_override=(offload_names, chunk_size),
+            layer_tag=f"L{int(l):03d}",
         )
+        if uninit_dense:
+            caps = getattr(getattr(self, "st", None), "caps", None)
+            fp32_exact = (caps.fp32_params if caps is not None else frozenset()) | getattr(self, "FP32_PARAMS", frozenset())
+            cur_params = dict(layer.named_parameters())
+            for n in sorted(uninit_dense):
+                p = cur_params[n]
+                dst_dt = torch.float32 if n in fp32_exact else self._param_dtype(n, p, None)
+                target_dev = torch.device("cpu") if n in offload_names else self.dev
+                set_module_tensor(layer, n, torch.empty(p.shape, dtype=dst_dt, device=target_dev))
+            layer._fitq_uninit_params = set(uninit_dense)
         self._bind_experts(layer, l, offload_names, chunk_size)
         self.patch_layer(layer, l)
         return layer
+
+    def build_dense_rounding_layer(self, l: int) -> nn.Module:
+        """Materialize only dense weights for rounding from captured statistics (skips routed expert banks)."""
+        return self.build_layer(l, skip_routed_experts=True)
 
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
         bsz, seqlen = ids.shape
@@ -811,7 +1145,7 @@ class DeepSeekV41Arch(FamilyAdapter):
         return out
 
     def run_layer(self, layer, l: int, x: torch.Tensor, ids: torch.Tensor | None = None,
-                  app: int | None = None) -> torch.Tensor:
+                  app: int | None = None, *, prepare_hout=False):
         _, seqlen, _ = x.shape
         if layer.engram is not None:
             if ids is None:
@@ -821,14 +1155,35 @@ class DeepSeekV41Arch(FamilyAdapter):
         h = self._carry.get(x, "h").unflatten(-1, (self.hc_mult, self.D))
         freqs = self._freqs_for(seqlen, is_compressed=(layer.attn.compress_ratio > 0))
         try:
-            h_out, pm_out, skv_out, sik_out, slo_out, shi_out = layer(
+            result = layer(
                 h, self._carry.get(x, "pm"), freqs,
                 self._carry.get(x, "kv"), self._carry.get(x, "ik"),
                 self._carry.get(x, "lo"), self._carry.get(x, "hi"),
+                **({"prepare_hout": True} if prepare_hout else {}),
             )
         finally:
             if layer.engram is not None:
                 layer.engram.set_precomputed(None)
+        return result if prepare_hout else self._pack_result(*result)
+
+    def fixed_hout_attention(self, layer, length, total):
+        # On large devices restrict windows to rows that fit even the smallest query tile.
+        a = layer.attn
+        keys = min(length, a.window_size) + (a.index_topk if a.compress_ratio else 0)
+        return total < (28 << 30) or length == _sparse_attn_q_chunk(
+            1, length, a.n_heads, a.head_dim, keys, free_vram_override=0)
+
+    def replay_hout_row(self, layer, state, prepared):
+        x, residual, post, comb, *carry = state
+        y = layer.ffn(x, prepared=prepared)
+        return self._pack_result(layer.hc_post(y, residual, post, comb), *carry)
+
+    def finish_hout_row(self, layer, state, routed):
+        x, residual, post, comb, *carry = state
+        y = routed.view(x.shape) + layer.ffn.shared_experts(x)
+        return self._pack_result(layer.hc_post(y, residual, post, comb), *carry)
+
+    def _pack_result(self, h_out, pm_out, skv_out, sik_out, slo_out, shi_out):
         return self._carry.pack({
             "h": h_out.flatten(2), "pm": pm_out.to(h_out.dtype), "kv": skv_out.to(h_out.dtype),
             "ik": sik_out.to(h_out.dtype), "lo": slo_out, "hi": shi_out,
@@ -841,3 +1196,5 @@ class DeepSeekV41Arch(FamilyAdapter):
 
     def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
         return F.linear(h.float(), W.float())
+
+    fp32_eval_logits = logits

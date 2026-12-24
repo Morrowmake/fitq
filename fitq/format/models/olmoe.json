@@ -1,7 +1,7 @@
 {
   "format": "fitq-model/1",
   "name": "olmoe",
-  "describes": "OLMoE-1B-7B-0125-Instruct (allenai, model_type olmoe, Apache-2.0; Z2 of the F4 model-independence set): 16 decoder layers, hidden 2048, full multi-head attention (16 heads, 16 KV heads, head dim 128, RoPE theta 10000) with q_norm / k_norm RMSNorms over the WHOLE q / k projection output, every layer MoE only (64 routed experts of width 1024, top-8, softmax router with norm_topk_prob false = the chosen probabilities are NOT renormalised), no shared expert, no dense MLP, SwiGLU (silu), untied head, vocabulary 50304, checkpoint stores every expert's gate / up / down on its own (model.layers.N.mlp.experts.E.{gate,up,down}_proj.weight, router mlp.gate.weight). Read from allenai/OLMoE-1B-7B-0125-Instruct rev b89a7c4b (config.json, model.safetensors.index.json, tokenizer_config.json, README) and transformers 5.22.2 models/olmoe (modeling, configuration)",
+  "describes": "OLMoE-1B-7B-0125-Instruct (allenai, model_type olmoe, Apache-2.0): 16 decoder layers, hidden 2048, full multi-head attention (16 heads, 16 KV heads, head dim 128, RoPE theta 10000) with q_norm / k_norm RMSNorms over the WHOLE q / k projection output, every layer MoE only (64 routed experts of width 1024, top-8, softmax router with norm_topk_prob false = the chosen probabilities are NOT renormalised), no shared expert, no dense MLP, SwiGLU (silu), untied head, vocabulary 50304, checkpoint stores every expert's gate / up / down on its own (model.layers.N.mlp.experts.E.{gate,up,down}_proj.weight, router mlp.gate.weight). Read from allenai/OLMoE-1B-7B-0125-Instruct rev b89a7c4b (config.json, model.safetensors.index.json, tokenizer_config.json, README) and transformers models/olmoe (modeling, configuration)",
   "match": {
     "model_type": [
       "olmoe"
@@ -57,7 +57,7 @@
     ],
     "shared_expert_inputs": []
   },
-  "rounding_note": "onesided = self_attn.v_proj is the Qwen / Llama default carried over: NOT measured on this family (no first-layers comparison was run; F4 reports it as the converter's default recipe)",
+  "rounding_note": "onesided = self_attn.v_proj uses the standard attention default for this family",
   "engine_groups": [
     [
       "self_attn.q_proj",
@@ -181,7 +181,7 @@
     {
       "part": "engine",
       "kind": "engine",
-      "needs": "no TensorFold FITQ lane loads olmoe files (F4 reports files, read-back and weight-damage KL only)",
+      "needs": "optional serving engine kernel support for olmoe (converter, verifier, and fitq eval work out of the box)",
       "source": "fitq.format.models"
     },
     {

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""FITQ value decoding from FORMAT.md alone: canonical JSON (§3.2), codes (§6), rows (§5), rotation (§7)."""
+"""FITQ value decoding from FORMAT.md / FORMAT_2_DEV.md alone: canonical JSON, codes, rows, rotation, v2 weights_sha256."""
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import re
+import struct
 from decimal import Decimal
 
 import numpy as np
@@ -84,28 +87,72 @@ def canon(v) -> str:
 # ---- §6 code types ----
 
 class CodeType:
-    def __init__(self, name, bits, V, L, kS, W, c256, *, kS_c=0, f_bits=0, is_q2=False, sc=0, delta=0):
+    def __init__(self, name, bits, V, L, kS, W, c256, *, kS_c=0, f_bits=0, is_q2=False, sc=0, delta=0,
+                 family="SYAV", unit_hex=None):
         self.name, self.bits, self.V, self.L, self.kS, self.W, self.c256 = name, bits, V, L, kS, W, c256
         self.centre = c256 / 256.0
-        self.kS_c, self.f_bits, self.is_q2, self.sc, self.delta = kS_c, f_bits, is_q2, sc, delta
+        self.kS_c = kS_c if f_bits > 0 else kS
+        self.f_bits, self.is_q2, self.sc, self.delta = f_bits, is_q2, sc, delta
         self.is_split = f_bits > 0
+        self.family = family
+        self.unit_hex = unit_hex
 
 
 CODE_TYPES = {
     # §6.2: unified low-bit SyAv family (t2, t2p5, t3)
-    "t2": CodeType("t2", 2, 4, 32, 8, 16, 32347),
-    "t2p5": CodeType("t2p5", 2.5, 4, 32, 10, 20, 32347),
-    "t3": CodeType("t3", 3, 4, 32, 12, 24, 32347),
+    "t2": CodeType("t2", 2, 4, 32, 8, 16, 32347, family="SYAV"),
+    "t2p5": CodeType("t2p5", 2.5, 4, 32, 10, 20, 32347, family="SYAV"),
+    "t3": CodeType("t3", 3, 4, 32, 12, 24, 32347, family="SYAV"),
     # §6.3: unified V=4 split-trellis family (t3p5, t4, t5, t6)
-    "t3p5": CodeType("t3p5", 3.5, 4, 24, 14, 28, 5376, kS_c=6, f_bits=2, is_q2=True, sc=1, delta=4),
-    "t4": CodeType("t4", 4, 4, 32, 16, 32, 7296, kS_c=8, f_bits=2, is_q2=False, sc=1, delta=4),
-    "t5": CodeType("t5", 5, 4, 32, 20, 40, 29312, kS_c=8, f_bits=3, is_q2=False, sc=4, delta=7),
-    "t6": CodeType("t6", 6, 4, 32, 24, 48, 28800, kS_c=8, f_bits=4, is_q2=False, sc=4, delta=3),
+    "t3p5": CodeType("t3p5", 3.5, 4, 24, 14, 28, 5376, kS_c=6, f_bits=2, is_q2=True, sc=1, delta=4, family="Q2"),
+    "t4": CodeType("t4", 4, 4, 32, 16, 32, 7296, kS_c=8, f_bits=2, is_q2=False, sc=1, delta=4, family="Q3"),
+    "t5": CodeType("t5", 5, 4, 32, 20, 40, 29312, kS_c=8, f_bits=3, is_q2=False, sc=4, delta=7, family="Q3"),
+    "t6": CodeType("t6", 6, 4, 32, 24, 48, 28800, kS_c=8, f_bits=4, is_q2=False, sc=4, delta=3, family="Q3"),
+}
+
+CODE_TYPES_V2 = {
+    # FORMAT_2_DEV.md §2: unified 15-code fq ladder (fq0p5..fq6)
+    "fq0p5":  CodeType("fq0p5",  0.5,  16, 32,  8,  4,   384, sc=1, delta=0, family="V16_LIN",  unit_hex=0x3F40BFF2),
+    "fq0p75": CodeType("fq0p75", 0.75, 16, 32, 12,  6,   256, sc=1, delta=0, family="V16_TERN", unit_hex=0x3FA43882),
+    "fq1":    CodeType("fq1",    1.0,   8, 32,  8,  8,  1920, sc=1, delta=0, family="U4_V8",    unit_hex=0x3E56958A),
+    "fq1p25": CodeType("fq1p25", 1.25,  8, 32, 10, 10,  3840, sc=1, delta=0, family="Q2",       unit_hex=0x3E18AD25),
+    "fq1p5":  CodeType("fq1p5",  1.5,   8, 32, 12, 12,  3840, sc=1, delta=0, family="Q2",       unit_hex=0x3E19EED5),
+    "fq1p75": CodeType("fq1p75", 1.75,  4, 32,  7, 14,  3840, sc=1, delta=0, family="Q2",       unit_hex=0x3E24ED9B),
+    "fq2":    CodeType("fq2",    2.0,   4, 32,  8, 16,  5760, sc=1, delta=0, family="Q3",       unit_hex=0x3E004030),
+    "fq2p5":  CodeType("fq2p5",  2.5,   4, 32, 10, 20,  5760, sc=1, delta=0, family="Q3",       unit_hex=0x3E05617A),
+    "fq3":    CodeType("fq3",    3.0,   4, 32, 12, 24,  4864, kS_c=8,  f_bits=1, is_q2=True,  sc=1, delta=8, family="Q2", unit_hex=0x3E18A01C),
+    "fq3p5":  CodeType("fq3p5",  3.5,   4, 24, 14, 28,  5376, kS_c=6,  f_bits=2, is_q2=True,  sc=1, delta=4, family="Q2", unit_hex=0x3E14F4B8),
+    "fq4":    CodeType("fq4",    4.0,   4, 32, 16, 32,  7296, kS_c=8,  f_bits=2, is_q2=False, sc=1, delta=4, family="Q3", unit_hex=0x3DF62ACF),
+    "fq4p5":  CodeType("fq4p5",  4.5,   4, 32, 18, 36,  7296, kS_c=10, f_bits=2, is_q2=False, sc=1, delta=4, family="Q3", unit_hex=0x3DFCE181),
+    "fq5":    CodeType("fq5",    5.0,   4, 32, 20, 40, 29312, kS_c=8,  f_bits=3, is_q2=False, sc=4, delta=7, family="Q3", unit_hex=0x3D073D59),
+    "fq5p5":  CodeType("fq5p5",  5.5,   4, 24, 22, 44, 24960, kS_c=6,  f_bits=4, is_q2=False, sc=3, delta=4, family="Q3", unit_hex=0x3D1DDC2B),
+    "fq6":    CodeType("fq6",    6.0,   4, 32, 24, 48, 30720, kS_c=8,  f_bits=4, is_q2=False, sc=3, delta=4, family="Q4", unit_hex=0x3D116618),
 }
 
 
-def code_type_for_record(rec: dict) -> CodeType:
-    return CODE_TYPES[rec["code"]]
+def code_type_for_record(rec: dict, version: int = 1) -> CodeType:
+    return (CODE_TYPES_V2 if version >= 2 else CODE_TYPES)[rec["code"]]
+
+
+def logical_weights_sha256_v2(tensor_sha256: dict, tensors: dict) -> str:
+    """FORMAT_2_DEV.md §1.2: layout-invariant, float-free weights_sha256 for container version 2."""
+    logical = {}
+    for name, rec in tensors.items():
+        ent = {}
+        for k, v in rec.items():
+            if k in ("parts", "shard"):
+                continue
+            if k == "unit" and type(v) in (int, float):
+                fv = float(v)
+                if not math.isfinite(fv):
+                    raise ValueError(f"non-finite unit: {v!r}")
+                ent[k] = struct.pack(">f", fv).hex()
+            else:
+                ent[k] = v
+        logical[name] = ent
+    return hashlib.sha256(
+        canon({"tensor_sha256": tensor_sha256, "tensors": logical}).encode("ascii")
+    ).hexdigest()
 
 
 _SYA_K = np.array([0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED], dtype=U32)
@@ -136,9 +183,27 @@ def _extract_windows(words: np.ndarray, ns: int, kS: int, L: int) -> np.ndarray:
     return (bits[:, pos].astype(U64) * weights).sum(axis=-1, dtype=U64).astype(U32)
 
 
+def ring_word_counts(ns: int, ct: CodeType) -> tuple[int, int]:
+    """(W_c, W_f) word counts for a ring of ns steps."""
+    wc = -(-(ns * ct.kS_c) // 32)
+    if ct.f_bits == 0:
+        return wc, 0
+    if ct.f_bits == 1:
+        return wc, (ns + 7) // 8
+    if ct.f_bits == 2:
+        return wc, ns // 4
+    if ct.f_bits == 3:
+        return wc, (3 * ns + 7) // 8
+    if ct.f_bits == 4:
+        return wc, ns // 2
+    raise ValueError(f"unsupported f_bits={ct.f_bits}")
+
+
 def _extract_fine_words(wf: np.ndarray, ns: int, f_bits: int) -> np.ndarray:
-    """§6.3: extract 4-lane planar fine words [n, ns] u32 from wf [n, W_f] u32."""
+    """§6.3 / FORMAT_2_DEV §3: extract 4-lane planar fine words [n, ns] u32 from wf [n, W_f] u32."""
     t = np.arange(ns, dtype=np.int64)
+    if f_bits == 1:
+        return (wf[:, t >> 3] >> U32(t & 7)) & U32(0x01010101)
     if f_bits == 2:
         return (wf[:, t >> 2] >> U32(2 * (t & 3))) & U32(0x03030303)
     if f_bits == 4:
@@ -168,55 +233,77 @@ def _extract_fine_words(wf: np.ndarray, ns: int, f_bits: int) -> np.ndarray:
 
 
 def check_ring_pad_bits(words: np.ndarray, nvals: int, ct: CodeType) -> bool:
-    """§5.6 / §6.3: True iff nvals is a positive multiple of 32 and every pad bit in words [..., nw] u32 is zero."""
-    if nvals <= 0 or (nvals & 31):
+    """§5.6 / §6.3 / FORMAT_2_DEV §3: True iff nvals is valid for ct and every coarse/fine pad bit is zero."""
+    if nvals <= 0 or nvals > 256 or (nvals & 31):
+        return False
+    if ct.V == 16 and (nvals % 64):
         return False
     words = np.ascontiguousarray(words, dtype=U32)
     ns = nvals // ct.V
-    if ct.is_split:
-        B_c = ns * ct.kS_c
-        W_c = -(-B_c // 32)
-        cpad = 32 * W_c - B_c
-        if cpad and np.any(words[..., W_c - 1] & U32((1 << cpad) - 1)):
-            return False
-        return True
-    pad = -(ns * ct.kS) % 32
-    if pad and np.any(words[..., -1] & U32((1 << pad) - 1)):
+    if ns * ct.kS_c < ct.L or (ns % 4):
         return False
+    wc, wf = ring_word_counts(ns, ct)
+    if words.shape[-1] != wc + wf:
+        return False
+    cpad = 32 * wc - ns * ct.kS_c
+    if cpad and np.any(words[..., wc - 1] & U32((1 << cpad) - 1)):
+        return False
+    if ct.f_bits == 1 and (ns % 8) == 4:
+        if np.any(words[..., wc + wf - 1] & U32(0xF0F0F0F0)):
+            return False
+    elif ct.f_bits == 3 and (ns % 8) == 4:
+        if np.any((words[..., wc + wf - 2] | words[..., wc + wf - 1]) & U32(0xC0C0C0C0)):
+            return False
     return True
 
 
 def decode_rings(words: np.ndarray, nvals: int, ct: CodeType) -> np.ndarray:
-    """§6.1–§6.3: n circular / split-trellis rings of nvals values each -> q [n, nvals] u8 in ring order."""
+    """§6.1–§6.3 / FORMAT_2_DEV §2: n circular / split-trellis rings of nvals values each -> q [n, nvals] u8."""
     words = np.ascontiguousarray(words, dtype=U32)
     n, nw = words.shape
     ns = nvals // ct.V
-    B = ns * ct.kS
-    if nw != -(-B // 32):
-        raise ValueError(f"{ct.name}: a ring of {nvals} values is {B} bits, not held in {nw} words")
+    wc, wf = ring_word_counts(ns, ct)
+    if nw != wc + wf:
+        raise ValueError(f"{ct.name}: ring of {nvals} values expects {wc}+{wf} words, got {nw}")
     t = np.arange(ns, dtype=np.int64)
-    if ct.is_split:
-        B_c = ns * ct.kS_c
-        W_c = -(-B_c // 32)
-        W_f = ns // 4 if ct.f_bits == 2 else (3 * ns // 8 if ct.f_bits == 3 else ns // 2)
-        if W_c + W_f != nw:
-            raise ValueError(f"{ct.name}: split ring {nvals} expects {W_c}+{W_f} words, got {nw}")
-        state = _extract_windows(words[:, :W_c], ns, ct.kS_c, ct.L)
-        f = _extract_fine_words(words[:, W_c:], ns, ct.f_bits)
-        with np.errstate(over="ignore"):
-            A = state * _FITQ_K0[t & 3]
-            c = (A & U32(0x0F0F0F0F)) + ((A >> U32(4)) & U32(0x0F0F0F0F))
-            if not ct.is_q2:
-                B_ = state * _FITQ_K1[t & 3]
-                c = c + (B_ & U32(0x0F0F0F0F))
-            r = U32(ct.sc) * c + U32(ct.delta) * f
-    else:
-        state = _extract_windows(words, ns, ct.kS, ct.L)
-        with np.errstate(over="ignore"):
-            r = _word_syav(state, t)
+    state = _extract_windows(words[:, :wc], ns, ct.kS_c, ct.L)
+    f = _extract_fine_words(words[:, wc:], ns, ct.f_bits) if ct.is_split else None
     q = np.empty((n, ns, ct.V), dtype=np.uint8)
-    for v in range(ct.V):
-        q[:, :, v] = (r >> U32(8 * v)) & U32(255)
+    with np.errstate(over="ignore"):
+        if ct.family == "SYAV":
+            r = _word_syav(state, t)
+            for v in range(4):
+                q[:, :, v] = ((r >> U32(8 * v)) & U32(255)).astype(np.uint8)
+        else:
+            A = state * _FITQ_K0[t & 3]
+            B_ = state * _FITQ_K1[t & 3]
+            nq = ct.V // 4
+            for qi in range(nq):
+                if ct.family == "V16_LIN":
+                    cw = (A >> U32(2 * qi)) & U32(0x03030303)
+                elif ct.family == "V16_TERN":
+                    S = A - ((A >> U32(1)) & U32(0x55555555))
+                    cw = (S >> U32(2 * qi)) & U32(0x03030303)
+                elif ct.family == "U4_V8":
+                    cw = (A & U32(0x0F0F0F0F)) if qi == 0 else ((A >> U32(4)) & U32(0x0F0F0F0F))
+                elif ct.family == "Q2":
+                    X = A if qi == 0 else B_
+                    cw = X - U32(15) * ((X >> U32(4)) & U32(0x0F0F0F0F))
+                elif ct.family == "Q3":
+                    cw = (A - U32(15) * ((A >> U32(4)) & U32(0x0F0F0F0F))) + (B_ & U32(0x0F0F0F0F))
+                elif ct.family == "Q4":
+                    cw = ((A - U32(15) * ((A >> U32(4)) & U32(0x0F0F0F0F)))
+                          + (B_ - U32(15) * ((B_ >> U32(4)) & U32(0x0F0F0F0F))))
+                else:
+                    raise ValueError(f"unsupported code family {ct.family!r}")
+                for e in range(4):
+                    v = 4 * qi + e
+                    cv = (cw >> U32(8 * e)) & U32(255)
+                    if ct.is_split:
+                        fv = (f >> U32(8 * e)) & U32(255)
+                        q[:, :, v] = (U32(ct.sc) * cv + U32(ct.delta) * fv).astype(np.uint8)
+                    else:
+                        q[:, :, v] = cv.astype(np.uint8)
     return q.reshape(n, ns * ct.V)
 
 
@@ -232,9 +319,12 @@ def tiles_to_matrix(q: np.ndarray, rows: int, K: int) -> np.ndarray:
 
 
 def row_words(d: int, ct: CodeType) -> int:
-    """§5.6: words per table row: floor(d / 256) full pieces of W words, then ceil(tail bits / 32)."""
+    """§5.6 / FORMAT_2_DEV §3: words per table row: floor(d / 256) full pieces of W words, then tail piece."""
     nfull, r = divmod(d, 256)
-    return nfull * ct.W + -(-(r // ct.V * ct.kS) // 32)
+    if r == 0:
+        return nfull * ct.W
+    wc, wf = ring_word_counts(r // ct.V, ct)
+    return nfull * ct.W + wc + wf
 
 
 def packed_rows_q(w: np.ndarray, d: int, ct: CodeType) -> np.ndarray:
@@ -395,4 +485,92 @@ def run_vectors(spec_path: str) -> int:
         fails += sum(not v for v in res.values())
         print("  " + "  ".join(f"{k}:{'MATCH' if v else 'DIFF'}" for k, v in res.items()))
     print(f"vectors: {len(items)} items, {fails} differences")
+    return 1 if fails else 0
+
+
+def parse_v2_weights_vector(spec_text: str) -> dict:
+    """Parse the normative v2 weights_sha256 vector block from docs/FORMAT_2_DEV.md."""
+    m = re.search(
+        r"<!-- weights-sha256-v2:begin -->\s*```[a-z]*\n(.*?)```\s*<!-- weights-sha256-v2:end -->",
+        spec_text,
+        re.S,
+    )
+    if not m:
+        raise SystemExit("no weights-sha256-v2 vector block in FORMAT_2_DEV.md")
+    out = {}
+    for line in m.group(1).splitlines():
+        if not line.strip():
+            continue
+        k, _, rest = line.partition(" ")
+        out[k.strip()] = rest.strip()
+    if "preimage" not in out or "weights_sha256" not in out:
+        raise SystemExit("incomplete weights-sha256-v2 vector block")
+    return out
+
+
+def run_vectors_v2(spec_path: str, golden_path: str | None = None) -> int:
+    """Verify the normative v2 weights_sha256 vector in FORMAT_2_DEV.md and (if present) vectors_v2/EXPECTED.json."""
+    with open(spec_path, encoding="utf-8") as f:
+        vec = parse_v2_weights_vector(f.read())
+    unit_f32 = struct.unpack(">f", bytes.fromhex("3f40bff2"))[0]
+    tsha = {
+        "L0.in.q": "11" * 32,
+        "model.layers.0.self_attn.q_proj.weight": "22" * 32,
+    }
+    single_tensors = {
+        "L0.in.q": {
+            "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": "L0.in.q.signs"},
+            "role": "signs", "shape": [16], "shard": 0,
+        },
+        "model.layers.0.self_attn.q_proj.weight": {
+            "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
+            "parts": {
+                "s_row": "model.layers.0.self_attn.q_proj.weight.s_row",
+                "streams": "model.layers.0.self_attn.q_proj.weight.streams",
+            },
+            "role": "attn", "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
+            "tile_order": "input_major", "unit": unit_f32, "shard": 0,
+        },
+    }
+    sharded_tensors = {
+        k: dict(v, shard=idx)
+        for idx, (k, v) in enumerate(sorted(single_tensors.items()))
+    }
+    got_single = logical_weights_sha256_v2(tsha, single_tensors)
+    got_sharded = logical_weights_sha256_v2(tsha, sharded_tensors)
+    pre_sha = hashlib.sha256(vec["preimage"].encode("ascii")).hexdigest()
+    fails = 0
+    if pre_sha != vec["weights_sha256"] or got_single != vec["weights_sha256"] or got_sharded != vec["weights_sha256"]:
+        print(
+            f"FAIL v2 weights_sha256 vector: spec={vec['weights_sha256']} pre={pre_sha} "
+            f"single={got_single} sharded={got_sharded}"
+        )
+        fails += 1
+    else:
+        print(f"OK   v2 weights_sha256 vector: {got_single} (single == sharded == spec preimage)")
+    if golden_path and os.path.isfile(golden_path):
+        from fitq_golden import check_golden
+        from fitq_read import FitqFile
+        rc = check_golden(golden_path)
+        if rc != 0:
+            fails += 1
+        base = os.path.dirname(os.path.abspath(golden_path))
+        p_single = os.path.join(base, "single")
+        p_sharded = os.path.join(base, "sharded")
+        if os.path.isdir(p_single) and os.path.isdir(p_sharded):
+            f_s = FitqFile(p_single)
+            f_sh = FitqFile(p_sharded)
+            if f_s.weights_sha256 != f_sh.weights_sha256:
+                print(
+                    f"FAIL vectors_v2 layout invariance: single={f_s.weights_sha256} != sharded={f_sh.weights_sha256}"
+                )
+                fails += 1
+            else:
+                print(f"OK   vectors_v2 single == sharded weights_sha256: {f_s.weights_sha256}")
+        p_e2e = os.path.join(base, "e2e_256x512")
+        if os.path.isdir(p_e2e) and os.path.isfile(os.path.join(p_e2e, "e2e_expected.json")):
+            from fitq_golden import check_e2e_256x512
+            if check_e2e_256x512(p_e2e) != 0:
+                fails += 1
+    print(f"vectors-v2: {fails} differences")
     return 1 if fails else 0

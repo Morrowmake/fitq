@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Unit & planted-fault tests for /dev/shm standardization, stale-PID reaper, atomic writes, and idempotent clean merge."""
+"""Unit & planted-fault tests for /dev/shm standardization, stale-PID reaper, and atomic writes."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 import torch
 
-from fitq.budget.probe_math import AutoSensitivityError, CLEAN_SHARD_FORMAT, merge_clean_shards
 from fitq.convert import assembly as fq_assembly
 from fitq.convert import hout_plan as fq_hout_plan
 from fitq.convert.runtime import atomic as fq_atomic
@@ -161,66 +160,6 @@ def test_reap_stale_fitq_shm_reaps_dead_and_preserves_live_siblings(tmp_path: Pa
     assert d_unrelated.is_dir() and (d_unrelated / "keep.txt").read_text() == "keep"
 
 
-def _make_clean_merge_fixture(cdir: Path) -> dict:
-    cdir.mkdir(parents=True, exist_ok=True)
-    sig = {
-        "model": "m", "n_layers": 1, "schedule": [[0, 0]], "is_moe": False, "n_experts": 0,
-        "rows": 4, "seq_len": 8, "dtype": "torch.float32", "domains": ["code"],
-    }
-    act0_bytes = b"A" * 64
-    act1_bytes = b"B" * 64
-    fn_bytes = b"F" * 64
-    (cdir / ".tmp_act_0.bin").write_bytes(act0_bytes)
-    (cdir / ".tmp_act_1.bin").write_bytes(act1_bytes)
-    (cdir / ".tmp_final_norm.bin").write_bytes(fn_bytes)
-    entries = {
-        "0": {"file": "act_0.bin", "tmp_file": ".tmp_act_0.bin", "shape": [4, 8, 2], "dtype": "fp32", "nbytes": len(act0_bytes)},
-        "1": {"file": "act_1.bin", "tmp_file": ".tmp_act_1.bin", "shape": [4, 8, 2], "dtype": "fp32", "nbytes": len(act1_bytes)},
-    }
-    fn_ent = {"file": "final_norm.bin", "tmp_file": ".tmp_final_norm.bin", "shape": [4, 8, 2], "dtype": "fp32", "nbytes": len(fn_bytes)}
-    for i, (r0, r1) in enumerate(((0, 2), (2, 4))):
-        fq_atomic.atomic_write_json(cdir / f"clean_shard_{i}.json", {
-            "format": CLEAN_SHARD_FORMAT,
-            "shard": i, "num_shards": 2, "row_range": [r0, r1], "total_rows": 4,
-            "extra_row_range": [0, 0], "is_moe": False, "n_experts": 0, "n_layers": 1, "domains": ["code"],
-            "signature": sig,
-            "entries": entries, "final_norm": fn_ent, "route_counts": None, "route_rows_used": r1 - r0,
-        })
-    return {"act0": act0_bytes, "act1": act1_bytes, "fn": fn_bytes}
-
-
-def test_merge_clean_shards_idempotent_mid_rename_and_planted_faults(tmp_path: Path):
-    """merge_clean_shards resumes cleanly after a mid-rename crash, and fails RED on truncated or missing files."""
-    # 1. Mid-rename crash: act_0.bin ALREADY renamed before crash; act_1.bin & final_norm.bin still .tmp_*
-    cdir_ok = tmp_path / "mid_rename_ok"
-    blobs = _make_clean_merge_fixture(cdir_ok)
-    os.replace(cdir_ok / ".tmp_act_0.bin", cdir_ok / "act_0.bin")
-    assert not (cdir_ok / ".tmp_act_0.bin").exists() and (cdir_ok / "act_0.bin").is_file()
-
-    res = merge_clean_shards(cdir_ok, 2)
-    assert Path(res["path"]).is_file()
-    assert (cdir_ok / "act_0.bin").read_bytes() == blobs["act0"]
-    assert (cdir_ok / "act_1.bin").read_bytes() == blobs["act1"]
-    assert (cdir_ok / "final_norm.bin").read_bytes() == blobs["fn"]
-    assert not (cdir_ok / "clean_shard_0.json").exists()
-    assert not (cdir_ok / "clean_shard_1.json").exists()
-
-    # 2. Planted fault RED: already-renamed dst_p has wrong byte size (truncated) -> MUST refuse!
-    cdir_trunc = tmp_path / "mid_rename_trunc"
-    _make_clean_merge_fixture(cdir_trunc)
-    (cdir_trunc / ".tmp_act_0.bin").unlink()
-    (cdir_trunc / "act_0.bin").write_bytes(b"short")
-    with pytest.raises(AutoSensitivityError, match="size 5 != expected 64"):
-        merge_clean_shards(cdir_trunc, 2)
-
-    # 3. Planted fault RED: both tmp_p and dst_p missing -> MUST refuse!
-    cdir_miss = tmp_path / "mid_rename_missing"
-    _make_clean_merge_fixture(cdir_miss)
-    (cdir_miss / ".tmp_act_1.bin").unlink()
-    with pytest.raises(AutoSensitivityError, match="missing temp activation file"):
-        merge_clean_shards(cdir_miss, 2)
-
-
 def test_atomic_write_helpers_leave_zero_tmp_and_preserve_on_error(tmp_path: Path):
     p_bytes = tmp_path / "a.bin"
     fq_atomic.atomic_write_bytes(p_bytes, b"hello")
@@ -238,4 +177,22 @@ def test_atomic_write_helpers_leave_zero_tmp_and_preserve_on_error(tmp_path: Pat
     with pytest.raises(TypeError):
         fq_atomic.atomic_write_json(p_json, {"bad": object()})
     assert json.loads(p_json.read_text(encoding="utf-8")) == {"good": True}
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.gz"])
+def test_atomic_jsonl_preserves_existing_output_and_gzip_bytes(tmp_path, suffix):
+    import gzip
+
+    path = tmp_path / ("records" + suffix)
+    data = [{"name": "東京"}, {"id": 17}]
+    assert fq_atomic.atomic_write_jsonl(path, data) == path
+    original = path.read_bytes()
+    decoded = gzip.decompress(original) if suffix.endswith(".gz") else original
+    assert list(map(json.loads, decoded.splitlines())) == data
+    fq_atomic.atomic_write_jsonl(path, data)
+    assert path.read_bytes() == original
+    with pytest.raises(TypeError):
+        fq_atomic.atomic_write_jsonl(path, [{"id": 2}, {"bad": object()}])
+    assert path.read_bytes() == original
     assert not list(tmp_path.glob("*.tmp"))

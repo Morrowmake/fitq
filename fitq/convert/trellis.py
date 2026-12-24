@@ -20,6 +20,29 @@ from fitq.convert.runtime.clock import packing_timer
 from fitq.convert.quantizers import BitCount, Quantizer, fp16_round
 
 
+def _row_rms_fp64(Wg: torch.Tensor, *, max_temp_bytes: int = 16 << 20) -> torch.Tensor:
+    """Compute ``Wg.double().pow(2).mean(1, keepdim=True).sqrt().float()`` in bounded row chunks.
+
+    Caps peak temporary FP64 VRAM at ``<= max_temp_bytes`` (16 MiB default, < 30 MiB) instead of
+    materializing a full FP64 copy of batched ``Wg``, while remaining 0-bit exact to the unchunked
+    expression (each row reduces independently along dim=1).
+    """
+    m, n = int(Wg.shape[0]), int(Wg.shape[1])
+    if m == 0:
+        return torch.empty((0, 1), dtype=torch.float32, device=Wg.device)
+    chunk = max(1, min(m, int(max_temp_bytes) // max(1, n * 8)))
+    if chunk >= m:
+        w64 = Wg.double()
+        return w64.pow_(2).mean(1, keepdim=True).sqrt().float()
+    out = torch.empty((m, 1), dtype=torch.float32, device=Wg.device)
+    for r0 in range(0, m, chunk):
+        r1 = min(m, r0 + chunk)
+        w64 = Wg[r0:r1].double()
+        out[r0:r1] = w64.pow_(2).mean(1, keepdim=True).sqrt().float()
+        del w64
+    return out
+
+
 def _compute_amp_fp64(Wb: torch.Tensor, q_out: torch.Tensor, fnz: torch.Tensor) -> torch.Tensor:
     """Exact FP64 scale-floor amplification check evaluated ONLY on rows where ``fnz`` is True."""
     amp = torch.zeros_like(fnz)
@@ -151,9 +174,15 @@ class _TileTrellisQuantizer(Quantizer):
     group = "row"
     row_separable = True
 
-    def __init__(self, tensor_name: str = "?"):
+    SROW_REFIT_CLAMP = (0.8, 1.25)
+
+    def __init__(self, tensor_name: str = "?", *, fp32_scales: bool = False, srow_refit: bool = False):
         self.code = None
         self.tensor_name = tensor_name
+        self.fp32_scales = bool(fp32_scales)
+        self.srow_refit = bool(srow_refit) and self.fp32_scales
+        if not self.srow_refit:
+            self.refit_row_scales = None
         self.last_states = None
         self.last_diff = None
 
@@ -167,6 +196,19 @@ class _TileTrellisQuantizer(Quantizer):
             hasattr(code, attr) for attr in ("L", "kS", "V", "mode", "keep", "unit", "centre", "end", "kernel")
         ):
             pm = code
+            f2 = getattr(pm, "fitq2", None)
+            f2_key = (
+                (
+                    int(f2["mode_id"]),
+                    int(f2["kS_c"]),
+                    int(f2["f_bits"]),
+                    int(f2["sc"]),
+                    int(f2["delta"]),
+                    int(f2["max_c"]),
+                )
+                if isinstance(f2, dict)
+                else None
+            )
             return (
                 "fitq_pm",
                 int(pm.L),
@@ -178,8 +220,225 @@ class _TileTrellisQuantizer(Quantizer):
                 float(pm.centre),
                 pm.end,
                 pm.kernel,
+                bool(getattr(self, "fp32_scales", False)),
+                int(getattr(pm, "starts", 1)),
+                f2_key,
+                bool(getattr(self, "srow_refit", False)),
             )
-        return type(self)
+        return (type(self), bool(getattr(self, "fp32_scales", False)), bool(getattr(self, "srow_refit", False)))
+
+    FP32_NORMAL_MIN = 1.1754944e-38
+
+    @torch.no_grad()
+    def refit_row_scales(
+        self,
+        W: torch.Tensor,
+        H: torch.Tensor,
+        Q: torch.Tensor,
+        s_init: torch.Tensor | None = None,
+        H_out: torch.Tensor | None = None,
+    ):
+        """Guarded closed-form FP32 per-row scale refit on fixed trellis codes.
+
+        Computes ``QH = Q32 @ H32`` in strict IEEE FP32 SGEMM (avoiding consumer-GPU 1/64-rate FP64 DGEMM stalls),
+        evaluates exact FP64 ``alpha_i = (Q_i^T H_sym W_i) / (Q_i^T H_sym Q_i)`` clamped to ``[0.8, 1.25]``,
+        enforces normal non-subnormal FP32 scales, checks exact FP64 factored ``delta_e < 0``, and when ``H_out`` is
+        provided guards against increasing the coupled two-sided objective ``tr(H_out (Q - W) H_in (Q - W)^T)``.
+        """
+        if not (getattr(self, "fp32_scales", False) and getattr(self, "srow_refit", False)):
+            return (Q, s_init) if s_init is not None else Q
+        s_src = self.s if s_init is None else s_init
+        if s_src is None or int(W.shape[0]) == 0:
+            return (Q, s_init) if s_init is not None else Q
+
+        dev = Q.device
+        M = int(W.shape[0])
+        s_old = s_src.reshape(M).to(device=dev, dtype=torch.float32)
+        H32 = H.to(device=dev, dtype=torch.float32)
+        H32 = (H32 + H32.T).mul_(0.5)
+        lo, hi = self.SROW_REFIT_CLAMP
+        f32_min = self.FP32_NORMAL_MIN
+
+        row_chunk = 4096 if M > 4096 else M
+        sub_chunk = 1024
+        Q_in32 = Q.to(device=dev, dtype=torch.float32)
+        s_new = torch.empty_like(s_old)
+        Q_out = torch.empty_like(Q_in32)
+        need_ho = (
+            H_out is not None
+            and M <= 16384
+            and (
+                (H_out.ndim == 2 and tuple(H_out.shape) == (M, M))
+                or (H_out.ndim == 3 and H_out.shape[1] == H_out.shape[2] and H_out.shape[0] * H_out.shape[1] == M)
+            )
+        )
+        dQH = torch.empty_like(Q_in32) if need_ho else None
+        from fitq.convert.dense_row_shard import mm_row_invariant
+        from fitq.convert.runtime.build import cuda_fast_ops
+
+        ext = cuda_fast_ops(dev) if dev.type == "cuda" else None
+        for r0 in range(0, M, row_chunk):
+            r1 = min(r0 + row_chunk, M)
+            rc = r1 - r0
+            W32 = W[r0:r1].to(device=dev, dtype=torch.float32)
+            Q32 = Q_in32[r0:r1]
+            QH32 = mm_row_invariant(Q32, H32)
+            s_old_c = s_old[r0:r1]
+            used_fast = False
+            if (
+                ext is not None
+                and W32.is_contiguous()
+                and Q32.is_contiguous()
+                and QH32.dtype == torch.float32
+                and QH32.is_contiguous()
+                and s_old_c.is_contiguous()
+                and int(QH32.shape[1]) > 0
+            ):
+                s_c, q_c, dqh_c, amb = ext.trellis_refit(
+                    QH32, W32, Q32, s_old_c, float(lo), float(hi), float(f32_min), bool(need_ho),
+                )
+                if not amb.item():
+                    s_new[r0:r1] = s_c
+                    Q_out[r0:r1] = q_c
+                    if dQH is not None:
+                        dQH[r0:r1] = dqh_c
+                    used_fast = True
+            if not used_fast:
+                if rc <= sub_chunk:
+                    QH64 = QH32.double()
+                    num = (QH64 * W32.double()).sum(dim=1)
+                    den = (QH64 * Q32.double()).sum(dim=1)
+                    del QH64
+                else:
+                    num = torch.empty((rc,), dtype=torch.float64, device=dev)
+                    den = torch.empty((rc,), dtype=torch.float64, device=dev)
+                    for s0 in range(0, rc, sub_chunk):
+                        s1 = min(s0 + sub_chunk, rc)
+                        qh64 = QH32[s0:s1].double()
+                        num[s0:s1] = (qh64 * W32[s0:s1].double()).sum(dim=1)
+                        den[s0:s1] = (qh64 * Q32[s0:s1].double()).sum(dim=1)
+                valid = (den > 0.0) & (num > 0.0) & torch.isfinite(num) & torch.isfinite(den)
+                alpha_raw = torch.where(valid, num / den.clamp_min(1e-30), torch.ones_like(den))
+                alpha_clamped = alpha_raw.clamp(lo, hi)
+
+                s_old64 = s_old_c.double()
+                s_cand32 = (s_old64 * alpha_clamped).float()
+                alpha_eff64 = torch.where(
+                    s_old64 > 0.0,
+                    s_cand32.double() / s_old64.clamp_min(1e-30),
+                    torch.ones_like(s_old64),
+                )
+                delta_e = (alpha_eff64 - 1.0) * ((alpha_eff64 + 1.0) * den - 2.0 * num)
+                accept = (
+                    valid
+                    & (s_old64 > 0.0)
+                    & torch.isfinite(s_cand32)
+                    & (s_cand32 >= f32_min)
+                    & torch.isfinite(delta_e)
+                    & (delta_e < 0.0)
+                )
+                s_new[r0:r1] = torch.where(accept, s_cand32, s_old_c)
+                if rc <= sub_chunk:
+                    Q_scaled = (Q32.double() * alpha_eff64[:, None]).float()
+                    Q_out[r0:r1] = torch.where(accept[:, None], Q_scaled, Q32)
+                else:
+                    for s0 in range(0, rc, sub_chunk):
+                        s1 = min(s0 + sub_chunk, rc)
+                        q_sc = (Q32[s0:s1].double() * alpha_eff64[s0:s1, None]).float()
+                        Q_out[r0 + s0 : r0 + s1] = torch.where(accept[s0:s1, None], q_sc, Q32[s0:s1])
+                if dQH is not None:
+                    dalpha = (alpha_eff64 - 1.0).float()
+                    dQH[r0:r1] = torch.where(accept[:, None], QH32 * dalpha[:, None], torch.zeros_like(QH32))
+            del QH32
+
+        if need_ho:
+            # Algebraic identity (H_out, H_in symmetric; D_new = D_old + dQ, dQ H = (alpha - 1) * QH):
+            #   tr(Ho D_new H D_new^T) - tr(Ho D_old H D_old^T) = <Ho (D_old + D_new), dQ H>
+            # Avoids 2 extra (M x N)@(N x N) GEMMs and 1 extra (M x M)@(M x N) GEMM + giant FP64 copies.
+            Ho32 = H_out.to(device=dev, dtype=torch.float32)
+            Wf = W.to(device=dev, dtype=torch.float32)
+            D_sum = Q_in32 - Wf
+            D_sum.add_(Q_out).sub_(Wf)
+            if Ho32.ndim == 2:
+                Ho32 = (Ho32 + Ho32.T).mul_(0.5)
+                Ho_Dsum = Ho32 @ D_sum
+                del D_sum
+                if (
+                    ext is not None
+                    and Ho_Dsum.dtype == torch.float32
+                    and Ho_Dsum.is_contiguous()
+                    and dQH is not None
+                    and dQH.dtype == torch.float32
+                    and dQH.is_contiguous()
+                ):
+                    d_t, a_t = ext.batch_dot_abs_fp64(Ho_Dsum.unsqueeze(0), dQH.unsqueeze(0))
+                    del Ho_Dsum, dQH
+                    delta_2s, abs_2s = float(d_t[0].item()), float(a_t[0].item())
+                else:
+                    acc = torch.zeros((), dtype=torch.float64, device=dev)
+                    abs_acc = torch.zeros((), dtype=torch.float64, device=dev)
+                    for r0 in range(0, M, sub_chunk):
+                        r1 = min(r0 + sub_chunk, M)
+                        prod64 = Ho_Dsum[r0:r1].double() * dQH[r0:r1].double()
+                        acc.add_(prod64.sum())
+                        abs_acc.add_(prod64.abs().sum())
+                    del Ho_Dsum, dQH
+                    delta_2s, abs_2s = torch.stack([acc, abs_acc]).tolist()
+                if delta_2s == delta_2s and abs_2s > 0.0 and abs(delta_2s) <= 1e-5 * abs_2s:
+                    # Near-tie safety fallback: evaluate exact separate quadratic forms.
+                    D_old = Q_in32 - Wf
+                    D_new = Q_out - Wf
+                    e_old = float(((Ho32 @ D_old).double() * (D_old @ H32).double()).sum().item())
+                    e_new = float(((Ho32 @ D_new).double() * (D_new @ H32).double()).sum().item())
+                    keep_refit = bool(e_new < e_old and e_new == e_new)
+                else:
+                    keep_refit = bool(delta_2s < 0.0 and delta_2s == delta_2s)
+                if not keep_refit:
+                    s_new = s_old
+                    Q_out = Q_in32
+            else:
+                # 3D block-diagonal H_out [nb_o, bs_o, bs_o]: blocks are decoupled, so guard per block
+                # (strictly non-worsening per block AND 0-bit invariant under block row-sharding).
+                nb_o, bs_o, _ = Ho32.shape
+                Ho32 = (Ho32 + Ho32.mT).mul_(0.5)
+                Ho_Dsum = torch.bmm(Ho32, D_sum.reshape(nb_o, bs_o, -1))
+                del D_sum
+                if (
+                    ext is not None
+                    and Ho_Dsum.dtype == torch.float32
+                    and Ho_Dsum.is_contiguous()
+                    and dQH is not None
+                    and dQH.dtype == torch.float32
+                    and dQH.is_contiguous()
+                ):
+                    delta_b, abs_b = ext.batch_dot_abs_fp64(Ho_Dsum, dQH.reshape(nb_o, bs_o, -1))
+                    del Ho_Dsum, dQH
+                else:
+                    prod64 = Ho_Dsum.double() * dQH.reshape(nb_o, bs_o, -1).double()
+                    delta_b = prod64.sum(dim=(1, 2))
+                    abs_b = prod64.abs().sum(dim=(1, 2))
+                    del Ho_Dsum, dQH, prod64
+                near_tie = (delta_b == delta_b) & (abs_b > 0.0) & (delta_b.abs() <= 1e-5 * abs_b)
+                keep_b = (delta_b < 0.0) & (delta_b == delta_b)
+                if bool(near_tie.any()):
+                    tie_idx = near_tie.nonzero(as_tuple=False).reshape(-1).tolist()
+                    for bi in tie_idx:
+                        r0_b, r1_b = bi * bs_o, (bi + 1) * bs_o
+                        d_old_b = Q_in32[r0_b:r1_b] - Wf[r0_b:r1_b]
+                        d_new_b = Q_out[r0_b:r1_b] - Wf[r0_b:r1_b]
+                        e_old = float(((Ho32[bi] @ d_old_b).double() * mm_row_invariant(d_old_b, H32).double()).sum().item())
+                        e_new = float(((Ho32[bi] @ d_new_b).double() * mm_row_invariant(d_new_b, H32).double()).sum().item())
+                        keep_b[bi] = bool(e_new < e_old and e_new == e_new)
+                if not bool(keep_b.all()):
+                    keep_rows = keep_b.repeat_interleave(bs_o)
+                    s_new = torch.where(keep_rows, s_new, s_old)
+                    Q_out = torch.where(keep_rows[:, None], Q_out, Q_in32)
+
+        s_shaped = s_new.reshape(s_src.shape)
+        if s_init is None:
+            self.s = s_shaped
+            return Q_out
+        return Q_out, s_shaped
 
     def _make_code(self, device):
         raise NotImplementedError
@@ -197,8 +456,12 @@ class _TileTrellisQuantizer(Quantizer):
         from fitq.convert.enc import pmvit
         from fitq.format.tables import SCALE_FLOOR
 
-        rms = Wg.pow(2).mean(1, keepdim=True).sqrt()
-        s_raw = fp16_round(rms)
+        if self.fp32_scales:
+            # FP64 reduction keeps FP32 row scales 0-bit invariant across 1-GPU batched vs multi-GPU sharded fit_group
+            s_raw = _row_rms_fp64(Wg)
+        else:
+            rms = Wg.pow(2).mean(1, keepdim=True).sqrt()
+            s_raw = fp16_round(rms)
         nz = (Wg != 0).any(dim=1, keepdim=True)
         floored_nz = (s_raw == 0) & nz
         s = torch.where(s_raw == 0, torch.full_like(s_raw, SCALE_FLOOR), s_raw)
@@ -269,7 +532,7 @@ class _TileTrellisQuantizer(Quantizer):
         can_fused = (
             tr == 16
             and tc == 16
-            and n == 64
+            and n in (16, 32, 64)
             and hasattr(code, "ldlq_fused_ok")
             and all(
                 Wb.dim() == 2
@@ -486,5 +749,5 @@ class _TileTrellisQuantizer(Quantizer):
         return res
 
     def bits(self, n_out, n_in):
-        """Stored bits: the streams (kS bits per step) + one fp16 scale per row (signs are counted by the caller)."""
-        return BitCount(n_out * n_in * self.code.kS // self.code.V, 16 * n_out)
+        """Stored bits: the streams (kS bits per step) + one fp16 or fp32 scale per row."""
+        return BitCount(n_out * n_in * self.code.kS // self.code.V, (32 if self.fp32_scales else 16) * n_out)

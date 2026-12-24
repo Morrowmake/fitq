@@ -4,15 +4,29 @@
 from __future__ import annotations
 
 import hashlib
-import os
+import json
+import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+import warnings
 import weakref
 
-import torch
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
+
+from fitq.text.schema import (
+    DEFAULT_REASONING_TAG_PAIRS as _THINK_TAG_PAIRS,
+    load_hf_tokenizer,
+    reasoning_tag_pairs,
+)
 
 MIN_WINDOW_MASK_TOKENS = 64
 MIN_DOC_MASK_TOKENS = 32
+DEFAULT_RAW_BURN_IN = 64
 _TOK_PROBE_FILES = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json")
 
 # (detect_markers, asst_open_markers, stop_close_markers, next_turn_close_markers)
@@ -97,13 +111,22 @@ def build_token_kl_mask_from_spans(n_tokens: int, spans: list[tuple[int, int]]) 
     return mask
 
 
-_THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
-    ("<think>", "</think>"),
-    ("<thought>", "</thought>"),
-    ("<|begin_of_thought|>", "<|end_of_thought|>"),
-    ("<|thought_start|>", "<|thought_end|>"),
-    ("<|think|>", "<|/think|>"),
-)
+def build_raw_token_kl_mask(n_tokens: int, *, raw_burn_in: int = DEFAULT_RAW_BURN_IN) -> list[bool]:
+    """Build a token-aligned boolean KL mask for a raw unformatted document.
+
+    Excludes the first ``raw_burn_in`` tokens (default ``64``) from loss-side scoring so
+    low-context opening positions do not distort Fisher/KL statistics. Pass ``raw_burn_in=0``
+    for legacy all-token parity.
+    """
+    n = max(0, int(n_tokens))
+    burn = max(0, int(raw_burn_in))
+    if burn == 0:
+        return [True] * n
+    if burn >= n:
+        return [False] * n
+    return [False] * burn + [True] * (n - burn)
+
+
 _THINK_PAIR_CACHE: weakref.WeakKeyDictionary[
     Any, dict[tuple[tuple[str, str], ...], list[tuple[tuple[int, ...], tuple[int, ...]]]]
 ] = weakref.WeakKeyDictionary()
@@ -314,19 +337,7 @@ def _turn_ended_cleanly_after(
 
 
 def _compiled_think_tag_pairs(tok: Any, st: Any = None) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
-    extra_pairs: list[tuple[str, str]] = []
-    chat = getattr(st, "chat", None) if st is not None else None
-    if isinstance(chat, dict):
-        ts = chat.get("think_start")
-        te = chat.get("think_end")
-        if isinstance(ts, str) and ts.strip() and isinstance(te, str) and te.strip():
-            extra_pairs.append((ts, te))
-        for extra in chat.get("extra_think_tags") or ():
-            if isinstance(extra, (list, tuple)) and len(extra) == 2:
-                s, e = extra
-                if isinstance(s, str) and s.strip() and isinstance(e, str) and e.strip():
-                    extra_pairs.append((s, e))
-    pair_key = tuple(dict.fromkeys((*extra_pairs, *_THINK_TAG_PAIRS)))
+    pair_key = reasoning_tag_pairs(st)
     tok_cache: dict[tuple[tuple[str, str], ...], list[tuple[tuple[int, ...], tuple[int, ...]]]] | None = None
     try:
         tok_cache = _THINK_PAIR_CACHE.get(tok)
@@ -562,13 +573,19 @@ def _match_any_at(seq: list[int], pos: int, needles: list[tuple[int, ...]]) -> t
     return None
 
 
-def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | None:
+def infer_kl_mask_from_tokens(
+    ids: torch.Tensor,
+    tok: Any,
+    *,
+    raw_burn_in: int = DEFAULT_RAW_BURN_IN,
+) -> torch.Tensor | None:
     """Infer a token-aligned ``bool[B, S]`` KL mask for prebuilt ``tokens.pt`` directories without ``kl_mask.pt``.
 
     Detects common chat-template markers per row:
-      - Rows containing chat-template markers score ONLY assistant turn spans (and 0 tokens if a chat row
-        contains only system/user prompt tokens).
-      - Rows with no chat-template markers (raw prose/code/papers) score all tokens.
+      - Rows containing chat-template markers score ONLY assistant turn spans (and 0 tokens / all-False
+        if a chat row contains only system/user prompt tokens, never falling back to all-True).
+      - Rows with no chat-template markers (raw prose/code/papers) score tokens after ``raw_burn_in``
+        (default ``64``; pass ``0`` for legacy all-token parity).
     """
     if tok is None or not isinstance(ids, torch.Tensor) or ids.ndim != 2 or ids.numel() == 0:
         return None
@@ -622,7 +639,9 @@ def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | Non
     compiled.sort(key=lambda item: not item[0])
 
     B, S = int(ids.shape[0]), int(ids.shape[1])
+    burn = max(0, int(raw_burn_in))
     out = torch.ones((B, S), dtype=torch.bool)
+    empty_chat_rows = 0
     for r in range(B):
         row = [int(x) for x in ids[r].tolist()]
         matched_fam = None
@@ -637,6 +656,8 @@ def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | Non
         if matched_fam is None:
             matched_fam = fallback_fam
         if matched_fam is None:
+            if burn > 0:
+                out[r, : min(S, burn)] = False
             continue
         _det, opens, stops, nexts = matched_fam
         row_mask = [False] * S
@@ -664,7 +685,16 @@ def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | Non
                     continue
                 row_mask[pos] = True
                 pos += 1
+        if not any(row_mask):
+            empty_chat_rows += 1
         out[r] = torch.tensor(row_mask, dtype=torch.bool)
+    if empty_chat_rows > 0:
+        warnings.warn(
+            f"infer_kl_mask_from_tokens: {empty_chat_rows}/{B} chat-formatted row(s) had 0 assistant tokens "
+            "and were masked all-False (0 scored tokens).",
+            UserWarning,
+            stacklevel=2,
+        )
     return out
 
 
@@ -694,6 +724,7 @@ def summarize_kl_mask(
                 "total_tokens": len(idxs) * s,
                 "scored_tokens": len(idxs) * s,
                 "scored_fraction": 1.0,
+                "empty_masked_rows": 0,
                 "fallback_unmasked_rows": 0,
             }
             for d, idxs in sorted(by_dom_idx.items())
@@ -704,6 +735,7 @@ def summarize_kl_mask(
             "total_tokens": tot,
             "scored_tokens": tot,
             "scored_fraction": 1.0 if tot > 0 else 0.0,
+            "empty_masked_rows": 0,
             "fallback_unmasked_rows": 0,
             "by_domain": by_dom,
         }
@@ -713,18 +745,19 @@ def summarize_kl_mask(
     row_scored = [int(pred_mask[r].sum().item()) for r in range(n_rows)]
     tot = n_rows * pred_len
     scored = sum(row_scored)
-    fb_rows = sum(1 for c in row_scored if c == 0)
+    empty_rows = sum(1 for c in row_scored if c == 0)
     by_dom = {}
     for d, idxs in sorted(by_dom_idx.items()):
         d_tot = len(idxs) * pred_len
         d_scored = sum(row_scored[i] for i in idxs)
-        d_fb = sum(1 for i in idxs if row_scored[i] == 0)
+        d_empty = sum(1 for i in idxs if row_scored[i] == 0)
         by_dom[d] = {
             "rows": len(idxs),
             "total_tokens": d_tot,
             "scored_tokens": d_scored,
             "scored_fraction": round(float(d_scored) / float(max(1, d_tot)), 6),
-            "fallback_unmasked_rows": d_fb,
+            "empty_masked_rows": d_empty,
+            "fallback_unmasked_rows": 0,
         }
     return {
         "source": str(source),
@@ -732,12 +765,13 @@ def summarize_kl_mask(
         "total_tokens": tot,
         "scored_tokens": scored,
         "scored_fraction": round(float(scored) / float(max(1, tot)), 6),
-        "fallback_unmasked_rows": fb_rows,
+        "empty_masked_rows": empty_rows,
+        "fallback_unmasked_rows": 0,
         "by_domain": by_dom,
     }
 
 
-def try_load_model_tokenizer(model_dir: Path | str | None) -> Any:
+def try_load_model_tokenizer(model_dir: Path | str | None, *, trust_remote_code: bool = False) -> Any:
     """Load local HF tokenizer from ``model_dir`` when tokenizer files exist; else return ``None`` cleanly."""
     if model_dir is None:
         return None
@@ -745,9 +779,7 @@ def try_load_model_tokenizer(model_dir: Path | str | None) -> Any:
     if not mp.is_dir() or not any((mp / f).is_file() for f in _TOK_PROBE_FILES):
         return None
     try:
-        from transformers import AutoTokenizer
-        trc = os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
-        return AutoTokenizer.from_pretrained(str(mp), trust_remote_code=trc, local_files_only=True)
+        return load_hf_tokenizer(mp, trust_remote_code=trust_remote_code, local_only=True)
     except Exception:
         return None
 
@@ -758,23 +790,49 @@ def load_or_infer_kl_mask(
     *,
     model_dir: Path | str | None = None,
     tokenizer: Any = None,
+    raw_burn_in: int = DEFAULT_RAW_BURN_IN,
+    trust_remote_code: bool = False,
 ) -> tuple[torch.Tensor | None, str]:
-    """Load ``kl_mask.pt`` alongside ``tokens.pt`` when present, else infer from chat template markers."""
+    """Load ``kl_mask.pt`` alongside ``tokens.pt`` when present (verifying manifest SHA-256), else infer."""
     if text_dir is not None:
         p = Path(text_dir)
         mp = (p / "kl_mask.pt") if p.is_dir() else None
+        expected_sha: str | None = None
+        man_p = (p / "manifest.json") if p.is_dir() else None
+        if man_p is not None and man_p.is_file():
+            try:
+                man = json.loads(man_p.read_text(encoding="utf-8"))
+                rec = (man.get("files") or {}).get("kl_mask.pt")
+                if isinstance(rec, dict) and rec.get("mask_sha256"):
+                    expected_sha = str(rec["mask_sha256"])
+            except (OSError, json.JSONDecodeError) as e:
+                raise RuntimeError(f"failed reading calibration manifest {man_p}: {e}") from e
+        if expected_sha is not None and (mp is None or not mp.is_file()):
+            raise RuntimeError(
+                f"calibration manifest {man_p} declares kl_mask.pt (sha256={expected_sha[:12]}...) but file is missing"
+            )
         if mp is not None and mp.is_file():
             raw = torch.load(mp, map_location="cpu", weights_only=True)
             if (
-                isinstance(raw, torch.Tensor)
-                and raw.ndim == 2
-                and int(raw.shape[0]) >= int(ids.shape[0])
-                and int(raw.shape[1]) >= int(ids.shape[1])
+                not isinstance(raw, torch.Tensor)
+                or raw.ndim != 2
+                or int(raw.shape[0]) < int(ids.shape[0])
+                or int(raw.shape[1]) < int(ids.shape[1])
             ):
-                return raw[: int(ids.shape[0]), : int(ids.shape[1])].to(torch.bool).contiguous(), "file"
-    tok = tokenizer if tokenizer is not None else try_load_model_tokenizer(model_dir)
+                raise RuntimeError(
+                    f"kl_mask.pt at {mp} has incompatible shape {getattr(raw, 'shape', type(raw))} "
+                    f"for ids {tuple(ids.shape)}"
+                )
+            if expected_sha is not None:
+                actual_sha = kl_mask_sha256(raw)
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"kl_mask.pt SHA-256 mismatch at {mp}: expected {expected_sha[:12]}..., got {actual_sha[:12]}..."
+                    )
+            return raw[: int(ids.shape[0]), : int(ids.shape[1])].to(torch.bool).contiguous(), "file"
+    tok = tokenizer if tokenizer is not None else try_load_model_tokenizer(model_dir, trust_remote_code=trust_remote_code)
     if tok is not None:
-        inferred = infer_kl_mask_from_tokens(ids, tok)
+        inferred = infer_kl_mask_from_tokens(ids, tok, raw_burn_in=raw_burn_in)
         if inferred is not None:
             return inferred.contiguous(), "inferred"
     return None, "none"
@@ -792,7 +850,8 @@ def kl_mask_to_hout_scale(kl_mask: torch.Tensor) -> torch.Tensor:
     Matches ``fitq/eval.py`` and ``auto_sensitivity.py`` next-token alignment:
       - ``logits[t]`` predicts ``ids[t + 1]``, so position ``t in [0, S - 1)`` gets ``1.0`` iff ``kl_mask[r, t + 1]`` is True.
       - Position ``S - 1`` predicts beyond the window and receives ``0.0`` (for ``S > 1``).
-      - If a row has 0 scored positions (e.g. a chat row with no assistant tokens in window), falls back safely to all ``1.0``.
+      - Rows with 0 scored positions remain all ``0.0`` (contributing 0 loss-side gradient, never silently
+        scoring prompt tokens) and emit an explicit warning.
     """
     m = kl_mask.detach().cpu().to(torch.bool).contiguous()
     N, S = int(m.shape[0]), int(m.shape[1])
@@ -802,8 +861,13 @@ def kl_mask_to_hout_scale(kl_mask: torch.Tensor) -> torch.Tensor:
     else:
         scale[:, :-1] = m[:, 1:].float()
     empty_rows = scale.sum(dim=1) <= 0.0
-    if bool(empty_rows.any()):
-        scale[empty_rows] = 1.0
+    n_empty = int(empty_rows.sum().item())
+    if n_empty > 0:
+        warnings.warn(
+            f"kl_mask_to_hout_scale: {n_empty}/{N} row(s) have 0 scored tokens and will contribute 0.0 Fisher gradient.",
+            UserWarning,
+            stacklevel=2,
+        )
     return scale
 
 
@@ -837,6 +901,7 @@ _TOOL_CALL_TAG_PAIRS: tuple[tuple[str, str], ...] = (
     ("<tool_call>", "</tool_call>"),
     ("<|content_invoke_tool_json|>", "<|end_message|>"),
     ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
+    ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
     ("<|python_tag|>", "<|eom_id|>"),
     ("<atem:function_calls>", "</atem:function_calls>"),
     ("[TOOL_CALLS]", "</s>"),
@@ -970,116 +1035,6 @@ def resolve_pad_token_id(tok: Any) -> int:
     return 0
 
 
-def pack_stream_docs_guarded(
-    docs: list[tuple[list[int], list[bool], bool]],
-    seq_len: int,
-    eos_id: int,
-    tok: Any,
-    *,
-    max_rows: int | None = None,
-    st: Any = None,
-    think_guard_fn: Any = None,
-    conv_seam_width: int = 1,
-) -> tuple[list[list[int]], list[list[bool]], list[tuple[list[int], list[bool], bool]]]:
-    """Pack short/remainder documents into ``seq_len`` rows with EOS separators without slicing mid-``<think>``.
-
-    Whenever appending a chat document across the ``seq_len`` boundary would leave an unclosed ``<think>``
-    or cut off its final answer, that document is deferred until the next row starts cleanly at offset 0.
-    If no remaining document can fill the trailing gap without slicing mid-``<think>``, the current row is
-    closed cleanly with right-padded ``eos_id`` (``kl_mask=False``) so the deferred document stays intact.
-    When ``conv_seam_width > 1``, masks the first ``conv_seam_width - 1`` tokens after each stitched EOS seam.
-    """
-    s = int(seq_len)
-    cap = int(max_rows) if (max_rows is not None and max_rows > 0) else None
-    guard = think_guard_fn if think_guard_fn is not None else window_truncates_inside_think
-    seam_k = max(0, int(conv_seam_width) - 1)
-
-    pending: list[tuple[list[int], list[bool], bool]] = [
-        (d_ids, d_mask, bool(is_chat)) for d_ids, d_mask, is_chat in docs if d_ids
-    ]
-    deferred: list[tuple[list[int], list[bool], bool]] = []
-    rows: list[list[int]] = []
-    masks: list[list[bool]] = []
-    cur_ids: list[int] = []
-    cur_mask: list[bool] = []
-
-    while (pending or deferred) and (cap is None or len(rows) < cap):
-        if not pending:
-            if cur_ids:
-                pad_n = s - len(cur_ids)
-                rows.append(cur_ids + [int(eos_id)] * pad_n)
-                masks.append(cur_mask + [False] * pad_n)
-                cur_ids = []
-                cur_mask = []
-                pending = deferred
-                deferred = []
-                continue
-            break
-
-        d_ids, d_mask, is_chat = pending.pop(0)
-        if not d_ids:
-            continue
-        if cur_ids and seam_k > 0:
-            k = min(seam_k, len(d_mask))
-            eff_mask = [False] * k + list(d_mask[k:])
-        else:
-            eff_mask = d_mask
-        space = s - len(cur_ids)
-        if len(d_ids) + 1 <= space:
-            cur_ids.extend(d_ids)
-            cur_ids.append(int(eos_id))
-            cur_mask.extend(eff_mask)
-            cur_mask.append(False)
-            if len(cur_ids) == s:
-                rows.append(cur_ids)
-                masks.append(cur_mask)
-                cur_ids = []
-                cur_mask = []
-                if deferred:
-                    pending = deferred + pending
-                    deferred = []
-        elif len(d_ids) == space:
-            cur_ids.extend(d_ids)
-            cur_mask.extend(eff_mask)
-            rows.append(cur_ids)
-            masks.append(cur_mask)
-            cur_ids = []
-            cur_mask = []
-            if deferred:
-                pending = deferred + pending
-                deferred = []
-        else:
-            if is_chat and tok is not None:
-                cand_ids = cur_ids + d_ids[:space]
-                cand_mask = cur_mask + eff_mask[:space]
-                if guard(cand_ids, cand_mask, tok, st=st) or guard(d_ids[:space], eff_mask[:space], tok, st=st):
-                    deferred.append((d_ids, d_mask, is_chat))
-                    continue
-            cur_ids.extend(d_ids[:space])
-            cur_mask.extend(eff_mask[:space])
-            rows.append(cur_ids)
-            masks.append(cur_mask)
-            rem = (d_ids[space:], d_mask[space:], is_chat)
-            cur_ids = []
-            cur_mask = []
-            if deferred:
-                pending = deferred + ([rem] if rem[0] else []) + pending
-                deferred = []
-            elif rem[0]:
-                pending.insert(0, rem)
-
-    leftover: list[tuple[list[int], list[bool], bool]] = []
-    if cur_ids:
-        if cur_ids[-1] == int(eos_id) and not cur_mask[-1]:
-            cur_ids = cur_ids[:-1]
-            cur_mask = cur_mask[:-1]
-        if cur_ids:
-            leftover.append((cur_ids, cur_mask, True))
-    leftover.extend(deferred)
-    leftover.extend(pending)
-    return rows, masks, leftover
-
-
 def allocate_single_doc_rows_by_tokens(
     row_lens_by_cat: dict[str, list[int]],
     target_tokens: int,
@@ -1131,5 +1086,278 @@ def allocate_single_doc_rows_by_tokens(
         tot_rows += 1
         tot_toks += rlen
     return take
+
+
+def resolve_active_domain_weights(
+    active_domains: list[str] | tuple[str, ...],
+    domain_weights: dict[str, float] | None,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, float]:
+    """Resolve normalized target weights summing to ``1.0`` across ``active_domains``.
+
+    When ``domain_weights`` is ``None``, returns uniform weights ``1 / len(active_domains)``.
+    When ``domain_weights`` is explicit, refuses missing active domains or non-positive totals
+    rather than silently reweighting.
+    """
+    doms = sorted(dict.fromkeys(str(d) for d in active_domains))
+    if not doms:
+        return {}
+    if domain_weights is None:
+        u = 1.0 / float(len(doms))
+        return {d: u for d in doms}
+    if not isinstance(domain_weights, dict):
+        raise error_cls(f"domain_weights must be a dict[str, float] or None, got {type(domain_weights).__name__}")
+    missing = [d for d in doms if d not in domain_weights]
+    if missing:
+        raise error_cls(
+            f"declared domain_weights missing active calibration domain(s): {missing} "
+            f"(declared={sorted(domain_weights.keys())})"
+        )
+    raw: dict[str, float] = {}
+    for d in doms:
+        val = float(domain_weights[d])
+        if not math.isfinite(val) or val < 0.0:
+            raise error_cls(f"domain_weights[{d!r}] must be finite and >= 0, got {domain_weights[d]!r}")
+        raw[d] = val
+    tot = sum(raw.values())
+    if tot <= 0.0:
+        raise error_cls("declared domain_weights assign 0 total weight to active calibration domains")
+    return {d: raw[d] / tot for d in doms}
+
+
+def hout_domain_scales_sha256(scales: torch.Tensor) -> str:
+    """Deterministic SHA-256 digest of a float32 ``[N]`` per-row ``H_out`` domain gradient scale tensor."""
+    t = scales.detach().cpu().to(torch.float32).contiguous()
+    return hashlib.sha256(t.numpy().tobytes()).hexdigest()
+
+
+def load_manifest_domain_weights(text_dir: str | Path | None) -> tuple[dict[str, float] | None, list[str] | None]:
+    """Load ``(domain_weights, row_categories)`` from ``text_dir/manifest.json`` when present."""
+    if text_dir is None:
+        return None, None
+    mp = Path(text_dir) / "manifest.json"
+    if not mp.is_file():
+        return None, None
+    try:
+        man = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(man, dict):
+        return None, None
+    dw_raw = man.get("domain_weights")
+    cats_raw = man.get("row_categories")
+    dw = (
+        {str(k): float(v) for k, v in dw_raw.items()}
+        if isinstance(dw_raw, dict) and dw_raw
+        else None
+    )
+    cats = (
+        [str(c) for c in cats_raw]
+        if isinstance(cats_raw, list) and cats_raw
+        else None
+    )
+    return dw, cats
+
+
+def compute_hout_domain_row_scales(
+    text_dir: str | Path | None,
+    n_rows: int,
+    seq_len: int,
+    *,
+    kl_mask: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
+    domain_weights: dict[str, float] | None = None,
+    row_categories: list[str] | None = None,
+) -> tuple[torch.Tensor | None, dict[str, Any] | None]:
+    """Compute per-row gradient multipliers ``sqrt(w_d * S_tot / S_d)`` for scored-token domain-weighted ``H_out``.
+
+    Because ``H_out = sum g g^T`` is quadratic in the sampled-label gradient ``g``, scaling row ``r``
+    in domain ``d`` by ``sqrt(w_d * S_tot / S_d)`` gives domain ``d`` exact mass share ``w_d``
+    independent of domain assistant-token density while preserving total effective token mass ``S_tot``.
+    Returns ``(None, None)`` when no multi-domain ``domain_weights`` metadata applies.
+    """
+    if domain_weights is None or row_categories is None:
+        m_dw, m_cats = load_manifest_domain_weights(text_dir)
+        if domain_weights is None:
+            domain_weights = m_dw
+        if row_categories is None:
+            row_categories = m_cats
+    if not domain_weights or not row_categories or len(row_categories) < int(n_rows):
+        return None, None
+
+    cats = [str(c) for c in row_categories[: int(n_rows)]]
+    eff_kl: torch.Tensor | None = None
+    if kl_mask is not None:
+        km_cpu = kl_mask.detach().cpu().to(torch.bool)
+        eff_kl = (km_cpu & valid_mask.detach().cpu().to(torch.bool)) if valid_mask is not None else km_cpu
+        tok_active = kl_mask_to_hout_scale(eff_kl)
+        if valid_mask is not None:
+            tok_active = tok_active * valid_mask.detach().cpu().float()
+    elif valid_mask is not None:
+        tok_active = valid_mask.detach().cpu().float()
+    else:
+        tok_active = torch.ones((int(n_rows), int(seq_len)), dtype=torch.float32)
+
+    row_toks = tok_active.sum(dim=1).double()
+    dom_toks: dict[str, float] = {}
+    for r, d in enumerate(cats):
+        dom_toks[d] = dom_toks.get(d, 0.0) + float(row_toks[r].item())
+    active_doms = sorted(d for d, s in dom_toks.items() if s > 0.0)
+    if len(active_doms) < 2:
+        return None, None
+
+    norm_w = resolve_active_domain_weights(active_doms, domain_weights)
+    s_tot = sum(dom_toks[d] for d in active_doms)
+    alpha_by_dom: dict[str, float] = {}
+    for d in active_doms:
+        alpha_by_dom[d] = math.sqrt((norm_w[d] * s_tot) / dom_toks[d])
+
+    # If already uniform within float tolerance (all scales == 1.0), still return exact scales when weights are declared
+    # so manifest signature matches deterministic weighting behavior.
+    scales = torch.tensor([alpha_by_dom.get(c, 0.0) for c in cats], dtype=torch.float32)
+    summary = {
+        "domain_weights": {d: round(norm_w[d], 8) for d in active_doms},
+        "domain_scored_tokens": {d: int(round(dom_toks[d])) for d in active_doms},
+        "domain_grad_scales": {d: round(alpha_by_dom[d], 8) for d in active_doms},
+        "sha256": hout_domain_scales_sha256(scales),
+    }
+    return scales, summary
+
+
+def find_assistant_token_spans(
+    msgs: list[dict[str, Any]],
+    tok: Any,
+    full_str: str,
+    full_ids: list[int],
+    *,
+    enable_thinking: bool | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    min_turn_index: int = 0,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool | None = None,
+) -> list[tuple[int, int]]:
+    """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``."""
+    from fitq.text.ingest import (
+        _apply_chat_template_safe,
+        _encode_tokens,
+        _has_reasoning_trace,
+        _merge_leading_system_messages,
+        _render_chat_messages,
+    )
+
+    orig_n = len(msgs)
+    norm_msgs = _merge_leading_system_messages(msgs)
+    eff_min_turn = max(0, int(min_turn_index) - (orig_n - len(norm_msgs)))
+    want_thinking = _has_reasoning_trace(norm_msgs) if enable_thinking is None else bool(enable_thinking)
+    char_spans: list[tuple[int, int]] = []
+    n_full = len(full_str)
+    cursor = 0
+
+    for i, msg in enumerate(norm_msgs):
+        role = str(msg.get("role", "")).strip().lower()
+        if role != "assistant" or i < eff_min_turn:
+            non_asst = str(msg.get("content", "")).strip()
+            if non_asst:
+                pos_na = full_str.find(non_asst, cursor)
+                if pos_na >= 0:
+                    cursor = pos_na + len(non_asst)
+            continue
+        content = str(msg.get("content", ""))
+        content_s = content.strip()
+        rc = str(msg.get("reasoning_content", ""))
+        rc_s = rc.strip()
+        tc_anchor = tool_call_anchor(msg)
+        has_tc = bool(msg.get("tool_calls") or msg.get("function_call"))
+        if not content_s and not rc_s and not has_tc:
+            continue
+
+        anchor = rc if rc_s else (content if content_s else tc_anchor)
+        anchor_s = rc_s if rc_s else (content_s if content_s else tc_anchor)
+        before_str = (
+            _render_chat_messages(
+                norm_msgs[:i], tok, enable_thinking=want_thinking, tools=tools,
+                reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+            )
+            if i > 0
+            else ""
+        )
+        after_str = _render_chat_messages(
+            norm_msgs[: i + 1], tok, enable_thinking=want_thinking, tools=tools,
+            reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+        )
+
+        c_start: int | None = None
+        c_end: int | None = None
+        if after_str and full_str.startswith(after_str) and after_str.startswith(before_str):
+            c_end = len(after_str)
+            gen_str = (
+                _apply_chat_template_safe(
+                    tok, norm_msgs[:i], add_generation_prompt=True, enable_thinking=want_thinking, tools=tools,
+                    reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+                )
+                if i > 0
+                else None
+            )
+            if gen_str is not None and after_str.startswith(gen_str) and len(gen_str) < c_end:
+                c_start = len(gen_str)
+            else:
+                if has_tc and not content_s and not rc_s:
+                    tc_open = after_str.find("<tool_call>", len(before_str))
+                    if tc_open >= len(before_str):
+                        c_start = tc_open
+                    elif gen_str is not None:
+                        lcp = common_prefix_len(gen_str, after_str)
+                        if len(before_str) < lcp < c_end:
+                            c_start = lcp
+                if c_start is None:
+                    idx = after_str.find(anchor, len(before_str)) if anchor else -1
+                    if idx < 0 and anchor_s and anchor_s != anchor:
+                        idx = after_str.find(anchor_s, len(before_str))
+                    if idx < 0 and content_s and content_s != anchor_s:
+                        idx = after_str.find(content_s, len(before_str))
+                    if idx >= len(before_str):
+                        c_start = idx
+                    elif gen_str is not None:
+                        lcp = common_prefix_len(gen_str, after_str)
+                        if len(before_str) < lcp < c_end:
+                            c_start = lcp
+                if c_start is None:
+                    c_start = len(before_str)
+        else:
+            c_start, c_end = locate_fallback_assistant_span(
+                full_str,
+                norm_msgs,
+                i,
+                cursor,
+                rc=rc,
+                rc_s=rc_s,
+                content=content,
+                content_s=content_s,
+                has_tc=has_tc,
+                tc_anchor=tc_anchor,
+            )
+
+        if c_start is not None and c_end is not None and c_end > c_start:
+            char_spans.append((c_start, c_end))
+            cursor = max(cursor, c_end)
+
+    tok_spans: list[tuple[int, int]] = []
+    n_ids = len(full_ids)
+    for c_start, c_end in char_spans:
+        p_start = _encode_tokens(tok, full_str[:c_start]) if c_start > 0 else []
+        t_start = common_prefix_len(full_ids, p_start)
+        if c_end >= n_full:
+            t_end = n_ids
+        else:
+            p_end = _encode_tokens(tok, full_str[:c_end])
+            t_end = common_prefix_len(full_ids, p_end)
+            if t_end <= t_start:
+                t_end = min(n_ids, len(p_end))
+        if t_end > t_start:
+            tok_spans.append((t_start, t_end))
+    return tok_spans
+
+
 
 

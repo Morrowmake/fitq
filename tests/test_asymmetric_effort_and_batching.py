@@ -32,13 +32,13 @@ def _dummy_moe_settings():
     )
 
 
-def test_t6_moe_keep_widthmap_and_fixed_bits_decoupling(monkeypatch):
-    """t6 is capped at keep=512 on MoE widthmap AND fixed-bits / role-code MoE runs,
+def test_fq6_moe_keep_widthmap_and_fixed_bits_decoupling(monkeypatch):
+    """fq6 is capped at keep=512 on MoE widthmap AND fixed-bits / role-code MoE runs,
     while explicit --moe-keep 0 or explicit :EFFORT pins override it cleanly."""
-    assert "t6" in fq_wm.MOE_KEEP_CODES
-    assert fq_wm.MOE_KEEP_CODES == frozenset({"t3p5", "t4", "t5", "t6"})
+    assert "fq6" in fq_wm.MOE_KEEP_CODES
+    assert {"fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"}.issubset(fq_wm.MOE_KEEP_CODES)
 
-    # 1. Widthmap: routed t6 capped at keep=512; dense t6 stays keep=1024; explicit :2x pin stays keep=2048
+    # 1. Widthmap: routed fq6 capped at keep=512; dense fq6 stays keep=1024; explicit :keep2048 pin stays keep=2048
     st = _dummy_moe_settings()
     unit_roles = {
         "model.language_model.layers.0.self_attn.q_proj": "attn",
@@ -48,13 +48,13 @@ def test_t6_moe_keep_widthmap_and_fixed_bits_decoupling(monkeypatch):
         "model.language_model.layers.0.mlp.experts.1.down": "experts",
     }
     groups = {
-        "model.language_model.layers.0.self_attn.q_proj": "t6",
-        "model.language_model.layers.0.mlp.experts.0.gate_up": "t6",
-        "model.language_model.layers.0.mlp.experts.0.down": "t6:2x",
-        "model.language_model.layers.0.mlp.experts.1.gate_up": "6p",
-        "model.language_model.layers.0.mlp.experts.1.down": "t6:keep2048",
+        "model.language_model.layers.0.self_attn.q_proj": "fq6",
+        "model.language_model.layers.0.mlp.experts.0.gate_up": "fq6",
+        "model.language_model.layers.0.mlp.experts.0.down": "fq6:keep2048",
+        "model.language_model.layers.0.mlp.experts.1.gate_up": "6",
+        "model.language_model.layers.0.mlp.experts.1.down": "fq6:keep2048",
     }
-    base = CodeChoice("t4", resolve_effort("t4", "2x"))
+    base = CodeChoice("fq4", resolve_effort("fq4", "2x"))
     res_cap = fq_wm.resolve(
         groups, unit_roles, base, {}, allow_split=True, st=st, moe_keep=512, default_effort_override="2x"
     )
@@ -64,7 +64,7 @@ def test_t6_moe_keep_widthmap_and_fixed_bits_decoupling(monkeypatch):
     assert res_cap["model.language_model.layers.0.mlp.experts.0.down"].keep == 2048
     assert res_cap["model.language_model.layers.0.mlp.experts.1.down"].keep == 2048
 
-    # Explicit --moe-keep 0 leaves unpinned routed t6 at dense effort (1024 under 2x)
+    # Explicit --moe-keep 0 leaves unpinned routed fq6 at dense effort (1024 under 2x)
     res_uncap = fq_wm.resolve(
         groups, unit_roles, base, {}, allow_split=True, st=st, moe_keep=0, default_effort_override="2x"
     )
@@ -76,8 +76,8 @@ def test_t6_moe_keep_widthmap_and_fixed_bits_decoupling(monkeypatch):
         a = cli_args.parser().parse_args(
             ["--model", "m", "--out", "o", *argv]
         )
-        base_code = a.code or ("t" + str(a.bits).replace(".", "p"))
-        ch = CodeChoice(base_code, resolve_effort(base_code, a.effort), a.end, a.kernel)
+        base_code = a.code or ("fq" + str(a.bits).replace(".", "p"))
+        ch = CodeChoice(base_code, resolve_effort(base_code, a.effort), None, a.kernel)
         rc = cli_args.role_choices(a, ch, st)
         mk = cli_args.effective_moe_keep(a)
         explicit_role_exp_effort = any(
@@ -110,51 +110,54 @@ def test_t6_moe_keep_widthmap_and_fixed_bits_decoupling(monkeypatch):
     ctx_b6_k2k_mk0 = _build_ctx(["--bits", "6", "--effort", "keep2048", "--moe-keep", "0"])
     assert ctx_b6_k2k_mk0.choice_of("experts").keep == 2048
 
-    # --role-code experts=t6 (unpinned) gets capped to 512; experts=t6:keep1024 (pinned) keeps 1024
-    ctx_rc_unpin = _build_ctx(["--bits", "4", "--effort", "2x", "--role-code", "experts=t6"])
+    # --role-code experts=fq6 (unpinned) gets capped to 512; experts=fq6:keep1024 (pinned) keeps 1024
+    ctx_rc_unpin = _build_ctx(["--bits", "4", "--effort", "2x", "--role-code", "experts=fq6"])
     assert ctx_rc_unpin.moe_keep == 512
     assert ctx_rc_unpin.choice_of("experts").keep == 512
-    ctx_rc_pin = _build_ctx(["--bits", "4", "--effort", "2x", "--role-code", "experts=t6:keep1024"])
+    ctx_rc_pin = _build_ctx(["--bits", "4", "--effort", "2x", "--role-code", "experts=fq6:keep1024"])
     assert ctx_rc_pin.moe_keep == 0
     assert ctx_rc_pin.choice_of("experts").keep == 1024
 
-    # Planted-fault RED control: removing t6 from MOE_KEEP_CODES breaks routed t6 keep cap
-    monkeypatch.setattr(fq_wm, "MOE_KEEP_CODES", frozenset({"t3p5", "t4", "t5"}))
+    # Planted-fault RED control: removing fq6 from MOE_KEEP_CODES breaks routed fq6 keep cap
+    monkeypatch.setattr(fq_wm, "MOE_KEEP_CODES", frozenset({"fq3p5", "fq4", "fq5"}))
     monkeypatch.setattr(fq_wm, "_MOE_KEEP_CACHE", {})
-    c_t6_1x = CodeChoice("t6", "1x")
-    assert fq_wm.apply_moe_keep(c_t6_1x, 512).keep == 1024  # RED control: uncapped when t6 omitted!
+    c_fq6_1x = CodeChoice("fq6", "1x")
+    assert fq_wm.apply_moe_keep(c_fq6_1x, 512).keep == 1024  # RED control: uncapped when fq6 omitted!
 
 
 def test_asymmetric_arm_c_constrained_effort_table():
-    """Arm C-constrained under --quality max / --effort 2x resolves exact (keep, constrained)
-    for all 7 codes (t2..t6) on both routed experts and dense layers, with explicit overrides intact."""
+    """FITQ 2.0 effort resolution under --effort 2x resolves exact (keep, constrained)
+    for FITQ 2.0 codes on both routed experts and dense layers, with explicit overrides intact."""
     st = _dummy_moe_settings()
     expected_dense = {
-        "t2": (2048, "constrained"),
-        "t2p5": (1024, "constrained"),
-        "t3": (512, "constrained"),
-        "t3p5": (1024, "constrained"),
-        "t4": (1024, "constrained"),
-        "t5": (1024, "constrained"),
-        "t6": (1024, "constrained"),
+        "fq1": (1024, "constrained"),
+        "fq1p5": (512, "constrained"),
+        "fq2": (1024, "constrained"),
+        "fq3": (1024, "constrained"),
+        "fq3p5": (1024, "constrained"),
+        "fq4": (1024, "constrained"),
+        "fq5": (1024, "constrained"),
+        "fq6": (1024, "constrained"),
     }
     expected_routed = {
-        "t2": (2048, "constrained"),
-        "t2p5": (1024, "constrained"),
-        "t3": (512, "constrained"),
-        "t3p5": (512, "constrained"),
-        "t4": (512, "constrained"),
-        "t5": (512, "constrained"),
-        "t6": (512, "constrained"),
+        "fq1": (1024, "constrained"),
+        "fq1p5": (512, "constrained"),
+        "fq2": (1024, "constrained"),
+        "fq3": (1024, "constrained"),
+        "fq3p5": (512, "constrained"),
+        "fq4": (512, "constrained"),
+        "fq5": (512, "constrained"),
+        "fq6": (512, "constrained"),
     }
     width_tokens = {
-        "t2": "2",
-        "t2p5": "2.5",
-        "t3": "3",
-        "t3p5": "3.5",
-        "t4": "4",
-        "t5": "t5",
-        "t6": "t6",
+        "fq1": "fq1",
+        "fq1p5": "fq1p5",
+        "fq2": "2",
+        "fq3": "3",
+        "fq3p5": "3.5",
+        "fq4": "4",
+        "fq5": "fq5",
+        "fq6": "fq6",
     }
 
     unit_roles = {}
@@ -167,7 +170,7 @@ def test_asymmetric_arm_c_constrained_effort_table():
         groups[du] = wtok
         groups[eu] = wtok
 
-    base = CodeChoice("t4", resolve_effort("t4", "2x"))
+    base = CodeChoice("fq4", resolve_effort("fq4", "2x"))
     resolved = fq_wm.resolve(
         groups, unit_roles, base, {}, allow_split=True, st=st, moe_keep=512, default_effort_override="2x"
     )
@@ -179,34 +182,28 @@ def test_asymmetric_arm_c_constrained_effort_table():
         ce = resolved[eu]
         assert (cd.keep, cd.end) == expected_dense[cname], f"dense {cname}: got {(cd.keep, cd.end)}"
         assert (ce.keep, ce.end) == expected_routed[cname], f"routed {cname}: got {(ce.keep, ce.end)}"
-        assert cd.end != "widened" and ce.end != "widened"
-        # Also verify driver primary choice resolution for every code under --effort 2x
+        assert cd.end == "constrained" and ce.end == "constrained"
         cp = CodeChoice(cname, resolve_effort(cname, "2x"))
         assert (cp.keep, cp.end) == expected_dense[cname]
         checked += 1
-    assert checked == 7
+    assert checked == 8
 
     # Explicit overrides remain deterministic & predictable
-    assert CodeChoice("t4", effort="2x").keep == 2048  # direct CodeChoice stays literal spec 2x
-    assert CodeChoice("t3", effort=resolve_effort("t3", "1x")).keep == 128
-    assert CodeChoice("t3", effort=resolve_effort("t3", "2x"), end="widened").end == "widened"
-    assert CodeChoice("t3", effort=resolve_effort("t3", "keep256")).keep == 256
-    assert CodeChoice("t4", effort=resolve_effort("t4", "keep2048")).keep == 2048
+    assert CodeChoice("fq3", effort=resolve_effort("fq3", "keep256")).keep == 256
+    assert CodeChoice("fq4", effort=resolve_effort("fq4", "keep2048")).keep == 2048
 
-    # Role-code without :EFFORT inherits Arm C-constrained under --effort 2x
+    # Role-code without :EFFORT inherits resolved effort under --effort 2x
     a = cli_args.parser().parse_args(
-        ["--model", "m", "--out", "o", "--bits", "4", "--effort", "2x", "--role-code", "attn=t3"]
+        ["--model", "m", "--out", "o", "--bits", "4", "--effort", "2x", "--role-code", "attn=fq3"]
     )
-    ch4 = CodeChoice("t4", resolve_effort("t4", a.effort))
+    ch4 = CodeChoice("fq4", resolve_effort("fq4", a.effort))
     rc = cli_args.role_choices(a, ch4, st)
-    assert rc["attn"].name == "t3" and rc["attn"].keep == 512 and rc["attn"].end == "constrained"
+    assert rc["attn"].name == "fq3" and rc["attn"].keep == 1024 and rc["attn"].end == "constrained"
 
-    # Planted-fault RED control: widening t3 or giving dense t4 keep=2048 fails Arm C-constrained check
-    assert ASYM_MAX_EFFORT["t3"] == "4x"
-    bad_t3 = CodeChoice("t3", "4x", end="widened")
-    assert (bad_t3.keep, bad_t3.end) != expected_routed["t3"]  # RED control
-    bad_t4 = CodeChoice("t4", "2x")
-    assert (bad_t4.keep, bad_t4.end) != expected_dense["t4"]  # RED control
+    # Planted-fault RED control: explicit keep2048 differs from default 1x dense effort
+    assert ASYM_MAX_EFFORT["fq4"] == "1x"
+    bad_fq4 = CodeChoice("fq4", "keep2048")
+    assert (bad_fq4.keep, bad_fq4.end) != expected_dense["fq4"]  # RED control
 
 
 @needs_trellis_encoder
@@ -223,17 +220,17 @@ def test_codechoice_value_equality_grouping_and_planted_fault_red(monkeypatch):
     H2 = torch.eye(n, device=dev)
 
     # Distinct CodeChoice objects with identical parameters
-    c1 = CodeChoice("t4", effort="keep128", kernel="generic")
-    c2 = CodeChoice("t4", effort="keep128", kernel="generic")
+    c1 = CodeChoice("fq4", effort="keep128", kernel="generic")
+    c2 = CodeChoice("fq4", effort="keep128", kernel="generic")
     assert c1 is not c2
     assert c1.batch_key() == c2.batch_key()
 
-    # Equivalent keep via different effort spellings (1x vs keep1024 on t4) also share batch_key
-    c_1x = CodeChoice("t4", effort="1x", kernel="generic")
-    c_k1k = CodeChoice("t4", effort="keep1024", kernel="generic")
+    # Equivalent keep via different effort spellings (1x vs keep1024 on fq4) also share batch_key
+    c_1x = CodeChoice("fq4", effort="1x", kernel="generic")
+    c_k1k = CodeChoice("fq4", effort="keep1024", kernel="generic")
     assert c_1x.batch_key() == c_k1k.batch_key()
     # Different keep MUST NOT share batch_key
-    c_k512 = CodeChoice("t4", effort="keep512", kernel="generic")
+    c_k512 = CodeChoice("fq4", effort="keep512", kernel="generic")
     assert c_k512.batch_key() != c_k1k.batch_key()
 
     # Track encode call count and tile batch sizes on _TileTrellisQuantizer.quantize_many
@@ -287,7 +284,7 @@ def test_codechoice_value_equality_grouping_and_planted_fault_red(monkeypatch):
     assert torch.equal(res_diff_cls["m2"].states, res_batched["m2"].states)
 
     # 3. Different keeps MUST NOT merge into the same batch
-    c_diff = CodeChoice("t4", effort="keep64", kernel="generic")
+    c_diff = CodeChoice("fq4", effort="keep64", kernel="generic")
     calls.clear()
     round_items(
         [
@@ -346,8 +343,8 @@ def test_round_experts_cross_chunk_batching_and_saved_gap_bit_exact(monkeypatch)
     w = torch.full((32, 2), 0.5, dtype=torch.float32)
     rec_calls = [(x, idx, w)]
 
-    c_t6 = CodeChoice("t6", effort="keep64", kernel="generic")
-    c_t3 = CodeChoice("t3", effort="keep64", kernel="generic")
+    c_t6 = CodeChoice("fq6", effort="keep64", kernel="generic")
+    c_t3 = CodeChoice("fq3", effort="keep64", kernel="generic")
     st = _dummy_moe_settings()
     pfx = "model.language_model.layers.0."
     wchoice = {}
@@ -440,11 +437,11 @@ def test_round_experts_cross_chunk_batching_and_saved_gap_bit_exact(monkeypatch)
 def test_scale_floor_amp_guard_planted_fault_still_red():
     """Fast scale_floor_amp guard skips FP64 math on normal rows while still raising ValueError on a floored tiny row."""
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    cc = CodeChoice("t4", effort="keep64", kernel="generic")
+    cc = CodeChoice("fq4", effort="keep64", kernel="generic")
     q = cc.quantizer("tiny_floor_test")
     W = torch.randn(16, 16, dtype=torch.float32, device=dev)
     W[3, :] = 0.0
-    W[3, 0] = 1e-7  # non-zero tiny row whose fp16 RMS rounds to 0 -> hits SCALE_FLOOR
+    W[3, 0] = 2.0**-149  # non-zero tiny row whose fp32 RMS rounds to 0 -> hits SCALE_FLOOR
     H = torch.eye(16, dtype=torch.float32, device=dev)
     q.fit(W, H)
     q.fit_group(W, 0)

@@ -1,0 +1,331 @@
+{
+  "format": "fitq-model/1",
+  "name": "hy_v4_vl",
+  "describes": "Tencent Hy4 (774B). Gated MLA with DSA IndexCache (21 full and 57 shared indexers), four identity hyper-connection streams, a dense first layer and 77 direct top-8 MoE layers with 256 routed experts and one shared expert. Includes the ViT and DFly drafter.",
+  "match": {
+    "model_type": [
+      "hy_v4_vl"
+    ]
+  },
+  "prefix": "model.",
+  "roles": [
+    {
+      "role": "vision",
+      "match": "^vit\\.",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "^model\\.dfly_layers\\.",
+      "kind": "exact"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|linear_gate|o_proj)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "indexer",
+      "match": "{layer}self_attn\\.indexer\\.(wq_b|wk)\\.weight$",
+      "kind": "packed",
+      "layer_types": [
+        "full"
+      ]
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}self_attn\\.indexer\\.weights_proj\\.weight$",
+      "kind": "exact",
+      "layer_types": [
+        "full"
+      ]
+    },
+    {
+      "role": "norms",
+      "match": "{layer}self_attn\\.indexer\\.k_norm\\.(weight|bias)$",
+      "kind": "exact",
+      "layer_types": [
+        "full"
+      ]
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}self_attn\\.learnable_sink_param$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(input_layernorm|post_attention_layernorm|self_attn\\.(q_a_layernorm|kv_a_layernorm))\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}mlp\\.shared_experts\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}mlp\\.experts\\.(gate_up_proj|down_proj)$",
+      "kind": "packed"
+    },
+    {
+      "role": "router",
+      "match": "{layer}mlp\\.gate\\.(weight|e_score_correction_bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}hc_(attn|mlp)_layer\\.hc_pre\\.hc_(base|fn|scale)$",
+      "kind": "exact"
+    },
+    {
+      "role": "mixer_final",
+      "match": "{prefix}hc_head\\.hc_head_(base|fn|scale)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed_tokens\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    }
+  ],
+  "linear_roles": {
+    "self_attn.q_a_proj": "attn",
+    "self_attn.q_b_proj": "attn",
+    "self_attn.kv_a_proj_with_mqa": "attn",
+    "self_attn.kv_b_proj": "attn",
+    "self_attn.linear_gate": "attn",
+    "self_attn.o_proj": "attn",
+    "mlp.gate_proj": "mlp",
+    "mlp.up_proj": "mlp",
+    "mlp.down_proj": "mlp",
+    "mlp.shared_experts.gate_proj": "shared",
+    "mlp.shared_experts.up_proj": "shared",
+    "mlp.shared_experts.down_proj": "shared",
+    "self_attn.indexer.wq_b": "indexer",
+    "self_attn.indexer.wk": "indexer",
+    "self_attn.indexer.weights_proj": "exact_misc"
+  },
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": [
+      "mlp.shared_experts.gate_proj",
+      "mlp.shared_experts.up_proj"
+    ]
+  },
+  "engine_groups": [
+    [
+      "self_attn.q_a_proj",
+      "self_attn.kv_a_proj_with_mqa",
+      "self_attn.linear_gate"
+    ],
+    [
+      "mlp.gate_proj",
+      "mlp.up_proj"
+    ],
+    [
+      "mlp.shared_experts.gate_proj",
+      "mlp.shared_experts.up_proj"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "self_attn.q_a_proj": "mla_in",
+      "self_attn.kv_a_proj_with_mqa": "mla_in",
+      "self_attn.linear_gate": "mla_in",
+      "self_attn.q_b_proj": "mla_q",
+      "self_attn.kv_b_proj": "mla_kv",
+      "self_attn.o_proj": "attn_out",
+      "mlp.gate_proj": "mlp_in",
+      "mlp.up_proj": "mlp_in",
+      "mlp.down_proj": "mlp_out",
+      "mlp.shared_experts.gate_proj": "sh_in",
+      "mlp.shared_experts.up_proj": "sh_in",
+      "mlp.shared_experts.down_proj": "sh_out",
+      "self_attn.indexer.wq_b": "idx",
+      "self_attn.indexer.wk": "idx"
+    }
+  },
+  "architecture": {
+    "code_path": "hy_v4_vl",
+    "transformers_module": null,
+    "classes": {
+      "layer": "HyV4Block",
+      "norm": "HyV4FlashRMSNorm",
+      "rotary": null,
+      "inmemory_model": null
+    },
+    "text_config": "text_config",
+    "layer_types": {
+      "full": "create_causal_mask",
+      "shared": "create_causal_mask"
+    },
+    "moe": true,
+    "experts": {
+      "module": "mlp.experts",
+      "router": "mlp.gate",
+      "layout": "fused_gate_up",
+      "gate_grad": "module"
+    },
+    "routers": {
+      "HyV4FlashTopKRouter": "sigmoid_bias_group_topk_scaled"
+    },
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": null,
+    "no_grad_linears": [
+      "self_attn.indexer.wq_b",
+      "self_attn.indexer.wk",
+      "self_attn.indexer.weights_proj"
+    ],
+    "inmemory": false,
+    "carry_stream": {
+      "kind": "hc",
+      "extra_width": "3 * get('index_topk', 0)",
+      "hc_mult_keys": [
+        "hc_mult"
+      ]
+    },
+    "fp32_params": [
+      "hc_attn_layer.hc_pre.hc_base",
+      "hc_attn_layer.hc_pre.hc_fn",
+      "hc_attn_layer.hc_pre.hc_scale",
+      "hc_mlp_layer.hc_pre.hc_base",
+      "hc_mlp_layer.hc_pre.hc_fn",
+      "hc_mlp_layer.hc_pre.hc_scale",
+      "self_attn.learnable_sink_param",
+      "mlp.gate.e_score_correction_bias",
+      "self_attn.indexer.k_norm.weight",
+      "self_attn.indexer.k_norm.bias"
+    ],
+    "layer_types_key": "indexer_types"
+  },
+  "tp_sharding": {
+    "col_sharded": [],
+    "row_sharded": [
+      ".linear_gate",
+      ".wq_b"
+    ],
+    "replicated": [
+      "self_attn.q_a_proj",
+      "self_attn.kv_a_proj_with_mqa",
+      "self_attn.indexer.wk",
+      "self_attn.indexer.weights_proj"
+    ]
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "n_routed_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "dfly_num_hidden_layers",
+      "num_nextn_predict_layers"
+    ]
+  },
+  "recipe": {
+    "rot_in_max": 1024
+  },
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": null,
+    "turn_start": "<｜hy_start:opensource｜>",
+    "turn_end": "<｜hy_end:opensource｜>",
+    "roles": {
+      "system": "system<｜hy_middle:opensource｜>",
+      "user": "user<｜hy_middle:opensource｜>",
+      "assistant": "assistant<｜hy_middle:opensource｜>",
+      "tool": "tool<｜hy_middle:opensource｜>"
+    },
+    "think_start": "<think:opensource>",
+    "think_end": "</think:opensource>",
+    "tool_call": {
+      "syntax": "hy4_xml_args",
+      "start": "<tool_call:opensource>",
+      "end": "</tool_call:opensource>",
+      "arg_key": [
+        "<arg_key:opensource>",
+        "</arg_key:opensource>"
+      ],
+      "arg_value": [
+        "<arg_value:opensource>",
+        "</arg_value:opensource>"
+      ],
+      "tools_start": "<tool_calls:opensource>",
+      "tools_end": "</tool_calls:opensource>",
+      "response": [
+        "<tool_response:opensource>",
+        "</tool_response:opensource>"
+      ]
+    },
+    "stop": [
+      "<｜hy_end:opensource｜>"
+    ],
+    "thinking_switch": null,
+    "effort_switch": {
+      "name": "reasoning_effort",
+      "values": [
+        "no_think",
+        "high"
+      ],
+      "default": "high"
+    }
+  },
+  "sampling": {
+    "thinking": {
+      "temperature": 0.9,
+      "top_p": 1.0,
+      "top_k": 0,
+      "presence_penalty": 0.0
+    },
+    "template_kwargs": {
+      "reasoning_effort": "high"
+    },
+    "source": "generation_config.json of tencent/Hy4 (temperature 0.9, top_p 1, top_k -1); chat_template.jinja reasoning_effort high | no_think (default high)."
+  },
+  "memory": {
+    "kv_bytes_per_token": "2 * (num_hidden_layers * (kv_lora_rank + qk_rope_head_dim) + count('full') * index_head_dim)",
+    "kv_bytes_per_token_check": {
+      "bytes": 95232,
+      "source": "78 BF16 MLA latents with rotary keys (512 + 64) and 21 BF16 full indexer keys (128)."
+    },
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "vit.",
+        "model.dfly_layers."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "kv_replicated": true,
+    "state_gib_per_seq": 0
+  },
+  "verified": false
+}

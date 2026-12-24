@@ -1,0 +1,363 @@
+{
+  "format": "fitq-model/1",
+  "name": "ernie55_flash",
+  "describes": "ERNIE 5.5 Flash Preview BF16. Hybrid HCA/MLA-DSA, virtual head mixing, Sinkhorn streams and latent SiTU experts. DSpark weights preserved exactly.",
+  "match": {
+    "model_type": [
+      "ernie5_5_moe"
+    ]
+  },
+  "prefix": "model.",
+  "roles": [
+    {
+      "role": "mtp",
+      "match": "{prefix}mtp\\.((feature_norm|feature_projection|confidence_head\\.projection|markov_head\\.markov_w[12]|norm)\\.weight|mhc_contract\\.hc_head_(fn|scale|base))$",
+      "kind": "exact"
+    },
+    {
+      "role": "mixer_final",
+      "match": "{prefix}(mhc_contract\\.hc_head_(fn|scale|base)|lm_head\\.multimax_(ranges|ts))$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}(self_attention|mlp)_hyper_connection\\.(alpha_(pre|post|res)|bias|mapping_proj\\.weight)$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "{prefix}mtp\\.\\d+\\.(self_attention|mlp)_hyper_connection\\.(alpha_(pre|post|res)|bias|mapping_proj\\.weight)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(input_layernorm|post_attention_layernorm|self_attn\\.(q|kv)_layernorm|block_sparse_moe\\.latent_norm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "{prefix}mtp\\.\\d+\\.(input_layernorm|post_attention_layernorm|self_attn\\.(q|kv)_layernorm|block_sparse_moe\\.latent_norm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}self_attn\\.(linear_o_group_proj|vha_postmix_[UV]|core_attention\\.attn_sink)$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "{prefix}mtp\\.\\d+\\.self_attn\\.(linear_o_group_proj|vha_postmix_[UV]|core_attention\\.attn_sink)$",
+      "kind": "exact"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.(linear_q_(down|up)_proj|linear_kv_proj|gate_proj|o_proj)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "{prefix}mtp\\.\\d+\\.self_attn\\.(linear_q_(down|up)_proj|linear_kv_proj|gate_proj|o_proj)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.((q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)|core_attention\\.compressor\\.linear_w(kv|gate))\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}self_attn\\.((q|kv)_a_layernorm|core_attention\\.compressor\\.norm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}self_attn\\.core_attention\\.(compressor\\.ape|softmax_offset|indexer\\.(k_norm\\.(bias|weight)|(wk|wq_b|weights_proj)\\.weight))$",
+      "kind": "exact"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}block_sparse_moe\\.(fc[12]_latent_proj|shared_experts\\.w[123])\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "{prefix}mtp\\.\\d+\\.block_sparse_moe\\.(fc[12]_latent_proj|shared_experts\\.w[123])\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}block_sparse_moe\\.experts\\.\\d+\\.w[123]\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "{prefix}mtp\\.\\d+\\.block_sparse_moe\\.experts\\.\\d+\\.w[123]\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "router",
+      "match": "{layer}block_sparse_moe\\.(e_score_correction_bias|gate\\.(weight(_1)?|routed_scaling_factor_param))$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "{prefix}mtp\\.\\d+\\.block_sparse_moe\\.(e_score_correction_bias|gate\\.(weight(_1)?|routed_scaling_factor_param))$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed_tokens\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    }
+  ],
+  "linear_roles": {
+    "self_attn.linear_q_down_proj": "attn",
+    "self_attn.linear_kv_proj": "attn",
+    "self_attn.q_a_proj": "attn",
+    "self_attn.kv_a_proj_with_mqa": "attn",
+    "self_attn.linear_q_up_proj": "attn",
+    "self_attn.gate_proj": "attn",
+    "self_attn.q_b_proj": "attn",
+    "self_attn.kv_b_proj": "attn",
+    "self_attn.o_proj": "attn",
+    "self_attn.core_attention.compressor.linear_wkv": "attn",
+    "self_attn.core_attention.compressor.linear_wgate": "attn",
+    "mlp.gate_proj": "mlp",
+    "mlp.up_proj": "mlp",
+    "mlp.down_proj": "mlp",
+    "block_sparse_moe.shared_experts.w1": "shared",
+    "block_sparse_moe.shared_experts.w3": "shared",
+    "block_sparse_moe.shared_experts.w2": "shared",
+    "block_sparse_moe.fc1_latent_proj": "shared",
+    "block_sparse_moe.fc2_latent_proj": "shared",
+    "self_attn.core_attention.indexer.wk": "exact_misc",
+    "self_attn.core_attention.indexer.wq_b": "exact_misc",
+    "self_attn.core_attention.indexer.weights_proj": "exact_misc"
+  },
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": [
+      "block_sparse_moe.shared_experts.w1",
+      "block_sparse_moe.shared_experts.w3"
+    ]
+  },
+  "engine_groups": [
+    [
+      "self_attn.linear_q_down_proj",
+      "self_attn.linear_kv_proj"
+    ],
+    [
+      "self_attn.q_a_proj",
+      "self_attn.kv_a_proj_with_mqa"
+    ],
+    [
+      "self_attn.linear_q_up_proj",
+      "self_attn.gate_proj"
+    ],
+    [
+      "self_attn.core_attention.compressor.linear_wkv",
+      "self_attn.core_attention.compressor.linear_wgate"
+    ],
+    [
+      "mlp.gate_proj",
+      "mlp.up_proj"
+    ],
+    [
+      "block_sparse_moe.shared_experts.w1",
+      "block_sparse_moe.shared_experts.w3"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "self_attn.linear_q_down_proj": "mla_in",
+      "self_attn.linear_kv_proj": "mla_in",
+      "self_attn.q_a_proj": "mla_in",
+      "self_attn.kv_a_proj_with_mqa": "mla_in",
+      "self_attn.linear_q_up_proj": "mla_q",
+      "self_attn.gate_proj": "mla_q",
+      "self_attn.q_b_proj": "mla_q",
+      "self_attn.kv_b_proj": "mla_kv",
+      "self_attn.o_proj": "attn_out",
+      "self_attn.core_attention.compressor.linear_wkv": "comp",
+      "self_attn.core_attention.compressor.linear_wgate": "comp",
+      "mlp.gate_proj": "mlp_in",
+      "mlp.up_proj": "mlp_in",
+      "mlp.down_proj": "mlp_out",
+      "block_sparse_moe.shared_experts.w1": "sh_in",
+      "block_sparse_moe.shared_experts.w3": "sh_in",
+      "block_sparse_moe.shared_experts.w2": "sh_out",
+      "block_sparse_moe.fc1_latent_proj": "sh_in",
+      "block_sparse_moe.fc2_latent_proj": "sh_out"
+    },
+    "group_patterns": []
+  },
+  "architecture": {
+    "code_path": "ernie55_flash",
+    "transformers_module": null,
+    "classes": {
+      "layer": "ErnieBlock",
+      "norm": "RMSNormFP32",
+      "rotary": null,
+      "inmemory_model": null
+    },
+    "text_config": null,
+    "layer_types": {
+      "compressed_attention": "create_causal_mask",
+      "sparse_attention": "create_causal_mask"
+    },
+    "default_layer_type": "compressed_attention",
+    "moe": true,
+    "experts": {
+      "module": "block_sparse_moe.experts",
+      "router": "block_sparse_moe.gate",
+      "layout": "per_expert_checkpoint",
+      "gate_grad": "module",
+      "dispatch": "f32_loop"
+    },
+    "routers": {
+      "ErnieGate": "ernie_split"
+    },
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": null,
+    "no_grad_linears": [
+      "self_attn.core_attention.indexer.wk",
+      "self_attn.core_attention.indexer.wq_b",
+      "self_attn.core_attention.indexer.weights_proj"
+    ],
+    "inmemory": false,
+    "carry_stream": {
+      "kind": "custom_packed",
+      "hc_mult_keys": [
+        "hc_mult"
+      ]
+    },
+    "fp32_params": [
+      "mlp_hyper_connection.mapping_proj.weight",
+      "mlp_hyper_connection.bias",
+      "mlp_hyper_connection.alpha_pre",
+      "mlp_hyper_connection.alpha_post",
+      "mlp_hyper_connection.alpha_res",
+      "self_attention_hyper_connection.mapping_proj.weight",
+      "self_attention_hyper_connection.bias",
+      "self_attention_hyper_connection.alpha_pre",
+      "self_attention_hyper_connection.alpha_post",
+      "self_attention_hyper_connection.alpha_res",
+      "self_attn.core_attention.attn_sink",
+      "self_attn.core_attention.compressor.ape",
+      "block_sparse_moe.gate.weight",
+      "block_sparse_moe.gate.weight_1",
+      "block_sparse_moe.e_score_correction_bias",
+      "block_sparse_moe.gate.routed_scaling_factor_param"
+    ],
+    "layer_types_key": "compress_ratios"
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "n_routed_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "num_nextn_predict_layers"
+    ]
+  },
+  "recipe": {
+    "rot_in_max": 1024
+  },
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": null,
+    "turn_start": null,
+    "turn_end": null,
+    "roles": {},
+    "think_start": "<think>",
+    "think_end": "</think>",
+    "tool_call": null,
+    "stop": [],
+    "thinking_switch": null,
+    "effort_switch": null
+  },
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 0,
+      "presence_penalty": 0.0
+    },
+    "source": "ERNIE 5.5 Flash Preview generation_config.json"
+  },
+  "memory": {
+    "kv_bytes_per_token": "(num_hidden_layers - count(128)) * (hybrid_mla_kv_lora_rank + hybrid_mla_qk_rope_head_dim + index_head_dim) * 2 + count(128) * head_dim * 2 // 128",
+    "kv_bytes_per_token_check": {
+      "bytes": 8744,
+      "source": "Six sparse layers plus 37 compressed layers in BF16."
+    },
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "model.mtp."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "kv_replicated": true,
+    "state_gib_per_seq": 0.0045166015625
+  },
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [
+      ".o_proj",
+      ".down_proj",
+      ".w2"
+    ],
+    "row_sharded": [
+      ".q_b_proj",
+      ".kv_b_proj",
+      ".linear_q_up_proj",
+      ".w1",
+      ".w3",
+      "mlp.gate_proj",
+      "mlp.up_proj",
+      "self_attn.gate_proj",
+      "self_attn.core_attention.indexer.wq_b"
+    ],
+    "replicated": [
+      "self_attn.linear_q_down_proj",
+      "self_attn.linear_kv_proj",
+      "self_attn.q_a_proj",
+      "self_attn.kv_a_proj_with_mqa",
+      "self_attn.core_attention.compressor.linear_wkv",
+      "self_attn.core_attention.compressor.linear_wgate",
+      "self_attn.core_attention.indexer.wk",
+      "self_attn.core_attention.indexer.weights_proj",
+      "block_sparse_moe.fc1_latent_proj",
+      "block_sparse_moe.fc2_latent_proj"
+    ]
+  }
+}

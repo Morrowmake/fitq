@@ -24,8 +24,10 @@ RESUME_HINT = "Interrupted cleanly — re-run the same command to resume from yo
 _SHM_LOCK = threading.Lock()
 _SHM_ENTRIES: dict[Path, Callable[[], None] | None] = {}
 _SHM_BASE_PREFIX = "fitq-"
+_SHM_CAPSHARD_PREFIX = "fitq_capshard_"
 FITQ_SHM_OWNER_FILE = ".fitq_owner.json"
 _SHM_DIR_RE = re.compile(r"^fitq-([a-z0-9_]+)-(\d+)-([a-zA-Z0-9_-]+)$")
+_SHM_CAPSHARD_PID_RE = re.compile(r"^fitq_capshard_(\d+)(?:_.*)?$")
 
 _LINEAR_ATTN_KEYS: tuple[str, ...] = (
     "linear_num_value_heads",
@@ -73,8 +75,12 @@ def _is_truthy_config_val(val: Any) -> bool:
     return True
 
 
+def fast_gdn_requested() -> bool:
+    return os.environ.get("FITQ_FAST_GDN", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
 def format_fast_kernel_speedup_tip(st: Any = None, cfg_json: dict | None = None) -> str | None:
-    """Return a friendly 1-line speedup tip if a linear-attention/SSM/short-conv model lacks ``fla`` or ``causal_conv1d``."""
+    """Explain the reference path when built-in kernels are unavailable."""
     mem = (getattr(st, "memory", None) if st is not None else None) or {}
     arch = (getattr(st, "arch", None) if st is not None else None) or {}
     extra_rec_lt = frozenset(str(x).lower() for x in (mem.get("recurrent_layer_types") or ()))
@@ -83,8 +89,7 @@ def format_fast_kernel_speedup_tip(st: Any = None, cfg_json: dict | None = None)
         s = str(lt).lower()
         return s in extra_rec_lt or any(tok in s for tok in _RECURRENT_LAYER_TOKENS)
 
-    needs_fla = False
-    needs_cc1d = False
+    needs_kernel = False
 
     if isinstance(cfg_json, dict):
         tc_key = arch.get("text_config")
@@ -98,46 +103,30 @@ def format_fast_kernel_speedup_tip(st: Any = None, cfg_json: dict | None = None)
         if isinstance(tc, dict):
             ltypes = tc.get("layer_types")
             if isinstance(ltypes, list) and any(_is_rec_lt(lt) for lt in ltypes):
-                needs_fla = needs_cc1d = True
+                needs_kernel = True
             if any(tc.get(k) is not None for k in (*_LINEAR_ATTN_KEYS, *_SSM_KEYS)):
-                needs_fla = needs_cc1d = True
+                needs_kernel = True
             for k, v in tc.items():
                 kl = str(k).lower()
                 if not _is_truthy_config_val(v):
                     continue
                 if any(tok in kl for tok in _RECURRENT_KEY_TOKENS):
-                    needs_fla = needs_cc1d = True
+                    needs_kernel = True
                 if kl in _CONV1D_KEYS:
-                    needs_cc1d = True
+                    needs_kernel = True
 
     if st is not None:
         arch_lt = arch.get("layer_types") or {}
         if any(_is_rec_lt(k) for k in arch_lt) or extra_rec_lt:
-            needs_fla = needs_cc1d = True
+            needs_kernel = True
         if arch.get("conv_mask"):
-            needs_cc1d = True
+            needs_kernel = True
 
-    if not needs_fla and not needs_cc1d:
+    if not needs_kernel or not fast_gdn_requested() or _module_spec_present("triton"):
         return None
-    missing: list[str] = []
-    if needs_fla and not _module_spec_present("fla"):
-        missing.append("flash-linear-attention")
-    if needs_cc1d and not _module_spec_present("causal_conv1d"):
-        missing.append("causal-conv1d")
-    if not missing:
-        return None
-    missing_str = " and ".join(missing)
-    if needs_fla:
-        return (
-            f"Tip: this model uses linear-attention / recurrent (DeltaNet/KDA/Mamba) layers and optional fast-kernel "
-            f"package(s) ({missing_str}) are not installed — PyTorch fallback works but is significantly slower; "
-            f"installing `pip install flash-linear-attention causal-conv1d` speeds up linear-attention calibration "
-            f"~5-6x and cuts VRAM ~45%."
-        )
     return (
-        f"Tip: this model uses causal 1D short-convolution / SSM layers and optional fast-kernel package "
-        f"({missing_str}) is not installed — PyTorch fallback works but is slower; "
-        f"installing `pip install causal-conv1d` speeds up calibration and evaluation."
+        "Tip: Triton is missing. PyTorch fallback for linear attention or causal convolution "
+        "may use more memory and run slower. Install Triton for supported GPUs with `pip install triton`."
     )
 
 
@@ -237,110 +226,8 @@ class RollingProgress:
         return ", ".join(parts)
 
 
-def format_preflight_summary(
-    plan: dict[str, Any],
-    *,
-    info: dict[str, Any] | None = None,
-    smi_gpus: dict[str, tuple[int, tuple[int, int]]] | None = None,
-    expert_source: str = "auto",
-    offload_experts: str = "auto",
-    pack_mode: str = "pack",
-    stream_wave_size: str = "auto",
-    clean_shard: str = "auto",
-    shm_root: Path = Path("/dev/shm"),
-) -> str:
-    """Build a crisp 5-line plain-English pre-flight summary card printed before Stage 0 starts."""
-    info = info or {}
-    model_name = Path(str(plan.get("model") or "model")).name
-    n_layers = int(info.get("n_layers") or 0)
-    arch_bits: list[str] = []
-    if n_layers > 0:
-        arch_bits.append(f"{n_layers} layers")
-    if plan.get("moe"):
-        n_exp = int(info.get("n_experts") or 0)
-        arch_bits.append(f"MoE {n_exp}E" if n_exp > 0 else "MoE")
-    if plan.get("looped"):
-        arch_bits.append("looped")
-    arch_str = f" ({', '.join(arch_bits)})" if arch_bits else ""
-
-    sizing = plan.get("sizing") or {}
-    est_gb = sizing.get("predicted_gb")
-    if est_gb is None and plan.get("total_params"):
-        bpw = float(sizing.get("predicted_bpw") or sizing.get("target_bpw") or sizing.get("bits") or 4.0)
-        est_gb = float(plan["total_params"]) * (bpw / 8.0) * 1.04 / 1e9
-    est_str = f"~{float(est_gb):.1f} GB" if est_gb is not None else "unknown size"
-    bpw_val = sizing.get("predicted_bpw") or sizing.get("target_bpw") or sizing.get("bits")
-    tgt_str = f"{float(bpw_val):.2f} bpw, {est_str}" if bpw_val is not None else est_str
-    line1 = f"[fitq preflight] Model: {model_name}{arch_str} | target: {tgt_str} | quality={plan.get('quality', 'max')}"
-
-    gpus = [str(g) for g in (plan.get("gpus") or ())]
-    if gpus and smi_gpus:
-        vrams = [smi_gpus[g][0] for g in gpus if g in smi_gpus]
-        vram_tag = f" ({min(vrams) / (1 << 30):.0f} GiB VRAM)" if vrams else ""
-        hw_gpu = f"{len(gpus)}x GPU [{','.join(gpus)}]{vram_tag}"
-    elif gpus:
-        hw_gpu = f"{len(gpus)}x GPU [{','.join(gpus)}]"
-    elif smi_gpus:
-        first_k = sorted(smi_gpus.keys(), key=lambda x: int(x) if x.isdigit() else 0)[0]
-        hw_gpu = f"1x GPU ({smi_gpus[first_k][0] / (1 << 30):.0f} GiB VRAM)"
-    else:
-        hw_gpu = "CPU / default device"
-
-    _u_b, tot_b, avail_b = host_ram_status_bytes()
-    if avail_b is not None and tot_b is not None:
-        ram_str = f"{avail_b / (1 << 30):.1f}/{tot_b / (1 << 30):.1f} GiB free"
-    elif avail_b is not None:
-        ram_str = f"{avail_b / (1 << 30):.1f} GiB free"
-    else:
-        ram_str = "unknown"
-    out_dir = Path(str(plan.get("out") or "."))
-    work_dir = Path(str(plan.get("work") or "."))
-    disk_b = _probe_free_disk_bytes(out_dir)
-    disk_str = f"{disk_b / 1e9:.1f} GB free" if disk_b is not None else "unknown"
-    line2 = f"[fitq preflight] Hardware: {hw_gpu} | host RAM: {ram_str} | target disk: {disk_str}"
-
-    modes: list[str] = []
-    stage_names = [str(s.get("name")) for s in (plan.get("stages") or ())]
-    if "sensitivity" in stage_names:
-        modes.append(f"sens=wave({stream_wave_size},clean-shard={clean_shard})")
-    if plan.get("moe"):
-        eff_es = "mmap(auto)" if (expert_source == "auto" and os.name == "posix") else expert_source
-        modes.append(f"experts={eff_es}/offload={offload_experts}")
-    shm_free = _probe_free_disk_bytes(shm_root) if (shm_root.is_dir() and os.access(shm_root, os.W_OK | os.X_OK)) else None
-    modes.append(f"/dev/shm={'auto (' + f'{shm_free / (1 << 30):.1f} GiB free)' if shm_free is not None else 'off'}")
-    if "ingest" in stage_names:
-        modes.append(f"pack={pack_mode}")
-    modes.append("disk=low-disk" if plan.get("low_disk") else "disk=normal")
-    line3 = f"[fitq preflight] Modes: {', '.join(modes)}"
-
-    line4 = f"[fitq preflight] Pipeline: {' -> '.join(stage_names)} | out={out_dir} | work={work_dir}"
-
-    if disk_b is not None and est_gb is not None and float(est_gb) > 0:
-        est_bytes = float(est_gb) * 1e9
-        rec_mult = 1.15 if plan.get("low_disk") else 2.25
-        rec_bytes = est_bytes * rec_mult
-        if disk_b < rec_bytes:
-            advice = (
-                "free space or move --work to another drive"
-                if (plan.get("low_disk") or plan.get("keep_work"))
-                else "pass --low-disk or move --work to another drive"
-            )
-            line5 = (
-                f"[fitq preflight] Disk WARNING: {disk_b / 1e9:.1f} GB free < ~{rec_bytes / 1e9:.1f} GB recommended "
-                f"for ~{float(est_gb):.1f} GB model.fitq — {advice} before starting."
-            )
-        else:
-            line5 = (
-                f"[fitq preflight] Disk check: OK ({disk_b / 1e9:.1f} GB free >= ~{rec_bytes / 1e9:.1f} GB recommended)"
-            )
-    else:
-        line5 = f"[fitq preflight] Disk check: target free {disk_str}"
-
-    return "\n".join((line1, line2, line3, line4, line5))
-
-
 def _is_fitq_shm_dir(p: Path) -> bool:
-    return p.name.startswith(_SHM_BASE_PREFIX)
+    return p.name.startswith(_SHM_BASE_PREFIX) or p.name.startswith(_SHM_CAPSHARD_PREFIX)
 
 
 def _proc_stat_info(pid: int, *, proc_root: Path = Path("/proc")) -> tuple[str | None, int | None]:
@@ -390,6 +277,16 @@ def make_fitq_shm_dir(
     return Path(shm_root) / f"fitq-{eff_kind}-{eff_pid}-{eff_tag}"
 
 
+def _owner_entry(pid: int, *, proc_root: Path = Path("/proc")) -> dict[str, Any]:
+    _, start_ticks = _proc_stat_info(pid, proc_root=proc_root)
+    cmdline = _proc_cmdline(pid, proc_root=proc_root) or " ".join(sys.argv)
+    return {
+        "pid": int(pid),
+        "start_ticks": start_ticks,
+        "cmdline": cmdline,
+    }
+
+
 def write_shm_owner_meta(
     shm_dir: Path | str,
     *,
@@ -405,17 +302,148 @@ def write_shm_owner_meta(
     if not overwrite and meta_p.is_file():
         return meta_p
     eff_pid = os.getpid() if pid is None else int(pid)
-    _, start_ticks = _proc_stat_info(eff_pid, proc_root=proc_root)
-    cmdline = _proc_cmdline(eff_pid, proc_root=proc_root) or " ".join(sys.argv)
+    entry = _owner_entry(eff_pid, proc_root=proc_root)
     payload = {
         "pid": eff_pid,
         "uid": os.getuid() if hasattr(os, "getuid") else None,
         "kind": str(kind),
-        "start_ticks": start_ticks,
-        "cmdline": cmdline,
+        "start_ticks": entry["start_ticks"],
+        "cmdline": entry["cmdline"],
+        "owners": [entry],
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     return atomic_write_json(meta_p, payload, sort_keys=True)
+
+
+def register_shm_owner(
+    shm_dir: Path | str,
+    *,
+    kind: str = "",
+    pid: int | None = None,
+    proc_root: Path = Path("/proc"),
+    kill_fn: Callable[[int, int], None] | None = None,
+) -> Path:
+    """Additively register a live owner PID in ``.fitq_owner.json`` (safe for crash-resume & multi-peer SHM dirs).
+
+    Retains any still-live peer owners, prunes dead ones, and updates top-level ``pid`` so both multi-owner
+    and single-owner readers treat the directory as live while ANY registered peer is still running.
+    """
+    d = Path(shm_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    meta_p = d / FITQ_SHM_OWNER_FILE
+    eff_pid = os.getpid() if pid is None else int(pid)
+    new_entry = _owner_entry(eff_pid, proc_root=proc_root)
+
+    def _update() -> Path:
+        prev_doc: dict[str, Any] = {}
+        if meta_p.is_file():
+            try:
+                loaded = json.loads(meta_p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    prev_doc = loaded
+            except (OSError, json.JSONDecodeError, ValueError):
+                prev_doc = {}
+        live_by_pid: dict[int, dict[str, Any]] = {}
+        raw_owners = prev_doc.get("owners")
+        candidates: list[dict[str, Any]] = []
+        if isinstance(raw_owners, list):
+            candidates.extend(x for x in raw_owners if isinstance(x, dict))
+        elif isinstance(prev_doc.get("pid"), int) and not isinstance(prev_doc.get("pid"), bool):
+            candidates.append({
+                "pid": int(prev_doc["pid"]),
+                "start_ticks": prev_doc.get("start_ticks"),
+                "cmdline": prev_doc.get("cmdline"),
+            })
+        for ent in candidates:
+            ep = ent.get("pid")
+            if not isinstance(ep, int) or isinstance(ep, bool) or ep == eff_pid:
+                continue
+            st_t = ent.get("start_ticks")
+            st_val = int(st_t) if isinstance(st_t, int) and not isinstance(st_t, bool) else None
+            cmd_val = ent.get("cmdline") if isinstance(ent.get("cmdline"), str) else None
+            if _is_pid_live_owner(ep, st_val, cmd_val, proc_root=proc_root, kill_fn=kill_fn):
+                live_by_pid[ep] = {"pid": ep, "start_ticks": st_val, "cmdline": cmd_val}
+        live_by_pid[eff_pid] = new_entry
+        payload = {
+            "pid": eff_pid,
+            "uid": os.getuid() if hasattr(os, "getuid") else None,
+            "kind": str(kind or prev_doc.get("kind") or ""),
+            "start_ticks": new_entry["start_ticks"],
+            "cmdline": new_entry["cmdline"],
+            "owners": [live_by_pid[k] for k in sorted(live_by_pid)],
+            "created_utc": str(prev_doc.get("created_utc") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+        }
+        return atomic_write_json(meta_p, payload, sort_keys=True)
+
+    if os.name == "posix":
+        import fcntl
+
+        lp = d / ".fitq_owner.lock"
+        fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                return _update()
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return _update()
+
+
+def collect_resumable_shm_paths(work_dir: Path | str | None, tdir: Path | str | None = None) -> set[Path]:
+    """Collect ``/dev/shm`` directories referenced by durable crash-resume metadata under ``work_dir``/``tdir``."""
+    found: set[Path] = set()
+    roots: list[Path] = []
+    for raw in (work_dir, tdir):
+        if raw is None:
+            continue
+        p = Path(raw)
+        if p.is_dir() and p not in roots:
+            roots.append(p)
+        sub_sr = p / "hout_shared_reduce"
+        if sub_sr.is_dir() and sub_sr not in roots:
+            roots.append(sub_sr)
+
+    def _add_if_fitq(raw_p: Any) -> None:
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            return
+        cand = Path(raw_p.strip())
+        if _is_fitq_shm_dir(cand):
+            found.add(cand)
+
+    for root in roots:
+        for rel, keys in (
+            ("streams/placement.json", ("h0", "h1")),
+            ("shared_experts/placement.json", ("dir",)),
+        ):
+            pp = root / rel
+            if not pp.is_file():
+                continue
+            try:
+                doc = json.loads(pp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(doc, dict):
+                for k in keys:
+                    _add_if_fitq(doc.get(k))
+        cap_dir = root / "capture"
+        if cap_dir.is_dir():
+            for loc in cap_dir.glob("*.spill.*/*etap_gram.shm.loc"):
+                if loc.is_file():
+                    try:
+                        _add_if_fitq(loc.read_text(encoding="utf-8"))
+                    except OSError:
+                        pass
+        cs_dir = root / "capshard"
+        if cs_dir.is_dir():
+            for loc in cs_dir.rglob("accum.loc"):
+                if loc.is_file():
+                    try:
+                        _add_if_fitq(loc.read_text(encoding="utf-8"))
+                    except OSError:
+                        pass
+    return found
 
 
 def _is_pid_live_owner(
@@ -459,14 +487,23 @@ def reap_stale_fitq_shm(
     *,
     proc_root: Path = Path("/proc"),
     kill_fn: Callable[[int, int], None] | None = None,
+    preserve: set[Path] | list[Path] | tuple[Path, ...] | None = None,
 ) -> list[Path]:
     """Safely remove orphaned ``fitq-<kind>-<pid>-<hash>`` dirs whose owner PID is dead or recycled.
 
-    Never touches live sibling FITQ jobs, other users' directories, or non-``fitq-*`` paths.
+    Never touches live sibling FITQ jobs, paths listed in ``preserve``, other users' directories,
+    or non-``fitq-*`` paths.
     """
     root = Path(shm_root)
     if not root.is_dir():
         return []
+    preserve_resolved: set[Path] = set()
+    if preserve:
+        for p in preserve:
+            try:
+                preserve_resolved.add(Path(p).resolve())
+            except OSError:
+                preserve_resolved.add(Path(p))
     my_uid = os.getuid() if hasattr(os, "getuid") else None
     reaped: list[Path] = []
     try:
@@ -476,8 +513,17 @@ def reap_stale_fitq_shm(
     for child in children:
         if not child.is_dir() or child.is_symlink():
             continue
+        if preserve_resolved:
+            try:
+                if child.resolve() in preserve_resolved or child in preserve_resolved:
+                    continue
+            except OSError:
+                if child in preserve_resolved:
+                    continue
         m = _SHM_DIR_RE.match(child.name)
-        if not m:
+        m_cap = None if m else (_SHM_CAPSHARD_PID_RE.match(child.name) if child.name.startswith(_SHM_CAPSHARD_PREFIX) else None)
+        is_capshard_name = child.name.startswith(_SHM_CAPSHARD_PREFIX)
+        if not m and not is_capshard_name:
             continue
         if my_uid is not None:
             try:
@@ -485,10 +531,10 @@ def reap_stale_fitq_shm(
                     continue
             except OSError:
                 continue
-        dir_pid = int(m.group(2))
-        owner_pid = dir_pid
+        owner_pid: int | None = int(m.group(2)) if m else (int(m_cap.group(1)) if m_cap else None)
         start_ticks: int | None = None
         cmdline: str | None = None
+        owners_list: list[tuple[int, int | None, str | None]] = []
         meta_p = child / FITQ_SHM_OWNER_FILE
         if meta_p.is_file():
             try:
@@ -500,8 +546,31 @@ def reap_stale_fitq_shm(
                         start_ticks = int(doc["start_ticks"])
                     if isinstance(doc.get("cmdline"), str):
                         cmdline = doc["cmdline"]
+                    raw_owners = doc.get("owners")
+                    if isinstance(raw_owners, list):
+                        for ent in raw_owners:
+                            if not isinstance(ent, dict):
+                                continue
+                            ep = ent.get("pid")
+                            if not isinstance(ep, int) or isinstance(ep, bool):
+                                continue
+                            st_t = ent.get("start_ticks")
+                            st_val = int(st_t) if isinstance(st_t, int) and not isinstance(st_t, bool) else None
+                            cmd_val = ent.get("cmdline") if isinstance(ent.get("cmdline"), str) else None
+                            owners_list.append((int(ep), st_val, cmd_val))
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
+        if owners_list:
+            is_live = any(
+                _is_pid_live_owner(ep, st_v, cmd_v, proc_root=proc_root, kill_fn=kill_fn)
+                for ep, st_v, cmd_v in owners_list
+            )
+            if not is_live:
+                shutil.rmtree(child, ignore_errors=True)
+                reaped.append(child)
+            continue
+        if owner_pid is None:
+            continue
         if not _is_pid_live_owner(owner_pid, start_ticks, cmdline, proc_root=proc_root, kill_fn=kill_fn):
             shutil.rmtree(child, ignore_errors=True)
             reaped.append(child)

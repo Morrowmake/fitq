@@ -51,7 +51,7 @@ def _get_lower_lut(D: int, BM: int, BN: int, group_m: int, device: torch.device)
     """L2-swizzled lower-triangle tile coordinates (rm, cn) intersecting row >= col, largest strips first."""
     nm = (D + BM - 1) // BM
     nn = (D + BN - 1) // BN
-    dev_idx = device.index if device.index is not None else -1
+    dev_idx = device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else -1)
     key = (dev_idx, nm, nn, (BM << 16) | (BN << 4) | group_m)
     got = _LUT_CACHE.get(key)
     if got is not None:
@@ -276,6 +276,9 @@ def triton_syrk(
     if layout not in mode_map:
         raise ValueError(f"triton_syrk: unknown layout {layout!r}, expected one of {tuple(mode_map)}")
 
+    if out is not None and out.device != X.device:
+        raise ValueError(f"triton_syrk: out device {out.device} != X device {X.device}")
+
     N, D = X.shape
     if N == 0:
         if layout == "acc_fp64":
@@ -297,39 +300,40 @@ def triton_syrk(
 
     even_k = (N % BK == 0)
     even_d = (D % BM == 0) and (D % BN == 0)
-    if split_k == 1 and mode_id == 3:
-        # Keep _syrk_lower_kernel strictly FP32/BF16 (<= 64 KiB SMEM, 0 spills): compute sym FP32 then add into FP64 out
-        tmp = torch.empty((D, D), dtype=torch.float32, device=X.device)
-        _syrk_lower_kernel[(num_tri, 1)](
-            X, tmp, lut_r, lut_c, N, D, X.stride(0), X.stride(1),
-            tmp.stride(0), tmp.stride(1),
-            SPLIT_K=1, BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, MODE=0,
-            EVEN_K=even_k, EVEN_D=even_d, num_warps=nw, num_stages=ns,
-        )
-        out.add_(tmp)
-    elif split_k == 1:
-        _syrk_lower_kernel[(num_tri, 1)](
-            X, out, lut_r, lut_c, N, D, X.stride(0), X.stride(1),
-            out.stride(0) if out.dim() == 2 else 0, out.stride(1) if out.dim() == 2 else 0,
-            SPLIT_K=1, BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, MODE=mode_id,
-            EVEN_K=even_k, EVEN_D=even_d, num_warps=nw, num_stages=ns,
-        )
-    else:
-        ws = torch.empty((split_k, num_tri, BM, BN), dtype=torch.float32, device=X.device)
-        _syrk_lower_kernel[(num_tri, split_k)](
-            X, ws, lut_r, lut_c, N, D, X.stride(0), X.stride(1),
-            num_tri * BM * BN, BM * BN,
-            SPLIT_K=split_k, BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, MODE=mode_id,
-            EVEN_K=even_k, EVEN_D=even_d, num_warps=nw, num_stages=ns,
-        )
-        sub_m, sub_n = min(64, BM), min(64, BN)
-        n_sub = (BM // sub_m) * (BN // sub_n)
-        _syrk_splitk_reduce_kernel[(num_tri, n_sub)](
-            ws, out, lut_r, lut_c, D, num_tri,
-            out.stride(0) if out.dim() == 2 else 0, out.stride(1) if out.dim() == 2 else 0,
-            SPLIT_K=split_k, BLOCK_M=BM, BLOCK_N=BN, SUB_M=sub_m, SUB_N=sub_n,
-            MODE=mode_id, num_warps=4,
-        )
+    with torch.cuda.device(X.device):
+        if split_k == 1 and mode_id == 3:
+            # Keep _syrk_lower_kernel strictly FP32/BF16 (<= 64 KiB SMEM, 0 spills): compute sym FP32 then add into FP64 out
+            tmp = torch.empty((D, D), dtype=torch.float32, device=X.device)
+            _syrk_lower_kernel[(num_tri, 1)](
+                X, tmp, lut_r, lut_c, N, D, X.stride(0), X.stride(1),
+                tmp.stride(0), tmp.stride(1),
+                SPLIT_K=1, BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, MODE=0,
+                EVEN_K=even_k, EVEN_D=even_d, num_warps=nw, num_stages=ns,
+            )
+            out.add_(tmp)
+        elif split_k == 1:
+            _syrk_lower_kernel[(num_tri, 1)](
+                X, out, lut_r, lut_c, N, D, X.stride(0), X.stride(1),
+                out.stride(0) if out.dim() == 2 else 0, out.stride(1) if out.dim() == 2 else 0,
+                SPLIT_K=1, BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, MODE=mode_id,
+                EVEN_K=even_k, EVEN_D=even_d, num_warps=nw, num_stages=ns,
+            )
+        else:
+            ws = torch.empty((split_k, num_tri, BM, BN), dtype=torch.float32, device=X.device)
+            _syrk_lower_kernel[(num_tri, split_k)](
+                X, ws, lut_r, lut_c, N, D, X.stride(0), X.stride(1),
+                num_tri * BM * BN, BM * BN,
+                SPLIT_K=split_k, BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, MODE=mode_id,
+                EVEN_K=even_k, EVEN_D=even_d, num_warps=nw, num_stages=ns,
+            )
+            sub_m, sub_n = min(64, BM), min(64, BN)
+            n_sub = (BM // sub_m) * (BN // sub_n)
+            _syrk_splitk_reduce_kernel[(num_tri, n_sub)](
+                ws, out, lut_r, lut_c, D, num_tri,
+                out.stride(0) if out.dim() == 2 else 0, out.stride(1) if out.dim() == 2 else 0,
+                SPLIT_K=split_k, BLOCK_M=BM, BLOCK_N=BN, SUB_M=sub_m, SUB_N=sub_n,
+                MODE=mode_id, num_warps=4,
+            )
     return out
 
 
@@ -343,11 +347,13 @@ def _use_triton_for(X: torch.Tensor, mode: str) -> bool:
     # mode == "auto": only dispatch where lower-triangle Triton SYRK measurably beats cuBLAS
     if not _TRITON_OK or X.shape[0] < 64:
         return False
-    D = X.shape[1]
+    N, D = X.shape
     if X.dtype == torch.float32:
-        return D >= 512
+        # Empirically on sm_80, cuBLAS beats Triton for small-N FP32 (especially D=512, N<2048);
+        # Triton lower-triangle SYRK wins for D>=1024 with N>=512, or D>=512 with N>=2048.
+        return (D >= 1024 and N >= 512) or (D >= 512 and N >= 2048)
     if X.dtype == torch.bfloat16:
-        return D >= 4096 and X.shape[0] >= 2048
+        return D >= 4096 and N >= 2048
     return False
 
 

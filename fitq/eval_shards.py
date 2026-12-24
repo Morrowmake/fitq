@@ -6,7 +6,7 @@ Partitions each evaluation pass along batch-size-aligned contiguous row boundari
 worker executes identical GEMM batch shapes and sequence lengths to a single-GPU run, saves
 only masked active-token metric vectors per shard (compact ``.npz``), and reconstructs the
 exact global 2D metric arrays for bit-exact quantiles, domain/sub-domain/position breakdowns,
-per-row summaries, and Teacher BF16 noise floor.
+and per-row summaries.
 """
 from __future__ import annotations
 
@@ -15,15 +15,18 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 
 import numpy as np
 import torch
 
+from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runtime.subprocess_orch import (
     parse_gpus as _orch_parse_gpus,
     spawn_stage,
@@ -48,17 +51,6 @@ SCORED_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
     ("nll_o", np.float64),
     ("nll_q", np.float64),
     ("top1_prob", np.float32),
-)
-
-TN_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
-    ("kl", np.float64),
-    ("rev_kl", np.float64),
-    ("top1", np.bool_),
-    ("top5", np.bool_),
-    ("hc_mask", np.bool_),
-    ("hc_flip", np.bool_),
-    ("nll_o", np.float64),
-    ("nll_q", np.float64),
 )
 
 _FLOAT_ARRAY_KEYS = frozenset({"kl", "rev_kl", "nll_o", "nll_q", "top1_prob"})
@@ -167,79 +159,6 @@ def arch_has_history(arch) -> bool:
     return bool(getattr(arch, "has_history", False)) or hasattr(arch, "final_blocks")
 
 
-def arch_uses_eager_or_history(arch) -> bool:
-    """Return True if ``arch`` uses eager attention or carried attention-residual history."""
-    if arch is None:
-        return False
-    if arch_has_history(arch):
-        return True
-    tc = getattr(arch, "tc", None)
-    return bool(tc is not None and getattr(tc, "_attn_implementation", None) == "eager")
-
-
-def _model_dir_uses_eager_or_history(
-    orig_dir: Path | None,
-    *,
-    model_settings: str | Path | None = None,
-) -> bool:
-    """Detect models using eager attention or carried attention-residual history via ``ModelSettings``."""
-    if orig_dir is None:
-        return False
-    orig_p = Path(orig_dir)
-    cfg_p = orig_p / "config.json"
-    if not cfg_p.is_file():
-        return False
-    try:
-        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(cfg, dict):
-        return False
-    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-    attn_impl = str(tc.get("_attn_implementation") or cfg.get("_attn_implementation") or "").lower()
-    if attn_impl == "eager":
-        return True
-    try:
-        from fitq.convert import settings as fq_settings
-
-        st = fq_settings.for_model(orig_p, file=model_settings)
-        cs_kind = str((st.arch.get("carry_stream") or {}).get("kind") or "standard").lower()
-        if cs_kind in ("attn_res", "attn_res_loop"):
-            return True
-        raw_nl = st.config_int(cfg, "layers") if hasattr(st, "config_int") else None
-        n_layers = int(raw_nl) if raw_nl else int(tc.get("num_hidden_layers") or tc.get("n_layers") or 1)
-        if fq_settings.compute_carry_spec(cfg, st, n_layers).has_history:
-            return True
-    except Exception:
-        if tc.get("n_layers_per_attn_res_block") or tc.get("loop_config"):
-            return True
-    return False
-
-
-def batch_size_from_free_bytes(
-    batch_size: int | None,
-    seq_len: int,
-    free_bytes: int,
-    *,
-    eager_or_history: bool = False,
-) -> int:
-    """Resolve layer forward batch size from an explicit value or free VRAM bytes."""
-    if batch_size is not None:
-        bs = int(batch_size)
-        if bs < 1:
-            raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
-        return bs
-    sl = max(1, int(seq_len))
-    if eager_or_history and sl >= 8192:
-        return 1
-    free_gib = max(0, int(free_bytes)) / float(1 << 30)
-    if free_gib >= 48.0:
-        return max(1, min(16, 32768 // sl))
-    if free_gib >= 24.0:
-        return max(1, min(8, 16384 // sl))
-    return max(1, min(4, 8192 // sl))
-
-
 def resolve_single_gpu_device(gpu_id: str) -> str:
     """Map a parsed GPU identifier to its in-process PyTorch logical ``cuda:<idx>`` device."""
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -319,36 +238,6 @@ def parse_stagger_seconds() -> float:
     return val
 
 
-def query_min_free_vram_bytes(gpu_ids: list[str]) -> int:
-    """Query minimum free VRAM (bytes) across ``gpu_ids`` via ``nvidia-smi`` without CUDA init."""
-    if not gpu_ids:
-        return 0
-    try:
-        r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if r.returncode != 0:
-            return 0
-    except OSError:
-        return 0
-    lookup: dict[str, int] = {}
-    for ln in r.stdout.splitlines():
-        parts = [p.strip() for p in ln.split(",")]
-        if len(parts) < 3:
-            continue
-        try:
-            free_b = int(float(parts[2])) * (1 << 20)
-        except ValueError:
-            continue
-        lookup[parts[0]] = free_b
-        lookup[parts[1]] = free_b
-    found = [lookup[g] for g in gpu_ids if g in lookup]
-    return min(found) if found else 0
-
-
 def compute_batch_aligned_ranges(
     total_rows: int,
     n_shards: int,
@@ -423,6 +312,108 @@ def compute_batch_aligned_ranges(
     return ranges
 
 
+_PER_BATCH_LAUNCH_OVERHEAD_TOKS = 2048.0
+
+
+def slice_compute_cost(
+    r0: int,
+    r1: int,
+    batch_size: int,
+    row_lens: list[int] | None = None,
+    seq_len: int = 0,
+) -> float:
+    """Estimate compute cost of contiguous slice ``[r0, r1)`` including fixed per-batch dispatch overhead."""
+    a, b = int(r0), int(r1)
+    if b <= a:
+        return 0.0
+    bs = max(1, int(batch_size))
+    cost = 0.0
+    has_rl = row_lens is not None and len(row_lens) >= b
+    for bi in range(a, b, bs):
+        be = min(b, bi + bs)
+        if has_rl:
+            max_l = max(1, max(int(row_lens[r]) for r in range(bi, be)))  # type: ignore[index]
+        else:
+            max_l = max(1, int(seq_len))
+        cost += _PER_BATCH_LAUNCH_OVERHEAD_TOKS + float(be - bi) * float(max_l) * (1.0 + float(max_l) / 8192.0)
+    return cost
+
+
+def balance_cross_pass_ranges(
+    pass_ranges: list[list[tuple[int, int]]],
+    pass_costs: list[list[float]],
+) -> list[list[tuple[int, int]]]:
+    """Permute per-pass contiguous shard slices across GPUs to minimize total multi-pass makespan.
+
+    Every slice ``(r0, r1)`` within each pass is kept bit-for-bit identical (preserving batch
+    boundaries, GEMM shapes, and ``ref-cache`` keys), while LPT assignment + 2-opt pairwise swap
+    polish prevents heavy slices from multiple passes from stacking onto the same GPU.
+    """
+    n_passes = len(pass_ranges)
+    if n_passes <= 1:
+        return [list(r) for r in pass_ranges]
+    if len(pass_costs) != n_passes:
+        raise EvalError(f"balance_cross_pass_ranges: pass count mismatch ({n_passes} != {len(pass_costs)})")
+    m = len(pass_ranges[0])
+    if m <= 1:
+        return [list(r) for r in pass_ranges]
+    for p_idx in range(n_passes):
+        if len(pass_ranges[p_idx]) != m or len(pass_costs[p_idx]) != m:
+            raise EvalError(f"balance_cross_pass_ranges: pass {p_idx} shard count mismatch (expected {m})")
+
+    orig_loads = [sum(float(pass_costs[p][g]) for p in range(n_passes)) for g in range(m)]
+    orig_max = max(orig_loads)
+
+    # Order passes by descending cost spread so high-variance passes (e.g. long_16k) anchor placement first.
+    pass_order = sorted(
+        range(n_passes),
+        key=lambda p: (-(max(pass_costs[p]) - min(pass_costs[p])), -max(pass_costs[p]), p),
+    )
+    assign_idx: list[list[int]] = [list(range(m)) for _ in range(n_passes)]
+    loads = [0.0] * m
+    for p in pass_order:
+        slices_desc = sorted(range(m), key=lambda s: (-float(pass_costs[p][s]), s))
+        gpus_asc = sorted(range(m), key=lambda g: (loads[g], g))
+        perm = [0] * m
+        for g, s in zip(gpus_asc, slices_desc):
+            perm[g] = s
+            loads[g] += float(pass_costs[p][s])
+        assign_idx[p] = perm
+
+    # Deterministic 2-opt swap polish to further tighten makespan / spread across GPUs.
+    for _ in range(16):
+        improved = False
+        for p in pass_order:
+            perm = assign_idx[p]
+            costs_p = pass_costs[p]
+            for g1 in range(m):
+                c1 = float(costs_p[perm[g1]])
+                for g2 in range(g1 + 1, m):
+                    c2 = float(costs_p[perm[g2]])
+                    if c1 == c2:
+                        continue
+                    old_pair_max = max(loads[g1], loads[g2])
+                    new_l1 = loads[g1] - c1 + c2
+                    new_l2 = loads[g2] - c2 + c1
+                    new_pair_max = max(new_l1, new_l2)
+                    if new_pair_max + 1e-9 < old_pair_max or (
+                        abs(new_pair_max - old_pair_max) <= 1e-9
+                        and abs(new_l1 - new_l2) + 1e-9 < abs(loads[g1] - loads[g2])
+                    ):
+                        perm[g1], perm[g2] = perm[g2], perm[g1]
+                        loads[g1], loads[g2] = new_l1, new_l2
+                        improved = True
+                        c1 = c2
+        if not improved:
+            break
+
+    # Zero-regression guarantee: keep exact original assignment unless makespan strictly improves.
+    if max(loads) >= orig_max - 1e-9:
+        return [list(r) for r in pass_ranges]
+
+    return [[pass_ranges[p][assign_idx[p][g]] for g in range(m)] for p in range(n_passes)]
+
+
 def row_slice_sha256(ids: torch.Tensor, row_lens: list[int], r0: int, r1: int) -> str:
     """Deterministic SHA-256 over trimmed unpadded token rows ``[r0, r1)``."""
     h = hashlib.sha256()
@@ -439,6 +430,7 @@ def compute_plan_signature(
     orig_model: str | Path,
     quant_model: str | Path,
     activation: str,
+    sim_tp: int = 1,
     dtype: str,
     score_tokens_mode: str,
     kl_mask_mode: str = "auto",
@@ -452,6 +444,7 @@ def compute_plan_signature(
         "orig_model": str(Path(orig_model).resolve()),
         "quant_model": str(Path(quant_model).resolve()),
         "activation": str(activation),
+        **({"sim_tp": int(sim_tp)} if int(sim_tp) != 1 else {}),
         "dtype": str(dtype),
         "score_tokens_mode": str(score_tokens_mode),
         "kl_mask_mode": str(kl_mask_mode),
@@ -461,7 +454,6 @@ def compute_plan_signature(
             "total_rows": int(pass1_meta["total_rows"]),
             "seq_len": int(pass1_meta["seq_len"]),
             "eff_bs": int(pass1_meta["eff_bs"]),
-            "global_noise_idx": [int(x) for x in pass1_meta["global_noise_idx"]],
         },
         "pass2": (
             {
@@ -469,7 +461,6 @@ def compute_plan_signature(
                 "total_rows": int(pass2_meta["total_rows"]),
                 "seq_len": int(pass2_meta["seq_len"]),
                 "eff_bs": int(pass2_meta["eff_bs"]),
-                "global_noise_idx": [int(x) for x in pass2_meta["global_noise_idx"]],
             }
             if pass2_meta is not None
             else None
@@ -519,8 +510,6 @@ def pack_pass_result(
         "row_sub_domains": row_sub_domains,
         "row_sub_langs": row_sub_langs,
         "scored_tokens": 0,
-        "noise_orig_indices": [],
-        "noise_scored_tokens": 0,
     }
     arrays: dict[str, np.ndarray] = {}
     if status != "ok" or pass_res is None:
@@ -538,22 +527,6 @@ def pack_pass_result(
         arrays[f"{prefix}_{key}"] = np.asarray(scored[key][loc_r, loc_p], dtype=dt)
     if pass_res.get("flips") is not None:
         meta["flips"] = [{**rec, "row": int(rec["row"]) + int(r0)} for rec in pass_res["flips"]]
-
-    tn_scored = pass_res.get("tn_scored")
-    tn_mask_np = pass_res.get("tn_mask_np")
-    local_noise_idx = [int(i) for i in (pass_res.get("noise_idx") or ())]
-    if tn_scored is not None and tn_mask_np is not None and bool(np.asarray(tn_mask_np).any()):
-        tn_mask_b = np.asarray(tn_mask_np, dtype=np.bool_)
-        tn_loc_r, tn_loc_p = np.nonzero(tn_mask_b)
-        glob_noise_rows = [int(r0) + li for li in local_noise_idx]
-        tn_glob_r = np.asarray([glob_noise_rows[int(i)] for i in tn_loc_r.tolist()], dtype=np.int32)
-        tn_pos_i = tn_loc_p.astype(np.int32)
-        meta["noise_orig_indices"] = glob_noise_rows
-        meta["noise_scored_tokens"] = int(tn_glob_r.size)
-        arrays[f"{prefix}_tn_row_idx"] = tn_glob_r
-        arrays[f"{prefix}_tn_pos_idx"] = tn_pos_i
-        for key, dt in TN_ARRAY_SPECS:
-            arrays[f"{prefix}_tn_{key}"] = np.asarray(tn_scored[key][tn_loc_r, tn_loc_p], dtype=dt)
     return meta, arrays
 
 
@@ -561,11 +534,15 @@ def save_shard_payload(path: Path, meta: dict[str, Any], arrays: dict[str, np.nd
     """Atomically save a shard payload ``.npz`` (metadata JSON + active-token arrays)."""
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
     meta_bytes = np.frombuffer(json.dumps(meta, sort_keys=True).encode("utf-8"), dtype=np.uint8)
-    with open(tmp, "wb") as fh:
-        np.savez(fh, meta_json=meta_bytes, **arrays)
-    os.replace(tmp, dst)
+    try:
+        with open(tmp, "wb") as fh:
+            np.savez(fh, meta_json=meta_bytes, **arrays)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_shard_payload(path: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
@@ -692,33 +669,6 @@ def _reconstruct_pass_from_shards(
         key: np.zeros((total_rows, pred_len), dtype=dt) for key, dt in SCORED_ARRAY_SPECS
     }
 
-    # Collect teacher noise metadata first so global noise indices map cleanly in sorted order
-    all_noise_rows: list[int] = []
-    noise_seen: set[int] = set()
-    for s_idx, pm in enumerate(p_metas):
-        for g_r in pm.get("noise_orig_indices") or ():
-            g_ri = int(g_r)
-            if g_ri in noise_seen or g_ri < 0 or g_ri >= total_rows:
-                raise EvalError(f"Invalid or duplicate teacher noise row {g_ri} in shard {s_idx} {pass_key}")
-            noise_seen.add(g_ri)
-            all_noise_rows.append(g_ri)
-    noise_idx_sorted = sorted(all_noise_rows)
-    if expected_pass is not None and "global_noise_idx" in expected_pass:
-        want_noise = sorted(int(x) for x in expected_pass["global_noise_idx"])
-        # Note: rows with zero active scored tokens can produce empty tn_mask_np; guard against unexpected extras
-        if not set(noise_idx_sorted).issubset(set(want_noise)):
-            raise EvalError(
-                f"Eval shard {pass_key} reported unexpected teacher noise rows outside planned subset"
-            )
-    noise_row_pos = {g_r: pos for pos, g_r in enumerate(noise_idx_sorted)}
-    has_tn = len(noise_idx_sorted) > 0
-    tn_mask_np: np.ndarray | None = np.zeros((len(noise_idx_sorted), pred_len), dtype=np.bool_) if has_tn else None
-    tn_scored: dict[str, np.ndarray] | None = (
-        {key: np.zeros((len(noise_idx_sorted), pred_len), dtype=dt) for key, dt in TN_ARRAY_SPECS}
-        if has_tn
-        else None
-    )
-
     for s_idx, ((meta, arrs), pm) in enumerate(zip(shards, p_metas)):
         if str(pm["status"]) != "ok":
             continue
@@ -759,44 +709,12 @@ def _reconstruct_pass_from_shards(
             if n_tok > 0:
                 scored[key][r_vec, p_vec] = vec
 
-        n_tn_tok = int(pm.get("noise_scored_tokens", 0))
-        if n_tn_tok > 0:
-            assert tn_mask_np is not None and tn_scored is not None
-            trk, tpk = f"{prefix}_tn_row_idx", f"{prefix}_tn_pos_idx"
-            if trk not in arrs or tpk not in arrs:
-                raise EvalError(f"Eval shard {s_idx} {pass_key} missing teacher noise coordinate arrays")
-            tr_vec = np.asarray(arrs[trk], dtype=np.int64).reshape(-1)
-            tp_vec = np.asarray(arrs[tpk], dtype=np.int64).reshape(-1)
-            if tr_vec.size != n_tn_tok or tp_vec.size != n_tn_tok:
-                raise EvalError(f"Eval shard {s_idx} {pass_key} teacher noise coordinate length mismatch")
-            tn_owned = set(int(r) for r in pm.get("noise_orig_indices") or ())
-            if not set(tr_vec.tolist()).issubset(tn_owned):
-                raise EvalError(f"Eval shard {s_idx} {pass_key} teacher noise row outside assigned noise slice")
-            if int(tp_vec.min()) < 0 or int(tp_vec.max()) >= pred_len:
-                raise EvalError(f"Eval shard {s_idx} {pass_key} teacher noise position out of range")
-            mapped_r = np.asarray([noise_row_pos[int(g)] for g in tr_vec.tolist()], dtype=np.int64)
-            if bool(tn_mask_np[mapped_r, tp_vec].any()):
-                raise EvalError(f"Eval shard {s_idx} {pass_key} overlapping teacher noise coordinates")
-            tn_flat = mapped_r * pred_len + tp_vec
-            if np.unique(tn_flat).size != tn_flat.size:
-                raise EvalError(f"Eval shard {s_idx} {pass_key} duplicate teacher noise coordinates")
-            tn_mask_np[mapped_r, tp_vec] = True
-            for key, dt in TN_ARRAY_SPECS:
-                akey = f"{prefix}_tn_{key}"
-                if akey not in arrs:
-                    raise EvalError(f"Eval shard {s_idx} {pass_key} missing teacher noise array {akey!r}")
-                vec = np.asarray(arrs[akey], dtype=dt).reshape(-1)
-                if vec.size != n_tn_tok:
-                    raise EvalError(f"Eval shard {s_idx} {pass_key} array {akey!r} length {vec.size} != {n_tn_tok}")
-                if key in _FLOAT_ARRAY_KEYS and not bool(np.isfinite(vec).all()):
-                    raise EvalError(f"Eval shard {s_idx} {pass_key} non-finite values in {akey!r}")
-                tn_scored[key][mapped_r, tp_vec] = vec
-
     if not bool(score_mask_np.any()):
         raise EvalError(f"Zero scored tokens evaluated after merging shards for {pass_key}")
 
     # Collect per-pass metadata consistent across active shards
     tensors_applied = a8_matrices = 0
+    a8_block_size: int | None = None
     skipped_tables: list[str] = []
     has_flips = False
     merged_flips: list[dict[str, Any]] = []
@@ -805,6 +723,8 @@ def _reconstruct_pass_from_shards(
         if str(pm_s["status"]) == "ok":
             tensors_applied = int(meta["tensors_applied"])
             a8_matrices = int(meta["a8_matrices"])
+            if meta.get("a8_block_size") is not None:
+                a8_block_size = int(meta["a8_block_size"])
             if "flips" in pm_s and pm_s["flips"] is not None:
                 has_flips = True
                 merged_flips.extend(pm_s["flips"])
@@ -815,12 +735,10 @@ def _reconstruct_pass_from_shards(
     out_pass: dict[str, Any] = {
         "scored": scored,
         "score_mask_np": score_mask_np,
-        "tn_scored": tn_scored,
-        "tn_mask_np": tn_mask_np,
-        "noise_idx": noise_idx_sorted,
         "eff_bs": eff_bs,
         "tensors_applied": tensors_applied,
         "a8_matrices": a8_matrices,
+        **({"a8_block_size": a8_block_size} if a8_block_size is not None else {}),
         "skipped_tables": skipped_tables,
         "row_lens": row_lens_full,
     }
@@ -889,6 +807,10 @@ def merge_shard_payloads(
                 raise EvalError(
                     f"Eval shard {key!r} mismatch vs plan: got {ref_meta.get(key)!r} != expected {plan_meta.get(key)!r}"
                 )
+        if "sim_tp" in plan_meta and int(ref_meta.get("sim_tp", 1)) != int(plan_meta["sim_tp"]):
+            raise EvalError(
+                f"Eval shard 'sim_tp' mismatch vs plan: got {ref_meta.get('sim_tp', 1)!r} != expected {plan_meta['sim_tp']!r}"
+            )
     if "kl_mask_mode" in ref_meta or any("kl_mask_mode" in m for m, _ in ordered[1:]):
         ref_km = ref_meta.get("kl_mask_mode")
         for s_idx, (meta, _arrs) in enumerate(ordered[1:], start=1):
@@ -897,18 +819,25 @@ def merge_shard_payloads(
                     f"Eval shard metadata mismatch on 'kl_mask_mode': shard 0 has {ref_km!r} "
                     f"!= shard {s_idx} {meta.get('kl_mask_mode')!r}"
                 )
+    ref_stp = int(ref_meta.get("sim_tp", 1))
+    for s_idx, (meta, _arrs) in enumerate(ordered[1:], start=1):
+        if int(meta.get("sim_tp", 1)) != ref_stp:
+            raise EvalError(
+                f"Eval shard metadata mismatch on 'sim_tp': shard 0 has {ref_stp!r} != shard {s_idx} {meta.get('sim_tp', 1)!r}"
+            )
 
-    # Verify tensors_applied / a8_matrices match across all shards that actually executed a pass
-    active_ta: tuple[int, int] | None = None
+    # Verify tensors_applied / a8_matrices / a8_block_size match across all shards that actually executed a pass
+    active_ta: tuple[int, int, int | None] | None = None
     for s_idx, (meta, _arrs) in enumerate(ordered):
         passes = meta.get("passes") or {}
         if any(isinstance(pm, dict) and pm.get("status") == "ok" for pm in passes.values()):
-            pair = (int(meta["tensors_applied"]), int(meta["a8_matrices"]))
+            blk = int(meta["a8_block_size"]) if meta.get("a8_block_size") is not None else None
+            triple = (int(meta["tensors_applied"]), int(meta["a8_matrices"]), blk)
             if active_ta is None:
-                active_ta = pair
-            elif pair != active_ta:
+                active_ta = triple
+            elif triple != active_ta:
                 raise EvalError(
-                    f"Eval shard {s_idx} (tensors_applied, a8_matrices)={pair} != {active_ta}"
+                    f"Eval shard {s_idx} (tensors_applied, a8_matrices, a8_block_size)={triple} != {active_ta}"
                 )
 
     exp_p1 = plan_meta.get("pass1") if isinstance(plan_meta, dict) else None
@@ -935,7 +864,7 @@ def merge_shard_payloads(
 
 
 def _default_worker_device_and_env(gpu_id: str) -> tuple[str, dict[str, str]]:
-    return "cuda", {"CUDA_VISIBLE_DEVICES": str(gpu_id)}
+    return "cuda:0", {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(gpu_id)}
 
 
 def save_shard_plan(
@@ -1006,16 +935,12 @@ def run_sharded_eval(
     dtype: str,
     model_settings: str | Path | None,
     trust_remote_code: bool,
-    teacher_noise: bool,
-    teacher_noise_rows: int,
-    long_teacher_noise_rows: int,
-    select_noise_fn: Callable[[int, list[str] | None, int], list[int]],
     extract_row_lens_fn: Callable[[torch.Tensor, dict], list[int]],
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
     collect_flips: bool = False,
+    ref_cache: str | Path | Any | None = "auto",
     worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
-    query_free_vram_fn: Callable[[list[str]], int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str], bool, int, int] | None:
     """Orchestrate multi-GPU sharded ``fitq eval`` across ``gpu_ids`` in a cleaned temp dir.
 
@@ -1023,21 +948,20 @@ def run_sharded_eval(
     or ``None`` if only ``<= 1`` batch exists across all passes (so caller should run in-process).
     """
     stagger_s = parse_stagger_seconds()
-    vram_fn = query_min_free_vram_bytes if query_free_vram_fn is None else query_free_vram_fn
-    min_free_b = 0 if batch_size is not None else int(vram_fn(gpu_ids))
-    eager_or_hist = _model_dir_uses_eager_or_history(orig_dir, model_settings=model_settings)
 
     n1 = int(ids_1.shape[0])
     s1 = int(ids_1.shape[1])
-    eff_bs_1 = batch_size_from_free_bytes(batch_size, s1, min_free_b, eager_or_history=eager_or_hist)
+    if batch_size is not None:
+        if int(batch_size) < 1:
+            raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
+        eff_bs_1 = int(batch_size)
+    else:
+        eff_bs_1 = 1
     row_lens_1 = extract_row_lens_fn(ids_1, text_info_1)
 
     n2 = int(ids_2.shape[0]) if (dual_pass and ids_2 is not None) else 0
     s2 = int(ids_2.shape[1]) if (dual_pass and ids_2 is not None) else 0
-    eff_bs_2 = (
-        batch_size_from_free_bytes(batch_size, s2, min_free_b, eager_or_history=eager_or_hist)
-        if (dual_pass and ids_2 is not None) else 0
-    )
+    eff_bs_2 = eff_bs_1 if (dual_pass and ids_2 is not None) else 0
     row_lens_2 = extract_row_lens_fn(ids_2, text_info_2) if (dual_pass and ids_2 is not None and text_info_2 is not None) else []
 
     raw_ranges_1 = compute_batch_aligned_ranges(n1, len(gpu_ids), eff_bs_1, row_lens=row_lens_1)
@@ -1051,18 +975,14 @@ def run_sharded_eval(
     use_gpus = list(gpu_ids[:m_spawn])
     ranges_1 = compute_batch_aligned_ranges(n1, m_spawn, eff_bs_1, row_lens=row_lens_1)
     ranges_2 = compute_batch_aligned_ranges(n2, m_spawn, eff_bs_2, row_lens=row_lens_2) if (dual_pass and ids_2 is not None) else None
-
-    noise_idx_1: list[int] = []
-    if bool(teacher_noise) and dtype == "bf16" and n1 >= 2 and eff_bs_1 >= 2 and int(teacher_noise_rows) > 0:
-        noise_idx_1 = select_noise_fn(n1, text_info_1.get("row_categories"), int(teacher_noise_rows))
-
-    noise_idx_2: list[int] = []
-    p2_tn_rows = min(int(teacher_noise_rows), int(long_teacher_noise_rows)) if int(teacher_noise_rows) > 0 else 0
-    if dual_pass and ids_2 is not None and text_info_2 is not None and bool(teacher_noise) and dtype == "bf16" and n2 >= 2 and eff_bs_2 >= 2 and p2_tn_rows > 0:
-        tn_groups_2 = text_info_2.get("row_sub_domains")
-        if not isinstance(tn_groups_2, list) or len(tn_groups_2) < n2 or not any(tn_groups_2):
-            tn_groups_2 = text_info_2.get("row_categories")
-        noise_idx_2 = select_noise_fn(n2, tn_groups_2, p2_tn_rows)
+    if ranges_2 is not None:
+        ranges_1, ranges_2 = balance_cross_pass_ranges(
+            [ranges_1, ranges_2],
+            [
+                [slice_compute_cost(a, b, eff_bs_1, row_lens_1, s1) for a, b in ranges_1],
+                [slice_compute_cost(a, b, eff_bs_2, row_lens_2, s2) for a, b in ranges_2],
+            ],
+        )
 
     pass1_plan: dict[str, Any] = {
         "pass_name": "standard_4k" if dual_pass else None,
@@ -1078,7 +998,6 @@ def run_sharded_eval(
         "row_categories": text_info_1.get("row_categories"),
         "row_sub_domains": text_info_1.get("row_sub_domains"),
         "row_sub_langs": text_info_1.get("row_sub_langs"),
-        "global_noise_idx": noise_idx_1,
         "score_tokens_mode": str(text_info_1["score_tokens_mode"]),
         "unpacked_single_doc": bool(text_info_1.get("unpacked_single_doc", False)),
     }
@@ -1098,7 +1017,6 @@ def run_sharded_eval(
             "row_categories": text_info_2.get("row_categories"),
             "row_sub_domains": text_info_2.get("row_sub_domains"),
             "row_sub_langs": text_info_2.get("row_sub_langs"),
-            "global_noise_idx": noise_idx_2,
             "score_tokens_mode": str(text_info_2["score_tokens_mode"]),
             "unpacked_single_doc": bool(text_info_2.get("unpacked_single_doc", False)),
         }
@@ -1110,6 +1028,7 @@ def run_sharded_eval(
         orig_model=orig_dir,
         quant_model=quant_path,
         activation=activation,
+        sim_tp=int(sim_tp),
         dtype=dtype,
         score_tokens_mode=str(text_info_1["score_tokens_mode"]),
         kl_mask_mode=kl_mask_mode_val,
@@ -1123,6 +1042,7 @@ def run_sharded_eval(
         "orig_model": str(orig_dir.resolve()),
         "quant_model": str(quant_path.resolve()),
         "activation": activation,
+        "sim_tp": int(sim_tp),
         "dtype": dtype,
         "score_tokens_mode": str(text_info_1["score_tokens_mode"]),
         "kl_mask_mode": kl_mask_mode_val,
@@ -1149,70 +1069,94 @@ def run_sharded_eval(
 
     dev_env_fn = _default_worker_device_and_env if worker_device_env_fn is None else worker_device_env_fn
 
-    with tempfile.TemporaryDirectory(prefix="fitq_eval_shards_", dir=tmp_base) as td:
-        td_path = Path(td)
-        plan_meta_path = save_shard_plan(
-            td_path,
-            plan_meta=plan_meta,
-            ids_1=ids_1,
-            score_mask_1=score_mask_1,
-            ids_2=ids_2 if pass2_plan is not None else None,
-            score_mask_2=score_mask_2 if pass2_plan is not None else None,
-        )
-        shard_paths = [td_path / f"shard_{k}_of_{m_spawn}.npz" for k in range(m_spawn)]
-        procs: list[tuple[int, str, subprocess.Popen]] = []
-        try:
-            for k, gid in enumerate(use_gpus):
-                if k > 0 and stagger_s > 0.0:
-                    time.sleep(stagger_s)
-                w_dev, w_env = dev_env_fn(gid)
-                worker_argv = [
-                    "--orig", str(orig_dir),
-                    "--quant", str(quant_path),
-                    "--activation", activation,
-                    "--sim-tp", str(int(sim_tp)),
-                    "--dtype", dtype,
-                    "--logit-chunk", str(int(logit_chunk)),
-                    "--device", w_dev,
-                    "--_shard", f"{k}/{m_spawn}",
-                    "--_shard-plan", str(plan_meta_path),
-                    "--_shard-out", str(shard_paths[k]),
-                ]
-                if model_settings is not None:
-                    worker_argv.extend(["--model-settings", str(model_settings)])
-                if trust_remote_code:
-                    worker_argv.append("--trust-remote-code")
-                if quiet:
-                    worker_argv.append("--_quiet")
-                proc = spawn_stage("fitq.eval", worker_argv, extra_env=w_env)
-                procs.append((k, gid, proc))
+    prev_sigterm = None
+    install_sigterm = hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
+    if install_sigterm:
+        def _on_sigterm(_signum, _frame):
+            raise SystemExit(143)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
-            pending = list(procs)
-            while pending:
-                still_running: list[tuple[int, str, subprocess.Popen]] = []
-                for k, gid, proc in pending:
-                    rc = proc.poll()
-                    if rc is None:
-                        still_running.append((k, gid, proc))
-                    elif rc != 0:
-                        terminate_procs([p for _, _, p in procs if p is not proc])
-                        raise EvalError(
-                            f"fitq eval shard {k}/{m_spawn} (gpu={gid}) failed with exit code {rc}"
+    try:
+        with tempfile.TemporaryDirectory(prefix="fitq_eval_shards_", dir=tmp_base) as td:
+            td_path = Path(td)
+            try:
+                plan_meta_path = save_shard_plan(
+                    td_path,
+                    plan_meta=plan_meta,
+                    ids_1=ids_1,
+                    score_mask_1=score_mask_1,
+                    ids_2=ids_2 if pass2_plan is not None else None,
+                    score_mask_2=score_mask_2 if pass2_plan is not None else None,
+                )
+                shard_paths = [td_path / f"shard_{k}_of_{m_spawn}.npz" for k in range(m_spawn)]
+                procs: list[tuple[int, str, subprocess.Popen]] = []
+                try:
+                    for k, gid in enumerate(use_gpus):
+                        if k > 0 and stagger_s > 0.0:
+                            time.sleep(stagger_s)
+                        w_dev, w_env = dev_env_fn(gid)
+                        from fitq.eval_ref_cache import EvalRefCache as _EvalRefCache
+
+                        rc_arg = (
+                            ("auto" if ref_cache.mode == "auto" else str(ref_cache.cache_dir))
+                            if isinstance(ref_cache, _EvalRefCache)
+                            else ("auto" if ref_cache is None else str(ref_cache))
                         )
-                pending = still_running
-                if pending:
-                    try:
-                        pending[0][2].wait(timeout=0.2)
-                    except subprocess.TimeoutExpired:
-                        pass
-        except BaseException:
-            terminate_procs([p for _, _, p in procs])
-            raise
+                        worker_argv = [
+                            "--orig", str(orig_dir),
+                            "--quant", str(quant_path),
+                            "--activation", activation,
+                            "--sim-tp", str(int(sim_tp)),
+                            "--dtype", dtype,
+                            "--logit-chunk", str(int(logit_chunk)),
+                            "--device", w_dev,
+                            "--ref-cache", rc_arg,
+                            "--_shard", f"{k}/{m_spawn}",
+                            "--_shard-plan", str(plan_meta_path),
+                            "--_shard-out", str(shard_paths[k]),
+                        ]
+                        if model_settings is not None:
+                            worker_argv.extend(["--model-settings", str(model_settings)])
+                        if trust_remote_code:
+                            worker_argv.append("--trust-remote-code")
+                        if quiet:
+                            worker_argv.append("--_quiet")
+                        proc = spawn_stage("fitq.eval", worker_argv, extra_env=w_env)
+                        procs.append((k, gid, proc))
 
-        r1, r2, merge_warnings, in_sample_warning, layers_evaluated = merge_shard_payloads(
-            shard_paths, plan_meta=plan_meta
-        )
-        return r1, r2, merge_warnings, in_sample_warning, layers_evaluated, m_spawn
+                    pending = list(procs)
+                    while pending:
+                        still_running: list[tuple[int, str, subprocess.Popen]] = []
+                        for k, gid, proc in pending:
+                            rc = proc.poll()
+                            if rc is None:
+                                still_running.append((k, gid, proc))
+                            elif rc != 0:
+                                terminate_procs([p for _, _, p in procs if p is not proc])
+                                raise EvalError(
+                                    f"fitq eval shard {k}/{m_spawn} (gpu={gid}) failed with exit code {rc}"
+                                )
+                        pending = still_running
+                        if pending:
+                            try:
+                                pending[0][2].wait(timeout=0.2)
+                            except subprocess.TimeoutExpired:
+                                pass
+                except BaseException:
+                    terminate_procs([p for _, _, p in procs])
+                    raise
+
+                r1, r2, merge_warnings, in_sample_warning, layers_evaluated = merge_shard_payloads(
+                    shard_paths, plan_meta=plan_meta
+                )
+                return r1, r2, merge_warnings, in_sample_warning, layers_evaluated, m_spawn
+            finally:
+                from fitq.convert.shared_experts import cleanup_shared_experts_at
+
+                cleanup_shared_experts_at(td_path)
+    finally:
+        if install_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def run_eval_shard_worker(
@@ -1230,18 +1174,19 @@ def run_eval_shard_worker(
     dev_str: str,
     logit_chunk: int,
     model_settings: str | Path | None,
+    trust_remote_code: bool = False,
+    ref_cache: str | Path | Any | None = "auto",
     quiet: bool,
-    run_pass_fn: Callable[..., dict[str, Any]],
+    run_passes_fn: Callable[..., list[dict[str, Any] | None]],
     check_overlap_fn: Callable[..., bool],
-    free_cuda_fn: Callable[[torch.device], None],
-    run_passes_fn: Callable[..., list[dict[str, Any] | None]] | None = None,
     standalone_plan: tuple[dict[str, Any], dict[str, torch.Tensor]] | None = None,
 ) -> Path:
     """Execute one shard worker (Pass 1 + optional Pass 2) and save its compact ``.npz`` payload."""
     import inspect
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.format.container import HxFile
 
+    disable_matmul_tf32()
     k, m = parse_shard_spec(shard_spec)
     if shard_plan is not None:
         plan_meta, plan_tensors = load_shard_plan(shard_plan)
@@ -1260,6 +1205,8 @@ def run_eval_shard_worker(
         raise EvalError(f"Shard worker quant_model mismatch: {quant_path.resolve()} != {plan_meta.get('quant_model')}")
     if activation != str(plan_meta.get("activation")):
         raise EvalError(f"Shard worker activation mismatch: {activation!r} != {plan_meta.get('activation')!r}")
+    if int(sim_tp) != int(plan_meta.get("sim_tp", 1)):
+        raise EvalError(f"Shard worker sim_tp mismatch: {sim_tp!r} != {plan_meta.get('sim_tp', 1)!r}")
     if dtype != str(plan_meta.get("dtype")):
         raise EvalError(f"Shard worker dtype mismatch: {dtype!r} != {plan_meta.get('dtype')!r}")
 
@@ -1271,75 +1218,33 @@ def run_eval_shard_worker(
     score_mask_2 = plan_tensors.get("score_mask_2") if p2_plan is not None else None
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
+    arch.expert_taps_alloc = False
+    if quiet:
+        arch.offload_log = lambda _m: None
+    if (
+        os.name == "posix"
+        and m >= 2
+        and shard_plan is not None
+        and getattr(arch, "moe", False)
+        and hasattr(arch, "configure_shared_experts")
+        and getattr(arch, "offload_experts", "auto") != "never"
+    ):
+        from fitq.convert.shared_experts import attach_peer_shared_experts, estimate_layer_expert_bytes
+
+        est_b = estimate_layer_expert_bytes(arch)
+        # Under A8 BF16, a layer's orig blob (1x) + quantized hi/lo blob (2x) total ~3x est_b across 2 blobs.
+        slot_b = int(est_b * 1.5) if (activation == "a8" and dt == torch.bfloat16) else est_b
+        attach_peer_shared_experts(
+            arch,
+            shard_plan.parent,
+            sig=str(plan_meta["plan_signature"])[:24],
+            est_layer_bytes=slot_b,
+            max_blobs=(2 if est_b >= (8 << 30) else 3),
+            log=(lambda _m: None) if (quiet or est_b < (4 << 30)) else print,
+        )
+        arch.shared_expert_shard = (int(k), int(m))
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
-
-    def _run_slice(
-        hx,
-        lin_names,
-        p_plan: dict[str, Any],
-        p_ids: torch.Tensor,
-        p_mask: torch.Tensor,
-        *,
-        allow_oom: bool,
-    ) -> tuple[dict[str, Any] | None, str, int, int]:
-        r0, r1 = int(p_plan["ranges"][k][0]), int(p_plan["ranges"][k][1])
-        if r1 <= r0:
-            return None, "empty", r0, r1
-        ids_s = p_ids[r0:r1].contiguous()
-        mask_s = p_mask[r0:r1].contiguous()
-        row_lens_s = [int(x) for x in p_plan["row_lengths"][r0:r1]]
-        ti_s = {
-            "rows": r1 - r0,
-            "seq_len": int(p_plan["seq_len"]),
-            "scored_tokens": int(mask_s.sum().item()),
-            "total_valid_tokens": int(sum(max(0, ln - 1) for ln in row_lens_s)),
-            "score_tokens_mode": str(p_plan["score_tokens_mode"]),
-            "unpacked_single_doc": bool(p_plan["unpacked_single_doc"]),
-            "row_lengths": row_lens_s,
-        }
-        loc_noise = [int(g) - r0 for g in p_plan["global_noise_idx"] if r0 <= int(g) < r1]
-        base_pname = p_plan.get("pass_name")
-        pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
-        try:
-            pass_extra = {}
-            if "num_shards" in inspect.signature(run_pass_fn).parameters:
-                pass_extra["num_shards"] = m
-            if "sim_tp" in inspect.signature(run_pass_fn).parameters:
-                pass_extra["sim_tp"] = int(sim_tp)
-            if bool(plan_meta.get("collect_flips")) and "collect_flips" in inspect.signature(run_pass_fn).parameters:
-                pass_extra["collect_flips"] = True
-            res = run_pass_fn(
-                arch,
-                hx,
-                lin_names,
-                takes_app=takes_app,
-                schedule=schedule,
-                ids=ids_s,
-                score_mask=mask_s,
-                text_info=ti_s,
-                batch_size=int(p_plan["eff_bs"]),
-                logit_chunk=logit_chunk,
-                activation=activation,
-                dev=dev,
-                dt=dt,
-                dtype=dtype,
-                teacher_noise=bool(loc_noise),
-                teacher_noise_rows=len(loc_noise),
-                pass_name=pname_tag,
-                orig_name=orig_dir.name,
-                quant_name=quant_path.name,
-                dev_str=dev_str,
-                quiet=quiet,
-                noise_idx_override=loc_noise,
-                **pass_extra,
-            )
-            return res, "ok", r0, r1
-        except torch.cuda.OutOfMemoryError:
-            if not allow_oom:
-                raise
-            free_cuda_fn(dev)
-            return None, "oom", r0, r1
 
     with HxFile(quant_path, device=dev) as hx:
         in_sample_warning = check_overlap_fn(
@@ -1357,7 +1262,7 @@ def run_eval_shard_worker(
         has_p1_slice = r1_1 > r0_1
         has_p2_slice = bool(p2_plan is not None and ids_2 is not None and score_mask_2 is not None and r1_2 > r0_2)
 
-        if run_passes_fn is not None and (has_p1_slice or has_p2_slice):
+        if has_p1_slice or has_p2_slice:
             def _make_spec(p_plan: dict[str, Any], p_ids: torch.Tensor, p_mask: torch.Tensor, r0: int, r1: int, allow_oom: bool) -> dict[str, Any]:
                 ids_s = p_ids[r0:r1].contiguous()
                 mask_s = p_mask[r0:r1].contiguous()
@@ -1371,7 +1276,6 @@ def run_eval_shard_worker(
                     "unpacked_single_doc": bool(p_plan["unpacked_single_doc"]),
                     "row_lengths": row_lens_s,
                 }
-                loc_noise = [int(g) - r0 for g in p_plan["global_noise_idx"] if r0 <= int(g) < r1]
                 base_pname = p_plan.get("pass_name")
                 pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
                 return {
@@ -1379,10 +1283,7 @@ def run_eval_shard_worker(
                     "score_mask": mask_s,
                     "text_info": ti_s,
                     "batch_size": int(p_plan["eff_bs"]),
-                    "teacher_noise": bool(loc_noise),
-                    "teacher_noise_rows": len(loc_noise),
                     "pass_name": pname_tag,
-                    "noise_idx_override": loc_noise,
                     "allow_oom": allow_oom,
                 }
 
@@ -1395,13 +1296,24 @@ def run_eval_shard_worker(
                 assert p2_plan is not None and ids_2 is not None and score_mask_2 is not None
                 idx_p2 = len(fused_specs)
                 fused_specs.append(_make_spec(p2_plan, ids_2, score_mask_2, r0_2, r1_2, allow_oom=True))
-            passes_extra = {}
-            if "num_shards" in inspect.signature(run_passes_fn).parameters:
+            sig_p = inspect.signature(run_passes_fn).parameters
+            passes_extra: dict[str, Any] = {}
+            if "num_shards" in sig_p:
                 passes_extra["num_shards"] = m
-            if "sim_tp" in inspect.signature(run_passes_fn).parameters:
+            if "sim_tp" in sig_p:
                 passes_extra["sim_tp"] = int(sim_tp)
-            if bool(plan_meta.get("collect_flips")) and "collect_flips" in inspect.signature(run_passes_fn).parameters:
+            if bool(plan_meta.get("collect_flips")) and "collect_flips" in sig_p:
                 passes_extra["collect_flips"] = True
+            if "ref_cache_store" in sig_p:
+                from fitq.eval_ref_cache import resolve_ref_cache as _resolve_ref_cache
+
+                passes_extra["ref_cache_store"] = _resolve_ref_cache(ref_cache, quiet=quiet)
+            if "orig_dir" in sig_p:
+                passes_extra["orig_dir"] = orig_dir
+            if "model_settings" in sig_p:
+                passes_extra["model_settings"] = model_settings
+            if "trust_remote_code" in sig_p:
+                passes_extra["trust_remote_code"] = bool(trust_remote_code)
             fused_res = run_passes_fn(
                 arch, hx, lin_names,
                 pass_specs=fused_specs,
@@ -1420,12 +1332,8 @@ def run_eval_shard_worker(
             else:
                 r2_res, p2_status = None, "empty"
         else:
-            r1_res, p1_status, r0_1, r1_1 = _run_slice(hx, lin_names, p1_plan, ids_1, score_mask_1, allow_oom=False)
-            r2_res = None
-            p2_status = "empty"
-            r0_2 = r1_2 = 0
-            if p2_plan is not None and ids_2 is not None and score_mask_2 is not None:
-                r2_res, p2_status, r0_2, r1_2 = _run_slice(hx, lin_names, p2_plan, ids_2, score_mask_2, allow_oom=True)
+            r1_res, p1_status = None, "empty"
+            r2_res, p2_status = None, "empty"
 
     passes_meta: dict[str, Any] = {}
     all_arrays: dict[str, np.ndarray] = {}
@@ -1473,6 +1381,10 @@ def run_eval_shard_worker(
 
     tensors_applied = int(r1_res["tensors_applied"]) if r1_res is not None else (int(r2_res["tensors_applied"]) if r2_res is not None else 0)
     a8_matrices = int(r1_res["a8_matrices"]) if r1_res is not None else (int(r2_res["a8_matrices"]) if r2_res is not None else 0)
+    a8_block_size = (
+        r1_res.get("a8_block_size") if r1_res is not None
+        else (r2_res.get("a8_block_size") if r2_res is not None else None)
+    )
     skipped_tables: list[str] = []
     for res_p in (r1_res, r2_res):
         if res_p is not None:
@@ -1488,6 +1400,7 @@ def run_eval_shard_worker(
         "orig_model": str(orig_dir.resolve()),
         "quant_model": str(quant_path.resolve()),
         "activation": activation,
+        "sim_tp": int(sim_tp),
         "dtype": dtype,
         "score_tokens_mode": str(plan_meta["score_tokens_mode"]),
         "kl_mask_mode": str(
@@ -1496,6 +1409,7 @@ def run_eval_shard_worker(
         "layers_evaluated": len(schedule),
         "tensors_applied": tensors_applied,
         "a8_matrices": a8_matrices,
+        **({"a8_block_size": int(a8_block_size)} if a8_block_size is not None else {}),
         "skipped_tables": skipped_tables,
         "in_sample_warning": bool(in_sample_warning),
         "warnings": [],

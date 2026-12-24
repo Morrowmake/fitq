@@ -21,8 +21,7 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
-from fitq.budget import auto_sensitivity
-from fitq.convert import arch as fq_arch, capture as fq_cap, hout as fq_hout, runner as fq_runner
+from fitq.convert import families as fq_arch, capture as fq_cap, hout as fq_hout, runner as fq_runner
 from fitq.convert.sources import _mask_sha256, ids_sha256, load_text, load_valid_mask
 
 
@@ -191,9 +190,10 @@ def test_expert_recorder_and_tap_valid_mask_invariance_and_red_control():
     tap_db = fq_cap.ExpertTap(ex, list(range(E)), device="cpu")
     tap_da.feed(hs_a, idx_a, wts_a, valid_mask=vm)
     tap_db.feed(hs_b, idx_b, wts_b, valid_mask=vm)
+    da_res, db_res = tap_da.result(), tap_db.result()
     for field in ("Hall", "R", "Rd", "Ad", "gbar", "n"):
-        assert torch.equal(tap_da.result()[field], tap_db.result()[field])
-        assert torch.equal(tap_da.result()[field], ta[field])
+        assert torch.equal(da_res[field], db_res[field])
+        assert torch.equal(da_res[field], ta[field])
 
     # Planted-fault RED control: disabling valid_mask breaks invariance immediately
     ca_u, na_u, ta_u = _run_rec_and_tap(hs_a, idx_a, wts_a, None)
@@ -222,8 +222,8 @@ def test_hout_and_auto_sensitivity_valid_mask_invariance_and_red_control(tmp_pat
     cdir_b_un = _write_varlen_calib_dir(tmp_path / "calib_b_un", ids_b, None, include_mask=False)
 
     # 1. H_out backward Fisher invariance
-    ids_la, trec_a = load_text(str(cdir_a), None, str(mdir), None)
-    ids_lb, trec_b = load_text(str(cdir_b), None, str(mdir), None)
+    ids_la, trec_a = load_text(str(cdir_a), str(mdir))
+    ids_lb, trec_b = load_text(str(cdir_b), str(mdir))
     vm_a = load_valid_mask(cdir_a, ids_la, trec_a)
     vm_b = load_valid_mask(cdir_b, ids_lb, trec_b)
     assert vm_a is not None and vm_b is not None and torch.equal(vm_a, vm_b)
@@ -248,28 +248,6 @@ def test_hout_and_auto_sensitivity_valid_mask_invariance_and_red_control(tmp_pat
     db_u = torch.load(hb_u / "layer000.pt", map_location="cpu", weights_only=False)["dense"]
     max_u = max((da_u[k] - db_u[k]).abs().max().item() for k in da_u)
     assert max_u > 1e-6, f"planted-fault RED control failed: hout without valid_mask did not drift (max={max_u})"
-
-    # 2. auto_sensitivity KL & iso_sq invariance
-    sa = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir_a, tmp_path / "sens_a", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-    sb = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir_b, tmp_path / "sens_b", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-    assert sa["units"].keys() == sb["units"].keys() and len(sa["units"]) > 0
-    for uid in sa["units"]:
-        assert sa["units"][uid] == sb["units"][uid], f"auto_sensitivity unit {uid} drifted under pad-token change"
-    assert sa.get("head_curve") == sb.get("head_curve")
-
-    # Planted-fault RED control for auto_sensitivity: without valid_mask, unit sensitivity immediately drifts
-    sa_u = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir_a_un, tmp_path / "sens_a_u", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-    sb_u = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir_b_un, tmp_path / "sens_b_u", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-    any_kl_diff = any(sa_u["units"][uid] != sb_u["units"][uid] for uid in sa_u["units"])
-    assert any_kl_diff, "planted-fault RED control failed: auto_sensitivity without valid_mask did not drift"
 
 
 def test_routing_tap_valid_mask_invariance_and_red_control():

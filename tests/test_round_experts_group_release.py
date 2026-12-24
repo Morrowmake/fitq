@@ -17,7 +17,7 @@ from tests.test_expert_offload import _SyntheticExperts, _make_routing
 @pytest.mark.parametrize("kinds_together", [True, False])
 def test_round_experts_releases_previous_tap_group(monkeypatch, kinds_together):
     import fitq.convert.layer as layer_mod
-    from fitq.convert.arch import grouped_experts_forward
+    from fitq.convert.families import grouped_experts_forward
     from fitq.convert.capture import ExpertRecorder
     from fitq.convert.layer import LayerCtx, round_experts
     from fitq.convert.twosided import Item
@@ -52,6 +52,28 @@ def test_round_experts_releases_previous_tap_group(monkeypatch, kinds_together):
         orig_item_init(self, *a, **k)
         item_refs.append(weakref.ref(self))
 
+    rotated = []
+    original_round, original_unrotate = layer_mod.round_items, layer_mod.unrotate_weight
+
+    def spy_round(items, **kwargs):
+        results = original_round(items, **kwargs)
+        outputs = {r.Q.untyped_storage().data_ptr() for r in results.values()}
+        rotated.extend(weakref.ref(t) for it in items for t in (it.W, it.H)
+                       if t.dtype == torch.float32 and t.untyped_storage().data_ptr() not in outputs)
+        return results
+
+    checked = []
+
+    def spy_unrotate(*args):
+        if rotated:
+            assert all(ref() is None for ref in rotated)
+            checked.append(len(rotated))
+            rotated.clear()
+        return original_unrotate(*args)
+
+    monkeypatch.setattr(layer_mod, "round_items", spy_round)
+    monkeypatch.setattr(layer_mod, "unrotate_weight", spy_unrotate)
+
     class SpyTap(orig_tap):
         def __init__(self, *a, **k):
             alive_no_gc.append(sum(r() is not None for r in hess_refs + item_refs))
@@ -66,7 +88,26 @@ def test_round_experts_releases_previous_tap_group(monkeypatch, kinds_together):
                                    tap_chunk=16)
     finally:
         layer_mod.expert_hessians, layer_mod.ExpertTap, Item.__init__ = orig_hess, orig_tap, orig_item_init
+    assert checked and not rotated
     assert len(recs) > 0
     assert len(alive_at_tap) == 2, alive_at_tap          # two tap groups of 16 experts
     assert alive_at_tap[1] == 0, f"{alive_at_tap[1]} Hessian/Item objects of tap group 0 still alive at tap group 1"
     assert alive_no_gc[1] == 0, f"{alive_no_gc[1]} objects of tap group 0 wait for the cyclic collector"
+
+
+def test_rotated_inputs_release_and_alias_guards():
+    from fitq.convert.expert_batch import release_rotated_inputs
+    from fitq.convert.twosided import Item, Result
+
+    items = [Item(k, torch.randn(8, 8), torch.eye(8), None) for k in ("free", "block", "alias")]
+    aux = {it.name: (None,) * 6 + (torch.eye(8) if it.name == "block" else None,) for it in items}
+    results = {it.name: Result(it.W.clone(), torch.ones(8)) for it in items}
+    results["alias"].Q = items[2].W[1:]
+    w, h = weakref.ref(items[0].W), weakref.ref(items[0].H)
+    retained = items[0].W
+    release_rotated_inputs(items, aux, results)
+    assert w() is retained and h() is None
+    del retained
+    assert w() is None
+    assert items[1].W is not None and items[1].H is not None
+    assert items[2].W is not None and items[2].H is None

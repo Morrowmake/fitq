@@ -71,20 +71,22 @@ def _make_fake_moe_model(tmp_path: Path, n_layers: int = 2, n_experts: int = 8) 
 
 
 def test_parse_role_widths_canonical_and_planted_faults():
-    parsed = rules.parse_role_widths(["experts=t6,4", "attn=plain8", "lm_head=8"])
-    assert parsed == {"experts": ("4", "t6"), "attn": ("8",), "lm_head": ("8",)}
+    parsed = rules.parse_role_widths(["experts=fq6,4", "attn=plain8", "lm_head=8"])
+    assert parsed == {"experts": ("fq4", "fq6"), "attn": ("8",), "lm_head": ("8",)}
 
-    # Planted faults: malformed spec, unknown role, pinned role, unknown width, invalid lm_head width
+    # Planted faults: malformed spec, unknown role, pinned role, legacy/unknown width, invalid lm_head width
     with pytest.raises(ValueError, match="expected ROLE=W1,W2"):
-        rules.parse_role_widths(["experts:4,t6"])
+        rules.parse_role_widths(["experts:4,fq6"])
     with pytest.raises(ValueError, match="unknown role"):
-        rules.parse_role_widths(["bogus_role=4,t6"])
+        rules.parse_role_widths(["bogus_role=4,fq6"])
     with pytest.raises(ValueError, match="pinned by contract"):
         rules.parse_role_widths(["mixer=4"])
     with pytest.raises(ValueError, match="unknown width"):
+        rules.parse_role_widths(["experts=t6,4"])
+    with pytest.raises(ValueError, match="unknown width"):
         rules.parse_role_widths(["experts=4,t9"])
     with pytest.raises(ValueError, match="lm_head only supports"):
-        rules.parse_role_widths(["lm_head=4"])
+        rules.parse_role_widths(["lm_head=3"])
 
 
 def test_automap_enforces_role_widths_in_dp_and_per_expert(tmp_path):
@@ -92,16 +94,16 @@ def test_automap_enforces_role_widths_in_dp_and_per_expert(tmp_path):
     res = automap.generate(
         mdir,
         bpw=5.0,
-        role_widths={"experts": ("4", "t6"), "attn": ("8",)},
+        role_widths={"experts": ("fq4", "fq6"), "attn": ("8",)},
     )
     groups = res["width_map"]["groups"]
     summary = res["summary"]
-    assert summary["role_width_constraints"] == {"attn": ["8"], "experts": ["4", "t6"]}
+    assert summary["role_width_constraints"] == {"attn": ["8"], "experts": ["fq4", "fq6"]}
     for k, w in groups.items():
         if ".self_attn." in k:
             assert w == "8", f"expected attn pinned to 8, got {k}={w}"
         if ".experts" in k:
-            assert w in ("4", "t6"), f"expected expert in {{4, t6}}, got {k}={w}"
+            assert w in ("fq4", "fq6"), f"expected expert in {{fq4, fq6}}, got {k}={w}"
 
     # Verify per-expert solver also strictly respects allowed_widths
     sens_dir = tmp_path / "sens"
@@ -120,36 +122,36 @@ def test_automap_enforces_role_widths_in_dp_and_per_expert(tmp_path):
         bpw=5.0,
         per_expert=True,
         sensitivity_dir=sens_dir,
-        role_widths={"experts": ("4", "t6"), "attn": ("8",)},
+        role_widths={"experts": ("fq4", "fq6"), "attn": ("8",)},
     )
     exp_widths = {w for k, w in res_pe["width_map"]["groups"].items() if ".experts." in k}
-    assert exp_widths.issubset({"4", "t6"})
-    assert len(exp_widths) == 2  # mixed per-expert across 4 and t6
+    assert exp_widths.issubset({"fq4", "fq6"})
+    assert len(exp_widths) == 2  # mixed per-expert across fq4 and fq6
 
 
 def test_plan_and_quantize_cli_wire_role_widths_and_signature(tmp_path, capsys):
     mdir = _make_fake_moe_model(tmp_path, n_layers=2, n_experts=8)
     rc = fitq_plan.main([
         "--model", str(mdir), "--bpw", "5.0", "--json",
-        "--role-widths", "experts=4,t6", "--role-widths", "attn=8",
+        "--role-widths", "experts=fq4,fq6", "--role-widths", "attn=8",
     ])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     s = out["summary"]
-    assert s["role_width_constraints"] == {"attn": ["8"], "experts": ["4", "t6"]}
-    assert set(s["role_widths"]["experts"].keys()).issubset({"t4", "t6"})
+    assert s["role_width_constraints"] == {"attn": ["8"], "experts": ["fq4", "fq6"]}
+    assert set(s["role_widths"]["experts"].keys()).issubset({"fq4", "fq6"})
     assert set(s["role_widths"]["attn"].keys()) == {"plain8"}
 
     # Verify quantize plan_signature changes when --role-widths changes
     p1 = fitq_quantize.build_plan(
         fitq_quantize.parser().parse_args([
-            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "5.0", "--quality", "standard",
+            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "5.0",
         ])
     )
     p2 = fitq_quantize.build_plan(
         fitq_quantize.parser().parse_args([
-            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "5.0", "--quality", "standard",
-            "--role-widths", "experts=4,t6",
+            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "5.0",
+            "--role-widths", "experts=fq4,fq6",
         ])
     )
     assert fitq_quantize.plan_signature(p1) != fitq_quantize.plan_signature(p2)
@@ -159,15 +161,15 @@ def test_role_widths_lm_head_pin_or_refuse_when_head_not_in_dp(tmp_path):
     """When head_in_dp is False (--bpw or fast alloc), single-width lm_head pin applies cleanly and multi-width refuses."""
     mdir = _make_fake_moe_model(tmp_path, n_layers=2, n_experts=8)
 
-    # Single-width pin lm_head=t6 under --bpw MUST actually pin head_width='t6' (not silently stay plain8!)
-    res_base = automap.generate(mdir, bpw=4.0, quality="standard")
-    res_pin = automap.generate(mdir, bpw=4.0, quality="standard", role_widths={"lm_head": ("t6",)})
-    assert res_base["summary"]["head_width"] == "plain8"
-    assert res_pin["summary"]["head_width"] == "t6"
-    assert res_pin["summary"]["role_widths"]["lm_head"] == {"t6": 1}
-    assert res_pin["summary"]["disk_gb"] < res_base["summary"]["disk_gb"]
+    # Single-width pin lm_head=8 or fq5 under --bpw MUST actually override default head_width='fq6'
+    res_base = automap.generate(mdir, bpw=4.0)
+    res_pin = automap.generate(mdir, bpw=4.0, role_widths={"lm_head": ("fq5",)})
+    assert res_base["summary"]["head_width"] == "fq6"
+    assert res_pin["summary"]["head_width"] == "fq5"
+    assert res_pin["summary"]["role_widths"]["lm_head"] == {"fq5": 1}
+    assert res_pin["summary"]["disk_gb"] <= res_base["summary"]["disk_gb"]
 
-    # Multi-width lm_head=t6,8 when head_in_dp is False MUST refuse loudly instead of silently ignoring!
+    # Multi-width lm_head=fq6,8 when head_in_dp is False MUST refuse loudly instead of silently ignoring!
     with pytest.raises(automap.AutoMapError, match="lm_head"):
-        automap.generate(mdir, bpw=4.0, quality="standard", role_widths={"lm_head": ("t6", "8")})
+        automap.generate(mdir, bpw=4.0, role_widths={"lm_head": ("fq6", "8")})
 

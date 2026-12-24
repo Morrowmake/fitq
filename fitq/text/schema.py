@@ -3,12 +3,15 @@
 """Canonical domain and sub-domain schema for FITQ evaluation and text ingestion."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+import zlib
 
 # Canonical v4 top-level domains (7 total; 6 standard 2K domains + long_context).
 CANONICAL_V4_DOMAINS: tuple[str, ...] = (
@@ -105,31 +108,89 @@ DEFAULT_V4_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
     d: 1.0 / float(len(CANONICAL_V4_DOMAINS)) for d in CANONICAL_V4_DOMAINS
 }
 
+CANONICAL_V5_CORE_DOMAINS: tuple[str, ...] = (
+    "agentic",
+    "code",
+    "chat",
+    "stem",
+    "structured",
+    "raw_anchor",
+)
+
+CANONICAL_V5_CHAT_DOMAINS: tuple[str, ...] = (
+    "agentic",
+    "code",
+    "chat",
+    "stem",
+    "structured",
+    "multilingual",
+)
+
+CANONICAL_V5_DOMAINS: tuple[str, ...] = (
+    *CANONICAL_V5_CORE_DOMAINS,
+    "multilingual",
+)
+
+DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
+    d: 1.0 / float(len(CANONICAL_V5_CORE_DOMAINS)) for d in CANONICAL_V5_CORE_DOMAINS
+}
+
+DEFAULT_V5_CHAT_DOMAIN_WEIGHTS: dict[str, float] = {
+    d: 1.0 / float(len(CANONICAL_V5_CHAT_DOMAINS)) for d in CANONICAL_V5_CHAT_DOMAINS
+}
+
+DEFAULT_V5_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
+    d: 1.0 / float(len(CANONICAL_V5_DOMAINS)) for d in CANONICAL_V5_DOMAINS
+}
+
+DEFAULT_V5_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
+    d: 1.0 / float(len(CANONICAL_V5_DOMAINS)) for d in CANONICAL_V5_DOMAINS
+}
+
 CALIB_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
 EVAL_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_EVAL_DOMAIN_WEIGHTS
-NON_THINK_FLOOR_DOMAINS: tuple[str, ...] = ("agentic", "code", "tools", "multilingual", "structured")
 
 DEFAULT_HC_THRESHOLD: float = 0.90
 CODE_SUB_DOMAIN_HC_THRESHOLD: float = 0.70
 
 
 def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) -> dict[str, float] | None:
-    """Return canonical default calibration weights matching ``categories`` (v4 7-domain or v3 6-domain), else None.
+    """Return canonical default calibration weights matching ``categories`` (v5 6-domain, v4 7-domain, or v3 6-domain), else None.
 
     When ``exact=True``, requires ``set(categories)`` to match the canonical domain set exactly so extra custom
     user categories are never assigned zero weight.
     """
     cats = set(categories)
+    v5_keys = set(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+    v5_plus_long = v5_keys | {"long_context"}
+    v5_core_keys = set(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
+    v5_chat_keys = set(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
     v4_keys = set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
     v3_keys = set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     if exact:
+        if cats == v5_plus_long:
+            return {d: 1.0 / float(len(v5_plus_long)) for d in sorted(v5_plus_long)}
+        if cats == v5_keys:
+            return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+        if cats == v5_core_keys:
+            return dict(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
+        if cats == v5_chat_keys:
+            return dict(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
         if cats == v4_keys:
             return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
         if cats == v3_keys:
             return dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
         return None
+    if v5_plus_long.issubset(cats):
+        return {d: 1.0 / float(len(v5_plus_long)) for d in sorted(v5_plus_long)}
+    if v5_keys.issubset(cats):
+        return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+    if v5_core_keys.issubset(cats):
+        return dict(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
     if v4_keys.issubset(cats):
         return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+    if v5_chat_keys.issubset(cats):
+        return dict(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
     if v3_keys.issubset(cats):
         return dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     return None
@@ -162,13 +223,53 @@ def extract_sub_domain(obj: dict[str, Any]) -> str | None:
     return None
 
 
+def validate_or_resolve_calib_domain_weights(
+    categories: Any,
+    explicit_weights: dict[str, float] | None,
+) -> dict[str, float] | None:
+    """Resolve canonical calibration domain weights or refuse malformed canonical schemas loudly.
+
+    - If ``explicit_weights`` is given, validates every weighted domain exists in ``categories``.
+    - If ``explicit_weights`` is None, applies exact canonical v5/v4/v3 weights when matched.
+    - If ``categories`` has >= 5 domains that heavily overlap a canonical bank (>= 4 canonical domains)
+      without matching any canonical schema (e.g., a dropped or misspelled domain), raises ValueError
+      instead of silently falling back to character-proportional sampling.
+    """
+    cats = set(categories)
+    if explicit_weights is not None:
+        missing = sorted(k for k in explicit_weights if k not in cats)
+        if missing:
+            raise ValueError(
+                f"domain_weights references domain(s) absent from calibration text: {missing} (present: {sorted(cats)})"
+            )
+        return dict(explicit_weights)
+    auto_w = default_calib_domain_weights_for(cats, exact=True)
+    if auto_w is not None:
+        return auto_w
+    canonical_union = (
+        set(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+        | set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+        | set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
+    )
+    # Refuse strict canonical subsets with >= 4 canonical domains (e.g., 1 or 2 dropped canonical domains),
+    # while allowing legitimate user supersets that add custom domains alongside canonical names.
+    if len(cats) >= 4 and cats.issubset(canonical_union):
+        raise ValueError(
+            f"unrecognized multi-domain calibration schema {sorted(cats)} is an incomplete canonical subset "
+            "matching none of v5/v4/v3 exactly; pass explicit --domain-weights or restore missing canonical domains "
+            "(refusing silent char-proportional fallback)"
+        )
+    return None
+
+
 def extract_sub_lang(obj: dict[str, Any]) -> str | None:
-    """Extract optional normalized ``sub_lang`` tag from a JSONL / HF record, else ``None``."""
-    raw = obj.get("sub_lang")
-    if isinstance(raw, str):
-        s = raw.strip()
-        if s:
-            return s
+    """Extract optional normalized ``sub_lang`` (or ``language``) tag from a JSONL / HF record, else ``None``."""
+    for key in ("sub_lang", "language"):
+        raw = obj.get(key)
+        if isinstance(raw, str):
+            s = raw.strip()
+            if s:
+                return s
     return None
 
 
@@ -384,10 +485,14 @@ DEFAULT_REASONING_TAG_PAIRS: tuple[tuple[str, str], ...] = (
     ("<think>", "</think>"),
     ("<|begin_of_thought|>", "<|end_of_thought|>"),
     ("<thought>", "</thought>"),
+    ("<|thought_start|>", "<|thought_end|>"),
+    ("<|think|>", "<|/think|>"),
     ("<|channel|>analysis<|message|>", "<|end|>"),
     ("<|content_thinking|>", "<|end_message|>"),
     ("<|start|>assistant to=self<|message|>", "<|eom|>"),
 )
+
+REASONING_BLOCK_TYPES: frozenset[str] = frozenset({"thinking", "redacted_thinking", "reasoning"})
 
 
 def reasoning_tag_pairs(st: Any = None) -> tuple[tuple[str, str], ...]:
@@ -396,7 +501,7 @@ def reasoning_tag_pairs(st: Any = None) -> tuple[tuple[str, str], ...]:
     seen: set[tuple[str, str]] = set()
 
     def _add(start: Any, end: Any) -> None:
-        if isinstance(start, str) and isinstance(end, str) and start and end:
+        if isinstance(start, str) and isinstance(end, str) and start.strip() and end.strip():
             pair = (start, end)
             if pair not in seen:
                 seen.add(pair)
@@ -422,6 +527,88 @@ def compile_think_patterns(st: Any = None) -> tuple[re.Pattern[str], re.Pattern[
         re.compile(f"(?:{closed_alt})", re.DOTALL),
         re.compile(f"(?:{open_alt}).*$", re.DOTALL),
     )
+
+
+DEFAULT_THINK_BLOCK_RE, DEFAULT_UNCLOSED_THINK_RE = compile_think_patterns(None)
+
+TEXT_IO_ERRORS: tuple[type[BaseException], ...] = (OSError, EOFError, zlib.error, gzip.BadGzipFile)
+
+
+def open_text_maybe_gz(path: Path | str, *, errors: str | None = None):
+    """Open a plain UTF-8 or ``.gz`` compressed text file for reading."""
+    p = Path(path)
+    err_mode = errors or "strict"
+    if p.name.lower().endswith(".gz"):
+        return gzip.open(p, "rt", encoding="utf-8", errors=err_mode)
+    return open(p, "r", encoding="utf-8", errors=err_mode)
+
+
+def iter_jsonl_objects(
+    path: Path | str,
+    *,
+    strict: bool = False,
+    errors: str | None = None,
+    error_cls: type[Exception] = ValueError,
+    io_error_prefix: str | None = None,
+    ignore_io_errors: bool = False,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Stream ``(lineno, dict_obj)`` records from a ``.jsonl`` or ``.jsonl.gz`` file."""
+    p = Path(path)
+    try:
+        with open_text_maybe_gz(p, errors=errors) as f:
+            for lineno, raw_line in enumerate(f, 1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    if strict:
+                        raise error_cls(f"{p}:{lineno}: invalid JSON ({exc})") from None
+                    continue
+                if not isinstance(obj, dict):
+                    if strict:
+                        raise error_cls(f"{p}:{lineno}: expected JSON object")
+                    continue
+                yield lineno, obj
+    except TEXT_IO_ERRORS as exc:
+        if ignore_io_errors:
+            return
+        prefix = io_error_prefix or "failed to read JSONL file"
+        raise error_cls(f"{prefix} {p}: {exc}") from None
+
+
+def load_hf_tokenizer(
+    model_dir: Path | str,
+    *,
+    trust_remote_code: bool = False,
+    local_only: bool = False,
+    error_cls: type[Exception] = RuntimeError,
+    import_error_msg: str | None = None,
+) -> Any:
+    """Load an HF ``AutoTokenizer`` local-first, with ``tokenizer-compat`` and optional online fallback."""
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        msg = f"{import_error_msg}: {exc}" if import_error_msg else f"transformers is required to load tokenizer: {exc}"
+        raise error_cls(msg) from exc
+    trc = bool(trust_remote_code) or os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
+    mp = Path(model_dir)
+    compat_dir = mp / "tokenizer-compat"
+    try:
+        return AutoTokenizer.from_pretrained(str(mp), trust_remote_code=trc, local_files_only=True)
+    except Exception as first_err:
+        if compat_dir.is_dir():
+            try:
+                return AutoTokenizer.from_pretrained(str(compat_dir), trust_remote_code=False, local_files_only=True)
+            except Exception:
+                pass
+        if not local_only:
+            try:
+                return AutoTokenizer.from_pretrained(str(mp), trust_remote_code=trc)
+            except Exception:
+                pass
+        raise first_err
 
 
 def _read_model_cfg_dict(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> dict[str, Any] | None:

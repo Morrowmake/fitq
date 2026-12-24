@@ -1,143 +1,160 @@
 {
   "format": "fitq-default-corpora/2",
-  "version": 4,
-  "built_utc": "2026-12-08T07:30:54Z",
+  "version": 5,
+  "built_utc": "2026-12-19T06:49:11Z",
   "calib": {
-    "file": "default_calib_v4.jsonl.gz",
-    "sha256": "ca4223ab24fd364cd088f590a525f3991904157678b71870ea59949e65a9ac7d",
-    "bytes": 12703702,
-    "records": 6947,
+    "file": "default_calib_v5.jsonl.gz",
+    "sha256": "02446ae1fe642538d74cb8423e8acf1ecbb37d4b2e529adbdc58749c52f4602b",
+    "bytes": 9631755,
+    "records": 3211,
     "records_by_domain": {
-      "agentic": 1049,
-      "code": 1635,
-      "chat": 1208,
-      "multilingual": 755,
-      "stem": 1159,
-      "long_context": 116,
-      "structured": 1025
+      "agentic": 491,
+      "chat": 472,
+      "code": 550,
+      "multilingual": 802,
+      "raw_anchor": 123,
+      "stem": 161,
+      "structured": 612
     },
     "records_by_sub_domain": {
-      "chat_general": 302,
-      "code_edit": 957,
-      "code_gen": 678,
-      "constraints": 517,
-      "creative_prose": 268,
-      "extraction_conversion": 134,
-      "factual_knowledge": 121,
-      "json_schema": 561,
-      "long_agentic_swe": 44,
-      "long_code_trees": 25,
-      "long_papers": 25,
-      "long_qa_synthesis": 22,
-      "multilingual_chat": 512,
-      "multilingual_prose": 243,
-      "sql_tables": 330,
-      "stem_math": 601,
-      "stem_science": 558,
-      "tools_multistep": 168,
-      "tools_nocall": 458,
-      "tools_parallel": 275,
-      "tools_single": 148
-    },
-    "default_domain_weights": {
-      "agentic": 0.2,
-      "code": 0.16,
-      "chat": 0.15,
-      "multilingual": 0.14,
-      "stem": 0.13,
-      "long_context": 0.12,
-      "structured": 0.1
-    },
-    "original_morrowmake_safety_pairs": 45,
-    "tools_nocall_verified_zero_calls": 458
-  },
-  "eval": {
-    "file": "default_eval_v4.jsonl.gz",
-    "sha256": "2d41f469d90e76b053fc2a9c330445da1a740b1ac565633d4df950d88593ccd8",
-    "bytes": 4512752,
-    "records": 1131,
-    "records_by_domain": {
-      "agentic": 185,
-      "code": 140,
-      "chat": 169,
-      "multilingual": 160,
-      "stem": 130,
-      "long_context": 172,
-      "structured": 175
-    },
-    "records_by_sub_domain": {
-      "chat_general": 42,
-      "code_edit": 70,
-      "code_gen": 70,
-      "constraints": 47,
-      "creative_prose": 38,
-      "extraction_conversion": 45,
-      "factual_knowledge": 42,
-      "json_schema": 68,
-      "long_agentic_swe": 67,
-      "long_code_trees": 35,
-      "long_papers": 35,
-      "long_qa_synthesis": 35,
-      "multilingual_chat": 80,
-      "multilingual_prose": 80,
-      "sql_tables": 62,
-      "stem_math": 70,
-      "stem_science": 60,
-      "tools_multistep": 45,
-      "tools_nocall": 50,
-      "tools_parallel": 45,
-      "tools_single": 45
+      "agentic_swe": 138,
+      "chat_general": 65,
+      "code_debug_recovery": 90,
+      "code_edit": 203,
+      "code_gen": 37,
+      "code_patch": 137,
+      "constraints": 120,
+      "creative_prose": 57,
+      "extraction_conversion": 90,
+      "factual_knowledge": 75,
+      "factual_qa": 10,
+      "grounded_qa": 75,
+      "html_tables": 50,
+      "json_schema": 193,
+      "long_agentic_swe": 78,
+      "long_code_trees": 83,
+      "long_papers_qa": 67,
+      "long_qa_synthesis": 70,
+      "multilingual_ar": 3,
+      "multilingual_chat": 315,
+      "multilingual_hi": 3,
+      "multilingual_ko": 19,
+      "multilingual_ru": 18,
+      "multilingual_table_analysis": 3,
+      "multilingual_zh_hans": 19,
+      "multilingual_zh_hant": 19,
+      "raw_arxiv": 18,
+      "raw_legal": 18,
+      "raw_prose_books": 33,
+      "raw_pubmed": 18,
+      "raw_specs": 17,
+      "raw_textbook": 19,
+      "sql_debug_recovery": 89,
+      "sql_tables": 200,
+      "stem_formal": 10,
+      "stem_science": 105,
+      "stem_worked_solution": 76,
+      "tools_multistep": 87,
+      "tools_nocall": 99,
+      "tools_parallel": 93,
+      "tools_single": 192,
+      "yaml_config": 100
     },
     "default_domain_weights": {
       "agentic": 0.14285714285714285,
-      "code": 0.14285714285714285,
       "chat": 0.14285714285714285,
+      "code": 0.14285714285714285,
       "multilingual": 0.14285714285714285,
+      "raw_anchor": 0.14285714285714285,
       "stem": 0.14285714285714285,
-      "long_context": 0.14285714285714285,
       "structured": 0.14285714285714285
+    },
+    "licenses": {
+      "Apache-2.0": 1737,
+      "BSD-2-Clause": 35,
+      "BSD-3-Clause": 80,
+      "CC-BY-3.0": 19,
+      "CC-BY-4.0": 390,
+      "CC0-1.0": 2,
+      "ISC": 3,
+      "MIT": 738,
+      "MIT-0": 4,
+      "Public Domain": 201,
+      "Unlicense": 2
     }
   },
-  "self_calib_seeds": {
-    "file": "self_calib_seeds_v4.jsonl.gz",
-    "sha256": "260bd0d291c96ee2f8505aa48a43c8d7a5dbc54adb5e48cd2df9cbb5b562623a",
-    "bytes": 5029633,
-    "records": 2091,
+  "eval": {
+    "file": "default_eval_v5.jsonl.gz",
+    "sha256": "94ca21fde1c725f70f8a15926141cb72fb5f37093a81aed92044668a7ca46022",
+    "bytes": 788914,
+    "records": 288,
     "records_by_domain": {
-      "agentic": 298,
-      "code": 299,
-      "chat": 299,
-      "multilingual": 296,
-      "stem": 299,
-      "long_context": 300,
-      "structured": 300
+      "agentic": 50,
+      "chat": 36,
+      "code": 49,
+      "multilingual": 58,
+      "raw_anchor": 10,
+      "stem": 24,
+      "structured": 61
     },
     "records_by_sub_domain": {
-      "chat_general": 89,
-      "code_edit": 135,
-      "code_gen": 164,
-      "constraints": 60,
-      "creative_prose": 75,
-      "extraction_conversion": 90,
-      "factual_knowledge": 75,
-      "json_schema": 105,
-      "long_code_trees": 105,
-      "long_papers": 105,
-      "long_qa_synthesis": 90,
-      "multilingual_chat": 296,
-      "sql_tables": 105,
-      "stem_math": 179,
-      "stem_science": 120,
-      "tools_multistep": 90,
-      "tools_nocall": 58,
-      "tools_parallel": 45,
-      "tools_single": 105
+      "agentic_swe": 18,
+      "code_debug_recovery": 10,
+      "code_edit": 24,
+      "code_gen": 12,
+      "constraints": 12,
+      "creative_prose": 8,
+      "ethical_reasoning": 6,
+      "extraction_conversion": 18,
+      "extraction_logs": 23,
+      "factual_qa": 7,
+      "json_schema": 11,
+      "long_agentic_swe": 4,
+      "long_code_trees": 6,
+      "long_papers_qa": 12,
+      "multilingual_ar": 2,
+      "multilingual_chat": 10,
+      "multilingual_hi": 2,
+      "multilingual_ko": 8,
+      "multilingual_ru": 6,
+      "multilingual_vi": 2,
+      "multilingual_zh_hans": 11,
+      "multilingual_zh_hant": 8,
+      "raw_academic_books": 6,
+      "raw_gutenberg": 4,
+      "sql_tables": 12,
+      "stem_science": 6,
+      "stem_worked_solution": 6,
+      "technical_discussion": 6,
+      "tools_multistep": 10,
+      "tools_nocall": 6,
+      "tools_parallel": 6,
+      "tools_single": 6
+    },
+    "default_domain_weights": {
+      "agentic": 0.14285714285714285,
+      "chat": 0.14285714285714285,
+      "code": 0.14285714285714285,
+      "multilingual": 0.14285714285714285,
+      "raw_anchor": 0.14285714285714285,
+      "stem": 0.14285714285714285,
+      "structured": 0.14285714285714285
+    },
+    "licenses": {
+      "Apache-2.0": 169,
+      "BSD-2-Clause": 1,
+      "BSD-3-Clause": 4,
+      "CC-BY-3.0": 1,
+      "CC-BY-4.0": 45,
+      "CC0-1.0": 10,
+      "ISC": 2,
+      "MIT": 48,
+      "Public Domain": 8
     }
   },
   "hygiene_and_spdx_audit": {
     "calib_defects": 0,
     "eval_defects": 0,
-    "seeds_defects": 0,
     "allowed_spdx_whitelist": [
       "Apache-2.0",
       "BSD-2-Clause",
@@ -160,23 +177,11 @@
         "exact": 0,
         "shingle_150": 0
       },
-      "calib_v4_vs_seeds_v4": {
-        "exact": 0,
-        "shingle_150": 0
-      },
-      "eval_v4_vs_seeds_v4": {
-        "exact": 0,
-        "shingle_150": 0
-      },
       "calib_v4_vs_eval_v2": {
         "exact": 0,
         "shingle_150": 0
       },
       "eval_v4_vs_eval_v2": {
-        "exact": 0,
-        "shingle_150": 0
-      },
-      "seeds_v4_vs_eval_v2": {
         "exact": 0,
         "shingle_150": 0
       }
@@ -208,20 +213,12 @@
       "eval_v4": {
         "exact": 0,
         "shingle_80": 0
-      },
-      "seeds_v4": {
-        "exact": 0,
-        "shingle_80": 0
       }
     },
-    "planted_controls_red": "16/16",
+    "planted_controls_red": "15/15",
     "planted_controls_detail": {
       "cli_eval_v4_leak_rc": 2,
       "partial_160_eval_v4": {
-        "hits": 1,
-        "status": "RED_OK"
-      },
-      "partial_160_seeds_v4": {
         "hits": 1,
         "status": "RED_OK"
       },
@@ -279,10 +276,7 @@
       }
     },
     "cross_partition_short_user_prompt_20_char": {
-      "calib_v4_vs_eval_v4": 0,
-      "seeds_v4_vs_eval_v4": 0,
-      "seeds_v4_vs_calib_v4": 0,
-      "seeds_v4_internal_dups": 0
+      "calib_v4_vs_eval_v4": 0
     }
   },
   "tokenizer_audit": {

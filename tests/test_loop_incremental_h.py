@@ -5,7 +5,7 @@
      crash-resume idempotency, immediate spill drop, and planted-fault RED controls).
   2. Auto-/dev/shm routing for 2-parity hidden-state streams (headroom gating, placement resume,
      fallbacks, and pre-assembly + atexit cleanup).
-  3. Upfront --low-disk pre-flight disk advisory before Layer 0.
+  3. Upfront --low-disk-noresume pre-flight disk advisory before Layer 0.
 """
 from __future__ import annotations
 
@@ -192,7 +192,7 @@ def test_loop_incremental_round_experts_zero_bit_exact_fitq(tmp_path: Path):
     passes = _make_pass_calls(n_passes=3, calls_per_pass=3, T=32, D=D, E=E, K=K, weighted=False)
     all_calls = [c for p in passes for c in p]
 
-    choice = CodeChoice("t4", None, None, "auto")
+    choice = CodeChoice("fq4", None, None, "auto")
     ctx_ref = LayerCtx(
         choice=choice, rots=Rotations(0, dev, 64, 64), device=dev,
         twosided=False, dense_twosided=False, experts_twosided=False,
@@ -220,7 +220,7 @@ def test_loop_incremental_round_experts_zero_bit_exact_fitq(tmp_path: Path):
     )
 
     meta = {
-        "snapshot": "1.0",
+        "snapshot": "2.0-dev",
         "partial": None,
         "names": {
             "layers": "model.layers.",
@@ -230,14 +230,17 @@ def test_loop_incremental_round_experts_zero_bit_exact_fitq(tmp_path: Path):
         },
         "model": {"model_type": "synth_loop_moe"},
     }
-    p_ref = tmp_path / "ref.fitq"
-    p_inc = tmp_path / "inc.fitq"
+    p_ref = tmp_path / "ref_ckpt"
+    p_inc = tmp_path / "inc_ckpt"
+    p_ref.mkdir()
+    p_inc.mkdir()
     fitq_write(p_ref, recs_ref, meta=meta)
     fitq_write(p_inc, recs_inc, meta=meta)
 
-    sha_ref = hashlib.sha256(p_ref.read_bytes()).hexdigest()
-    sha_inc = hashlib.sha256(p_inc.read_bytes()).hexdigest()
-    assert sha_inc == sha_ref, f"0-bit .fitq parity broken: {sha_inc} != {sha_ref}"
+    sha_ref = hashlib.sha256((p_ref / "model.safetensors").read_bytes()).hexdigest()
+    sha_inc = hashlib.sha256((p_inc / "model.safetensors").read_bytes()).hexdigest()
+    assert sha_inc == sha_ref, f"0-bit FITQ 2.0 parity broken: {sha_inc} != {sha_ref}"
+    assert (p_inc / "fitq_manifest.json").read_bytes() == (p_ref / "fitq_manifest.json").read_bytes()
     assert set(stats_inc) == set(stats_ref)
     for k in stats_ref:
         assert stats_inc[k]["proxy"] == pytest.approx(stats_ref[k]["proxy"], abs=1e-7)
@@ -335,12 +338,12 @@ def test_preflight_low_disk_advisory(tmp_path: Path):
     folder.mkdir()
     planned = 40 * 10**9  # 40 GB
 
-    # Tight free space (< 2.1 * 40 GB = 84 GB) -> loud WARNING advising --low-disk
+    # Tight free space (< 2.1 * 40 GB = 84 GB) -> loud WARNING advising --low-disk-noresume
     w1 = preflight_disk_advisory(
         work=work, folder=folder, planned_bytes=planned, low_disk=False,
         free_bytes_override=60 * 10**9, same_fs_override=True, existing_layers_override=0,
     )
-    assert w1 is not None and "WARNING:" in w1 and "--low-disk" in w1
+    assert w1 is not None and "WARNING:" in w1 and "--low-disk-noresume" in w1
 
     # Free >= 2.1 * planned (86 GB) but < 1.25 * planned + 40 GB scratch (90 GB) -> warns!
     w2 = preflight_disk_advisory(
@@ -355,18 +358,18 @@ def test_preflight_low_disk_advisory(tmp_path: Path):
         scratch_bytes=10 * 10**9, free_bytes_override=100 * 10**9, same_fs_override=True, existing_layers_override=0,
     ) is None
 
-    # --low-disk already set -> None
+    # --low-disk-noresume already set -> None
     assert preflight_disk_advisory(
         work=work, folder=folder, planned_bytes=planned, low_disk=True,
         free_bytes_override=50 * 10**9, same_fs_override=True, existing_layers_override=0,
     ) is None
 
-    # --keep-work + tight space -> warns WITHOUT advising mutually-exclusive --low-disk
+    # --keep-work + tight space -> warns WITHOUT advising mutually-exclusive --low-disk-noresume
     w_keep = preflight_disk_advisory(
         work=work, folder=folder, planned_bytes=planned, low_disk=False, keep_work=True,
         free_bytes_override=60 * 10**9, same_fs_override=True, existing_layers_override=0,
     )
-    assert w_keep is not None and "WARNING:" in w_keep and "Pass --low-disk" not in w_keep
+    assert w_keep is not None and "WARNING:" in w_keep and "Pass --low-disk-noresume" not in w_keep
 
     # Resumed run crediting already-written layers -> no false alarm
     assert preflight_disk_advisory(

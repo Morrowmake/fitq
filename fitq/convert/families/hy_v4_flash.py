@@ -48,8 +48,13 @@ from fitq.convert.families._common import (
     HostTableCache,
     RMSNormFP32,
     ThreadLocalSlot,
+    apply_rotary_emb_pairs,
+    engram_hash_ngrams,
+    engram_ngram_multipliers,
     fill_module,
     grouped_experts_forward,
+    precompute_freqs_cis,
+    read_ckpt_rows_f32,
     read_layer_tensors,
     topk_lowest,
 )
@@ -62,20 +67,10 @@ ENGRAM_NORM_EPS = 1.1920929e-07
 
 # ---------------------------------------------------------------------------------------------------- Pure-PyTorch primitives
 def _precompute_freqs_cis(dim: int, seqlen: int, base: float, device) -> torch.Tensor:
-    freqs = 1.0 / (float(base) ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / float(dim)))
-    t = torch.arange(seqlen, dtype=torch.float32, device=device)
-    angles = torch.outer(t, freqs)
-    return torch.polar(torch.ones_like(angles), angles)
+    return precompute_freqs_cis(dim, seqlen, base, device)
 
 
-def _apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    """Differentiable consecutive-pair (GPTJ-style) complex rotary embedding."""
-    xc = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
-    if xc.ndim == 3:
-        fc = freqs_cis.view(1, xc.size(1), xc.size(-1))
-    else:
-        fc = freqs_cis.view(1, xc.size(1), 1, xc.size(-1))
-    return torch.view_as_real(xc * fc).flatten(-2).to(x.dtype)
+_apply_rotary_emb = apply_rotary_emb_pairs
 
 
 def _fp8_row_round_trip(rows: np.ndarray) -> np.ndarray:
@@ -170,7 +165,6 @@ class _HyV4EngramHasher:
         self.offsets: dict[int, np.ndarray] = {}
         self.multipliers: dict[int, np.ndarray] = {}
 
-        max_long = (1 << 63) - 1
         for lid in layout.layer_ids:
             lt_name = f"{layer_prefix_fn(lid)}engram_layer.lookup_table"
             if ck.has(lt_name):
@@ -190,10 +184,9 @@ class _HyV4EngramHasher:
             self.offsets[lid] = np.cumsum([0, *flat_primes[:-1]], dtype=np.int64)
 
             comp_vocab = int(tm.max()) + 1 if len(tm) > 0 else 1
-            bound = max(1, (max_long // max(1, comp_vocab)) // 2)
-            rng = np.random.default_rng(layout.seed + 10007 * (lid + 1))
-            vals = rng.integers(low=0, high=bound, size=(layout.max_ngram_size,), dtype=np.int64)
-            self.multipliers[lid] = vals * 2 + 1
+            self.multipliers[lid] = engram_ngram_multipliers(
+                layout.seed + 10007 * (lid + 1), layout.max_ngram_size, comp_vocab
+            )
 
     def hash_layer(self, input_ids: torch.Tensor, layer_id: int) -> tuple[np.ndarray, np.ndarray]:
         """Returns (row_ids [B, S, n_cols] int64, keep_mask [B, S] bool) for 0-based `layer_id`."""
@@ -207,21 +200,10 @@ class _HyV4EngramHasher:
         if self.layout.image_token_id is not None:
             keep = keep & (ids_np != self.layout.image_token_id)
 
-        bsz, seqlen = comp.shape
-        pos = np.broadcast_to(np.arange(seqlen, dtype=np.int64)[None, :], (bsz, seqlen))
-        toks = []
-        for shift in range(self.layout.max_ngram_size):
-            src = np.take_along_axis(comp, np.maximum(pos - shift, 0), axis=1)
-            toks.append(np.where(pos < shift, pad_val, src))
-        tokens = np.stack(toks, axis=-1)  # [B, S, max_ngram_size]
-        prods = tokens * self.multipliers[layer_id][None, None, :]
-        rolling = prods[..., 0]
-        hashes = []
-        primes = self.primes[layer_id]
-        for i in range(1, self.layout.max_ngram_size):
-            rolling = np.bitwise_xor(rolling, prods[..., i])
-            hashes.append(np.remainder(rolling[..., None], primes[i - 1][None, None, :]))
-        row_ids = np.concatenate(hashes, axis=-1) + self.offsets[layer_id][None, None, :]
+        row_ids = engram_hash_ngrams(
+            comp, pad_val, self.layout.max_ngram_size,
+            self.multipliers[layer_id], self.primes[layer_id], self.offsets[layer_id],
+        )
         return row_ids, keep
 
 
@@ -894,16 +876,7 @@ class HyV4FlashArch(FamilyAdapter):
 
     def _read_engram_rows_np(self, layer_id: int, uniq: np.ndarray) -> np.ndarray:
         name = f"{self.layer_prefix(layer_id)}engram_layer.multi_head_embedding.embedding.weight"
-        bfp = self.ck.blockfp(name)
-        if bfp is not None:
-            uvals = bfp.values(rows=uniq)
-        else:
-            mm = self.ck.memmap(name)
-            raw = np.array(mm[uniq])
-            if self.ck.dtype(name) == "BF16":
-                uvals = torch.from_numpy(raw).view(torch.bfloat16).float().numpy()
-            else:
-                uvals = raw.astype(np.float32, copy=False)
+        uvals = read_ckpt_rows_f32(self.ck, name, uniq)
         if self.engram_layout.fp8_rows:
             uvals = _fp8_row_round_trip(uvals)
         return uvals
@@ -967,14 +940,29 @@ class HyV4FlashArch(FamilyAdapter):
         is_dense = self._mlp_types[l] == "dense"
         return HyV4FlashBlock(self.tc, l, is_sliding=is_sliding, is_dense_mlp=is_dense, engram_layout=self.engram_layout)
 
-    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
+    def read_layer(
+        self,
+        l: int,
+        pool=None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+    ) -> dict:
         p = self.layer_prefix(l)
         # Skip giant host-side Engram table and CPU lookup_table (handled host-side in _HyV4EngramHasher).
         skip_suffixes = ("engram_layer.multi_head_embedding.embedding.weight", "engram_layer.lookup_table")
         names = [k for k in self.layer_names(l) if not k.endswith(skip_suffixes)]
+        if skip_names:
+            names = [k for k in names if k not in skip_names]
         if skip_routed_experts:
             names = [k for k in names if not k.startswith(p + "mlp.experts.")]
             return read_layer_tensors(self.ck, p, names, pool=pool)
+        shared_ex = self._try_open_shared_experts(l)
+        if shared_ex is not None:
+            names = [k for k in names if not k.startswith(p + "mlp.experts.")]
+            raw = read_layer_tensors(self.ck, p, names, pool=pool)
+            raw["_shared_experts"] = shared_ex
+            return raw
         use_mmap = getattr(self, "expert_source", "copy") == "mmap"
         mm_sel = set(self.expert_tensor_names(p)) if use_mmap else ()
         if use_mmap and getattr(self, "_expert_source_auto", False):
@@ -983,14 +971,27 @@ class HyV4FlashArch(FamilyAdapter):
                 mm_sel = ()
         return read_layer_tensors(self.ck, p, names, pool=pool, mmap_names=mm_sel)
 
-    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+    def build_layer(
+        self,
+        l: int,
+        raw: dict | None = None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+        skip_params: set[str] | frozenset[str] | None = None,
+    ) -> nn.Module:
+        if skip_params:
+            return super().build_layer(
+                l, raw, skip_routed_experts=skip_routed_experts, skip_names=skip_names, skip_params=skip_params
+            )
         if not skip_routed_experts:
             return super().build_layer(l, raw)
         raw = self.read_layer(l, self.read_pool, skip_routed_experts=True) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
-        pre_filled = {n for n, _ in layer.named_parameters() if n.startswith("mlp.experts.")}
+        pre_filled = set(self.expert_tensor_names(""))
         layer, _, _ = fill_module(self, layer, raw, f"layer {l}", plan_offload=False, pre_filled=pre_filled)
+        self._bind_experts(layer, l, set(), None)
         self.patch_layer(layer, l)
         return layer
 
@@ -1034,3 +1035,5 @@ class HyV4FlashArch(FamilyAdapter):
 
     def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
         return F.linear(h.float(), W.float())
+
+    fp32_eval_logits = logits

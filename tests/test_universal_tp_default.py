@@ -103,14 +103,14 @@ def test_cli_and_plan_default_and_single_node_opt_in():
     assert opts_sn["tp_safe"] == 1
 
     # Driver recipe records rot_in_sharded_max (128 default vs None on --single-node)
-    c4 = CodeChoice(default_code(4), None, None, "auto")
-    a_def = conv_parser().parse_args(["--model", "/tmp/m", "--text", "/tmp/t", "--out", "/tmp/o", "--bits", "4"])
+    c4 = CodeChoice(default_code(4, snapshot="2.0-dev"), None, None, "auto")
+    a_def = conv_parser().parse_args(["--model", "/tmp/m", "--text", "/tmp/t", "--out", "/tmp/o", "--bits", "4", "--format", "2.0-dev"])
     for fk in FIXED:
         setattr(a_def, fk, DEFAULTS[fk])
     r_def = recipe_of(a_def, c4)
     assert r_def["rot_in_sharded_max"] == 128
 
-    a_sn = conv_parser().parse_args(["--model", "/tmp/m", "--text", "/tmp/t", "--out", "/tmp/o", "--bits", "4", "--single-node"])
+    a_sn = conv_parser().parse_args(["--model", "/tmp/m", "--text", "/tmp/t", "--out", "/tmp/o", "--bits", "4", "--format", "2.0-dev", "--single-node"])
     for fk in FIXED:
         setattr(a_sn, fk, DEFAULTS[fk])
     r_sn = recipe_of(a_sn, c4)

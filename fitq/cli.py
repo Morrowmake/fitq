@@ -1,20 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Unified ``fitq`` command-line interface.
+"""FITQ 2.0 quantization toolkit.
 
-Usage:
-    fitq plan [args...]             Preview size, VRAM, KV cache, and bit breakdown (no GPU)
-    fitq self-calib [args...]       Generate on-policy calibration text via an OpenAI-compatible API
-    fitq quantize [args...]         End-to-end FITQ quantization (single or multi-GPU)
-    fitq eval [args...]             Measure KL divergence, top-1 match, and perplexity vs. original
-    fitq eval-compare A B [args...] Paired statistical comparison of two fitq eval JSON reports
-    fitq drafter [args...]          Convert a speculative drafter to FITQ
-    fitq verify DIR [args...]       Verify integrity, SHA-256, format compliance, and TP safety
+Core commands:
+    fitq plan MODEL [args...]          Preview sizes and conversion times across bitrates (no GPU)
+    fitq convert MODEL OUT [args...]   Quantize a Hugging Face model to FITQ 2.0 (alias: fitq quantize)
+    fitq collect [PATHS...] [args...]  Collect & redact local coding-agent sessions for --personalize
+    fitq heal ORIG QUANT [args...]     Optional +0 B post-quantization accuracy healing
+    fitq verify DIR [args...]          Verify checksums, format integrity, and multi-GPU safety
+    fitq eval ORIG QUANT [args...]     Measure accuracy (KL, top-1 match, perplexity) vs. original
+
+Utilities:
+    fitq probe [--json]                Inspect local GPUs, RAM, disk, and fast kernels
+    fitq eval-compare A B [args...]    Paired statistical comparison of two fitq eval JSON reports
+    fitq drafter SRC TARGET OUT        Convert a speculative drafter to FITQ 2.0
 """
 from __future__ import annotations
 
+import os
 import runpy
 import sys
+
+# Ensure NumPy MADV_HUGEPAGE is disabled by default before any subcommand imports numpy (#48).
+os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
 
 
 def _dispatch_module(modname: str, argv: list[str]) -> int:
@@ -48,25 +56,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fitq {__version__}")
         return 0
     cmd, rest = args[0], args[1:]
+    if cmd in ("convert", "quantize"):
+        return _dispatch_module("fitq.quantize", rest)
     if cmd == "plan":
         return _dispatch_module("fitq.plan", rest)
-    if cmd == "self-calib":
-        return _dispatch_module("fitq.text.self_calib", rest)
-    if cmd == "quantize":
-        return _dispatch_module("fitq.quantize", rest)
+    if cmd == "probe":
+        return _dispatch_module("fitq.probe", rest)
+    if cmd == "collect":
+        return _dispatch_module("fitq.text.collect_cli", rest)
+    if cmd == "verify":
+        return _dispatch_module("fitq.verify", rest)
+    if cmd == "heal":
+        return _dispatch_module("fitq.heal.cli", rest)
     if cmd == "eval":
         return _dispatch_module("fitq.eval", rest)
     if cmd == "eval-compare":
         return _dispatch_module("fitq.eval_compare", rest)
     if cmd == "drafter":
         return _dispatch_module("fitq.convert.drafter", rest)
-    if cmd == "verify":
-        return _dispatch_module("fitq.verify", rest)
+    # Internal / advanced module dispatch aliases (intentionally omitted from top-level --help)
     if cmd == "patch-header":
         return _dispatch_module("fitq.format.patch_header", rest)
-    # Internal / advanced module dispatch aliases (intentionally omitted from top-level --help)
-    if cmd == "convert":
-        return _dispatch_module("fitq.convert.driver", rest)
     if cmd == "hout":
         return _dispatch_module("fitq.convert.hout", rest)
     print(f"fitq: unknown subcommand {cmd!r}\n\n{__doc__.strip()}", file=sys.stderr)

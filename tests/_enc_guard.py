@@ -8,28 +8,19 @@ import torch
 
 
 def has_trellis_encoder() -> bool:
-    """Return True whenever a CUDA/ROCm/MPS trellis encoder can be built or executed.
+    """Return True whenever a live CUDA/ROCm GPU or Apple Silicon MPS device is visible.
 
-    Never returns False on a CUDA/ROCm GPU host or a host with a CUDA/ROCm toolkit installed.
-    Returns False only on CPU-only environments lacking both GPU backends and CUDA/ROCm toolkits
-    (e.g. CPU-only CI runners).
+    FITQ 2.0 trellis encoding requires an active CUDA, ROCm, or Apple Silicon MPS device
+    (a CUDA toolkit on a machine running with ``CUDA_VISIBLE_DEVICES=""`` cannot run it).
     """
     if torch.cuda.is_available():
         return True
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return True
-    if getattr(torch.version, "cuda", None) is None and getattr(torch.version, "hip", None) is None:
-        return False
-    try:
-        from fitq.convert.runtime.build import cuda_home
-
-        cuda_home()
-        return True
-    except RuntimeError:
-        return False
+    return False
 
 
 needs_trellis_encoder = pytest.mark.skipif(
     not has_trellis_encoder(),
-    reason="CUDA/ROCm toolkit or Apple Silicon MPS required to build trellis encoder",
+    reason="visible CUDA/ROCm GPU or Apple Silicon MPS device required for FITQ 2.0 trellis encoder",
 )

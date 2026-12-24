@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Block-scaled float sources (NVFP4, MXFP8, MXFP4, FP8) and pass-through records (kinds nvfp4 / mxfp8, SPEC §5.10,
-§5.11: a part shipped compressed can stay as released).
+"""Block-scaled float source checkpoint readers (NVFP4, MXFP8, MXFP4, FP8).
 
 Element and scale formats (exact decodes to fp32; numpy lookup tables, no float8 support of the platform needed):
   E2M1   (NVFP4 element, 4 bits s.ee.m)  0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives (nibble 8 = -0.0)
@@ -307,53 +306,70 @@ def values(kind: str, data: np.ndarray, scale: np.ndarray, ts=None, elem=None, b
     raise BlockFPError(f"unknown blockfp source format {kind!r}")
 
 
-register_source_format("nvfp4", decoder=lambda d, s, ts=None, **_: nvfp4_values(d, s, ts), passthrough=True, elem_bits=4.5)
-register_source_format("mxfp8", decoder=lambda d, s, elem="E4M3", **_: mxfp8_values(d, s, elem), passthrough=True, elem_bits=8.25)
+register_source_format("nvfp4", decoder=lambda d, s, ts=None, **_: nvfp4_values(d, s, ts), passthrough=False, elem_bits=4.5)
+register_source_format("mxfp8", decoder=lambda d, s, elem="E4M3", **_: mxfp8_values(d, s, elem), passthrough=False, elem_bits=8.25)
 register_source_format("mxfp4", decoder=lambda d, s, **_: mxfp4_values(d, s), passthrough=False, elem_bits=4.25)
 register_source_format("fp8_f32", decoder=lambda d, s, elem="E4M3", block_size=None, **_: fp8_f32_values(d, s, elem, block_size=block_size), passthrough=False, elem_bits=8.0)
 register_source_format("fp8_e8m0_2d", decoder=lambda d, s, elem="E4M3", block_size=None, **_: fp8_e8m0_2d_values(d, s, elem, block_size=block_size), passthrough=False, elem_bits=8.0)
 
 
-def dequant_torch(kind: str, data, scale, ts=None, elem: str | None = None):
-    """Vectorized PyTorch (CPU or CUDA) fp32 dequantization of NVFP4 or MXFP8 bytes, bit-exact to nvfp4_values /
-    mxfp8_values and transformers' Inkling2LoopDequantizeExperts:
+_TORCH_LUT_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _torch_lut(key: str, arr: np.ndarray, dev):
+    import torch
+
+    ck = (key, str(dev))
+    t = _TORCH_LUT_CACHE.get(ck)
+    if t is None:
+        t = torch.tensor(arr, dtype=torch.float32, device=dev)
+        _TORCH_LUT_CACHE[ck] = t
+    return t
+
+
+def dequant_torch(kind: str, data, scale, ts=None, elem: str | None = None, *, check_finite: bool = False):
+    """Vectorized PyTorch (CPU or CUDA) fp32 dequantization of NVFP4, MXFP8, or MXFP4 bytes, bit-exact to
+    nvfp4_values / mxfp8_values / mxfp4_values:
       nvfp4: data uint8 [..., N, K/2] (low nibble first), scale uint8/float8_e4m3fn [..., N, K/16], ts float or [E]
-      mxfp8: data uint8/float8_e4m3fn/float8_e5m2 [..., N, K], scale uint8 [..., N, K/32], elem 'E4M3' | 'E5M2'"""
+      mxfp8: data uint8/float8_e4m3fn/float8_e5m2 [..., N, K], scale uint8 [..., N, K/32], elem 'E4M3' | 'E5M2'
+      mxfp4: data uint8/int8 [..., N, K/2] (low nibble first), scale uint8 [..., N, K/32]"""
     import torch
     dev = data.device
     if kind == "nvfp4":
-        e2m1 = torch.tensor(E2M1, dtype=torch.float32, device=dev)
+        e2m1 = _torch_lut("E2M1", E2M1, dev)
         u = data.view(torch.uint8).long()
         lo, hi = e2m1[u & 0xF], e2m1[u >> 4]
         v = torch.stack((lo, hi), dim=-1).reshape(*data.shape[:-1], data.shape[-1] * 2)
         sb = scale.view(torch.uint8).long()
-        e4 = torch.tensor(E4M3, dtype=torch.float32, device=dev)
+        e4 = _torch_lut("E4M3", E4M3, dev)
         v = v.reshape(*sb.shape, 16) * e4[sb][..., None]
         if torch.is_tensor(ts):
             ts_f = ts.to(device=dev, dtype=torch.float32)
             v = v * (ts_f.reshape(-1)[0] if ts_f.numel() == 1 else ts_f.reshape(-1, *([1] * (v.ndim - 1))))
         else:
             v = v * torch.tensor(float(ts), dtype=torch.float32, device=dev)
-        return v.reshape(*data.shape[:-1], data.shape[-1] * 2)
-    if kind == "mxfp8":
+        out = v.reshape(*data.shape[:-1], data.shape[-1] * 2)
+    elif kind == "mxfp8":
         if elem not in ELEM:
             raise BlockFPError(f"mxfp8 elem {elem!r}; expected one of {sorted(ELEM)}")
-        tab = torch.tensor(ELEM[elem], dtype=torch.float32, device=dev)
-        e8 = torch.tensor(E8M0, dtype=torch.float32, device=dev)
+        tab = _torch_lut(f"ELEM_{elem}", ELEM[elem], dev)
+        e8 = _torch_lut("E8M0", E8M0, dev)
         u = data.view(torch.uint8).long()
         sb = scale.view(torch.uint8).long()
-        v = tab[u].reshape(*sb.shape, 32) * e8[sb][..., None]
-        return v.reshape(data.shape)
-    if kind == "mxfp4":
-        e2m1 = torch.tensor(E2M1, dtype=torch.float32, device=dev)
-        e8 = torch.tensor(E8M0, dtype=torch.float32, device=dev)
+        out = (tab[u].reshape(*sb.shape, 32) * e8[sb][..., None]).reshape(data.shape)
+    elif kind == "mxfp4":
+        e2m1 = _torch_lut("E2M1", E2M1, dev)
+        e8 = _torch_lut("E8M0", E8M0, dev)
         u = data.view(torch.uint8).long()
         lo, hi = e2m1[u & 0xF], e2m1[u >> 4]
         v = torch.stack((lo, hi), dim=-1).reshape(*data.shape[:-1], data.shape[-1] * 2)
         sb = scale.view(torch.uint8).long()
-        v = v.reshape(*sb.shape, 32) * e8[sb][..., None]
-        return v.reshape(*data.shape[:-1], data.shape[-1] * 2)
-    raise BlockFPError(f"dequant_torch: unknown blockfp kind {kind!r} (expected one of {KINDS + ('mxfp4',)})")
+        out = (v.reshape(*sb.shape, 32) * e8[sb][..., None]).reshape(*data.shape[:-1], data.shape[-1] * 2)
+    else:
+        raise BlockFPError(f"dequant_torch: unknown blockfp kind {kind!r} (expected one of {KINDS + ('mxfp4',)})")
+    if check_finite and not bool(torch.isfinite(out).all()):
+        raise BlockFPError(f"{kind}: dequantized tensor contains non-finite values (NaN or Inf)")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------- sources
@@ -396,13 +412,17 @@ class BlockSource:
     scales: tuple | None = None   # NVFP4: tensor_scale per expert (E entries; one for a 2-D weight)
     scale_name: str | None = None  # companion scale tensor name (default: name + "_scale")
     block_size: tuple[int, int] | None = None  # FP8 2D block size (br, bc) from config.json weight_block_size
+    scale_rows: tuple[int, ...] | None = None  # regular grid -> independently blocked TP scale rows
 
     @property
     def experts(self) -> int | None:
         return self.shape[0] if len(self.shape) == 3 else None
 
     def _mm(self, which: str) -> np.ndarray:
-        return _memmap(self.raw[which])
+        data = _memmap(self.raw[which])
+        if which == self.scale_name and self.scale_rows is not None:
+            return data[list(self.scale_rows)]
+        return data
 
     def raw_bytes(self, e: int | None = None, rows=None) -> tuple[np.ndarray, np.ndarray, float | None]:
         """(element bytes [n, K/2 or K], scale bytes [n, K/16 or K/32], tensor_scale or None) of expert e (None for a
@@ -410,7 +430,7 @@ class BlockSource:
         if (e is None) != (self.experts is None):
             raise BlockFPError(f"{self.name}: expert index {e!r} for shape {self.shape}")
         sk = self.scale_name or (self.name + "_scale")
-        d, s = self._mm(self.name), self._mm(sk)
+        d, s = self._mm(self.name), self._mm(sk) if self.scale_rows is None else _memmap(self.raw[sk])
         if e is not None:
             d = d[e]
             if s.ndim == len(self.shape):
@@ -551,27 +571,6 @@ class BlockSource:
             out[e] = self.values(e)
         return out
 
-    def record(self, name: str, layer: int, role: str, e: int | None = None, rows=None, stats=None):
-        """the pass-through record (records.NVFP4Tensor / MXFP8Tensor) of expert e's rows `rows` (the shipped bytes,
-        rows re-ordered only), its bytes checked (SPEC §5.10 / §5.11 refusals)"""
-        if self.kind not in KINDS:
-            raise BlockFPError(
-                f"{self.name}: source format {self.kind!r} cannot be stored passthrough as NVFP4/MXFP8; "
-                f"quantize it with a FITQ width instead"
-            )
-        import torch
-        from fitq.format.records import MXFP8Tensor, NVFP4Tensor
-        d, s, ts = self.raw_bytes(e, rows)
-        N = d.shape[0]
-        K = d.shape[1] * (2 if self.kind == "nvfp4" else 1)
-        check_shape(self.kind, N, K, name)
-        check_bytes(self.kind, d, s, ts, self.elem, name)
-        common = dict(name=name, layer=layer, shape=(N, K), data=torch.from_numpy(d), scale=torch.from_numpy(s),
-                      role=role, stats=dict(stats or {}))
-        if self.kind == "nvfp4":
-            return NVFP4Tensor(tensor_scale=ts, **common)
-        return MXFP8Tensor(elem=self.elem, **common)
-
 
 GATE_UP_ROWS = ("stacked", "interleaved")   # settings architecture.experts.gate_up_rows
 
@@ -600,6 +599,27 @@ def _memmap(h: dict) -> np.ndarray:
                      ).reshape(h["shape"])
 
 
+def normalize_packed_nvfp4(headers: dict, cfg: dict) -> None:
+    """Expose compressed-tensors NVFP4 payloads as logical weights using only header metadata."""
+    quant = cfg.get("quantization_config") or (cfg.get("text_config") or {}).get("quantization_config")
+    if not isinstance(quant, dict) or "nvfp4-pack-quantized" not in (quant.get("format"), quant.get("moe_quant_format")):
+        return
+    for key in [k for k in headers if k.endswith(".weight_packed")]:
+        name = key.removesuffix("_packed")
+        if name in headers:
+            raise BlockFPError(f"{key}: conflicting tensor {name}")
+        w = headers[key]
+        scale = headers.get(name + "_scale", {})
+        den = headers.get(name + "_global_scale", {})
+        shape = w["shape"]
+        if (w["dtype"] != "U8" or len(shape) != 2 or shape[-1] % 8 or scale.get("dtype") != "F8_E4M3"
+                or scale.get("shape") != [shape[0], shape[1] // 8]):
+            raise BlockFPError(f"{key}: expected U8 matrix with one E4M3 scale per 16 values")
+        if den.get("dtype") != "F32" or den.get("shape") not in ([], [1]):
+            raise BlockFPError(f"{key}: expected F32 scalar weight_global_scale")
+        headers[name] = dict(headers.pop(key), packed_nvfp4=key)
+
+
 def _parse_one(n: str, kind: str, headers: dict, scale_key: str, scale_fmt: str | None = None) -> tuple[BlockSource, set]:
     """Validate and construct one BlockSource (nvfp4 or mxfp8) + its companion names from safetensors headers."""
     if n not in headers:
@@ -614,7 +634,15 @@ def _parse_one(n: str, kind: str, headers: dict, scale_key: str, scale_fmt: str 
         if scale_fmt is not None and scale_fmt not in ("amax_denominator", "scale_2"):
             raise BlockFPError(f"{n}: NVFP4 weight_scale_format {scale_fmt!r}, only 'amax_denominator' or 'scale_2' is read")
         use_s2 = (scale_fmt == "scale_2") or (scale_fmt is None and has_s2 and not any(has_ad))
-        if use_s2:
+        global_key = n + "_global_scale"
+        if w.get("packed_nvfp4"):
+            if has_s2 or any(has_ad):
+                raise BlockFPError(f"{n}: conflicting NVFP4 global scales")
+            comp.add(global_key)
+            input_key = n.removesuffix(".weight") + ".input_global_scale"
+            if input_key in headers:
+                comp.add(input_key)
+        elif use_s2:
             if not has_s2:
                 raise BlockFPError(f"{n}: NVFP4 (scale_2) needs {n}_scale_2")
             comp.add(n + "_scale_2")
@@ -647,7 +675,15 @@ def _parse_one(n: str, kind: str, headers: dict, scale_key: str, scale_fmt: str 
     scales = None
     if kind == "nvfp4":
         E = shape[0] if len(shape) == 3 else 1
-        if use_s2:
+        if global_key in comp:
+            for key in comp - {scale_key}:
+                h = headers[key]
+                if h["dtype"] != "F32" or h["shape"] not in ([], [1]):
+                    raise BlockFPError(f"{key}: expected an F32 scalar")
+            # compressed-tensors stores the quantization multiplier, not its reciprocal.
+            den = _memmap(headers[global_key]).item()
+            scales = (tensor_scale(1, den, global_key),) * E
+        elif use_s2:
             s2 = headers[n + "_scale_2"]
             if s2["dtype"] != "F32" or s2["shape"] not in ([E], [1], []):
                 raise BlockFPError(f"{n}: {n}_scale_2 expects F32 [{E}] or [1]/[], got {s2['dtype']} {s2['shape']}")
@@ -668,6 +704,7 @@ def _parse_one(n: str, kind: str, headers: dict, scale_key: str, scale_fmt: str 
 
 
 _ORPHAN_SCALE_SUFFIXES = (
+    ".qscale_weight",
     ".weight_scale", "_weight_scale", ".weight_scale_2", "_weight_scale_2",
     ".weight_scale_inv", "_scale_inv", "_weight_amax", "_weight_outer_scale_denominator",
 )
@@ -701,6 +738,7 @@ def _parse_fp8_f32(
     headers: dict,
     scale_key: str,
     block_size: tuple[int, int] | None = None,
+    *, tp_size=1,
 ) -> tuple[BlockSource, set]:
     """Validate and construct a read-only BlockSource for standard HF FP8 weight + F32/F16/BF16 scale/scale_inv."""
     w, s = headers[n], headers[scale_key]
@@ -712,6 +750,7 @@ def _parse_fp8_f32(
     N, K = shape[-2], shape[-1]
     # Strip leading expert axis when 3D weight has per-expert scales ([E], [E, N], [E, sr, sc])
     s_mat = s_shape[1:] if (len(shape) == 3 and len(s_shape) >= 1 and s_shape[0] == shape[0] and (len(s_shape) > 1 or shape[0] > 1)) else s_shape
+    scale_rows = None
     eff_bs: tuple[int, int] | None = None
     if len(s_mat) == 2 and s_mat != (1, 1) and s_mat != (N, 1):
         sr, sc = s_mat
@@ -719,12 +758,21 @@ def _parse_fp8_f32(
             raise BlockFPError(f"{n}: FP8 scale {scale_key} shape {list(s_shape)} incompatible with weight {list(shape)}")
         if block_size is not None:
             br, bc = block_size
-            if sr != (N + br - 1) // br or sc != (K + bc - 1) // bc:
+            # Fused QKV can concatenate independently block-scaled TP shards.
+            # Subdivide the scale grid at shard boundaries, leaving FP8 data intact.
+            eff_bs = block_size
+            if (len(shape) == 2 and n.endswith(".qkv_proj.weight") and isinstance(tp_size, int)
+                    and tp_size > 1 and N % tp_size == 0 and sr != (N + br - 1) // br
+                    and sr == tp_size * ((N // tp_size + br - 1) // br) and sc == (K + bc - 1) // bc):
+                shard = N // tp_size
+                step = int(np.gcd(shard, br))
+                scale_rows = tuple((r // shard) * (sr // tp_size) + (r % shard) // br for r in range(0, N, step))
+                eff_bs = (step, bc)
+            elif sr != (N + br - 1) // br or sc != (K + bc - 1) // bc:
                 raise BlockFPError(
                     f"{n}: FP8 scale {scale_key} shape {list(s_shape)} does not match weight {list(shape)} "
                     f"with config weight_block_size={list(block_size)}"
                 )
-            eff_bs = block_size
         else:
             if N % sr != 0 or K % sc != 0:
                 raise BlockFPError(
@@ -734,7 +782,7 @@ def _parse_fp8_f32(
             eff_bs = (N // sr, K // sc)
     comp = {scale_key}
     raw = {n: w, scale_key: s}
-    return BlockSource(n, "fp8_f32", elem, shape, raw, None, scale_name=scale_key, block_size=eff_bs), comp
+    return BlockSource(n, "fp8_f32", elem, shape, raw, None, scale_name=scale_key, block_size=eff_bs, scale_rows=scale_rows), comp
 
 
 def _parse_fp8_e8m0_2d(
@@ -796,7 +844,35 @@ def sources(headers: dict, groups: dict) -> tuple[dict, set]:
     return out, comp
 
 
-def discover_sources(headers: dict, model_dir) -> tuple[dict, set]:
+def normalize_packed_mxfp4(headers: dict, model_dir, weight_map: dict | None = None) -> None:
+    """Expose compressed-tensors MXFP4 .weight_packed as .weight to the planner and loader.
+
+    Only the logical key changes. BlockSource reads the original bytes by shard and offset.
+    Other packed formats (including integer quantization) can use the same suffix.
+    """
+    packed = [n for n in headers if n.endswith(".weight_packed")]
+    if not packed:
+        return
+    config = Path(model_dir) / "config.json"
+    if not config.is_file():
+        return
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    quant = cfg.get("quantization_config") or (cfg.get("text_config") or {}).get("quantization_config")
+    if not isinstance(quant, dict) or quant.get("format") != "mxfp4-pack-quantized":
+        return
+    for name in packed:
+        logical = name.removesuffix("_packed")
+        if logical in headers or (weight_map is not None and logical in weight_map):
+            raise BlockFPError(f"{name}: conflicting tensor {logical}")
+        if len(headers[name]["shape"]) not in (2, 3):
+            raise BlockFPError(f"{name}: expected a matrix or stack of matrices")
+        _parse_one(name, "mxfp4", headers, logical + "_scale")
+        headers[logical] = headers.pop(name)
+        if weight_map is not None:
+            weight_map[logical] = weight_map.pop(name)
+
+
+def discover_sources(headers: dict, model_dir, *, tp_size=1) -> tuple[dict, set]:
     """Model-agnostic block-scaled source discovery:
       1. If hf_quant_config.json has parameter_groups (e.g. Thinking Machines' Inkling-2-Mini), use sources().
       2. Otherwise auto-discover NVFP4 (U8 + F8_E4M3 _scale + F32 _scale_2 or _amax/_outer_scale_denominator),
@@ -806,6 +882,11 @@ def discover_sources(headers: dict, model_dir) -> tuple[dict, set]:
     groups = quant_groups(model_dir)
     if groups:
         return sources(headers, groups)
+    if any(k.endswith(".weight_packed") for k in headers):
+        config = Path(model_dir) / "config.json"
+        if config.is_file():
+            headers = headers.copy()
+            normalize_packed_nvfp4(headers, json.loads(config.read_text(encoding="utf-8")))
     cfg_bs = _config_weight_block_size(model_dir)
     out, comp = {}, set()
     for n in sorted(headers):
@@ -835,7 +916,7 @@ def discover_sources(headers: dict, model_dir) -> tuple[dict, set]:
         if dt in ELEM_DTYPE:
             cands = [n + "_scale_inv", n + "_scale"]
             if n.endswith(".weight"):
-                cands.append(n[:-len(".weight")] + ".scale")
+                cands.extend(n[:-len(".weight")] + suffix for suffix in (".scale", ".qscale_weight"))
             sk = next((c for c in cands if c in headers), None)
             if sk is not None:
                 sdt = headers[sk]["dtype"]
@@ -849,7 +930,7 @@ def discover_sources(headers: dict, model_dir) -> tuple[dict, set]:
                     out[n] = bs
                     comp |= c
                 elif sdt in _FP8_FLOAT_SCALE_DTYPES:
-                    bs, c = _parse_fp8_f32(n, headers, sk, block_size=cfg_bs)
+                    bs, c = _parse_fp8_f32(n, headers, sk, block_size=cfg_bs, tp_size=tp_size)
                     out[n] = bs
                     comp |= c
                 else:

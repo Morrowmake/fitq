@@ -290,7 +290,7 @@ def test_ldlq_multi_and_ldlq2_multi_exact_0bit_parity_and_planted_corrupt_cuda(m
     # Two-sided ldlq2_multi (2D Hop and 3D block-diagonal Hop) vs singleton calls: exact Q, states, s_row
     Hos_t = _rand_spd_batch(B, m, dev, seed=43)
     Hops_2d = [prepare_hout(Hos_t[i], 0.01) for i in range(B)]
-    cc = CodeChoice("t4")
+    cc = CodeChoice("fq4")
     res_seq = [ldlq2_multi([(Ws[i], Hs[i], Hops_2d[i], cc.quantizer(f"ts2d.{i}"), f"ts2d.{i}")], damp=0.01)[0] for i in range(B)]
     res_bat = ldlq2_multi(
         [(Ws[i], Hs[i], Hops_2d[i], cc.quantizer(f"ts2d.{i}"), f"ts2d.{i}") for i in range(B)],

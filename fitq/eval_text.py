@@ -3,13 +3,16 @@
 """Held-out evaluation text loading, sub-domain/sub-language stratification, and overlap checks."""
 from __future__ import annotations
 
+import argparse
 from collections import Counter
 import hashlib
 import json
 import math
 import random
+import sys
 from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 import torch
@@ -20,7 +23,6 @@ from fitq.text.ingest import (
     _allocate_counts,
     _encode_tokens,
     _fingerprint_sources,
-    _has_reasoning_trace,
     _load_plan_structured_documents,
     _load_tokenizer,
     _message_char_len,
@@ -32,6 +34,7 @@ from fitq.text.ingest import (
     resolve_pad_token_id as _resolve_pad_token_id,
 )
 from fitq.text.kl_mask import (
+    build_raw_token_kl_mask as _build_raw_token_kl_mask,
     build_token_kl_mask_from_spans as _build_token_kl_mask_from_spans,
     load_or_infer_kl_mask as _load_or_infer_kl_mask,
     select_chat_window_start as _select_chat_window_start,
@@ -64,7 +67,13 @@ def resolve_eval_mask_modes(score_tokens: str = "auto", kl_mask: str = "auto") -
     return score_mode, "auto"
 
 
-def build_kl_mask_summary(scored_tokens: int, total_tokens: int, fallback_unmasked_rows: int) -> dict[str, Any]:
+def build_kl_mask_summary(
+    scored_tokens: int,
+    total_tokens: int,
+    fallback_unmasked_rows: int = 0,
+    *,
+    empty_masked_rows: int = 0,
+) -> dict[str, Any]:
     """Build concise ``kl_mask_summary`` dict for ``fitq-eval/1`` JSON reports."""
     sc = max(0, int(scored_tokens))
     tot = max(0, int(total_tokens))
@@ -72,6 +81,7 @@ def build_kl_mask_summary(scored_tokens: int, total_tokens: int, fallback_unmask
         "scored_tokens": sc,
         "total_tokens": tot,
         "scored_fraction": round(float(sc) / float(max(1, tot)), 6) if tot > 0 else 0.0,
+        "empty_masked_rows": max(0, int(empty_masked_rows)),
         "fallback_unmasked_rows": max(0, int(fallback_unmasked_rows)),
     }
 
@@ -142,6 +152,7 @@ def _load_eval_tokens(
     exclude_sub_domains: set[str] | tuple[str, ...] | None = None,
     per_sub_domain: int | None = None,
     override_category: str | None = None,
+    raw_burn_in: int = 0,
     _preloaded: tuple[list[dict], list[StructuredDoc]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
     """Load held-out evaluation token IDs ``[rows, seq_len]`` plus ``(valid_mask, score_mask, info)``.
@@ -154,8 +165,8 @@ def _load_eval_tokens(
     """
     if not text_specs:
         raise EvalError(
-            "No held-out evaluation text specified. Pass --text FILE.jsonl, --text packed_dir/, "
-            "or --text hf:Salesforce/wikitext:wikitext-2-raw-v1:test."
+            "No held-out evaluation text specified. Pass --eval-set FILE.jsonl, --eval-set packed_dir/, "
+            "or --eval-set hf:Salesforce/wikitext:wikitext-2-raw-v1:test."
         )
     if int(max_rows) < 1:
         raise EvalError(f"--rows must be >= 1, got {max_rows}")
@@ -174,8 +185,9 @@ def _load_eval_tokens(
             tok_file = p if is_pt else (p / "tokens.pt")
             ids = torch.load(tok_file, weights_only=True)
             if is_pt and (not isinstance(ids, torch.Tensor) or ids.dim() != 2):
-                raise EvalError(f"--text {p}: expected 2D int64 token tensor [rows, seq_len]")
+                raise EvalError(f"--eval-set {p}: expected 2D int64 token tensor [rows, seq_len]")
             ids = ids.to(torch.int64).contiguous()
+            ids_full = ids
             sha = hashlib.sha256(tok_file.read_bytes()).hexdigest()
             ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
             row_cats: list[str] | None = None
@@ -225,35 +237,66 @@ def _load_eval_tokens(
                 row_categories=row_cats, row_sub_domains=row_sub_doms, row_sub_langs=row_sub_langs,
                 score_tokens_mode=score_mode, kl_mask_mode=kl_mask_mode,
             )
+            if is_dir and (p / "manifest.json").is_file():
+                from fitq.text.ingest import _verify_prebuilt_calib_dir
+                try:
+                    _verify_prebuilt_calib_dir(p)
+                except IngestError as e:
+                    raise EvalError(str(e)) from None
             full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
+            if is_dir:
+                from fitq.convert.sources import InputError as _SrcInputError, load_valid_mask as _load_valid_mask
+                try:
+                    loaded_vm = _load_valid_mask(p, ids_full)
+                except _SrcInputError as e:
+                    raise EvalError(str(e)) from None
+                if loaded_vm is not None:
+                    if picked_idx is not None:
+                        loaded_vm = loaded_vm[picked_idx]
+                    vm_sub = loaded_vm[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
+                    full_mask = (vm_sub[:, :-1] & vm_sub[:, 1:]).contiguous()
             score_mask = full_mask.clone()
-            fb_rows = 0
+            empty_rows = 0
             if kl_mask_mode == "auto":
                 raw_km: torch.Tensor | None = None
                 if is_dir and (p / "kl_mask.pt").is_file():
                     loaded_km = torch.load(p / "kl_mask.pt", map_location="cpu", weights_only=True)
-                    if isinstance(loaded_km, torch.Tensor) and loaded_km.ndim == 2:
-                        if picked_idx is not None:
-                            loaded_km = loaded_km[picked_idx]
-                        if int(loaded_km.shape[0]) >= int(trimmed.shape[0]) and int(loaded_km.shape[1]) >= int(trimmed.shape[1]):
-                            raw_km = loaded_km[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
+                    if not (isinstance(loaded_km, torch.Tensor) and loaded_km.ndim == 2):
+                        raise EvalError(f"{p / 'kl_mask.pt'}: expected 2D bool tensor")
+                    if picked_idx is not None:
+                        loaded_km = loaded_km[picked_idx]
+                    if int(loaded_km.shape[0]) < int(trimmed.shape[0]) or int(loaded_km.shape[1]) < int(trimmed.shape[1]):
+                        raise EvalError(
+                            f"{p / 'kl_mask.pt'}: shape {tuple(loaded_km.shape)} smaller than tokens {tuple(trimmed.shape)}"
+                        )
+                    raw_km = loaded_km[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
                 if raw_km is None:
-                    raw_km, _ = _load_or_infer_kl_mask(None, trimmed, model_dir=model_dir, tokenizer=tokenizer)
+                    raw_km, _ = _load_or_infer_kl_mask(
+                        None, trimmed, model_dir=model_dir, tokenizer=tokenizer, raw_burn_in=raw_burn_in,
+                        trust_remote_code=trust_remote_code,
+                    )
                 if raw_km is not None:
-                    pred_m = raw_km[:, 1:].to(torch.bool).clone()
+                    pred_m = (raw_km[:, 1:].to(torch.bool) & full_mask).clone()
                     for r_i in range(int(pred_m.shape[0])):
                         if not bool(pred_m[r_i].any()):
-                            pred_m[r_i] = True
-                            fb_rows += 1
+                            empty_rows += 1
                     score_mask = pred_m
+                    if empty_rows > 0:
+                        warnings.warn(
+                            f"_load_eval_tokens: {empty_rows}/{int(pred_m.shape[0])} row(s) had 0 masked assistant "
+                            "tokens and were left all-False (0 scored tokens).",
+                            UserWarning,
+                            stacklevel=2,
+                        )
             scored_n = int(score_mask.sum().item())
             valid_n = int(full_mask.sum().item())
             info["tokens_evaluated"] = scored_n
             info["scored_tokens"] = scored_n
             info["total_valid_tokens"] = valid_n
             info["kl_mask_mode"] = kl_mask_mode
-            info["fallback_unmasked_rows"] = fb_rows
-            info["kl_mask_summary"] = build_kl_mask_summary(scored_n, valid_n, fb_rows)
+            info["empty_masked_rows"] = empty_rows
+            info["fallback_unmasked_rows"] = 0
+            info["kl_mask_summary"] = build_kl_mask_summary(scored_n, valid_n, 0, empty_masked_rows=empty_rows)
             return trimmed, full_mask, score_mask, info
 
     # Auto-balance rows evenly across categories when >= 2 explicitly named domains are passed (never dropping unnamed sources!)
@@ -304,13 +347,16 @@ def _load_eval_tokens(
         d_hash = structured_doc_hash(d)
         msgs, plain, tools = d.messages, d.text, d.tools
         if msgs is not None:
-            want_thinking = _has_reasoning_trace(msgs)
-            full_str = _render_chat_messages(msgs, tok, enable_thinking=want_thinking, tools=tools)
+            full_str = _render_chat_messages(
+                msgs, tok, enable_thinking=d.enable_thinking, tools=tools,
+                reasoning_effort=d.reasoning_effort, preserve_thinking=d.preserve_thinking,
+            )
             full_ids = _encode_tokens(tok, full_str)
             has_asst_role = any(str(m.get("role", "")).strip().lower() == "assistant" for m in msgs)
             asst_tok_spans = (
                 _find_assistant_token_spans(
-                    msgs, tok, full_str, full_ids, enable_thinking=want_thinking, tools=tools
+                    msgs, tok, full_str, full_ids, enable_thinking=d.enable_thinking, tools=tools,
+                    reasoning_effort=d.reasoning_effort, preserve_thinking=d.preserve_thinking,
                 )
                 if (has_asst_role and kl_mask_mode == "auto")
                 else []
@@ -341,7 +387,7 @@ def _load_eval_tokens(
             if doc_len < 2:
                 return None, None
 
-        was_fallback = False
+        was_empty_chat = False
         if kl_mask_mode == "off" or score_mode == "all":
             scored_spans = [(0, doc_len - 1)]
             asst_masked = False
@@ -352,21 +398,25 @@ def _load_eval_tokens(
             scored_spans = asst_pred_spans
             asst_masked = True
         else:  # auto
-            if is_chat and has_asst_role:
+            if is_chat:
                 if not asst_pred_spans:
-                    # Safe fallback to all tokens on this row so no NaN / div-by-zero can occur.
-                    scored_spans = [(0, doc_len - 1)]
+                    # Empty/unmatched chat row: keep all-False (0 scored tokens, never silently score prompt).
+                    scored_spans = []
                     asst_masked = False
-                    was_fallback = True
+                    was_empty_chat = True
                 else:
                     scored_spans = asst_pred_spans
                     asst_masked = True
             else:
-                scored_spans = [(0, doc_len - 1)]
+                if int(raw_burn_in) > 0:
+                    raw_m = _build_raw_token_kl_mask(doc_len, raw_burn_in=raw_burn_in)
+                    scored_spans = _bool_mask_to_spans(raw_m[1:])
+                else:
+                    scored_spans = [(0, doc_len - 1)]
                 asst_masked = False
 
         item: PickedItem = (
-            doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc, was_fallback, d_hash
+            doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc, was_empty_chat, d_hash
         )
         # For long continuous raw text documents (e.g., a single user .txt book/article), collect
         # non-overlapping contiguous seq_len windows (never stitching across documents!) in case
@@ -488,6 +538,12 @@ def _load_eval_tokens(
                 "exhausted": False,
             }
 
+        allow_extra_raw = not (
+            weights is None
+            and len(by_cat) >= 2
+            and int(max_rows) == sum(len(v) for v in by_cat.values())
+        )
+
         def _fill_cat(cat: str, target_n: int) -> None:
             st = cat_state[cat]
             picked_cat: list[PickedItem] = st["picked"]
@@ -520,7 +576,7 @@ def _load_eval_tokens(
                 if not got_one:
                     break
 
-            while len(picked_cat) < target_n and extra_raw:
+            while allow_extra_raw and len(picked_cat) < target_n and extra_raw:
                 progressed = False
                 while st["extra_idx"] < len(extra_raw):
                     wins, w_sd, w_sl, w_dh = extra_raw[st["extra_idx"]]
@@ -612,10 +668,10 @@ def _load_eval_tokens(
     row_lengths: list[int] = []
     n_chat_rows = 0
     n_asst_masked_rows = 0
-    n_fallback_unmasked = 0
+    n_empty_masked = 0
     n_trunc_long_ctx = 0
 
-    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb, d_hash) in enumerate(selected):
+    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_empty, d_hash) in enumerate(selected):
         dlen = len(doc_ids)
         ids[row_i, :dlen] = torch.tensor(doc_ids, dtype=torch.int64)
         valid_mask[row_i, : dlen - 1] = True
@@ -631,10 +687,17 @@ def _load_eval_tokens(
             n_chat_rows += 1
         if asst_masked:
             n_asst_masked_rows += 1
-        if was_fb:
-            n_fallback_unmasked += 1
+        if was_empty:
+            n_empty_masked += 1
         if eff_cat == "long_context" and was_trunc:
             n_trunc_long_ctx += 1
+    if n_empty_masked > 0:
+        warnings.warn(
+            f"_load_eval_tokens: {n_empty_masked}/{r} chat row(s) had 0 assistant tokens in window "
+            "and were masked all-False (0 scored tokens).",
+            UserWarning,
+            stacklevel=2,
+        )
 
     if len(src_meta) == 1 and isinstance(src_meta[0].get("sha256"), str):
         sha = str(src_meta[0]["sha256"])
@@ -648,8 +711,9 @@ def _load_eval_tokens(
         "source": ", ".join(text_specs), "rows": r, "seq_len": s,
         "tokens_evaluated": scored_n, "scored_tokens": scored_n, "total_valid_tokens": valid_n,
         "score_tokens_mode": score_mode, "kl_mask_mode": kl_mask_mode,
-        "kl_mask_summary": build_kl_mask_summary(scored_n, valid_n, n_fallback_unmasked),
-        "fallback_unmasked_rows": int(n_fallback_unmasked),
+        "kl_mask_summary": build_kl_mask_summary(scored_n, valid_n, 0, empty_masked_rows=n_empty_masked),
+        "empty_masked_rows": int(n_empty_masked),
+        "fallback_unmasked_rows": 0,
         "unpacked_single_doc": True,
         "chat_rows": n_chat_rows, "assistant_masked_rows": n_asst_masked_rows,
         "skipped_no_asst_docs": int(skipped_no_asst), "truncated_long_context_docs": int(n_trunc_long_ctx),
@@ -685,7 +749,8 @@ def _trim_tokens(
     info: dict = {
         "source": source, "rows": r, "seq_len": s, "tokens_evaluated": n_tok, "scored_tokens": n_tok,
         "total_valid_tokens": n_tok, "score_tokens_mode": score_tokens_mode, "kl_mask_mode": kl_mask_mode,
-        "kl_mask_summary": build_kl_mask_summary(n_tok, n_tok, 0),
+        "kl_mask_summary": build_kl_mask_summary(n_tok, n_tok, 0, empty_masked_rows=0),
+        "empty_masked_rows": 0,
         "fallback_unmasked_rows": 0,
         "unpacked_single_doc": False,
         "sha256": sha256, "ids_sha256": ids_sha256 or trimmed_ids_sha, "trimmed_ids_sha256": trimmed_ids_sha,
@@ -771,11 +836,198 @@ def check_calib_doc_overlap(
     return overlap_count, dict(sorted(by_dom.items()))
 
 
+def compute_token_diagnostics(
+    scored: dict[str, Any],
+    score_mask_np,
+    *,
+    by_domain: dict[str, dict] | None = None,
+    by_sub_domain: dict[str, dict] | None = None,
+) -> dict[str, Any] | None:
+    """Compute lightweight token diagnostics (high-entropy pivot-token KL & reasoning domain summary).
+
+    Uses already-computed per-token ``kl``, ``top1``, and ``top1_prob`` arrays with zero extra forward passes.
+    """
+    mask = np.asarray(score_mask_np, dtype=np.bool_).reshape(-1)
+    n_tot = int(mask.sum())
+    if n_tot <= 0:
+        return None
+    diag: dict[str, Any] = {}
+    top1_prob = scored.get("top1_prob")
+    kl_arr = scored.get("kl")
+    top1_arr = scored.get("top1")
+    if top1_prob is not None and kl_arr is not None and top1_arr is not None:
+        p1 = np.asarray(top1_prob, dtype=np.float64).reshape(-1)[mask]
+        kl_f = np.asarray(kl_arr, dtype=np.float64).reshape(-1)[mask]
+        t1_f = np.asarray(top1_arr, dtype=np.bool_).reshape(-1)[mask]
+        piv = p1 < 0.50
+        conf = p1 >= 0.90
+        n_piv = int(piv.sum())
+        n_conf = int(conf.sum())
+        if n_piv > 0:
+            piv_kl = float(kl_f[piv].mean())
+            diag["pivot_tokens"] = {
+                "threshold_top1_prob_lt": 0.50,
+                "count": n_piv,
+                "share": round(n_piv / float(n_tot), 4),
+                "kl_mean": piv_kl,
+                "top1_match": float(t1_f[piv].mean()),
+            }
+        if n_conf > 0:
+            conf_kl = float(kl_f[conf].mean())
+            diag["confident_tokens"] = {
+                "threshold_top1_prob_ge": 0.90,
+                "count": n_conf,
+                "share": round(n_conf / float(n_tot), 4),
+                "kl_mean": conf_kl,
+            }
+            if n_piv > 0 and conf_kl > 1e-9:
+                diag["pivot_to_confident_kl_ratio"] = round(float(kl_f[piv].mean()) / conf_kl, 3)
+
+    if isinstance(by_domain, dict) and by_domain:
+        reasoning_keys = [k for k in ("agentic", "code", "stem") if k in by_domain]
+        if reasoning_keys:
+            diag["reasoning_domains"] = {
+                "domains": reasoning_keys,
+                "kl_mean": float(sum(float(by_domain[k]["kl_mean"]) for k in reasoning_keys) / len(reasoning_keys)),
+                "by_domain": {k: float(by_domain[k]["kl_mean"]) for k in reasoning_keys},
+            }
+    if isinstance(by_sub_domain, dict) and by_sub_domain:
+        cot_keys = [k for k in sorted(by_sub_domain) if any(t in k.lower() for t in ("math", "stem", "code", "tool", "agent", "reason"))]
+        if cot_keys:
+            diag["reasoning_sub_domains"] = {
+                "count": len(cot_keys),
+                "kl_mean": float(sum(float(by_sub_domain[k]["kl_mean"]) for k in cot_keys) / len(cot_keys)),
+            }
+    return diag or None
+
+
+compute_ext11_diagnostics = compute_token_diagnostics
+
+
+class EvalArgumentParser(argparse.ArgumentParser):
+    """Support positional ``fitq eval ORIG QUANT`` alongside ``--orig`` / ``--quant`` and ``--help-all``."""
+
+    def parse_args(self, args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        if "--help-all" in raw:
+            kw = getattr(self, "_eval_help_all_kwargs", None)
+            if kw is not None:
+                build_eval_parser(**kw, show_all=True).print_help()
+                raise SystemExit(0)
+        ns = super().parse_args(raw, namespace)
+        po, oo = getattr(ns, "orig_pos", None), getattr(ns, "orig", None)
+        pq, oq = getattr(ns, "quant_pos", None), getattr(ns, "quant", None)
+        if po and oo and po != oo:
+            self.error(f"orig model specified twice: positional {po!r} and --orig {oo!r}")
+        if pq and oq and pq != oq:
+            self.error(f"quant model specified twice: positional {pq!r} and --quant {oq!r}")
+        ns.orig = oo or po
+        ns.quant = oq or pq
+        if not ns.orig:
+            self.error("ORIG model is required (pass positional ORIG QUANT or --orig PATH --quant PATH)")
+        if not ns.quant:
+            self.error("QUANT model is required (pass positional ORIG QUANT or --orig PATH --quant PATH)")
+        return ns
+
+
+class _ExplicitEvalFlagAction(argparse.Action):
+    """Store an option value while recording ``_<dest>_explicit = True``."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
+def build_eval_parser(
+    *,
+    default_eval_rows: int,
+    default_long_eval_rows: int,
+    default_eval_seq_len: int,
+    default_long_eval_seq_len: int,
+    activation_routes: tuple[str, ...],
+    show_all: bool = False,
+) -> argparse.ArgumentParser:
+    H = (lambda text: text) if show_all else (lambda _text: argparse.SUPPRESS)
+    p = EvalArgumentParser(
+        prog="fitq eval",
+        description="Measure held-out accuracy (KL divergence, top-1 match, and perplexity) of a FITQ 2.0 model vs. its original checkpoint.",
+        epilog=(None if show_all else "Run 'fitq eval --help-all' for advanced evaluation flags."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p._eval_help_all_kwargs = {
+        "default_eval_rows": default_eval_rows,
+        "default_long_eval_rows": default_long_eval_rows,
+        "default_eval_seq_len": default_eval_seq_len,
+        "default_long_eval_seq_len": default_long_eval_seq_len,
+        "activation_routes": activation_routes,
+    }
+    g_core = p.add_argument_group("Everyday Options")
+    g_core.add_argument("orig_pos", nargs="?", default=None, metavar="ORIG", help="Original Hugging Face model directory or Hub repo ID")
+    g_core.add_argument("quant_pos", nargs="?", default=None, metavar="QUANT", help="Quantized FITQ 2.0 model folder")
+    p.add_argument("--orig", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--quant", default=None, help=argparse.SUPPRESS)
+    g_core.add_argument("--eval-set", dest="text", action="append", required=False, default=None, metavar="SRC",
+                        help="Custom held-out evaluation set (.jsonl/.jsonl.gz/.txt/dir/packed/hf:dataset; default: bundled 7-domain held-out set)")
+    p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    g_core.add_argument("--suite", dest="suites", action="append", required=False, default=None, metavar="NAME=SRC",
+                        help="Evaluate multiple named suites in a single pass over model layers (repeatable, e.g. --suite wiki=wiki.jsonl --suite default=default)")
+    g_core.add_argument("--out-dir", dest="out_dir", default=None, metavar="DIR",
+                        help="Write per-suite JSON reports (DIR/<name>.json) when using --suite")
+    g_core.add_argument("--full", action="store_true",
+                        help=(
+                            f"Evaluate all bundled rows (mutually exclusive with --rows; default is "
+                            f"{default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len})"
+                        ))
+    g_core.add_argument("--rows", type=int, default=None,
+                        help=f"Number of evaluation documents; disables the {default_long_eval_seq_len}-token long-context pass (default: {default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len})")
+    g_core.add_argument("--no-long", action="store_true",
+                        help=f"Skip the {default_long_eval_seq_len}-token long-context pass")
+    g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitEvalFlagAction,
+                        help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
+    g_core.add_argument("-o", "--out", default=None, metavar="REPORT.json", help="Write JSON evaluation report to FILE")
+    g_core.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
+    g_core.add_argument("--help-all", action="store_true", help=argparse.SUPPRESS)
+
+    g_adv = p.add_argument_group("Advanced")
+    g_adv.add_argument("--seq-len", type=int, default=None,
+                       help=H(f"Maximum sequence length per row (default: {default_eval_seq_len} + {default_long_eval_seq_len} on bundled eval; {default_eval_seq_len} for custom --eval-set)"))
+    g_adv.add_argument("--domain-weights", default=None, metavar="SPEC",
+                       help=H("Optional per-domain row weights (e.g. code=0.5,chat=0.5)"))
+    g_adv.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
+                       help=H("Which tokens to score: auto (default: assistant replies on chat, all tokens on raw text), assistant, or all"))
+    g_adv.add_argument("--activation", choices=list(activation_routes), default="a8",
+                       help=H("Activation quantization simulation: a8 (default, rotated INT8) or a16 (16-bit)"))
+    g_adv.add_argument("--sim-tp", type=int, default=1, metavar="N",
+                       help=H("Simulate TP=N per-rank A8 activation quantization & reduction (default: 1)"))
+    g_adv.add_argument("--logit-chunk", type=int, default=256, help=H("Tokens per fp32 logit scoring chunk (default: 256)"))
+    g_adv.add_argument("--device", default="auto", help=H("Single-device override: auto (default), cuda, mps, cuda:0, or cpu"))
+    g_adv.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help=H("Layer execution dtype (default: bf16)"))
+    g_adv.add_argument("--model-settings", default=None, metavar="FILE", help=H("Explicit model settings JSON path"))
+    g_adv.add_argument("--max-ram", "--max-host-ram", dest="max_host_ram", default=None, metavar="SIZE",
+                       help=H("Cap host RAM used for evaluation hidden states (e.g. 64G); excess passes spill cleanly to disk"))
+    g_adv.add_argument("--ref-cache", dest="ref_cache", default="auto", metavar="auto|PATH|off",
+                       help=H("BF16 teacher hidden-state cache: auto (default, bounded LRU), explicit dir PATH, or off"))
+    g_adv.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help=H("Dump per-token high-confidence flip records as JSONL"))
+    g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
+    p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_shard-out", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_quiet", action="store_true", help=argparse.SUPPRESS)
+    return p
+
+
 def format_eval_report(r: dict) -> str:
     m = r["metrics"]
     act = str(r.get("activation_route", "a16")).upper()
     a8_n = int(r.get("a8_matrices", 0))
-    act_str = f"{act} (FORMAT.md §9.2, {a8_n:,} rotated matrices)" if act == "A8" else f"{act} ({r.get('dtype', 'bf16')})"
+    a8_blk = r.get("a8_block_size")
+    if act == "A8":
+        if a8_blk is not None:
+            act_str = f"{act} (block-{int(a8_blk)}, FORMAT.md, {a8_n:,} rotated matrices)"
+        else:
+            act_str = f"{act} (FORMAT.md, {a8_n:,} rotated matrices)"
+    else:
+        act_str = f"{act} ({r.get('dtype', 'bf16')})"
     score_mode = str(r.get("score_tokens_mode", r.get("text", {}).get("score_tokens_mode", "all")))
     kl_mask_mode = str(r.get("kl_mask_mode", "off" if score_mode == "all" else "auto"))
     unpacked = bool(r.get("unpacked_single_doc", r.get("text", {}).get("unpacked_single_doc", False)))
@@ -798,8 +1050,34 @@ def format_eval_report(r: dict) -> str:
         f"  Activation route:   {act_str}",
         f"  Tensors applied:    {r['tensors_applied']:,} across {r['layers_evaluated']} layer pass(es) ({r['elapsed_s']:.1f}s)",
         "-" * 72,
-        f"  Forward KL (mean):  {m['kl_mean']:.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})",
     ]
+    dom_mac_top = r.get("domain_macro")
+    if isinstance(dom_mac_top, dict) and isinstance(dom_mac_top.get("all_domains"), dict):
+        dm_all = dom_mac_top["all_domains"]
+        dm_core = dom_mac_top.get("core_domains") if isinstance(dom_mac_top.get("core_domains"), dict) else None
+        dm_2k = dom_mac_top.get("domains_2k") if isinstance(dom_mac_top.get("domains_2k"), dict) else None
+        if isinstance(dm_all.get("kl_geom_mean"), (int, float)) and float(dm_all["kl_geom_mean"]) > 0.0:
+            core_s = ""
+            if dm_core and isinstance(dm_core.get("kl_geom_mean"), (int, float)):
+                ml_kl = m.get("multilingual_kl_mean")
+                ml_s = f", multilingual={float(ml_kl):.6f}" if isinstance(ml_kl, (int, float)) else ""
+                core_s = f"; core-{dm_core['domain_count']}={float(dm_core['kl_geom_mean']):.6f}{ml_s}"
+            lines.append(
+                f"  Domain Geom Mean:   {float(dm_all['kl_geom_mean']):.6f} nats/tok  "
+                f"({dm_all['domain_count']} domains{core_s})"
+            )
+        extra_2k = f"; 2K domains={dm_2k['kl_mean']:.6f}" if dm_2k else ""
+        lines.append(
+            f"  Equal-Domain Macro: {dm_all['kl_mean']:.6f} nats/tok  "
+            f"({dm_all['domain_count']} domains{extra_2k})"
+        )
+    elif isinstance(m.get("domain_macro_kl_mean"), (int, float)):
+        lines.append(f"  Equal-Domain Macro: {float(m['domain_macro_kl_mean']):.6f} nats/tok")
+    if "row_kl_median" in m:
+        p90_s = f"p90={m['row_kl_p90']:.4f}, " if isinstance(m.get("row_kl_p90"), (int, float)) else ""
+        max_s = f"worst_row={m['row_kl_max']:.4f}" if isinstance(m.get("row_kl_max"), (int, float)) else ""
+        spread_s = f"  ({p90_s}{max_s})" if (p90_s or max_s) else ""
+        lines.append(f"  Doc Median KL:      {m['row_kl_median']:.6f} nats/doc{spread_s}")
     if "kl_macro_mean" in m:
         doc_n, eff_n = m.get("doc_count", r.get("text", {}).get("rows")), m.get("eff_n")
         doc_s = (
@@ -807,6 +1085,9 @@ def format_eval_report(r: dict) -> str:
             else (f"  (docs={int(doc_n)})" if isinstance(doc_n, (int, float)) else "")
         )
         lines.append(f"  Forward KL (macro): {m['kl_macro_mean']:.6f} nats/doc{doc_s}")
+    lines.append(
+        f"  Forward KL (pooled):{m['kl_mean']:10.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})"
+    )
     if "rev_kl_mean" in m:
         parts = [
             f"{lbl}={m[k]:{fmt}}"
@@ -814,46 +1095,39 @@ def format_eval_report(r: dict) -> str:
             if isinstance(m.get(k), (int, float))
         ]
         lines.append(f"  Reverse KL (mean):  {m['rev_kl_mean']:.6f} nats/tok" + (f"  ({', '.join(parts)})" if parts else ""))
-    tn = r.get("teacher_noise_floor")
-    if isinstance(tn, dict):
-        rv = tn.get("quant_to_floor_kl_ratio")
-        ratio_s = f", quant/floor={rv:.2f}x" if isinstance(rv, (int, float)) else ""
-        lines.append(
-            f"  Teacher BF16 floor: {tn['kl_mean']:.6f} nats/tok  "
-            f"(orig bs={tn.get('ref_batch_size', 1)} vs bs={tn.get('cmp_batch_size', '?')} on {tn.get('rows', '?')} rows"
-            f"{ratio_s}, top-1={tn['top1_match'] * 100:.2f}%, dPPL={tn['rel_delta_ppl_pct']:+.2f}%)"
-        )
     if "row_kl_median" in m and "row_kl_max" in m:
         lines.append(f"  Row KL spread:      median={m['row_kl_median']:.6f}  worst_row={m['row_kl_max']:.6f} nats/tok")
+    if isinstance(diag := r.get("diagnostics"), dict) and diag:
+        piv = diag.get("pivot_tokens")
+        conf = diag.get("confident_tokens")
+        rdom = diag.get("reasoning_domains")
+        d_parts: list[str] = []
+        if isinstance(piv, dict):
+            d_parts.append(f"pivot(p<0.5) KL={piv['kl_mean']:.5f} ({piv['share'] * 100:.1f}% tok, top1={piv['top1_match'] * 100:.1f}%)")
+        if isinstance(conf, dict):
+            d_parts.append(f"confident(p>=0.9) KL={conf['kl_mean']:.5f}")
+        if isinstance(rdom, dict):
+            d_parts.append(f"reasoning({'/'.join(rdom['domains'])}) KL={rdom['kl_mean']:.5f}")
+        if d_parts:
+            lines.append(f"  Token Diagnostics:  {'; '.join(d_parts)}")
     lines.extend([
         f"  Top-1 agreement:    {m['top1_match'] * 100:.2f}%  (top-5: {m['top5_match'] * 100:.2f}%)",
         f"  HC flips (p>=0.90): {m['hc_flip_rate'] * 100:.4f}%  ({m['hc_flips']:,} / {m['hc_total']:,})",
         f"  Perplexity:         {m['ppl_quant']:.3f} vs. {m['ppl_orig']:.3f} orig  ({m['delta_ppl']:+.3f} / {m['rel_delta_ppl_pct']:+.2f}%)",
     ])
     if by_domain := r.get("by_domain"):
-        tn_dom = tn.get("by_domain") if isinstance(tn, dict) else None
-        has_tn_dom = isinstance(tn_dom, dict) and bool(tn_dom)
-        fl_hdr = f" {'BF16 floor':>14s}" if has_tn_dom else ""
         lines.extend([
             "-" * 72, "  By Domain:",
-            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s}{fl_hdr} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}",
+            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}",
         ])
         low_domains: list[str] = []
         for cat, dm in by_domain.items():
             hc_s = f"{dm['hc_flip_rate'] * 100:.3f}% ({dm['hc_flips']})"
             kmac_s = f"{dm['kl_macro_mean']:.5f}" if isinstance(dm.get("kl_macro_mean"), (int, float)) else "-"
             rkl_s = f"{dm['rev_kl_mean']:.5f}" if isinstance(dm.get("rev_kl_mean"), (int, float)) else "-"
-            fl_col = ""
-            if has_tn_dom:
-                td = tn_dom.get(cat)  # type: ignore[union-attr]
-                fl_s = (
-                    (f"{td['kl_mean']:.4f} ({td['quant_to_floor_kl_ratio']:.1f}x)" if isinstance(td.get("quant_to_floor_kl_ratio"), (int, float)) else f"{td['kl_mean']:.4f}")
-                    if isinstance(td, dict) else "-"
-                )
-                fl_col = f" {fl_s:>14s}"
             lines.append(
                 f"  {cat:<13s} {int(dm.get('doc_count', dm.get('rows', 0))):>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s}"
-                f"{fl_col} {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
+                f" {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
             )
             if dm.get("low_sample_warning"):
                 low_domains.append(cat)
@@ -892,3 +1166,84 @@ def format_eval_report(r: dict) -> str:
     for w in r.get("warnings") or ():
         lines.append(f"  WARNING: {w}")
     return "\n".join(lines)
+
+
+def split_mixed_length_eval_tensors(
+    ids: torch.Tensor,
+    score_mask: torch.Tensor,
+    text_info: dict[str, Any],
+    *,
+    short_cap: int = 4096,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    dict[str, Any],
+    torch.Tensor | None,
+    torch.Tensor | None,
+    dict[str, Any] | None,
+]:
+    """Auto-split a mixed-length single-doc eval tensor into short (``<= short_cap``) and long (``> short_cap``) passes.
+
+    Prevents padding hundreds of short documents up to a few 16K/32K documents (which otherwise inflates
+    streaming hidden-state host RAM by 4-8x on large MoE/mHC models) while remaining bit-identical.
+    """
+    if not text_info.get("unpacked_single_doc", False):
+        return ids, score_mask, text_info, None, None, None
+    n_rows, seq_w = int(ids.shape[0]), int(ids.shape[1])
+    if n_rows < 2 or seq_w <= int(short_cap):
+        return ids, score_mask, text_info, None, None, None
+    raw_lens = text_info.get("row_lengths")
+    if not isinstance(raw_lens, list) or len(raw_lens) != n_rows:
+        return ids, score_mask, text_info, None, None, None
+
+    lens = [int(x) for x in raw_lens]
+    short_idx = [i for i, l in enumerate(lens) if l <= int(short_cap)]
+    long_idx = [i for i, l in enumerate(lens) if l > int(short_cap)]
+    if not short_idx or not long_idx:
+        return ids, score_mask, text_info, None, None, None
+
+    def _slice_pass(idxs: list[int], pass_idx: int) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        sub_lens = [lens[i] for i in idxs]
+        w = max(2, min(seq_w, max(sub_lens)))
+        idx_t = torch.tensor(idxs, dtype=torch.long)
+        sub_ids = ids.index_select(0, idx_t)[:, :w].contiguous()
+        sub_sm = score_mask.index_select(0, idx_t)[:, : w - 1].contiguous()
+        sub_ti: dict[str, Any] = dict(text_info)
+        sc_tok = int(sub_sm.sum().item())
+        val_tok = sum(max(0, min(l, w) - 1) for l in sub_lens)
+        fb_rows = int(text_info.get("fallback_unmasked_rows", 0)) if pass_idx == 0 else 0
+        emp_rows = int(text_info.get("empty_masked_rows", 0)) if pass_idx == 0 else 0
+        sha = _combined_trimmed_sha256([(sub_ids, sub_lens)])
+        sub_ti.update({
+            "rows": len(idxs),
+            "seq_len": int(w),
+            "tokens_evaluated": sc_tok,
+            "scored_tokens": sc_tok,
+            "total_valid_tokens": val_tok,
+            "fallback_unmasked_rows": fb_rows,
+            "empty_masked_rows": emp_rows,
+            "kl_mask_summary": build_kl_mask_summary(sc_tok, val_tok, fb_rows, empty_masked_rows=emp_rows),
+            "row_lengths": sub_lens,
+            "ids_sha256": sha,
+            "trimmed_ids_sha256": sha,
+            # Keep aggregate counters on pass 0 only so _build_eval_report sums stay exact
+            "chat_rows": int(text_info.get("chat_rows", 0)) if pass_idx == 0 else 0,
+            "assistant_masked_rows": int(text_info.get("assistant_masked_rows", 0)) if pass_idx == 0 else 0,
+            "skipped_no_asst_docs": int(text_info.get("skipped_no_asst_docs", 0)) if pass_idx == 0 else 0,
+            "truncated_long_context_docs": int(text_info.get("truncated_long_context_docs", 0)) if pass_idx == 0 else 0,
+        })
+        for key in ("row_categories", "row_sub_domains", "row_sub_langs", "row_doc_hashes"):
+            vals = text_info.get(key)
+            if isinstance(vals, list) and len(vals) == n_rows:
+                sub_ti[key] = [vals[i] for i in idxs]
+        _attach_tag_summaries(
+            sub_ti,
+            row_categories=sub_ti.get("row_categories"),
+            row_sub_domains=sub_ti.get("row_sub_domains"),
+            row_sub_langs=sub_ti.get("row_sub_langs"),
+        )
+        return sub_ids, sub_sm, sub_ti
+
+    ids_1, sm_1, ti_1 = _slice_pass(short_idx, 0)
+    ids_2, sm_2, ti_2 = _slice_pass(long_idx, 1)
+    return ids_1, sm_1, ti_1, ids_2, sm_2, ti_2

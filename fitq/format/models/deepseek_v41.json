@@ -293,6 +293,7 @@
       "attn.compressor.wgate",
       "attn.compressor.wkv",
       "attn.indexer.weights_proj",
+      "attn.indexer.wk",
       "attn.wkv",
       "attn.wq_a",
       "engram.wkv"

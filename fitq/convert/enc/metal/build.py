@@ -15,7 +15,7 @@ def main(argv=None):
         action="append",
         choices=sorted(METAL_KERNELS),
         default=None,
-        help="Specific kernel(s) to build (default: all three Metal encoder extensions)",
+        help="Specific kernel(s) to build (default: all FITQ Metal encoder extensions)",
     )
     args = ap.parse_args(argv)
     if not is_apple_silicon():

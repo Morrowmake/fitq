@@ -375,7 +375,7 @@ def test_hy_v4_flash_classification_refusal_and_plan(tmp_path):
 def test_hy_v4_flash_forward_capture_hout_and_planted_faults(tmp_path):
     """End-to-end forward, HessianHooks, ExpertRecorder, H_out backward capture, sparse indexer,
     FamilyAdapter offload/dense-layer hooks, and planted-fault controls on a synthetic Hy4-flash checkpoint."""
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.capture import ExpertRecorder, HessianHooks
     from fitq.convert.hout import _Capture, _Ieee
     from fitq.convert.layer import shared_down_hout_from_dense
@@ -484,10 +484,14 @@ def test_hy_v4_flash_forward_capture_hout_and_planted_faults(tmp_path):
             cap.row_done(0)
         h_out = cap.result()
         assert "experts" in h_out
-        # Latent expert output stats Rd / Ad have width D_lat = 128 -> 1 block of 128
-        assert tuple(h_out["experts"]["Ad"].shape) == (1, 128, 128)
-        assert tuple(h_out["experts"]["Rd"].shape) == (4, 1, 128, 128)
-        assert h_out["experts"]["Ad"].abs().sum() > 0
+        # Latent expert output stats Rd / Ad have width D_lat = 128 -> 1 packed upper-tri block (128*129//2 = 8256)
+        from fitq.convert.hout_plan import unpack_expert_blocks
+        assert tuple(h_out["experts"]["Ad"].shape) == (1, 8256)
+        assert tuple(h_out["experts"]["Rd"].shape) == (4, 1, 8256)
+        ex_sq = unpack_expert_blocks(h_out["experts"])
+        assert tuple(ex_sq["Ad"].shape) == (1, 128, 128)
+        assert tuple(ex_sq["Rd"].shape) == (4, 1, 128, 128)
+        assert ex_sq["Ad"].abs().sum() > 0
         assert "mlp.routed_expert_down_proj" in h_out["dense"]
         assert "mlp.routed_expert_up_proj" in h_out["dense"]
         assert "engram_layer.value_proj" in h_out["dense"]
@@ -538,10 +542,10 @@ def test_hy_v4_flash_forward_capture_hout_and_planted_faults(tmp_path):
 
 
 def test_hy_v4_flash_sensitivity_and_hout_e2e(tmp_path):
-    """Verify Hy4-flash runs cleanly through auto_sensitivity and hout.build on CPU."""
-    from fitq.budget import auto_sensitivity
+    """Verify Hy4-flash runs cleanly through fisher_sens and hout.build on CPU."""
+    from fitq.budget import fisher_sens
     from fitq.convert import hout as fq_hout
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
 
     d = _make_synthetic_hy4_dir(tmp_path / "hy4_e2e", index_topk=8, seed=19)
     ids = torch.randint(0, 110, (2, 12), generator=torch.Generator().manual_seed(5), dtype=torch.int64)
@@ -559,11 +563,10 @@ def test_hy_v4_flash_sensitivity_and_hout_e2e(tmp_path):
     }), encoding="utf-8")
 
     sens_dir = tmp_path / "sens_hy4"
-    res = auto_sensitivity.run_auto_sensitivity(
+    res = fisher_sens.run_fisher_sensitivity(
         d, cdir, sens_dir,
         device="cpu",
-        max_rows=2, max_tokens=12, route_rows=2,
-        sensitivity_mode="1pt-legacy",
+        max_rows=2, max_tokens=12, n_probes=2,
     )
     assert (sens_dir / "sensitivity.json").is_file()
     units_map = res["document"]["units"]

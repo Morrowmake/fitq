@@ -1,6 +1,15 @@
-# FITQ Converter — End-to-End User Guide
+# FITQ 2.0 Converter — End-to-End User Guide
 
-This guide explains how the **FITQ** converter works from start to finish in plain English, and walks through every common conversion scenario — from a quick 5-minute test on a small dense model to a multi-GPU, sensitivity-guided conversion of a large Mixture-of-Experts (MoE) model or a brand-new architecture.
+This guide explains how the **FITQ 2.0** converter works from start to finish in plain English, and walks through every common conversion scenario — from personalized quantization in two lines to a multi-GPU, sensitivity-guided conversion of a large Mixture-of-Experts (MoE) model or a brand-new architecture.
+
+### Personalized Quantization in Two Lines
+
+```bash
+fitq collect -o sessions.jsonl
+fitq convert MODEL OUT --bpw 3.2 --personalize sessions.jsonl
+```
+
+The everyday `fitq convert` CLI centers on four knobs: `--bpw` *(or `--size`)*, `--fast-conversion`, `--personalize FILE`, and `--calib FILE` (plus `--vision`, opt-in `--heal`, and advanced `--max-expert-codes 1|2|3|0` [default `3`] and `--starts 1|2|4` [default `1`] in `--help-all`).
 
 ---
 
@@ -8,36 +17,40 @@ This guide explains how the **FITQ** converter works from start to finish in pla
 
 ### What goes in, what comes out
 - **Input:** A standard Hugging Face model (either a local folder with `config.json` + `.safetensors` weights, or a Hugging Face Hub repo ID like `Qwen/Qwen3-8B`), plus calibration text.
-- **Output:** A self-contained FITQ model folder containing:
-  - `model.fitq` — the single compressed weight file (with built-in SHA-256 integrity hashes for every tensor)
-  - `model.fitq.sha256` — whole-file checksum sidecar
+- **Output:** A self-contained FITQ 2.0 model folder containing:
+  - `model-0000k-of-0000n.safetensors` + `model.safetensors.index.json` — standard Hugging Face sharded `safetensors` (`4 GB` auto via `--shard-gb auto`, or a single `model.safetensors` with `--shard-gb 0`, `256`-byte tensor alignment & `16 KiB` shard padding for zero-copy `mmap`)
+  - `fitq_manifest.json` + `fitq_manifest.json.sha256` — canonical FITQ 2.0 metadata manifest with per-tensor SHA-256 digests and layout-invariant `weights_sha256`
   - `fitq_stats.json` — per-tensor compression summary and provenance metadata
-  - Byte-exact copies of `config.json`, tokenizer files, chat template, and `LICENSE` (integrity-checked against the `.fitq` header on load)
+  - Byte-exact copies of `config.json` (with a compact `quantization_config` pointer), tokenizer files, chat template, and `LICENSE` (integrity-checked against the manifest on load)
 
 ### Why FITQ preserves quality at low bit-widths
 Instead of rounding each weight independently on a coarse grid, the converter combines four techniques automatically:
 1. **Hadamard rotations:** Before quantizing a weight matrix, FITQ rotates its rows and columns with randomized Hadamard transforms. This spreads outlier channels evenly across the matrix so extreme weights don't destroy precision for the rest of the row.
-2. **Trellis coding (`t2`–`t6`):** Weights are packed in `16×16` tiles using 7 lookup-table-free trellis codes (`2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0` bits per weight) that decode directly to `INT8` for fast inference.
+2. **Unified 15-code trellis ladder (`fq0p5`–`fq6`):** Weights are packed in `16×16` tiles (`input_major` order) using 15 lookup-table-free trellis codes (`0.50` to `6.00` bits per weight, plus `plain8` at `8.00 bpw` and unconditional FP32 linear row scales) that decode directly to `INT8` for fast inference.
 3. **Calibration-guided error feedback (block LDLQ with `H_in` and `H_out`):** Real text is run through the unquantized model to measure which directions in every weight matrix matter most:
-   - **`H_in` (input activations):** measures which *input* channels to a layer are most active during real text. Using only `H_in` is called **one-sided** rounding (`--quality fast`).
-   - **`H_out` (output sensitivity, computed via a backward pass):** measures which *output* channels of a layer have the biggest impact on the model's final next-token predictions. Using both `H_in` and `H_out` is called **two-sided** rounding (`--quality standard` and `max`) — slower to prepare, noticeably sharper quality.
+   - **`H_in` (input activations):** measures which *input* channels to a layer are most active during real text. Using only `H_in` is called **one-sided** rounding (used on routed MoE `gate_up` projections).
+   - **`H_out` (output sensitivity, computed via a backward pass):** measures which *output* channels of a layer have the biggest impact on the model's final next-token predictions. Using both `H_in` and `H_out` is called **two-sided** rounding — enabled by default across dense projections and routed MoE `down_proj` (shared `[D, D]` `H_out`), and kept on **both** standard and `--fast-conversion` runs by fusing `H_out` accumulation directly into the 1-Backward-Pass Fisher pass on standard MoE models.
    - **LDLQ (block error feedback):** like GPTQ, after quantizing each 16-column block of weights, FITQ adjusts the remaining unquantized columns to cancel out the rounding error along those high-importance directions.
-4. **Mixed precision:** Sensitive layers (first/last layers, attention projections, shared experts, `lm_head`, embeddings) automatically receive more bits (`t5`, `t6`, `plain8`, `int8row`, or `exact`), while bulk MLP or less-sensitive routed experts use tighter codes (`t3`, `t3p5`, `t4`).
+4. **Mixed precision:** Sensitive layers (first/last layers, attention projections, shared experts, `lm_head`, embeddings) automatically receive more bits (`fq5`, `fq6`, `plain8`, `int8row`, or `exact`), while bulk MLP or less-sensitive routed experts use tighter codes (`fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4`, or sub-2-bit `fq0p5`–`fq1p75` at aggressive bitrates).
 
 ### Why you don't need huge VRAM to convert a huge model
-The converter streams **one decoder layer on GPU at a time**. Calibration activations are saved on host disk between layers, so a `70B` dense model or a `200B+` MoE model can be quantized on a single `24–48 GB` GPU (or faster across multiple GPUs with `--gpus auto`).
+The converter streams **one decoder layer on GPU at a time**. Calibration activations are saved on host disk between layers, so a `70B` dense model or a `200B+` MoE model can be quantized on a single `24–48 GB` GPU (or faster across multiple GPUs with `--gpus auto`, the default). On `1/64`-FP64 consumer and workstation GPUs (e.g., RTX 3090 / 4090 / 5090 / RTX PRO 6000), large dense FP64 Cholesky factorizations automatically prefetch on pinned CPU-BLAS overlapped behind GPU LDLQ.
 
-### The 7 CLI Commands at a Glance
+### All 9 CLI Commands at a Glance
 
 | Command | GPU needed? | Purpose |
 |---|---:|---|
-| `fitq plan` | No | Inspect a model's headers and preview exact file size, per-GPU VRAM, KV cache headroom, and bit breakdown in seconds. |
-| `fitq self-calib` | Optional (API) | Generate on-policy 7-domain calibration corpora from an OpenAI-compatible server running the unquantized original model. |
-| `fitq quantize` | Yes (CUDA / ROCm Wave32 / Apple MPS) | Run the full pipeline: ingest text → plan bit map → (optional) measure sensitivity → compute statistics → quantize → assemble & verify `model.fitq`. |
-| `fitq verify` | No | Independently verify header signature, `meta.source_files`, every tensor SHA-256, finite FP16 scales, and tensor-parallel (`--tp`) alignment. |
-| `fitq eval` | Recommended | Compare your quantized `.fitq` checkpoint against the original BF16 model on held-out text (forward/reverse KL, top-1/top-5 match, high-confidence flips, perplexity, BF16 floor). |
-| `fitq eval-compare` | No | Run paired statistical comparisons (paired bootstrap CIs + Wilcoxon signed-rank test) between two `fitq eval` JSON reports. |
-| `fitq drafter` | Optional | Convert a standalone speculative drafter (e.g. DFlash2) that pairs generically with any FITQ bit-width of the same base model. |
+| `fitq probe` | No | Detect GPUs, FP64 tier (`1/2` vs `1/64`), VRAM, host RAM, `/dev/shm`, free disk, compilers, and fast-kernel packages in `< 2 s` (`--json` for scripts/agents). |
+| `fitq plan` | No | Inspect a model's headers and preview a full FITQ 2.0 bitrate menu (`2.0..5.0 bpw`), GPU weights vs. host tables, and hardware-calibrated ETAs (add `--time-probe` for a `~1–2 min` live GPU probe). |
+| `fitq collect` | No | Collect, redact, deduplicate, and project-balance local coding-agent sessions (Claude, Codex, Antigravity, Pi, OhMyPi, OpenCode, or files/dirs) for `--personalize`. |
+| `fitq convert` | Yes (CUDA / ROCm Wave32 / Apple MPS) | Primary end-to-end pipeline (`fitq quantize` alias): ingest text → plan / sensitivity / MoE routing → `H_out` → LDLQ convert → shard & verify (+ optional `--heal` and `--eval`). |
+| `fitq heal` | Yes | Optional `+0 B` post-quantization FP32 `s_row` KL healing (standalone or via `fitq convert --heal`; supports `--personalize` with general guard and reversible `--revert`). |
+| `fitq verify` | No | Independently verify `fitq_manifest.json` signature, `meta.source_files`, shard alignment, every tensor SHA-256, finite FP32/FP16 scales, and native tensor-parallel compatibility. |
+| `fitq eval` | Recommended | Compare your quantized FITQ 2.0 checkpoint against the original BF16 model on held-out text (forward/reverse KL, equal-domain macro KL, doc median KL, top-1/top-5, HC flips, perplexity). |
+| `fitq eval-compare` | No | Run paired statistical comparisons (paired bootstrap CIs + exact Wilcoxon signed-rank test) between two `fitq eval` JSON reports. |
+| `fitq drafter` | Optional | Convert a standalone speculative drafter (e.g. DFlash2, unrotated `plain8` default) that pairs generically with any FITQ 2.0 bit-width of the same base model. |
+
+> **Using an AI coding agent?** Point it at [`SKILL.md`](../SKILL.md) in the repository root for guided hardware probing, grounded bitrate planning, collaborative personal session curation, live resource monitoring, and post-conversion verification gates.
 
 ---
 
@@ -55,13 +68,14 @@ pip install -e ".[cuda]"
 # Apple Silicon macOS (bit-exact Metal MPS trellis encoder)
 pip install -e ".[mps]"
 
-# Or CPU-only (fitq plan, fitq verify, reader2, spec checks — no PyTorch/GPU required)
+# Or CPU-only (fitq probe, fitq plan, fitq collect, fitq verify, reader2, spec checks — no PyTorch/GPU required)
 pip install -e .
 ```
 
 > **First-run encoder compile:** On the first GPU conversion, FITQ automatically JIT-compiles its CUDA/HIP trellis encoder kernels via `nvcc`/`hipcc` + `ninja` (or Metal shaders on macOS) and caches them in `~/.cache/fitq/torch_ext` (takes ~30–60 seconds once, then instant on subsequent runs).
 
-> **Optional fast kernels for hybrid linear-attention / DeltaNet / Mamba models:** Conversion works out of the box via PyTorch's reference fallback, but installing `pip install flash-linear-attention causal-conv1d` significantly speeds up linear-attention/SSM layers during `H_out` backward passes, sensitivity probing, and activation capture. (`fitq quantize` automatically checks for both and prints an advisory if either is missing.)
+> **Hybrid linear attention** uses built-in Triton kernels for supported gated delta rule and causal convolution operations.
+> Linux CUDA wheels of PyTorch normally include Triton. Without it, FITQ uses PyTorch reference operations, which can require more memory.
 
 ### Hardware Sizing Matrix
 
@@ -73,183 +87,150 @@ pip install -e .
 | **Large MoE `200B–600B+`** | `48–80 GB` | `128–256 GB` | `250–600 GB` | Yes (`--gpus 0,1,2,3,...`) |
 
 - **Supported conversion GPUs:**
-  - **NVIDIA CUDA:** Ampere (`sm_80`/`sm_86`: RTX 3090, A100, CMP 170HX), Ada (`sm_89`: RTX 4090), Hopper (`sm_90`: H100/H200), and Blackwell (`sm_120`/`sm_121`: RTX 5090, B200, GB10).
+  - **NVIDIA CUDA:** Ampere (`sm_80`/`sm_86`: RTX 3090, A100, CMP 170HX), Ada (`sm_89`: RTX 4090), Hopper (`sm_90`: H100/H200), and Blackwell (`sm_120`/`sm_121`: RTX 5090, RTX PRO 6000, B200, GB10).
   - **AMD ROCm / HIP:** Wave32 GPUs (`RDNA3` / `RDNA4`) with ROCm PyTorch + `hipcc` (CDNA Wave64 GPUs are not supported and are refused explicitly).
   - **Apple Silicon (`MPS`):** Bit-exact Metal trellis encoder via `pip install -e ".[mps]"`.
-- **Disk tip:** `<out>.work` holds temporary hidden states and per-layer checkpoints during conversion. Put `--work` on a fast local SSD; `fitq quantize` deletes `<out>.work` automatically once final verification passes (pass `--keep-work` if you want to inspect or reuse it, or `--low-disk` on tight storage to delete each `work/layers/*.pt` file immediately after copying it into `model.fitq` — disabling crash-resume during final assembly).
-- **Giant MoE layers (`> 64 GB/layer`):** `--offload-experts auto` (the default) automatically keeps routed MoE expert weights in host RAM using shared memory-mapped reads on POSIX (`--expert-source auto|mmap|copy`, eliminating per-worker private RAM duplication) and streams bounded chunks (`<= 4 GiB` per chunk, customizable via `--offload-expert-chunk N`) to GPU whenever a single layer's experts exceed available GPU VRAM headroom, with zero overhead when a layer fits on GPU. Pass `--offload-experts always` to force CPU offload or `--offload-experts never` to disable it.
+- **Disk tip:** `<out>.work` holds temporary hidden states and per-layer checkpoints during conversion. Put `--work` on a fast local SSD; `fitq convert` deletes `<out>.work` automatically once final verification passes (pass `--keep-work` if you want to inspect or reuse it, or `--low-disk-noresume` on tight storage to delete each `work/layers/*.pt` file immediately after copying it into the output safetensors shards — disabling crash-resume during final assembly).
+- **Giant MoE layers (`> 64 GB/layer`):** Routed MoE expert weights are automatically memory-mapped in host RAM on POSIX and streamed in bounded chunks (`<= 4 GB` per chunk) to GPU whenever a single layer's experts exceed available GPU VRAM headroom, with zero overhead when a layer fits on GPU.
 
 ---
 
 ## 3. End-to-End Walkthroughs (Every Common Scenario)
 
-Always start with **`fitq plan`** before spending GPU time. It runs on CPU in seconds, reads only `config.json` and safetensors headers, and confirms architecture support, final size, and VRAM fit.
+Always start with **`fitq plan`** before spending GPU time. It runs on CPU in seconds, reads only `config.json` and safetensors headers, and confirms architecture support, final size, and GPU vs. host-table footprint.
 
 ---
 
 ### Scenario 1 — Quick First Conversion (Small/Medium Dense Model)
-**When to use:** You want a fast result to test a model or verify your setup (`--quality fast` skips the backward `H_out` pass and uses one-sided input-Hessian LDLQ).
+**When to use:** You want a faster turnaround while keeping full quality (`--fast-conversion` keeps 2-sided `H_out` and uses half-width search beams at `< 0.5%` quality cost).
 
 ```bash
-# 1. Preview the 4.0 bpw plan (CPU only — downloads config/headers only)
-fitq plan --model Qwen/Qwen3-8B --bpw 4.0
+# 0. Optional: probe local GPUs, FP64 tier, RAM, /dev/shm & disk (< 2 s)
+fitq probe
 
-# 2. Quantize (omitting --text uses the bundled offline 7-domain calibration corpus)
-fitq quantize \
-  --model Qwen/Qwen3-8B \
-  --bpw 4.0 \
-  --quality fast \
-  --out ./Qwen3-8B-FITQ-4.0bpw
+# 1. Preview the FITQ 2.0 bitrate menu (CPU only — reads config/headers only)
+fitq plan Qwen/Qwen3-8B
+fitq plan Qwen/Qwen3-8B --bpw 4.0
 
-# 3. Verify integrity (already run at the end of quantize; can be re-run any time)
+# 2. Convert (omitting --calib uses the bundled offline v5 7-domain calibration corpus;
+#    add --eval to auto-run fitq verify + held-out fitq eval -> <out>/eval_report.json)
+fitq convert Qwen/Qwen3-8B ./Qwen3-8B-FITQ-4.0bpw --bpw 4.0 --fast-conversion --eval
+
+# 3. Standalone verify & eval can also be re-run any time
 fitq verify ./Qwen3-8B-FITQ-4.0bpw
-
-# 4. Measure quality on held-out text (omitting --text uses the bundled strictly disjoint 7-domain eval set)
-fitq eval \
-  --orig Qwen/Qwen3-8B \
-  --quant ./Qwen3-8B-FITQ-4.0bpw \
-  --rows 32 --seq-len 2048 \
-  --out ./eval_fast.json
+fitq eval Qwen/Qwen3-8B ./Qwen3-8B-FITQ-4.0bpw --rows 32 --seq-len 2048 --out ./eval_fast.json
 ```
 
 ---
 
-### Scenario 2 — Careful Production Conversion (Dense Model, Custom Calibration)
-**When to use:** You want high accuracy for daily use or publishing. Default `--quality max` runs sensitivity-guided mixed-width allocation, two-sided block LDLQ with `H_out`, `2x` search effort, and `256` dense calibration rows; pass `--quality standard` explicitly if you want a quicker two-sided run (`128` rows, `1x` effort, no sensitivity scan).
+### Scenario 2 — Personalized Quantization & Custom General Calibration (Dense or MoE)
+**When to use:**
+- **Default (`--starts 1`, `--max-expert-codes 3`)** — 1-Bwd Fisher sensitivity (MoE) + 2-sided `H_out` + up to 3 routed-expert widths per MoE layer.
+- **`--personalize FILE`** — Boosts precision toward experts and activations exercised by your own curated sessions/workflows on top of general calibration, bounded by a safe Reserve Floor (`--max-expert-codes 3` default; override with `--max-expert-codes 1|2|3`). For best results, collaborate with your coding agent via [`SKILL.md`](../SKILL.md) to curate a clean `personal_calib.jsonl` + disjoint `personal_eval.jsonl` (`fitq collect -o sessions.jsonl --eval-out personal_eval.jsonl` is built in as a helper/automated fallback). Combines freely with `--calib FILE`, `--fast-conversion`, and `--heal`.
+- **`--calib FILE`** — Replaces the built-in balanced 7-domain general calibration corpus with your own data (repeatable, supports weighted categories).
+- **`--fast-conversion`** — On **MoE**, keeps full two-sided rounding and `1x` routed-expert beams while running a lighter `128×2` fused Fisher + `H_out` pass (eliminating a separate `H_out` pass). On **Dense**, keeps 2-sided `H_out` (`128` rows) and uses half-width search beams.
+- **`--max-expert-codes 1|2|3|0`** *(advanced, `--help-all`)* — Set `1` for uniform routed experts inside each MoE layer while keeping full cross-layer sensitivity allocation.
+- **Manual role shortcut (`--role-widths core=6,experts=4` or `core=6,mlp=4`):** Pins every role directly (`core` = `attn`, `linear_attn`, `shared`, `mlp`; explicit roles override `core`), requires no `--bpw`/`--size`, auto-skips sensitivity (`0 min`), and keeps full LDLQ rounding.
 
 ```bash
-# 1. Plan with exact size target (or --bpw)
-fitq plan --model /models/Llama-3.3-70B-Instruct --bpw 4.0
+# 1. Collect & redact local coding sessions, then personalize on top of general calibration
+fitq collect -o sessions.jsonl --eval-out personal_eval.jsonl
+fitq convert /models/My-MoE ./My-MoE-FITQ-3.2bpw --bpw 3.2 --personalize sessions.jsonl --eval -y
 
-# 2. Quantize with domain-weighted calibration data across available GPUs (uses --quality max by default; pass --quality standard for a quicker 1x/128-row run)
-fitq quantize \
-  --model /models/Llama-3.3-70B-Instruct \
-  --text code=./calib/code.jsonl \
-  --text chat=./calib/chat.jsonl \
-  --text math=./calib/math.jsonl \
+# 2. Or supply custom weighted general calibration domains across all visible GPUs (--gpus auto is default)
+fitq convert /models/Llama-3.3-70B-Instruct ./Llama-3.3-70B-FITQ-4.0bpw \
+  --calib code=./calib/code.jsonl \
+  --calib chat=./calib/chat.jsonl \
+  --calib math=./calib/math.jsonl \
   --domain-weights code=0.4,chat=0.35,math=0.25 \
   --bpw 4.0 \
-  --gpus auto \
-  --out ./Llama-3.3-70B-FITQ-4.0bpw
+  --eval -y
 
-# 3. Evaluate on strictly held-out data
-fitq eval \
-  --orig /models/Llama-3.3-70B-Instruct \
-  --quant ./Llama-3.3-70B-FITQ-4.0bpw \
-  --text ./heldout/eval_mix.jsonl \
-  --rows 32 --seq-len 2048 \
-  --out ./eval_max.json
+# Or zero-sensitivity manual role-pinned MoE conversion (no --bpw needed)
+fitq convert /models/My-MoE ./My-MoE-FITQ-6core-4exp --role-widths core=6,experts=4 --eval
 ```
 
 ---
 
-### Scenario 3 — Fitting a Specific GPU VRAM & Context Window
-**When to use:** You don't care about an abstract "bpw" number — you want the highest-quality checkpoint that fits on your exact GPU(s) at your desired context length and user concurrency.
+### Scenario 3 — Fitting a Target GPU Weight Size
+**When to use:** You want the highest-quality checkpoint that fits a specific weight budget (for example `14 GB` on a `24 GB` GPU, leaving plenty of room for KV cache and runtime scratch).
 
 ```bash
-# 1. Omit --context first to print a Context Tradeoff Menu (32K..256K) for your hardware
-fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --users 1 --kv-dtype q8
+# 1. Inspect the full bitrate menu (weights on GPU vs host RAM tables)
+fitq plan Qwen/Qwen3-30B-A3B
 
-# 2. Lock a context length (e.g. 64K) and inspect the exact mixed-width breakdown
-fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 64k --kv-dtype q8
+# 2. Target an exact GPU weight budget and inspect the breakdown
+fitq plan Qwen/Qwen3-30B-A3B --size 14G
 
-# 3. Quantize directly to that VRAM + context target (uses --quality max by default; pass --quality standard or --quality fast for quicker runs)
-fitq quantize \
-  --model Qwen/Qwen3-30B-A3B \
-  --text ./calib.jsonl \
-  --vram 24G --cards 1 --context 64k --kv-dtype q8 \
-  --out ./Qwen3-30B-A3B-FITQ-24G-64K
+# 3. Convert directly to that size target (add --fast-conversion or --personalize FILE as needed)
+fitq convert Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-14G \
+  --calib ./calib.jsonl \
+  --size 14G
 ```
 
-- **Multi-card & multi-node serving (default out of the box):** Cut/row-parallel input Hadamard blocks (`o_proj`, `out_proj`, `down_proj`, expert `down`) cap at `128` by default while replicated inputs stay wide (`2048`/`4096`), so every checkpoint supports multi-node tensor parallelism (`TP=1, 2, 3, 4, 8` and `384`-wide slices) with zero flags. Pass `--single-node` if you only deploy on `1–2` nodes and want uncapped wide blocks on cut inputs.
-- **Mixed-GPU & Pipeline-Parallel planning (`--vram 32G,24G` / `--parallel pp`):** Pass comma-separated per-card capacities (e.g. `--vram 32G,24G` or `--vram 96G,64G,64G,64G,64G`) to automatically plan an exact Pipeline-Parallel (`--parallel pp`) stage split accounting for Stage 0 embeddings/vision, final-stage `lm_head`/drafter, and per-card KV/scratch/reserve headroom, outputting the exact `VLLM_PP_LAYER_PARTITION` split. You can also pass `--parallel pp` explicitly with symmetric cards (`--vram 24G --cards 2 --parallel pp`).
-- **Optional drafter reservation:** Pass `--drafter t6` (or `--drafter 1.2GiB`) to reserve VRAM for a speculative drafter when computing your budget.
-- **Prompt / prefix caches (`--reserve`):** `--vram` budgets the active KV cache (`--context` × `--users`), runtime scratch, and a default `2.0 GiB` safety reserve per card (assuming any secondary prompt/prefix cache lives in host RAM or spills there cleanly). If you want extra GPU VRAM kept open for an on-GPU prompt or prefix cache, raise `--reserve` (for example, `--reserve 6GiB`).
+- **Multi-card & multi-node serving (default out of the box):** Cut/row-parallel input Hadamard blocks (`o_proj`, `out_proj`, `down_proj`, expert `down`) cap at `128` by default while replicated inputs stay wide (`2048`/`4096`), so every checkpoint supports multi-node tensor parallelism (`TP=1, 2, 3, 4, 8` and `384`-wide slices) with zero flags. Pass `--single-node` if you only deploy on `1` GPU with no TP split.
 
 ---
 
-### Scenario 4 — Maximum Quality on a Mixture-of-Experts (MoE) or Hybrid Model
-**When to use:** **`--quality max` is now the default** for `fitq plan` and `fitq quantize`, giving every MoE and hybrid (linear-attention/SSM + full-attention) model full sensitivity-guided mixed-width allocation, two-sided Hessians, and `2x` search effort automatically — especially valuable at `2.8–4.5 bpw`, where every bit lands where it reduces output distortion most. (Pass `--quality standard` or `--quality fast` if you want to opt down for quicker runs.)
-
-`--quality max` automatically inserts a split **sensitivity scan** before conversion:
-- It runs a **fast `32`-row FP32 KL probe** across your calibration domains to measure real per-layer and per-sublayer sensitivity (separating attention/linear-attention from MLP/MoE blocks so hybrid layers never distort each other's bit budgets).
-- On MoE models, it pairs that `32`-row KL sweep with an **automatic adaptive clean routing pass (`--route-rows auto`)** that streams clean routing batches up to an architecture-scaled ceiling until low-hit tail fraction stabilizes (`<= 5%`) and expert rankings converge (`Spearman >= 0.99`), capturing reliable per-expert routing usage and routed energy without slowing down KL probes.
-- Using those measured KL curves and routing counts, the allocator assigns **per-expert bit widths** (heavily-used or sensitive experts get `t4`/`t5`/`t6`; rarely-triggered or insensitive experts drop to `t3`/`t3p5`).
-- `fitq quantize` also enables an **automatic coverage pool** (`--coverage auto`): because rare MoE experts barely see any tokens in a short calibration batch, FITQ automatically streams extra calibration rows through each layer until every expert has seen enough tokens for stable statistics.
+### Scenario 4 — Flagship Quality on a Mixture-of-Experts (MoE) or Hybrid Model
+**When to use:** Default `fitq convert` runs 1-Backward-Pass Fisher sensitivity + 2-sided `H_out` automatically — placing every bit where it reduces output distortion most across layers, sublayers, and individual routed experts (up to 3 expert codes/layer by default via `--max-expert-codes 3`).
 
 ```bash
-# 1. Plan for 2x 64 GB GPUs (multi-node TP compatible out of the box)
-fitq plan \
-  --model /models/My-Large-MoE \
-  --target-gb 114 \
-  --cards 2 \
-  --quality max
+# 1. Plan for a 114 GB weight budget (multi-node TP compatible out of the box)
+fitq plan /models/My-Large-MoE --size 114G
 
-# 2. Quantize across all GPUs (lead card captures layers; worker cards quantize expert chunks in parallel)
-fitq quantize \
-  --model /models/My-Large-MoE \
-  --text code=./calib/code.jsonl \
-  --text chat=./calib/chat.jsonl \
-  --text tools=./calib/tools.jsonl \
-  --target-gb 114 \
-  --cards 2 \
-  --quality max \
-  --gpus auto \
-  --out ./My-Large-MoE-FITQ-114GB
-
-# 3. Held-out evaluation (streams 1 layer at a time — fits on 1 GPU)
-fitq eval \
-  --orig /models/My-Large-MoE \
-  --quant ./My-Large-MoE-FITQ-114GB \
-  --text ./heldout/eval_mix.jsonl \
-  --rows 32 --seq-len 2048 \
-  --out ./eval_moe.json
+# 2. Convert across all visible GPUs (auto-shards into 4 GB HF/Xet shards on > 8 GB models)
+fitq convert /models/My-Large-MoE ./My-Large-MoE-FITQ-114GB \
+  --calib code=./calib/code.jsonl \
+  --calib chat=./calib/chat.jsonl \
+  --calib tools=./calib/tools.jsonl \
+  --size 114G \
+  --eval -y
 ```
 
-- **Speed-tuned MoE option:** Add `--prefer-speed` on MoE models to cap always-read non-expert layers at `t6` with mild active-read weighting (faster decode with minimal quality trade-off).
-- **Disable per-expert splits if an engine requires uniform expert widths per layer:** Pass `--no-per-expert`.
+- **Uniform experts per layer (`--max-expert-codes 1`):** Pass `--max-expert-codes 1` for uniform routed experts per MoE layer (or `--max-expert-codes 2` for a tighter 2-code cap).
 
 ---
 
-### Scenario 5 — Aggressive Low-Bit Compression (`< 3.0 bpw`)
-**When to use:** Squeezing a 25–35B MoE onto a single `24 GB` card (e.g. `2.89 bpw`) or testing extreme compression (`t2` / `t2p5`).
+### Scenario 5 — Aggressive Low-Bit Compression (`0.50–2.50 bpw`) & `+0 B` Healing (`fitq heal`)
+**When to use:** Squeezing a 35B–600B+ MoE onto a single `24 GB` card or exploring sub-2-bit compression (`fq0p5`–`fq1p75`).
 
-Because `2.0` and `2.5`-bit quantization is noticeably more sensitive to calibration quality and takes longer per tile to search, FITQ refuses to place more than `1B` weights at `t2`/`t2p5` unless you explicitly opt in with **`--allow-lowbit`**:
+FITQ 2.0 unlocks the full `fq0p5`–`fq6` ladder natively (issuing an advisory warning below `1.5 bpw`):
 
 ```bash
-fitq quantize \
-  --model /models/My-26B-MoE \
-  --text ./calib_multi_domain.jsonl \
-  --vram 24G --cards 1 --context 64k --kv-dtype q8 \
-  --quality max \
-  --allow-lowbit \
-  --out ./My-26B-MoE-FITQ-24G
+# Convert + opt-in +0 B FP32 row-scale healing in one command
+fitq convert /models/My-35B-MoE ./My-35B-MoE-FITQ-2.0bpw \
+  --bpw 2.0 \
+  --heal \
+  --eval -y
+
+# Or run standalone healing on an existing FITQ 2.0 checkpoint (supports --personalize and --revert)
+fitq heal /models/My-35B-MoE ./My-35B-MoE-FITQ-2.0bpw --in-place
+fitq heal /models/My-35B-MoE ./My-35B-MoE-FITQ-2.0bpw --personalize sessions.jsonl
+fitq heal /models/My-35B-MoE ./My-35B-MoE-FITQ-2.0bpw --revert ./My-35B-MoE-FITQ-2.0bpw/pre_personal_heal_rollback.safetensors
 ```
 
-**Best practices below `3.5 bpw`:**
-- Always use `--quality max` (sensitivity allocation matters far more at `2.5–3.5 bpw` than at `4.5+ bpw`).
-- Always supply multi-domain calibration text (not just WikiText).
-- Always run `fitq eval` on held-out text to verify high-confidence flips stay tiny.
+**Best practices below `2.5 bpw`:**
+- Add **`--heal`** (or run `fitq heal` afterward) when base KL `>= 0.06` (typically Dense `<= 3.5 bpw` or MoE `<= 2.75 bpw`) for zero-byte (`+0 B`) FP32 row-scale KL healing.
+- Always use multi-domain calibration text (the bundled v5 7-domain corpus or custom multi-domain `--calib`).
+- Always run `fitq eval` (or `--eval`) on held-out text to verify high-confidence flips stay low.
 
 ---
 
 ### Scenario 6 — Vision-Language Models (VLMs)
 **When to use:** Your checkpoint contains a vision encoder (`visual.*` / `vision_tower.*` / `multi_modal_projector.*`).
 
-FITQ detects vision towers automatically and gives you three modes via `--vision`:
-- `--vision int8` *(default)* — Stores 2D vision projection matrices as `int8row` (~2× smaller than BF16, virtually lossless) and keeps 1D norms/biases/convolutions exact.
+FITQ detects vision towers automatically and gives you flexible modes via `--vision`:
+- `--vision fq6` *(default)* — Compresses 2D vision projections with 6-bit trellis quantization (compact, virtually lossless) and keeps 1D norms/biases/convolutions exact. (`fq4`, `fq5`, and `int8` are also supported.)
 - `--vision exact` — Keeps the entire vision tower unmodified in original BF16/FP16.
 - `--vision omit` — Drops all vision-tower tensors for a smaller text-only checkpoint.
 
 ```bash
-# Keep vision tower in compact int8row and include its size in the GPU VRAM budget
-fitq quantize \
-  --model /models/My-VLM \
-  --text ./calib.jsonl \
-  --vram 24G --cards 1 --context 64k \
-  --vision int8 \
-  --include-vision-vram \
-  --out ./My-VLM-FITQ
+# Keep vision tower in compact default fq6 (or pass --vision int8 / exact / omit)
+fitq convert /models/My-VLM ./My-VLM-FITQ \
+  --calib ./calib.jsonl \
+  --size 14G \
+  --vision fq6
 ```
 
 ---
@@ -257,139 +238,143 @@ fitq quantize \
 ### Scenario 7 — Converting a Speculative Drafter (`fitq drafter`)
 **When to use:** You have a standalone speculative draft model (such as DFlash2) to pair with your quantized target model.
 
-FITQ drafters pair **generically** by `(model_type, config_sha256)`, so one drafter file works across every bit-width (`2.89 bpw`, `3.90 bpw`, `4.70 bpw`, etc.) of the same base model:
+FITQ 2.0 drafters pair **generically** by `(model_type, config_sha256)`, so one drafter checkpoint works across every bit-width (`2.89 bpw`, `3.90 bpw`, `4.70 bpw`, etc.) of the same base model:
 
 ```bash
-fitq drafter \
-  --model /models/My-Model-DFlash2 \
-  --target ./My-Model-FITQ-4.0bpw \
-  --linear t6 \
-  --out ./My-Model-DFlash2-FITQ-6.00bpw
+# Default: unrotated plain8 (best acceptance rate & speed; pairs generically across all bitrates)
+fitq drafter /models/My-Model-DFlash2 ./My-Model-FITQ-3.5bpw ./My-Model-DFlash2-FITQ-8.00bpw
+
+# Optional packed 6-bit drafter
+fitq drafter /models/My-Model-DFlash2 ./My-Model-FITQ-3.5bpw ./My-Model-DFlash2-FITQ-6.00bpw --linear fq6
 
 # Verify the drafter folder too
-fitq verify ./My-Model-DFlash2-FITQ-6.00bpw
+fitq verify ./My-Model-DFlash2-FITQ-8.00bpw
 ```
 
-- `--linear` supports `plain8` *(default, unrotated — best acceptance rate)*, `t6`, `t5`, or `t4`.
-- Pass `--pin-target-weights` only if you want to lock the drafter to one specific target `.fitq` file's `weights_sha256`.
+- `--linear` supports `plain8` *(default, unrotated — best acceptance rate)*, `fq6`, `fq5`, or `fq4`.
+- Pass `--pin-target-weights` only if you want to lock the drafter to one specific target checkpoint's layout-invariant `weights_sha256`.
 
 ---
 
 ### Scenario 8 — Brand-New or Unfamiliar Models (The 4 Support Tiers)
 
-What happens if a model launched yesterday and FITQ has never seen it before? **Run `fitq plan --model <MODEL>` first.** FITQ follows a strict, fail-loud 4-tier ladder:
+What happens if a model launched yesterday and FITQ has never seen it before? **Run `fitq plan <MODEL>` first.** FITQ follows a strict, fail-loud 4-tier ladder:
 
 | Tier | What kind of model? | What you do |
 |---|---|---|
-| **Tier 1: Built-in profiles & plugins** | Models with dedicated profiles in `fitq/format/models/*.json` and plugins in `fitq/convert/families/*.py` (`qwen3_5`, `qwen3_5_moe`, `qwen4_moe`, `qwen4_exp`, `glm5_next`, `inkling2_loop`, `olmoe`, `phi3`, `nanbeige43_33b`, plus **`ergo`** (`Amazon-FMR/Ergo` BF16/MXFP8/MXFP4) and **`deepseek_v41`** (`DeepSeek-V4.1-Flash` FP8/FP4) — verified on real HF headers + synthetic GPU checkpoints; full-scale runs pending) | **Nothing extra.** Auto-matched from `config.json`'s `model_type`. |
+| **Tier 1: Built-in profiles & plugins (30 models)** | Models with dedicated profiles in `fitq/format/models/*.json` and plugins in `fitq/convert/families/*.py` (`deepseek_v41`, `deepseek_v4_pro`, `ergo`, `ernie55_flash`, `glm5`, `glm5_next`, `glm_loop`, `hy_v4_flash`, `hy_v4_vl`, `inkling2_loop`, `inkling2_small`, `kimi_k3`, `kolibri1`, `ling3`, `mimo_v2`, `minimax_m3`, `mistral_large4`, `muse_glimmer`, `muse_spark`, `nanbeige43_33b`, `olmoe`, `phi3`, `qwen3_5`, `qwen3_5_moe`, `qwen3_8_27b`, `qwen4_exp`, `step5`, etc.) | **Nothing extra.** Auto-matched from `config.json`'s `model_type`. |
 | **Tier 2: Standard HF dense & MoE** | Any standard `transformers` CausalLM (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `gemma3_text`, `deepseek_v2`/`v3`, `cohere`, `internlm`, etc.) | **Nothing extra.** Auto-detected via `fitq/convert/settings.py`. If the Hub repo ships custom Python modeling files, add `--trust-remote-code`. |
 | **Tier 3: Renamed tensors / custom prefixes** | A new model that uses standard `transformers` decoder layers, attention masks, and a known MoE router, but puts weights under an unusual prefix or tensor name | **Write a small JSON file** (copy the closest file in `fitq/format/models/*.json` and adjust `prefix`, `roles`, or `checkpoint_renames`) and pass `--model-settings ./my_model.json`. No Python edits required. |
 | **Tier 4: Novel architecture primitives** | A brand-new architecture with a new MoE routing formula, a new linear-attention/SSM recurrence, cross-layer KV sharing, or looped layer visits not yet in `fitq` | **Drop-in 2-file plugin.** FITQ refuses loudly with an explicit error (for example, `router class FooTopKRouter is not known to the model settings`) rather than silently producing broken weights. Add `fitq/format/models/<family>.json` + `fitq/convert/families/<family>.py` decorated with `@register_family` / `@register_router` (see [`CONTRIBUTING.md`](../CONTRIBUTING.md)). |
 
-> **Important design rule — zero silent fallbacks:** FITQ never guesses an unknown router tie-break or silently drops unrecognized tensors. If `fitq plan` and `fitq quantize` accept a model, every tensor in the checkpoint is accounted for and every router is numerically verified against `transformers`' own forward pass before quantization starts.
+> **Important design rule — zero silent fallbacks:** FITQ never guesses an unknown router tie-break or silently drops unrecognized tensors. If `fitq plan` and `fitq convert` accept a model, every tensor in the checkpoint is accounted for and every router is numerically verified against `transformers`' own forward pass before quantization starts.
 
 ---
 
-## 4. What Happens Inside `fitq quantize` (Stages & Resuming)
+## 4. What Happens Inside `fitq convert` (Stages & Resuming)
 
-When you run `fitq quantize`, it executes up to 6 resumable stages inside `<out>.work`:
+When you run `fitq convert`, it executes up to 8 resumable stages inside `<out>.work`:
 
-1. **`ingest`** — Tokenizes your `--text` sources using the model's own tokenizer (and chat template for `messages` JSONL), packs fixed-length rows (`--calib-rows` × `--seq-len`), and saves `calib/tokens.pt` + `manifest.json`.
+1. **`ingest`** — Tokenizes your `--calib` sources using the model's own tokenizer (and chat template for `messages` JSONL), builds single-document right-padded rows (`--calib-rows` × `--seq-len`, plus optional `--long-calib-rows`), and saves `calib/tokens.pt`, `kl_mask.pt`, `valid_mask.pt`, and `manifest.json`.
 2. **`plan`** — Reads headers and builds the mixed-width map (`widthmap.json`).
-3. **`sensitivity`** *(enabled by default via `--quality max` on mixed-width targets; skipped with `--quality standard` / `--quality fast`, precomputed `--sensitivity DIR`, or fixed `--bits`/`--width-map`)* — Runs a fast `32`-row layer-by-layer KL sensitivity probe over your calibration text paired with an automatic clean MoE routing pass (`--route-rows auto`) to measure per-layer, per-sublayer, and per-expert damage, then re-solves the mixed-width map using real measured sensitivity.
-4. **`hout`** *(skipped with `--quality fast`)* — Runs chunked backward passes on the unquantized model to compute output-sensitivity matrices (`H_out` — measuring how strongly each layer's outputs affect final next-token probabilities). Automatically scales across `--gpus` if multiple cards are provided.
-5. **`convert`** — Streams each decoder layer onto GPU one at a time, collects input-activation matrices (`H_in`) and MoE coverage activations, runs CUDA trellis search + error-feedback LDLQ rounding, quantizes `lm_head` and `embed_tokens`, copies exact tensors (norms, routers, biases), and assembles `<out>/model.fitq`.
-6. **`verify`** — Runs full `fitq verify` on `<out>`. Only after **every** hash, scale, and format check passes does `fitq quantize` write `model.fitq.sha256` and delete `<out>.work`.
+3. **`sensitivity` (+ fused `H_out` on standard MoE / `--personalize`)** *(1-Bwd Fisher on standard MoE, finite+Fisher hybrid on looped MoE, structural fast allocation on pure dense; skipped with pinned `--role-widths`, precomputed `--sensitivity DIR`, or fixed `--bits`/`--width-map`)* — Measures per-layer, per-sublayer, and per-expert sensitivity (plus `sensitivity_personal` + blended `H_out` when `--personalize` is supplied) while accumulating `H_out` in the same backward pass on standard MoE models, then solves the mixed-width map.
+4. **`hout`** *(standalone pass on dense and looped models; automatically satisfied by fused `sensitivity` on standard MoE)* — Runs chunked backward passes on the unquantized model to compute output-sensitivity matrices (`H_out`). Automatically scales across `--gpus` if multiple cards are provided.
+5. **`convert`** — Streams each decoder layer onto GPU one at a time, collects input-activation matrices (`H_in`) and MoE coverage activations, runs fused trellis search + error-feedback LDLQ rounding, quantizes `lm_head` and `embed_tokens`, copies exact tensors (norms, routers, biases), and assembles `<out>/model-0000k-of-0000n.safetensors` (or `model.safetensors`) + `model.safetensors.index.json` + `fitq_manifest.json`.
+6. **`verify`** — Runs full `fitq verify` on `<out>`. Only after **every** hash, scale, shard alignment, and format check passes does `fitq convert` finalize `fitq_manifest.json.sha256` and delete `<out>.work`.
+7. **`heal`** *(optional, when `--heal` is passed)* — Runs `+0 B` FP32 `s_row` KL healing and writes `<out>/heal_report.json`.
+8. **`eval`** *(optional, when `--eval` is passed)* — Runs held-out `fitq eval` and writes `<out>/eval_report.json`.
 
 ### Previewing before running (`--dry-run`)
-Pass `--dry-run` to `fitq quantize` to validate all inputs and print the exact stage-by-stage execution plan JSON without touching a GPU.
+Pass `--dry-run` to `fitq convert` to validate all inputs and print the exact stage-by-stage execution plan JSON without touching a GPU.
 
 ### Resuming an interrupted run
-Every layer and stage saves atomically into `<out>.work`. If a machine reboots or a job is stopped:
-- **Re-run the exact same `fitq quantize` command.** Completed stages and layers are verified by cryptographic signature and skipped automatically.
+Every layer and stage saves atomically into `<out>.work`. If you stop a run manually (Ctrl-C) or a machine reboots:
+- **Re-run the exact same `fitq convert` command.** Completed stages and layers are verified by cryptographic signature and skipped automatically.
 - **Safety guard:** If you change a quantization option, bit budget, or calibration text while pointing at an existing `<out>.work`, FITQ refuses loudly instead of mixing incompatible partial layers. Use a fresh `--work` / `--out` path if you intentionally change settings.
+
+### Sensitivity on several machines (manual)
+The rows of the sensitivity stage can be divided among machines without a shared disk. Start each shard with its own `--out` folder, copy the folders to one machine and merge them there:
+
+```bash
+# machine A (and the same with 1/2 on machine B)
+python -m fitq.budget.fisher_sens --model MODEL --text WORK/calib --out s0 --shard 0/2 --shards-here 1
+# afterwards, on one of them
+python -m fitq.budget.fisher_sens --merge s0 s1 --out WORK/sensitivity
+```
+
+- `--shards-here K` is the number of shards that run on one machine and share its memory. Without it, memory is divided by all shards. Pass the same `K` everywhere; with `K > 1`, give the shards of one machine folders under a common parent that other machines don't use.
+- The merge refuses shards with another model, other rows, or other batch and chunk sizes, because batch sizes change the numbers. The start line of each shard prints its sizes. If machines differ, set `FITQ_FISHER_BWD_BS`, `FITQ_FISHER_FWD_BS` and `--max-host-ram` (looped models also `FITQ_QBG_STREAM_BATCH`) to the same values everywhere.
+- Looped models use `fitq.budget.looped_hybrid_sens` with the same options. If the merging machine keeps the model at another path than shard 0 did, add `--model MODEL` to `--merge`.
+- Tested with tiny models on CPU only, not yet with a full-size model.
 
 ---
 
 ## 5. Calibration Text — Formats & Best Practices
 
 ### Built-in Offline Defaults (Zero Flags Needed)
-If you omit `--text`:
-- **`fitq quantize`** uses the **bundled offline v4 7-domain calibration corpus** (`fitq/text/default_calib.jsonl.gz`, `6,947` permissive-license records across `7` domains and `21` sub-domains: `agentic` `20%` [SWE + single/parallel/multi-step/no-call native OpenAI tool schemas], `code` `16%`, `chat` `15%`, `multilingual` `14%`, `stem` `13%`, `long_context` `12%`, and `structured` `10%`, with `sub_lang`-stratified packing and zero-stitch MoE coverage out of the box).
-- **`fitq eval`** uses the **bundled strictly disjoint v4 7-domain held-out eval set** (`fitq/text/default_eval.jsonl.gz`, `1,131` records across `7` domains and `21` sub-domains, audited for zero overlap with `default_calib.jsonl.gz`, `self_calib_seeds.jsonl.gz`, legacy `default_eval_v2`, and 7 public benchmarks: HumanEval, MBPP, LiveCodeBench, SWE-bench Verified, Multi-SWE-bench, BFCL, and GSM8K-test).
+If you omit `--calib`:
+- **`fitq convert`** uses the **bundled offline v5 7-domain calibration corpus** (`fitq/text/default_calib.jsonl.gz`, `3,211` permissive-license records across `7` equal-weight domains: `agentic`, `chat`, `code`, `multilingual`, `raw_anchor`, `stem`, and `structured`, with `sub_lang`-stratified unpacked single-document rows and automatic MoE coverage sizing).
+- **`fitq eval`** uses the **bundled strictly disjoint v5 7-domain held-out eval set** (`fitq/text/default_eval.jsonl.gz`, `288` records across `7` domains: `266` @ `4K` + `22` @ `16K` long-context, audited for zero overlap with `default_calib.jsonl.gz` and 7 public benchmarks: HumanEval, MBPP, LiveCodeBench, SWE-bench Verified, Multi-SWE-bench, BFCL, and GSM8K-test).
 
-### Accepted `--text` Inputs (Repeatable)
+### Accepted `--calib` Inputs (Repeatable)
 
 | Format | Example | Notes |
 |---|---|---|
-| **Bundled default (omitted)** | *(omit `--text`)* | Offline v4 7-domain calibration (`fitq quantize`) or strictly disjoint v4 7-domain eval (`fitq eval`). |
-| **JSONL (plain text / code)** | `--text ./docs.jsonl` or `./docs.jsonl.gz` | Auto-detects `"text"`, `"content"`, `"code"`, or `"prompt"` + `"completion"` from each JSON line (`.gz` supported transparently). |
-| **JSONL (chat / tools / reasoning / ShareGPT)** | `--text ./chats.jsonl` | Auto-detects `"messages"` (taking precedence over preview `"text"` fields), `"conversations"` (ShareGPT `from`/`value`), `"instruction"` (+ `"input"`) + `"output"`, `"question"` + `"answer"`, `"problem"` + `"solution"`, or `"prompt"` + `"response"`/`"code"`. Preserves `tool_calls` (normalizing OpenAI stringified JSON arguments to dicts), `name`, `tool_call_id`, and reasoning fields (`reasoning_content`, `thinking`, `reasoning`, `<think>`, `<|begin_of_thought|>`), aligning `enable_thinking` with the tokenizer's `chat_template`. |
-| **Plain `.txt` / `.txt.gz` or directory** | `--text ./my_corpus/` | Recursively reads `.jsonl`, `.jsonl.gz`, `.txt`, and `.txt.gz` files. Continuous `.txt` files are kept intact (never shattered on `\n\n` or shuffled) so long-document context stays coherent. |
-| **Weighted categories** | `--text code=./code.jsonl --text chat=./chat.jsonl --domain-weights code=0.6,chat=0.4` | Controls exact row mix across domains (also used per-domain during `--quality max` sensitivity). |
-| **Hugging Face dataset** | `--text hf:Salesforce/wikitext:wikitext-2-raw-v1` or `hf:org/ds:subset:split` | Streams from HF Hub using the same column auto-detection above (`split` defaults to `train`; use `hf:org/ds::split` when there is no subset, and `:test` or `:validation` for held-out eval). |
-| **Pre-packed directory** | `--text ./packed_calib/` | Reuses an existing `tokens.pt` + `manifest.json` directly without re-tokenizing (warns if `manifest.json` records stitched rows). |
+| **Bundled default (omitted)** | *(omit `--calib`)* | Offline v5 7-domain calibration (`fitq convert`) or strictly disjoint v5 7-domain eval (`fitq eval`). |
+| **JSONL (plain text / code)** | `--calib ./docs.jsonl` or `./docs.jsonl.gz` | Auto-detects `"text"`, `"content"`, `"code"`, or `"prompt"` + `"completion"` from each JSON line (`.gz` supported transparently). |
+| **JSONL (chat / tools / reasoning / ShareGPT)** | `--calib ./chats.jsonl` | Auto-detects `"messages"` (taking precedence over preview `"text"` fields), `"conversations"` (ShareGPT `from`/`value`), `"instruction"` (+ `"input"`) + `"output"`, `"question"` + `"answer"`, `"problem"` + `"solution"`, or `"prompt"` + `"response"`/`"code"`. Preserves `tool_calls` (normalizing OpenAI stringified JSON arguments to dicts), `name`, `tool_call_id`, and reasoning fields (`reasoning_content`, `thinking`, `reasoning`, `<think>`, `<|begin_of_thought|>`), aligning `enable_thinking` with the tokenizer's `chat_template`. |
+| **Plain `.txt` / `.txt.gz` or directory** | `--calib ./my_corpus/` | Recursively reads `.jsonl`, `.jsonl.gz`, `.txt`, and `.txt.gz` files. Continuous `.txt` files are kept intact (never shattered on `\n\n` or shuffled) so long-document context stays coherent. |
+| **Weighted categories** | `--calib code=./code.jsonl --calib chat=./chat.jsonl --domain-weights code=0.6,chat=0.4` | Controls exact row mix across domains (combines freely with `--personalize` and `--fast-conversion`). |
+| **Hugging Face dataset** | `--calib hf:Salesforce/wikitext:wikitext-2-raw-v1` or `hf:org/ds:subset:split` | Streams from HF Hub using the same column auto-detection above (`split` defaults to `train`; use `hf:org/ds::split` when there is no subset, and `:test` or `:validation` for held-out eval). |
+| **Pre-packed directory** | `--calib ./packed_calib/` | Reuses an existing `tokens.pt` + `manifest.json` directly without re-tokenizing. |
 
-### Single-Document Calibration Packing (`--pack-mode single-doc` Default) & `--pack-mode pack`
-By default (`--pack-mode single-doc`), FITQ places **one document per calibration row** (right-padded and masked via `valid_mask.pt` across sensitivity, `H_out`, and Hessian capture, with `0` cross-document seam contamination — especially helpful for recurrent/DeltaNet/SSM layers and own-model `self-calib` corpora, automatically scaling sensitivity rows when active token density is below `90%`). Pass **`--pack-mode pack`** to opt into faster two-pass document-diverse packing (which selects unbroken `seq_len` windows first, falls back to EOS-stitched rows with `conv1d` seam masking when needed, and accepts **`--no-stitch`** to refuse stitched rows outright).
+### Single-Document Calibration Packing
+FITQ always places **one document per calibration row** (right-padded and masked via `valid_mask.pt` across sensitivity, `H_out`, and Hessian capture, with `0` cross-document seam contamination — especially important for recurrent/DeltaNet/SSM layers and multi-turn chat corpora).
 
 ### Public Multi-Domain Example (Custom Hugging Face Datasets)
 If you want to customize beyond the bundled offline defaults, you can also stream standard public Hugging Face datasets directly — using `train` splits for calibration and separate `test` splits for held-out evaluation:
 
 ```bash
-# 1. Quantize using public train splits across prose, chat, math, and code
-fitq quantize \
-  --model Qwen/Qwen3-30B-A3B \
-  --text prose=hf:Salesforce/wikitext:wikitext-2-raw-v1:train \
-  --text chat=hf:HuggingFaceH4/ultrachat_200k::train_sft \
-  --text math=hf:openai/gsm8k:main:train \
-  --text code=hf:google-research-datasets/mbpp:sanitized:train \
-  --vram 24G --cards 1 --context 64k --kv-dtype q8 \
-  --quality max \
-  --out ./Qwen3-30B-A3B-FITQ-24G
+# 1. Convert using public train splits across prose, chat, math, and code
+fitq convert Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-14G \
+  --calib prose=hf:Salesforce/wikitext:wikitext-2-raw-v1:train \
+  --calib chat=hf:HuggingFaceH4/ultrachat_200k::train_sft \
+  --calib math=hf:openai/gsm8k:main:train \
+  --calib code=hf:google-research-datasets/mbpp:sanitized:train \
+  --size 14G
 
 # 2. Evaluate on the matching held-out test splits (prints Overall + By Domain)
-fitq eval \
-  --orig Qwen/Qwen3-30B-A3B \
-  --quant ./Qwen3-30B-A3B-FITQ-24G \
-  --text prose=hf:Salesforce/wikitext:wikitext-2-raw-v1:test \
-  --text chat=hf:HuggingFaceH4/ultrachat_200k::test_sft \
-  --text math=hf:openai/gsm8k:main:test \
-  --text code=hf:google-research-datasets/mbpp:sanitized:test \
+fitq eval Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-14G \
+  --eval-set prose=hf:Salesforce/wikitext:wikitext-2-raw-v1:test \
+  --eval-set chat=hf:HuggingFaceH4/ultrachat_200k::test_sft \
+  --eval-set math=hf:openai/gsm8k:main:test \
+  --eval-set code=hf:google-research-datasets/mbpp:sanitized:test \
   --rows 64 --seq-len 2048 \
   --out ./eval_public_multidomain.json
 ```
 
 ### How Much Calibration Text Do You Need?
-- **Auto sizing (omit `--calib-rows`, default):** `256` rows for dense default `--quality max`; `128` rows × `2,048` tokens (`262,144` tokens) for dense `--quality standard`/`fast` and MoE base rows (pass `--calib-rows N` to override).
-- **Automatic MoE coverage pool (`--coverage auto` + auto-sized coverage rows + automatic top-up):** On MoE models, `fitq quantize` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` (override with `--coverage-rows N`) so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--text` file (such as a `600`-prompt `fitq self-calib` output) that supplies your `128` base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text`, consumes all remaining `--text` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--text`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`). Pass **`--no-coverage-pad`** to refuse instead of padding from bundled `default_calib` (for example when using `fitq self-calib --preset large`).
-- **On-policy self-calibration (`fitq self-calib`):** The bundled v4 7-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`2,091`-prompt seed bank** (`7` domains, `19` sub-domains, `10` multilingual languages, native OpenAI `tools` schemas), **`--preset standard` (`600`, default) / `--preset fast` (`300`) / `--preset large` (`1200`)** (legacy aliases `max`/`moe` also accepted, or explicit `--count N`, mutually exclusive with `--preset`), default **`--external-anchor 0.35`** (with per-domain sub-domain water-filling), default **`--thinking-mix 0,0,50,50`** (`low:50,off:50`, forcing thinking OFF on multilingual prompts and capping general-chat thinking `<= 15%`), **`--turns 1|2`** (`1` default), and **`--max-think-chars 4800`** with automatic same-domain spare-seed backfill.
-  > **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its model-card sampling settings — **never** a quantized checkpoint.
+- **Auto sizing (omit `--calib-rows`, default):** `512` rows × `2,048` tokens on MoE models (kept under `--fast-conversion` to preserve expert coverage) and `256` rows × `2,048` tokens on Dense models (`128` rows on Dense under `--fast-conversion`; pass `--calib-rows N` to override).
+- **Automatic MoE coverage pool:** On MoE models, `fitq convert` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` (override with `--coverage-rows N`) so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--calib` file that supplies your base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--calib`, consumes all remaining `--calib` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--calib`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`).
 - **Golden rule:** Never evaluate a model on the same text you calibrated it on. Keep a separate held-out file (or use the bundled disjoint default) for `fitq eval`.
 
 ---
 
 ## 6. Measuring Quality with `fitq eval`
 
-`fitq verify` proves your `.fitq` file is mathematically intact and uncorrupted. **`fitq eval`** measures how close its actual next-token predictions stay to the original BF16 model, defaulting to **`--kl-mask auto`** (scoring assistant tokens only on chat rows and all tokens on raw prose/code; pass `--kl-mask off` for full-sequence comparison against older receipts).
+`fitq verify` proves your checkpoint is mathematically intact and uncorrupted. **`fitq eval`** measures how close its actual next-token predictions stay to the original model, defaulting to **`--score-tokens auto`** (scoring assistant tokens only on chat rows and all tokens on raw prose/code; pass `--score-tokens all` for full-sequence scoring).
 
 ```bash
-# Zero-flag default: evaluates on the bundled strictly disjoint 7-domain held-out set (Overall + By Domain;
-# pass --gpus auto on multi-GPU machines for bit-exact multi-GPU row sharding)
-fitq eval \
-  --orig Qwen/Qwen3-0.6B \
-  --quant ./Qwen3-0.6B-FITQ-4.0bpw \
-  --gpus auto \
-  --out ./eval_report.json
+# Zero-flag default: evaluates on the bundled strictly disjoint v5 7-domain held-out set (Overall + By Domain;
+# --gpus auto shards bit-exactly across all visible GPUs)
+fitq eval Qwen/Qwen3-0.6B ./Qwen3-0.6B-FITQ-4.0bpw --out ./eval_report.json
 
 # Custom multi-domain evaluation (auto-balances rows evenly across named domains and prints a By Domain table)
-fitq eval \
-  --orig /models/My-MoE \
-  --quant ./My-MoE-FITQ-3.9bpw \
-  --text code=./heldout/code.jsonl \
-  --text math=./heldout/math.jsonl \
-  --text chat=./heldout/chat.jsonl \
-  --text tools=./heldout/tools.jsonl \
+fitq eval /models/My-MoE ./My-MoE-FITQ-3.9bpw \
+  --eval-set code=./heldout/code.jsonl \
+  --eval-set math=./heldout/math.jsonl \
+  --eval-set chat=./heldout/chat.jsonl \
+  --eval-set tools=./heldout/tools.jsonl \
   --rows 64 --seq-len 2048 \
   --out ./eval_by_domain.json
 ```
@@ -400,11 +385,11 @@ fitq eval \
 FITQ Held-Out Evaluation Report
 ========================================================================
   Original model:     .../Qwen3-0.6B
-  Quantized model:    .../qwen3_0p6b_fitq/model.fitq
+  Quantized model:    .../qwen3_0p6b_fitq/fitq_manifest.json
   Evaluation text:    hf:Salesforce/wikitext:wikitext-2-raw-v1:test (8 rows x 512 tok = 4,088 predictions)
   Tensors applied:    198 across 28 layer pass(es) (20.2s)
 ------------------------------------------------------------------------
-  Forward KL (mean):  0.042141 nats/tok  (p95=0.1384, p99=0.3654, max=2.0963)
+  Forward KL (pooled): 0.042141 nats/tok  (p95=0.1384, p99=0.3654, max=2.0963)
   Top-1 agreement:    89.68%  (top-5: 99.61%)
   HC flips (p>=0.90): 0.0000%  (0 / 606)
   Perplexity:         38.866 vs. 38.031 orig  (+0.834 / +2.19%)
@@ -417,103 +402,100 @@ FITQ Held-Out Evaluation Report
 
 | Goal | Recommended Volume | Notes |
 |---|---|---|
-| **Default zero-flag bundled eval** | **`72` rows @ `4,096` + `12` rows @ `16,384` (`84` rows total)** | Runs automatically when `--text` is omitted: `12`/domain across the `6` pure-4K standard domains (`17` sub-domains) at `4K` plus `3`/sub-domain across the `4` `long_context` sub-domains (`long_agentic_swe`, `long_code_trees`, `long_papers`, `long_qa_synthesis`) at `16K` (so all `6` standard domains stay identical with or without `--no-long`). Pass `--no-long` to skip the `16K` pass (or let CUDA OOM fall back cleanly to `4K`), and `--gpus auto` to shard across multiple GPUs bit-exactly. |
-| **Tight A/B comparison / publishing receipts (`--preset full`)** | **`340` rows @ `4,096` + `80` rows @ `16,384` (`420` rows total)** | Exact `20` docs in every single one of all `21` bundled sub-domains (`sub_lang`-stratified). High-confidence flips are rare on strong quants (`< 1` in `10,000` confident tokens), so `--preset full` gives tight per-sub-domain confidence intervals. |
-| **Custom `--text` single-pass** | **`16–64+` rows × `4,096` tok** (explicit `--rows` / `--seq-len`) | Named domains (`code=`, `math=`, etc.) are balanced evenly by default (override with `--domain-weights`). `fitq eval` flags any domain with `< 8,192` tokens. |
+| **Default zero-flag bundled eval** | **`72` rows @ `4,096` + `12` rows @ `16,384` (`84` rows total)** | Runs automatically when `--eval-set` is omitted: balanced standard domains at `4K` plus `long_context` (`long_agentic_swe`, `long_code_trees`, `long_papers_qa`) at `16K` (so standard domains stay identical with or without `--no-long`). Pass `--no-long` to skip the `16K` pass (or let CUDA OOM fall back cleanly to `4K`), and `--gpus auto` to shard across multiple GPUs bit-exactly. |
+| **Tight A/B comparison / publishing receipts (`--full`)** | **`266` rows @ `4,096` + `22` rows @ `16,384` (`288` rows total)** | Evaluates all `288` bundled v5 held-out documents (`sub_lang`-stratified) for tight per-domain and per-sub-domain confidence intervals. |
+| **Custom `--eval-set` single-pass** | **`16–64+` rows × `4,096` tok** (explicit `--rows` / `--seq-len`) | Named domains (`code=`, `math=`, etc.) are balanced evenly by default (override with `--domain-weights`). `fitq eval` flags any domain with `< 8,192` tokens. |
 
-### Unpacked Single-Doc Scoring, Token Masking, and Teacher BF16 Noise Floor
+### Unpacked Single-Doc Scoring and Token Masking
 - **Unpacked single-document rows (no cross-document stitching):** `fitq eval` never stitches unrelated documents into one sequence. Each row holds a single document or conversation, right-padded and attention-masked cleanly so recurrent/DeltaNet/SSM and attention states never bleed across unrelated prompts.
-- **Assistant-only token masking (`--kl-mask {auto,off}` & `--score-tokens {auto,assistant,all}`, both default `auto`):** On chat, tool-use, and reasoning rows (`messages` / `conversations` / Q&A), `auto` masks user/system prompts and scores **assistant reply tokens only** (including thinking traces, with `enable_thinking` aligned to whether the record contains reasoning); on plain prose/code rows, it scores all valid tokens. Pass `--kl-mask off` (or `--score-tokens all`) to score every token for apples-to-apples comparison against older receipts.
-- **8-bit rotated activations by default (`--activation a8`):** `fitq eval` defaults to FITQ's reference **`a8`** route (`FORMAT.md` §9.2) — applying each tensor's stored input Hadamard rotation and per-token symmetric `INT8` activation quantization across dense layers, MoE experts, and `lm_head`. Pass `--activation a16` to evaluate weights alone with 16-bit activations and isolate activation vs. weight error.
-- **Opt-out Teacher BF16 noise floor (on by default; `--no-teacher-noise` to skip):** While each original BF16 layer is already loaded in GPU memory (zero extra disk reads), `fitq eval` compares the **unquantized BF16 model against itself** at `bs=1` vs. the evaluation batch size on a domain-stratified subset (`--teacher-noise-rows 12` on the `4K` pass plus `4` long rows when the `16K` pass runs with `bs >= 2`, configurable). This measures each architecture's intrinsic BF16 batch-ordering drift floor and prints both the raw KL and the **`quant / floor` ratio** overall and per domain. Dense transformers typically have a tiny BF16 floor (`~0.001–0.002` KL), whereas deep recurrent / Gated-DeltaNet + multi-stream hyper-connection models can exhibit `4×–10×` higher unquantized BF16 floor (`~0.006–0.023` KL) — so comparing against the BF16 floor prevents misreading architectural BF16 chaos as quantization error.
+- **Assistant-only token masking (`--score-tokens {auto,assistant,all}`, default `auto`):** On chat, tool-use, and reasoning rows (`messages` / `conversations` / Q&A), `auto` masks user/system prompts and scores **assistant reply tokens only** (including thinking traces, with `enable_thinking` aligned to whether the record contains reasoning); on plain prose/code rows, it scores all valid tokens. Pass `--score-tokens all` to score every token.
+- **Block-128 8-bit rotated activations by default (`--activation a8`):** `fitq eval` defaults to FITQ 2.0's reference **`a8`** route — applying each tensor's stored input Hadamard rotation and block-128 symmetric `INT8` activation quantization across dense layers, MoE experts, and `lm_head`. Pass `--activation a16` to evaluate weights alone with 16-bit activations and isolate activation vs. weight error.
 - **Use genuinely long documents for `--seq-len > 2048`:** Supply full source repositories, books, or long transcripts when testing at `8K–64K`.
-- **GPU-accelerated decode & VRAM-aware batch scaling:** `fitq eval` unpacks trellis weights and MoE expert batches directly on GPU, prefetches the next layer in the background, caches repeated physical layers on looped architectures within a host-RAM budget, keeps hidden states on GPU when VRAM allows, and automatically scales `--batch-size` by free VRAM (up to `32K` tokens/step on `>= 48 GiB`, `16K` on `>= 24 GiB`, `8K` below, with automatic OOM halve-and-retry) while printing position-bucketed KL (`0-2K`, `2K-8K`, `8K-16K`, etc.). For tight A/B comparisons across different GPU sizes, pass an explicit `--batch-size` (e.g. `--batch-size 4`) so BF16 GEMM tiling matches exactly.
-- **Practical ceiling (`2K–64K` vs. `128K–1M`):** Because `fitq eval` runs stateless PyTorch layers without a KV cache so it works without an inference engine, standard attention models typically reach `32K–64K` on a single GPU (models with explicit `S × S` masks or eager attention cap lower). For **true `128K–1M` long-context evaluation** (needle-in-a-haystack, long-document recall) and **live serving checks** (quantized KV caches, engine kernel correctness, multi-turn generation, or coding benchmarks), run evaluations through your serving engine (such as TensorFold).
+- **GPU-accelerated decode & bit-exact `batch_size=1`:** `fitq eval` unpacks trellis weights and MoE expert batches directly on GPU, prefetches the next layer in the background, caches repeated physical layers on looped architectures within a host-RAM budget, keeps hidden states on GPU when VRAM allows, and runs at `batch_size=1` for bit-exact cross-GPU reproducibility while printing position-bucketed KL (`0-2K`, `2K-8K`, `8K-16K`, etc.).
+- **Practical ceiling (`2K–64K` vs. `128K–1M`):** Because `fitq eval` runs stateless PyTorch layers without a KV cache so it works without an inference engine, standard attention models typically reach `32K–64K` on a single GPU (models with explicit `S × S` masks or eager attention cap lower). For **true `128K–1M` long-context evaluation** (needle-in-a-haystack, long-document recall) and **live serving checks** (quantized KV caches, engine kernel correctness, multi-turn generation, or coding benchmarks), run evaluations through your serving engine.
 
 ### How to Read the Metrics (Plain English)
-- **Forward KL divergence (mean, nats/token) & `quant / BF16 floor` ratio:** The gold-standard measure of probability-distribution drift from the original model (`0.0000` = identical). Lower is better. Always read raw KL **alongside the Teacher BF16 noise floor** reported by `fitq eval`:
-  - **Strong high-bit quant (`4.5–5.0+ bpw`):** typically **`~1.2×–2.5×`** of the model's own BF16 floor (raw KL `~0.004–0.015` on standard attention models, or `~0.025–0.045` on deep recurrent / DeltaNet + hyper-connection architectures whose BF16 floor is itself `~0.015–0.023`).
-  - **Balanced mid-bit quant (`3.5–4.0 bpw`):** typically **`~2.5×–5×`** of the BF16 floor (very strong daily-driver quality).
-  - **Small models (`0.6B–3B`) or aggressive `< 3.0 bpw` budgets:** naturally carry higher KL because each weight holds more capacity.
+- **Forward KL divergence (mean, nats/token):** The gold-standard measure of probability-distribution drift from the original model (`0.0000` = identical). Lower is better:
+  - **Strong high-bit quant (`4.5–5.0+ bpw`):** typically `~0.004–0.015` on standard attention models, or `~0.025–0.045` on deep recurrent / DeltaNet + hyper-connection architectures.
+  - **Balanced mid-bit quant (`3.5–4.0 bpw`):** strong daily-driver quality with high top-1 match and low flip rates.
+  - **Small models (`0.6B–3B`) or aggressive `< 3.0 bpw` budgets:** naturally carry higher KL because each weight holds more capacity (pair with `--heal` when base KL `>= 0.06`).
 - **Row KL spread (`median` / `worst_row`):** Shows whether error is uniform across documents or concentrated in one outlier row or domain.
 - **Top-1 / Top-5 agreement:** How often the quantized model's #1 next-token choice matches the original model's #1 choice (and how often the original's #1 stays in the quantized top-5).
-- **High-confidence flips (`p ≥ 0.90`):** The most practical "sanity check" metric. When the original model is `≥ 90%` confident about the next token (syntax, variable names, facts, JSON punctuation), how often does the quantized model disagree? Strong quants stay very low relative to the model's BF16 floor (often `< 0.05%–0.15%`, and `0.00%–0.03%` on code/math/structured domains).
+- **High-confidence flips (`p ≥ 0.90`):** The most practical "sanity check" metric. When the original model is `≥ 90%` confident about the next token (syntax, variable names, facts, JSON punctuation), how often does the quantized model disagree? Strong quants stay very low (often `< 0.05%–0.15%`, and `0.00%–0.03%` on code/math/structured domains).
 - **Perplexity (`orig` vs. `quant`):** Lower is better; check relative delta (`+0.2%` to `+2%` is typical for strong quants; a sudden `+10%+` jump signals a broken calibration or overly aggressive bit budget).
-- **In-sample overlap warning:** FITQ automatically records compact hashes of whitespace-normalized calibration documents in `manifest.json` and `fitq_stats.json` (zero binary format change). If any evaluated document overlaps the calibration corpus — or if the exact same packed calibration file SHA-256 is passed to `fitq eval` — FITQ sets `in_sample_warning: true`, reports the overlap count and domains, and prints a loud warning.
+- **In-sample overlap warning:** FITQ automatically records compact hashes of whitespace-normalized calibration documents in `manifest.json` and `fitq_stats.json`. If any evaluated document overlaps the calibration corpus — or if the exact same packed calibration file SHA-256 is passed to `fitq eval` — FITQ sets `in_sample_warning: true`, reports the overlap count and domains, and prints a loud warning.
 
 ---
 
 ## 7. Quick Reference & Troubleshooting
 
-### Most-Used `fitq quantize` Flags
+### Most-Used `fitq convert` Flags (`fitq quantize` Alias)
+
+Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for all advanced flags:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--model` | *(required)* | Local HF model dir or Hub repo ID |
-| `--out` | *(required)* | Output FITQ model folder |
-| `--bpw` / `--target-gb` / `--vram` / `--bits` | *(pick one)* | Size or hardware target (`--vram` requires `--context`; supports comma-separated per-card capacities such as `--vram 32G,24G`) |
-| `--parallel` | auto (`tp` scalar, `pp` comma-list) | Multi-card serving layout for `--vram` planning: `tp` (tensor parallel) \| `pp` (pipeline parallel, prints `VLLM_PP_LAYER_PARTITION`) |
-| `--text` | Bundled 7-domain corpus (offline) | Calibration source (repeatable; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
-| `--quality` | `max` | `max` *(default)* (two-sided `H_in` + `H_out`, asymmetric `2x` effort, fast 32-row KL sensitivity & auto-scaled MoE routing pass; resolves cleanly to fixed-width two-sided + `2x` effort with `--bits`/`--width-map`) \| `standard` (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) \| `fast` (one-sided `H_in` only, `1x` effort) |
-| `--effort` | `2x` (`max`), `1x` (`standard`/`fast`) | Trellis search effort override: `1x`, `2x` (asymmetric per-code max effort: `t2=2048`, `t2p5=1024`, `t3=512` constrained, `t3p5`–`t6=1024` dense / `512` routed), or `keep<N>` |
-| `--gpus` | single `cuda` | `auto` (all visible GPUs) or comma-separated IDs (e.g. `0,1,2,3`) |
-| `--cards` | `1` | Serving GPU count (for VRAM planning; checkpoints are multi-node TP safe by default) |
-| `--single-node` | off | Opt-in uncapped wide input Hadamard blocks on row-parallel inputs for 1–2 node deployments |
-| `--context` / `--users` / `--kv-dtype` | `None` / `1` / `bf16` | Serving context window, concurrency, and KV cache dtype (`bf16` or `q8`) |
-| `--reserve` | `2.0GiB` | Per-card VRAM safety reserve (raise to leave extra room for on-GPU prompt/prefix caches) |
-| `--vision` | `int8` | VLM vision tower mode: `int8` \| `exact` \| `omit` |
-| `--embedding` | `int8row` | Token embedding storage: `int8row` *(default, per-row int8)* \| `exact` *(uncompressed as shipped)* |
-| `--table` | `int8row` | Host-side lookup table width (e.g. PLE/Engram tables): `int8row` *(default)* \| `t4` \| `t6` \| `exact` |
-| `--role-widths` | *(none)* | Constrain allowed FITQ codes per tensor role (e.g. `lm_head=plain8,experts_down=t3..t4`; also on `fitq plan`) |
-| `--mtp` | `keep` | Built-in Multi-Token Prediction (MTP) drafting block: `keep` (default, packed4) \| `omit` |
-| `--pack-mode` | `single-doc` | Calibration row packing: `single-doc` *(default, zero cross-doc seams)* \| `pack` *(faster stitched packing)* |
-| `--calib-rows` / `--seq-len` | auto (omit) / `2048` | Calibration shape (`--seq-len auto` & `--sensitivity-max-tokens auto` available to auto-expand for sparse-attention models; omitting `--calib-rows` auto-selects `256` dense `max` [default], `128` dense `standard`/`fast` & MoE base) |
-| `--preserve-thinking` | auto | Control reasoning/thinking rendering during text ingest |
-| `--coverage-rows` | auto (omit) | Explicit extra MoE coverage pool rows (omitting auto-scales from expert count, `top_k`, and hidden size) |
-| `--no-coverage-pad` | off (auto-pad ON) | MoE only: refuse instead of topping up missing extra coverage rows from bundled `default_calib` when custom `--text` is short |
-| `--no-stitch` | off | With `--pack-mode pack`: refuse stitched multi-doc rows (require 100% unbroken single-document windows) |
-| `--allow-lowbit` | off | Required to place `> 1B` weights at `2.0` or `2.5` bits (also available on `fitq plan`, where default is off to match `fitq quantize`) |
-| `--trust-remote-code` | off | Allow custom Hub modeling/tokenizer code |
-| `--model-settings` | auto | Explicit custom model settings JSON path |
-| `--work` / `--keep-work` | `<out>.work` / off | Scratch directory location and retention toggle |
-| `--low-disk` | off | Delete each `work/layers/*.pt` immediately after copying into `model.fitq` (disables crash-resume during final assembly; incompatible with `--keep-work`) |
-| `--offload-experts` | `auto` | Within-layer MoE expert CPU offload: `auto` (triggers only when a layer's routed experts exceed GPU VRAM headroom) \| `always` \| `never` |
-| `--expert-source` | `auto` | Offloaded expert host storage on POSIX: `auto` *(uses shared `mmap` when offloading)* \| `mmap` \| `copy` |
-| `--offload-expert-chunk` | auto (`<= 4 GiB`) | Routed experts per GPU transfer chunk when `--offload-experts` is active |
+| `MODEL` / `OUT` *(positional; or `--model`/`--out`)* | *(required)* | Local HF model dir or Hub repo ID, and output FITQ 2.0 model folder |
+| `--bpw` / `--size` *(or `--bits`)* | *(required unless all roles pinned via `--role-widths`)* | Average trunk bpw (`0.5..8.0`) or GPU weight size (`14G`, `14GB`) |
+| `--fast-conversion` | off | Faster conversion: lighter `128×2` fused Fisher + `H_out` with 2-sided rounding & full `1x` beams on MoE; `128`-row `H_out` + half-width beams on Dense |
+| `--personalize FILE` | *(none)* | Boost precision toward experts and activations exercised by your logs/sessions (`fitq collect -o sessions.jsonl`) on top of general calibration, bounded by a safe Reserve Floor (`--max-expert-codes 3` default; combines freely with `--calib`, `--fast-conversion`, `--heal`) |
+| `--calib FILE` | Bundled v5 7-domain corpus (offline) | General calibration source replacing the built-in corpus (repeatable; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
+| `--heal` | off | Opt-in `+0 B` FP32 row-scale KL healing after verify (recommended when base KL `>= 0.06`, i.e. Dense `<= 3.5 bpw` / MoE `<= 2.75 bpw`) |
+| `--max-expert-codes` | `3` | Advanced MoE cap on distinct routed-expert codes per layer: `1` (uniform experts/layer), `2`, `3` *(default)*, or `0` (unconstrained) |
+| `--starts` | `1` | Advanced cyclic tail-biting multi-start count: `1` *(default)* \| `2` \| `4` |
+| `--gpus` | `auto` | All visible GPUs (`auto`, auto-detects CUDA / ROCm / Apple MPS) or comma-separated IDs (e.g. `0,1`) |
+| `--shard-gb` | `auto` | Output sharding: `auto` (`4 GB` `safetensors` shards when `> 8 GB`), `0` (single `model.safetensors`), or explicit `GB > 0` |
+| `--eval` | off | Auto-run `fitq verify` + held-out `fitq eval` → `<out>/eval_report.json` |
+| `-y` / `--yes` | off | Skip interactive confirmation prompt on `> 1 hr` runs (auto-skipped on non-TTY) |
+| `--role-widths` | *(none)* | Restrict or pin widths per role (e.g. `--role-widths core=6,experts=4` or `core=6,mlp=4`; auto-skips sensitivity when all roles pinned) |
+| `--single-node` | off | Opt-in uncapped wide input Hadamard blocks **strictly for 1-GPU non-TP serving** (default caps cut inputs at `128` for universal multi-node TP) |
+| `--vision` / `--drafter` (`--mtp`) | `fq6` / `fq6` | VLM vision (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`) and built-in MTP drafter (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`) |
+| `--table` / `--embedding` / `--head` | *(required on table models)* / `int8row` / `auto` | Host lookup tables (`exact` \| `int8` \| `fq2..fq6`, explicitly required when model has PLE/Engram tables), token embeddings (`int8row` \| `fq2..fq6` \| `exact`), and `lm_head` (`plain8` \| `fq6` \| `exact`) |
+| `--work` / `--keep-work` / `--low-disk-noresume` / `--max-ram` | `<out>.work` / off / off / auto | Scratch path, work retention, reduced disk use with limited crash recovery during final assembly, and optional host RAM cap (`64G`) |
 | `--dry-run` | off | Validate inputs and print stage plan JSON without running |
 
 ### Most-Used `fitq eval` Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--orig` / `--quant` | *(required)* | Original BF16 HF model and quantized FITQ model folder |
-| `--text` | Bundled v4 7-domain eval set | Held-out eval text (repeatable; unpacked single-doc rows) |
-| `--preset` | *(none)* | Evaluation preset (mutually exclusive with `--rows`): `full` (`340` rows @ `4K` + `80` rows @ `16K` = `420` rows, `20`/sub-domain across all `21` sub-domains; default without `--preset` is `72` @ `4K` + `12` @ `16K` = `84` rows) |
-| `--rows` / `--seq-len` | dual-pass `72@4K + 12@16K` (bundled) / `72@4096` (custom) | Explicit `--rows` or `--seq-len` runs a single pass with the specified row count / max token length |
-| `--no-long` | off | Skip the `16K` `long_context` pass (runs only the `6` pure-4K standard domains / `17` sub-domains at `4K`: `72` rows default, `340` rows with `--preset full`) |
-| `--gpus` | single device | Shard rows bit-exactly across multiple GPUs: `auto` (all visible GPUs) or comma-separated IDs (e.g. `0,1,2,3`); single-GPU specs run in-process with zero subprocess overhead |
-| `--kl-mask` | `auto` | `auto` (assistant-only KL on chat rows, all tokens on raw prose/code) \| `off` (score all tokens) |
+| `ORIG` / `QUANT` *(positional; or `--orig`/`--quant`)* | *(required)* | Original BF16 HF model and quantized FITQ 2.0 model folder |
+| `--eval-set` | Bundled v5 7-domain eval set | Held-out eval data (repeatable; unpacked single-doc rows) |
+| `--suite NAME=SRC` | *(optional)* | Evaluate multiple named suites in a single pass over model layers (repeatable, e.g. `--suite default_eval=default --suite pers=./pers_eval.jsonl`; pair with `--out-dir DIR`) |
+| `--out-dir DIR` | *(optional)* | Write per-suite JSON reports (`DIR/<name>.json`) when using `--suite` |
+| `--full` | off | Evaluate all `288` bundled v5 rows (`266 @ 4K + 22 @ 16K`; mutually exclusive with `--rows`) |
+| `--rows` / `--seq-len` | dual-pass bundled / `72@4096` custom | Explicit `--rows` or `--seq-len` runs a single pass with the specified row count / max token length |
+| `--no-long` | off | Skip the `16K` `long_context` pass |
+| `--gpus` | `auto` | Shard rows bit-exactly across visible GPUs (`auto`) or comma-separated IDs (e.g. `0,1,2,3`) |
 | `--score-tokens` | `auto` | `auto` (assistant tokens on chats, all tokens on raw text) \| `assistant` \| `all` |
-| `--activation` | `a8` | `a8` (FITQ rotated INT8 activations, default) \| `a16` (weights only, 16-bit activations) |
+| `--activation` | `a8` | `a8` (FITQ 2.0 block-128 rotated INT8 activations, default) \| `a16` (weights only, 16-bit activations) |
 | `--sim-tp` | `1` | Simulate serving-faithful `TP=N` per-rank `a8` activation quantization across row-parallel projections (`1` = standard single-rank) |
-| `--no-teacher-noise` | off (floor ON) | Skip the unquantized BF16 `bs=1` vs. batch noise-floor reference pass |
-| `--teacher-noise-rows` | `12` | Domain-stratified row count used for the Teacher BF16 noise-floor check (`+4` long rows when the `16K` pass runs with `bs >= 2`) |
-| `--batch-size` | auto | Explicit batch size for exact cross-GPU A/B reproducibility |
 | `--domain-weights` | equal | Domain sampling weights (e.g. `chat=1,code=1,math=1,...`) |
 | `--dump-flips` | *(optional)* | Write per-flip JSONL diagnostics (`doc_id`, `domain`, `sub_domain`, `pos`, margins, KL, top-1 IDs) for every high-confidence flip |
 | `--out` | *(optional)* | Save full machine-readable `fitq-eval/1` JSON report to a file |
 | `--json` | off | Print the JSON report to stdout instead of the formatted table |
 
+### Most-Used `fitq heal` Flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `ORIG` / `QUANT` | *(required)* | Original unquantized HF model and input FITQ 2.0 model folder |
+| `-o` / `--out` or `--in-place` | `<quant>-healed` | Output folder for healed checkpoint, or patch input checkpoint in place after full verification |
+| `--personalize PATH` | *(none)* | Personal sessions (`.jsonl`/`.jsonl.gz` or packed dir); auto-enables general guard (`--guard-calib`) and reversible rollback sidecar |
+| `--calib FILE` | Bundled v5 7-domain pack | Calibration text for general healing |
+| `--val-data FILE` | *(auto-split)* | Optional explicit held-out validation `.jsonl`/`.jsonl.gz` (under `--help-all`) |
+| `--revert SIDECAR` | *(none)* | Restore a healed checkpoint back to its original FP32 scales bit-for-bit |
+| `--gpus` | `auto` | Single or multi-GPU healing (auto VRAM offload on 24 GB GPUs) |
+| `--report FILE` | *(optional)* | Write JSON healing summary report |
+
 ### Common Issues & Fixes
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `refused: >1B weights at 2/2.5 bits` | Safety guard for aggressive low-bit plans | Add `--allow-lowbit` (and prefer `--quality max` + custom `--text`). |
 | `router class ... is not known` | Brand-new MoE router not yet in `ROUTER_FUNCTIONS` | See [Scenario 8 (Tier 4)](#scenario-8--brand-new-or-unfamiliar-models-the-4-support-tiers) and [`CONTRIBUTING.md`](../CONTRIBUTING.md); register a pinned router function via `@register_router` in a family plugin under `fitq/convert/families/`. |
 | `ninja is required to load C++ extensions` | `ninja` binary not on `PATH` | Reinstall with `pip install -e ".[cuda]"` (FITQ auto-discovers `ninja.BIN_DIR` when installed). |
-| Resume refused (`signature mismatch`) | Changed flags, bit budget, or `--text` with an existing `<out>.work` | Re-run with the exact original arguments to resume, or point `--out` / `--work` to a new directory. |
-| Out of host RAM during `hout` (output-sensitivity pass) | Too many calibration rows buffered on CPU | Reduce `--calib-rows` (e.g. `64`) or `--seq-len` (e.g. `1024`), or use `--quality fast`. |
-| High KL or high-confidence flips on `fitq eval` | Too few bits for model size, or mismatched calibration text | Increase `--bpw` by `0.3–0.5`, ensure `--quality max` (default) is active, and supply domain-matched `--text`. |
+| Resume refused (`signature mismatch`) | Changed flags, bit budget, or `--calib` with an existing `<out>.work` | Re-run with the exact original arguments to resume, or point `--out` / `--work` to a new directory. |
+| Out of host RAM during `hout` (output-sensitivity pass) | Too many calibration rows buffered on CPU | Set `--max-ram 64G`, reduce `--calib-rows` (e.g. `64`) or `--seq-len` (e.g. `1024`). |
+| High KL or high-confidence flips on `fitq eval` | Too few bits for model size, or mismatched calibration text | Increase `--bpw` by `0.3–0.5`, add `--heal` (for low bitrates), and supply domain-matched `--calib`. |
 
 ---
 
@@ -522,14 +504,14 @@ FITQ Held-Out Evaluation Report
 | Term | Plain-English Meaning |
 |---|---|
 | **`H_in` (input Hessian)** | Measures which *input* channels to a linear layer are most active on your calibration text (`E[x x^T]`). Always computed during conversion. |
-| **`H_out` (output sensitivity / `hout`)** | Measures which *output* channels of a layer matter most to the model's final next-token predictions, computed via a backward pass. Enabled in `--quality standard` and `max`; skipped in `--quality fast`. |
-| **One-sided vs. Two-sided rounding** | **One-sided** compensates quantization error using input activations (`H_in`) only (`--quality fast`). **Two-sided** weights errors on *both* inputs (`H_in`) and outputs (`H_out`), improving accuracy at low bit-widths (`--quality standard` / `max`). |
+| **`H_out` (output sensitivity / `hout`)** | Measures which *output* channels of a layer matter most to the model's final next-token predictions, computed via a backward pass. Enabled by default across both standard and `--fast-conversion` runs (fused into 1-Bwd Fisher on standard MoE; standalone pass on dense/looped models). |
+| **One-sided vs. Two-sided rounding** | **One-sided** compensates quantization error using input activations (`H_in`) only (used on routed MoE `gate_up`). **Two-sided** weights errors on *both* inputs (`H_in`) and outputs (`H_out`), improving accuracy on dense, attention, shared-expert, and routed MoE `down_proj` layers. |
 | **LDLQ** | Block error-feedback rounding (the same family as GPTQ): after quantizing each 16-column block of weights, remaining columns are adjusted to cancel out the rounding error along high-importance directions. |
 | **Hadamard rotation** | An exact orthogonal sign-flip + Walsh–Hadamard transform applied before quantization to spread outlier weights evenly across rows and columns. |
-| **Trellis codes (`t2`–`t6`)** | FITQ's seven packed matrix formats (`2.0`, `2.5`, `3.0`, `3.5`, `4.0`, `5.0`, `6.0` bits/weight) that decode 4 `INT8` weights per step with pure 32-bit integer arithmetic and zero lookup tables. |
-| **`plain8` / `int8row` / `exact`** | Higher-precision storage kinds used for sensitive tensors: `plain8` (rotated 8-bit matrices like `lm_head`), `int8row` (8-bit per-row tables like token embeddings and vision projections), and `exact` (unmodified norms, routers, and tiny gates). |
-| **Coverage pool (`--coverage auto`)** | Extra calibration rows streamed automatically on MoE models so rarely-routed experts see enough tokens to get reliable statistics. |
+| **Trellis codes (`fq0p5`–`fq6`)** | FITQ 2.0's 15 packed matrix formats (`0.50`–`6.00` bpw) that decode unsigned `INT8` weights with pure 32-bit integer arithmetic and zero lookup tables. |
+| **`plain8` / `int8row` / `packedrow` / `exact`** | Non-trellis and table storage kinds: `plain8` (rotated 8-bit matrices like `lm_head`), `int8row` (8-bit per-row tables like token embeddings and vision projections), `packedrow` (trellis-coded lookup tables), and `exact` (unmodified norms, routers, and tiny gates). |
+| **Coverage pool** | Extra calibration rows streamed automatically on MoE models so rarely-routed experts see enough tokens to get reliable statistics. |
 | **Universal multi-node TP (default) / `--single-node`** | By default, row-parallel inputs (`o_proj`, `out_proj`, `down_proj`, expert `down`) cap Hadamard blocks at `128` so checkpoints split cleanly across multi-node tensor parallelism out of the box; pass `--single-node` to opt into uncapped wide blocks on cut inputs. |
-| **MTP (Multi-Token Prediction)** | A built-in speculative drafting block shipped inside some base checkpoints (`--mtp keep` quantizes and includes it by default; `--mtp omit` optionally drops it when using a standalone drafter). |
+| **MTP (Multi-Token Prediction)** | A built-in speculative drafting block shipped inside some base checkpoints (`--drafter fq6` quantizes and includes it by default; `--drafter omit` optionally drops it when using a standalone drafter). |
 | **PLE / Engram tables** | Large n-gram embedding lookup tables used by certain architectures (such as Qwen3.8-Flash-Next and DeepSeek-V4.1) that live in host RAM rather than GPU VRAM. |
 | **High-confidence token flips** | In `fitq eval`, how often the quantized model picks a different top token when the original BF16 model was `≥ 90%` confident. |

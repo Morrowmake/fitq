@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""FITQ 1.0 canonical trellis code registry.
+"""FITQ 2.0 canonical trellis code registry.
 
-Only the seven frozen FITQ 1.0 trellis codes are registered:
-  - Unified V=4 low-bit SyAv family (shared K_T2, centre = 32347/256): t2, t2p5, t3
-  - Unified V=4 zero-dp4a split-trellis family (shared K_FITQ10): t3p5, t4, t5, t6
+Registers the 15 unified FITQ 2.0 trellis codes (fq0p5 .. fq6, 0.50–6.00 bpw):
+  - V16 family: fq0p5 (V16_LIN), fq0p75 (V16_TERN)
+  - V8 family:  fq1 (U4_V8), fq1p25 (Q2), fq1p5 (Q2)
+  - V4 family:  fq1p75 (Q2), fq2 (Q3), fq2p5 (Q3), fq3 (Q2+1f), fq3p5 (Q2+2f),
+                fq4 (Q3+2f), fq4p5 (Q3+2f), fq5 (Q3+3f), fq5p5 (Q3+4f), fq6 (Q4+4f)
 
 Plus non-trellis storage kinds handled by the container/driver: plain8, int8row, exact.
-Any legacy pre-1.0 or unknown code name is refused with a clear ValueError.
+Legacy FITQ 1.0 codes (t2..t6) and pre-2.0 formats are archived separately and refused with a clear ValueError.
 """
 from __future__ import annotations
 
@@ -24,141 +26,190 @@ if TYPE_CHECKING:
 
 SPECS = Path(__file__).resolve().parent / "specs"
 
-SYAV_10_CODES = ("t2", "t2p5", "t3")
-SPLIT_10_CODES = ("t3p5", "t4", "t5", "t6")
-FITQ10_NEW_CODES = SYAV_10_CODES + SPLIT_10_CODES
-SYAV_CENTRE = 32347 / 256
+LEGACY_FITQ10_CODES = frozenset({"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"})
 
-CODES_10 = {
-    "t2": dict(bits=2, rate=2.0, kind="pm", ends=("constrained",), role="1.0"),
-    "t2p5": dict(bits=2.5, rate=2.5, kind="pm", ends=("constrained",), role="1.0"),
-    "t3": dict(bits=3, rate=3.0, kind="pm", ends=("constrained", "widened"), role="1.0"),
-    "t3p5": dict(bits=3.5, rate=3.5, kind="pm", ends=("constrained",), role="1.0"),
-    "t4": dict(bits=4, rate=4.0, kind="pm", ends=("constrained",), role="1.0"),
-    "t5": dict(bits=5, rate=5.0, kind="pm", ends=("constrained",), role="1.0"),
-    "t6": dict(bits=6, rate=6.0, kind="pm", ends=("constrained",), role="1.0"),
+CODES_20 = {
+    "fq0p5": dict(bits=0.5, rate=0.5, kind="pm", ends=("constrained",), role="2.0"),
+    "fq0p75": dict(bits=0.75, rate=0.75, kind="pm", ends=("constrained",), role="2.0"),
+    "fq1": dict(bits=1, rate=1.0, kind="pm", ends=("constrained",), role="2.0"),
+    "fq1p25": dict(bits=1.25, rate=1.25, kind="pm", ends=("constrained",), role="2.0"),
+    "fq1p5": dict(bits=1.5, rate=1.5, kind="pm", ends=("constrained",), role="2.0"),
+    "fq1p75": dict(bits=1.75, rate=1.75, kind="pm", ends=("constrained",), role="2.0"),
+    "fq2": dict(bits=2, rate=2.0, kind="pm", ends=("constrained",), role="2.0"),
+    "fq2p5": dict(bits=2.5, rate=2.5, kind="pm", ends=("constrained",), role="2.0"),
+    "fq3": dict(bits=3, rate=3.0, kind="pm", ends=("constrained",), role="2.0"),
+    "fq3p5": dict(bits=3.5, rate=3.5, kind="pm", ends=("constrained",), role="2.0"),
+    "fq4": dict(bits=4, rate=4.0, kind="pm", ends=("constrained",), role="2.0"),
+    "fq4p5": dict(bits=4.5, rate=4.5, kind="pm", ends=("constrained",), role="2.0"),
+    "fq5": dict(bits=5, rate=5.0, kind="pm", ends=("constrained",), role="2.0"),
+    "fq5p5": dict(bits=5.5, rate=5.5, kind="pm", ends=("constrained",), role="2.0"),
+    "fq6": dict(bits=6, rate=6.0, kind="pm", ends=("constrained",), role="2.0"),
 }
-CODES = CODES_10
-CODES_02 = CODES_10
+CODES = CODES_20
+ALL_CODES = CODES_20
 
-DEFAULT_CODE = {2: "t2", 2.5: "t2p5", 3: "t3", 3.5: "t3p5", 4: "t4", 5: "t5", 6: "t6"}
-DEFAULT_CODES = {"1.0": DEFAULT_CODE}
-VALID_BITS = (2, 2.5, 3, 3.5, 4, 5, 6)
+DEFAULT_CODE_20 = {
+    0.5: "fq0p5", 0.75: "fq0p75", 1: "fq1", 1.25: "fq1p25", 1.5: "fq1p5", 1.75: "fq1p75",
+    2: "fq2", 2.5: "fq2p5", 3: "fq3", 3.5: "fq3p5", 4: "fq4", 4.5: "fq4p5", 5: "fq5", 5.5: "fq5p5", 6: "fq6",
+}
+DEFAULT_CODE = DEFAULT_CODE_20
+DEFAULT_CODES = {"2.0-dev": DEFAULT_CODE_20, "2.0": DEFAULT_CODE_20}
+VALID_BITS_20 = (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)
+VALID_BITS = VALID_BITS_20
 
-# Asymmetric per-code effort table ("Arm C-constrained") used under --quality max / --effort 2x:
-#   - Low-bit SyAv codes receive high search effort where it lowers KL (t2=2048, t2p5=1024, t3=512 constrained).
-#   - Split-trellis codes (t3p5..t6) stay at 1x (keep=1024) on dense layers to avoid the 3.1-3.5x K=2048
-#     shared-memory spill cliff, and are further capped by --moe-keep (default 512) on routed experts.
+# Per-code effort table used under --quality max / --effort 2x:
+# Every FITQ 2.0 code stays at 1x so every code runs strictly inside its fused CUDA fast path
+# (V16: fq0p5<=2048, fq0p75<=512; V8: fq1..fq1p5<=1024 at 7 CTAs/SM; V4: fq1p75<=2048, fq2..fq6<=1024;
+# routed experts >= 3.5-bit are further capped by --moe-keep (512)).
 ASYM_MAX_EFFORT: dict[str, str] = {
-    "t2": "1x",      # keep=2048, constrained
-    "t2p5": "2x",    # keep=1024, constrained
-    "t3": "4x",      # keep=512,  constrained (never widened)
-    "t3p5": "1x",    # keep=1024 dense; routed experts capped by --moe-keep (512)
-    "t4": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
-    "t5": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
-    "t6": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq0p5": "1x",   # keep=2048 (fitq2_v16_fused fast_lin K<=2048)
+    "fq0p75": "1x",  # keep=512  (fitq2_v16_fused fast_tern K<=512)
+    "fq1": "1x",     # keep=1024 (fitq2_v8_fused 7 CTAs/SM)
+    "fq1p25": "1x",  # keep=1024 (fitq2_v8_fused 7 CTAs/SM)
+    "fq1p5": "1x",   # keep=512  (fitq2_v8_fused 7 CTAs/SM)
+    "fq1p75": "1x",  # keep=2048 (fitq2_v4_fused fast_ok K<=2048)
+    "fq2": "1x",     # keep=1024 (fitq2_v4_fused fast_ok K<=1024)
+    "fq2p5": "1x",   # keep=1024 (fitq2_v4_fused fast_ok K<=1024)
+    "fq3": "1x",     # keep=1024 (fitq2_v4_fused fast_ok K<=1024)
+    "fq3p5": "1x",   # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq4": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq4p5": "1x",   # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq5": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq5p5": "1x",   # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq6": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
+}
+
+# Half-width beam widths used under --fast-conversion / --effort fast on FITQ 2.0
+# (all 1x beam widths remain untouched by default).
+KNEE_SAFE_KEEP: dict[str, int] = {
+    "fq0p5": 512,
+    "fq0p75": 256,
+    "fq1": 512,
+    "fq1p25": 512,
+    "fq1p5": 256,
+    "fq1p75": 1024,
+    "fq2": 512,
+    "fq2p5": 512,
+    "fq3": 512,
+    "fq3p5": 512,
+    "fq4": 512,
+    "fq4p5": 512,
+    "fq5": 512,
+    "fq5p5": 512,
+    "fq6": 512,
 }
 
 _TILE_CLS_CACHE: dict[tuple, type] = {}
 
-SNAPSHOTS = ("1.0",)
-FORMATS = ("1.0",)
-SNAPSHOT = "1.0"
+SNAPSHOTS = ("2.0", "2.0-dev")
+FORMATS = ("2.0", "2.0-dev")
+SNAPSHOT = "2.0"
 
-NOT_IN_02: tuple[str, ...] = ()
-READ_ONLY_02: tuple[str, ...] = ()
-PUBLIC_NAME: dict[str, str] = {}
-LEGACY_NAME: dict[str, str] = {}
-REMOVED_CODES: tuple[str, ...] = ()
-TEST_CODES: dict[str, dict] = {}
-TEST_CODES_ENV = "FITQ_TEST_CODES"
-
-LOWBIT_GATE_WEIGHTS = 1e9
-EFFORT_STD = None
-_STD_RX = re.compile(r"e(\d+(?:\.\d+)?)")
-_X_RX = re.compile(r"([1-9]\d*)x")
 _KEEP_RX = re.compile(r"keep([1-9]\d*)")
 
 
+def is_v2_snapshot(s: str | None) -> bool:
+    """True when `s` is a valid FITQ 2.0 snapshot tag ('2.0-dev' or '2.0')."""
+    return isinstance(s, str) and s in SNAPSHOTS
+
+
 def code_set(fmt: str) -> str:
-    """Return the code set ('1.0') of a writer format; refuse retired formats."""
+    """Return the code set of a writer format; refuse FITQ 1.0 and retired formats."""
     if fmt not in FORMATS:
-        raise ValueError(f"format {fmt!r} is not supported; FITQ 1.0 supports only {FORMATS}")
+        raise ValueError(
+            f"format {fmt!r} is not supported; this release supports FITQ 2.0 only ({FORMATS}). "
+            f"Legacy FITQ 1.0 is archived separately."
+        )
     return fmt
 
 
 def set_snapshot(s: str) -> None:
     global SNAPSHOT
     if s not in SNAPSHOTS:
-        raise ValueError(f"snapshot {s!r} is not supported; FITQ 1.0 supports only {SNAPSHOTS}")
+        raise ValueError(
+            f"snapshot {s!r} is not supported; this release supports FITQ 2.0 only ({SNAPSHOTS}). "
+            f"Legacy FITQ 1.0 is archived separately."
+        )
     SNAPSHOT = s
 
 
 def is_legacy(meta: dict | None) -> bool:
-    """True for legacy pre-1.0 header form (meta.snapshot in ('0.1', '0.2'))."""
-    return (meta or {}).get("snapshot") in ("0.1", "0.2")
+    """True for pre-2.0 header snapshots ('0.1', '0.2', '1.0')."""
+    return (meta or {}).get("snapshot") in ("0.1", "0.2", "1.0")
 
 
 def snapshot_of(meta: dict | None) -> str:
-    """Return '1.0' for FITQ 1.0 files; legacy headers return their snapshot tag."""
+    """Return the snapshot tag of a manifest ('2.0-dev' / '2.0', or legacy tag if present)."""
     s = (meta or {}).get("snapshot")
-    return s if s in ("0.1", "0.2") else "1.0"
-
-
-def legacy_name(name: str) -> str:
-    """Return canonical code name (identity in FITQ 1.0)."""
-    return LEGACY_NAME.get(name, name)
+    if isinstance(s, str) and s in ("0.1", "0.2", "1.0", "2.0-dev", "2.0"):
+        return s
+    return "2.0"
 
 
 def code_name(name, snapshot: str | None = None):
-    """Return code name unchanged (no legacy alias mapping in FITQ 1.0)."""
+    """Return code name unchanged."""
     return name
 
 
 def canonical_value(value, snapshot: str | None = None):
-    """Return option value unchanged (no legacy alias mapping in FITQ 1.0)."""
+    """Return option value unchanged."""
     return value
 
 
-def is_code_02(name) -> bool:
-    """True when `name` is one of the canonical FITQ 1.0 trellis codes."""
-    return isinstance(name, str) and name in CODES
+def is_legacy_10_code(name) -> bool:
+    """True when `name` is a legacy FITQ 1.0 trellis code (t2..t6)."""
+    return isinstance(name, str) and name in LEGACY_FITQ10_CODES
+
+
+def is_code_20(name) -> bool:
+    """True when `name` is one of the FITQ 2.0 (fq0p5..fq6) trellis codes."""
+    return isinstance(name, str) and name in CODES_20
 
 
 def read_code_set(code: str, snap: str, V: int | None = None, centre: float | None = None) -> str:
-    """Return the active FITQ 1.0 code set."""
-    return "1.0"
+    """Return the FITQ 2.0 code set owning `code`; refuse legacy FITQ 1.0 codes."""
+    if is_legacy_10_code(code):
+        raise ValueError(
+            f"FITQ 1.0 code {code!r} is not supported in FITQ 2.0 (use fq0p5..fq6; FITQ 1.0 is archived separately)"
+        )
+    return snap if snap in SNAPSHOTS else "2.0"
 
 
 def known_code(code) -> bool:
-    """True iff `code` is a canonical FITQ 1.0 trellis code."""
-    return isinstance(code, str) and code in CODES
+    """True iff `code` is a registered FITQ 2.0 trellis code."""
+    return isinstance(code, str) and code in CODES_20
 
 
-def parse_bits(raw) -> int | float:
-    """Parse and normalize a FITQ 1.0 trellis bit-width (2, 2.5, 3, 3.5, 4, 5, 6).
+def parse_bits(raw, snapshot: str | None = None) -> int | float:
+    """Parse and normalize a FITQ 2.0 trellis bit-width (0.5..6).
 
     Integer widths (e.g. '3.0', 3.0, '4.0', 4.0) normalize to ``int`` so recipes and run
     signatures stay byte-identical for ``--bits 3`` and ``--bits 4``.
     """
+    snap = snapshot or SNAPSHOT
+    if snap not in SNAPSHOTS:
+        raise ValueError(
+            f"snapshot {snap!r} is not supported; FITQ 2.0 supports {SNAPSHOTS} (FITQ 1.0 is archived separately)"
+        )
+    valid = VALID_BITS_20
     if isinstance(raw, bool):
-        raise ValueError(f"unsupported bit-width {raw!r}; FITQ 1.0 supports {', '.join(str(b) for b in VALID_BITS)}")
+        raise ValueError(f"unsupported bit-width {raw!r}; FITQ 2.0 supports {', '.join(str(b) for b in valid)}")
     try:
         v = float(raw)
     except (TypeError, ValueError):
         raise ValueError(
-            f"unsupported bit-width {raw!r}; FITQ 1.0 supports {', '.join(str(b) for b in VALID_BITS)}"
+            f"unsupported bit-width {raw!r}; FITQ 2.0 supports {', '.join(str(b) for b in valid)}"
         ) from None
     if not math.isfinite(v):
-        raise ValueError(f"unsupported bit-width {raw!r}; FITQ 1.0 supports {', '.join(str(b) for b in VALID_BITS)}")
+        raise ValueError(f"unsupported bit-width {raw!r}; FITQ 2.0 supports {', '.join(str(b) for b in valid)}")
     norm: int | float = int(v) if v.is_integer() else v
-    if norm not in DEFAULT_CODE:
-        raise ValueError(f"unsupported bit-width {raw!r}; FITQ 1.0 supports {', '.join(str(b) for b in VALID_BITS)}")
+    if norm not in DEFAULT_CODE_20:
+        raise ValueError(f"unsupported bit-width {raw!r}; FITQ 2.0 supports {', '.join(str(b) for b in valid)}")
     return norm
 
 
 def default_code(bits, snapshot: str | None = None) -> str | None:
-    """Return the FITQ 1.0 default trellis code for `bits` (2, 2.5, 3, 3.5, 4, 5, 6), or None."""
+    """Return the default FITQ 2.0 trellis code for `bits`, or None."""
     if isinstance(bits, bool):
         return None
     try:
@@ -167,63 +218,31 @@ def default_code(bits, snapshot: str | None = None) -> str | None:
         return None
     if not math.isfinite(b):
         return None
-    return DEFAULT_CODE.get(int(b) if b.is_integer() else b)
-
-
-def test_codes_on() -> tuple:
-    return ()
-
-
-def test_code_for_bits(bits) -> str | None:
-    return None
-
-
-def removed_message(code: str) -> str:
-    return f"code type {code!r} is not supported in FITQ 1.0 (supported: {sorted(CODES)})"
+    snap = snapshot or SNAPSHOT
+    table = DEFAULT_CODES.get(snap)
+    if table is None:
+        return None
+    return table.get(int(b) if b.is_integer() else b)
 
 
 def code_info(name: str, snapshot: str | None = None) -> dict:
-    """Return code metadata for a canonical FITQ 1.0 trellis code; refuse legacy/unknown names."""
+    """Return code metadata for a canonical FITQ 2.0 trellis code; refuse FITQ 1.0 and unknown names."""
     if snapshot is not None and snapshot not in SNAPSHOTS:
-        raise ValueError(f"snapshot {snapshot!r} is not supported; FITQ 1.0 supports only {SNAPSHOTS}")
-    if isinstance(name, str) and name in CODES:
-        return CODES[name]
-    raise ValueError(f"unknown or removed code {name!r}; FITQ 1.0 supports only {sorted(CODES)}")
-
-
-def std_label(e: float) -> str:
-    return f"e{float(e):g}"
-
-
-def std_e(effort) -> float | None:
-    m = _STD_RX.fullmatch(effort) if isinstance(effort, str) else None
-    return float(m.group(1)) if m else None
-
-
-def std_point(name: str, e: float) -> dict:
-    raise ValueError(f"code {name}: FITQ 1.0 codes carry frozen efforts directly in their spec; use 1x / 2x / keep<N>")
-
-
-def x_n(effort) -> int | None:
-    m = _X_RX.fullmatch(effort) if isinstance(effort, str) else None
-    return int(m.group(1)) if m else None
+        raise ValueError(
+            f"snapshot {snapshot!r} is not supported; FITQ 2.0 supports {SNAPSHOTS} (FITQ 1.0 is archived separately)"
+        )
+    if is_legacy_10_code(name):
+        raise ValueError(
+            f"FITQ 1.0 code {name!r} is not supported in FITQ 2.0 (use fq0p5..fq6; FITQ 1.0 is archived separately)"
+        )
+    if isinstance(name, str) and name in CODES_20:
+        return CODES_20[name]
+    raise ValueError(f"unknown code {name!r}; FITQ 2.0 supports only {sorted(CODES_20)}")
 
 
 def keep_n(effort) -> int | None:
     m = _KEEP_RX.fullmatch(effort) if isinstance(effort, str) else None
     return int(m.group(1)) if m else None
-
-
-def x_table(name: str, snapshot: str | None = None) -> bool:
-    return False
-
-
-def table_unit_x(name: str, keep: int) -> float:
-    return 1.0
-
-
-def x_point(name: str, n: int) -> dict:
-    raise ValueError(f"code {name}: FITQ 1.0 codes carry frozen efforts directly in their spec")
 
 
 def default_effort(name: str, snapshot: str | None = None) -> str:
@@ -241,13 +260,12 @@ def effort_ok(name: str, effort: str, snapshot: str | None = None) -> bool:
 
 
 def resolve_effort(name: str, effort: str | None, *, fallback_default: bool = False) -> str | None:
-    """Resolve a run-level ``--effort`` label for a specific FITQ 1.0 code.
+    """Resolve a run-level ``--effort`` label for a specific FITQ 2.0 code.
 
     - ``None`` -> ``None`` (the code's spec ``DEFAULT_EFFORT``, i.e. ``1x``).
-    - ``"2x"`` -> asymmetric per-code max effort (``ASYM_MAX_EFFORT``):
-      ``t2->1x (2048)``, ``t2p5->2x (1024)``, ``t3->4x (512, constrained)``,
-      ``t3p5/t4/t5/t6->1x (1024 dense; routed experts capped by --moe-keep 512)``.
-    - Any other explicit label (``"1x"``, ``"4x"``, ``"keep<N>"``, ``"e1"``) is passed through
+    - ``"2x"`` -> per-code max effort (``ASYM_MAX_EFFORT``: ``1x`` for all FITQ 2.0 codes so every
+      code runs inside its fused CUDA fast path).
+    - Any other explicit label (``"1x"``, ``"fast"``, ``"keep<N>"``, ``"e1"``) is passed through
       literally when supported by ``name`` (or ``None`` when ``fallback_default=True`` and unsupported).
     """
     if effort is None:
@@ -262,10 +280,11 @@ def resolve_effort(name: str, effort: str | None, *, fallback_default: bool = Fa
 def choice_of_record(cd: dict, snapshot: str | None = None, kernel: str | None = None) -> "CodeChoice":
     """Rebuild a CodeChoice from a recorded code dict."""
     raw_code = cd.get("code")
-    snap = "1.0"
+    snap = snapshot or read_code_set(raw_code, SNAPSHOT, V=cd.get("V"), centre=cd.get("centre"))
     name = raw_code
     label = cd.get("effort")
     end, kernel = cd.get("end"), kernel or cd.get("kernel") or "auto"
+    starts = int(cd.get("starts", 1))
     info = code_info(name, snap)
     if end is not None and end not in info["ends"]:
         end = None
@@ -274,13 +293,13 @@ def choice_of_record(cd: dict, snapshot: str | None = None, kernel: str | None =
     if st is None and std is not None:
         st = dict(label=label, keep=std["keep"], unit_x=std.get("unit_x", 1.0), table_sha256=std.get("table_sha256"))
     if st is None:
-        c = CodeChoice(name, label, end, kernel, snapshot=snap, spec_meaning=True)
+        c = CodeChoice(name, label, end, kernel, snapshot=snap, spec_meaning=True, starts=starts)
     else:
         if st.get("label") != label:
             raise ValueError(
                 f"code {name}: record effort {label!r} differs from its setting's label {st.get('label')!r}"
             )
-        c = CodeChoice(name, label, end, kernel, snapshot=snap, setting=st)
+        c = CodeChoice(name, label, end, kernel, snapshot=snap, setting=st, starts=starts)
         if std is not None:
             c.std = {k: v for k, v in std.items() if k != "table_sha256"}
     c.describes_setting = cd.get("setting") is not None
@@ -305,13 +324,26 @@ def load_spec(name: str, snapshot: str | None = None):
 
 
 class CodeChoice:
-    """A FITQ 1.0 trellis code at one effort, end rule, and kernel setting."""
+    """A FITQ 2.0 trellis code at one effort, end rule, multi-start, and kernel setting."""
 
-    def __init__(self, name: str, effort: str | None = None, end: str | None = None, kernel: str = "auto",
-                 snapshot: str | None = None, *, setting: dict | None = None, spec_meaning: bool = False):
+    def __init__(
+        self,
+        name: str,
+        effort: str | None = None,
+        end: str | None = None,
+        kernel: str = "auto",
+        snapshot: str | None = None,
+        *,
+        setting: dict | None = None,
+        spec_meaning: bool = False,
+        starts: int = 1,
+    ):
         c = code_info(name, snapshot)
         self.info = c
-        self.snapshot = "1.0"
+        self.snapshot = snapshot or read_code_set(name, SNAPSHOT)
+        self.starts = int(starts)
+        if self.starts not in (1, 2, 4):
+            raise ValueError(f"code {name}: starts must be 1, 2, or 4, got {starts!r}")
         self.spec = load_spec(name, self.snapshot)
         if setting is not None:
             effort = setting["label"]
@@ -342,8 +374,10 @@ class CodeChoice:
         pl = self.spec.plane(self.rate, base) if self.spec.EFFORTS[base][1] is not None else self.spec.plane(self.rate)
         self.unit_x = unit_x if row is None else (1.0 if row == self.spec.DEFAULT_EFFORT else None)
         self.unit = float(pl["unit"]) * unit_x if row is None else float(pl["unit"])
-        self.pm = PMCode.from_spec(self.spec, self.rate, self.keep, self.unit, float(pl["centre"]), end=end,
-                                   kernel=kernel)
+        self.pm = PMCode.from_spec(
+            self.spec, self.rate, self.keep, self.unit, float(pl["centre"]),
+            end=end, kernel=kernel, starts=self.starts,
+        )
         self.centre = self.pm.centre
         self.L, self.kS, self.V = self.pm.L, self.pm.kS, self.pm.V
         self.describes_setting = True
@@ -366,10 +400,13 @@ class CodeChoice:
             float(self.centre),
             self.end,
             self.kernel,
+            int(self.starts),
         )
 
-    def quantizer(self, tensor_name: str = "?"):
-        key = self.batch_key()
+    def quantizer(self, tensor_name: str = "?", *, fp32_scales: bool = True, srow_refit: bool = False):
+        use_f32 = bool(fp32_scales)
+        use_refit = bool(srow_refit) and use_f32
+        key = self.batch_key() + (use_f32, use_refit)
         tile_cls = _TILE_CLS_CACHE.get(key)
         if tile_cls is None:
             from fitq.convert.trellis import _TileTrellisQuantizer
@@ -379,7 +416,7 @@ class CodeChoice:
                 _batch_key = key
 
                 def __init__(self, name: str = "?", pm=None):
-                    super().__init__(name)
+                    super().__init__(name, fp32_scales=use_f32, srow_refit=use_refit)
                     self._pm = default_pm if pm is None else pm
 
                 def _make_code(self, device):
@@ -397,9 +434,9 @@ class CodeChoice:
     def phases(self) -> int:
         return self.pm.phases
 
-    def bits(self, n_out: int, n_in: int) -> BitCount:
+    def bits(self, n_out: int, n_in: int, *, fp32_scales: bool = True) -> BitCount:
         from fitq.convert.quantizers import BitCount
-        return BitCount(n_out * n_in * self.kS // self.V, 16 * n_out)
+        return BitCount(n_out * n_in * self.kS // self.V, (32 if fp32_scales else 16) * n_out)
 
     def qbytes_cpu(self, states: torch.Tensor) -> torch.Tensor:
         """u8 values [..., nsteps, V] (int64) of tile states [..., nsteps] (int64), pure torch."""
@@ -418,11 +455,15 @@ class CodeChoice:
 
     def describe(self) -> dict:
         sp = spec_path(self.name, self.snapshot)
-        d = dict(code=self.name, bits=self.bits_per_weight, rate=self.rate, kind=self.kind, effort=self.effort,
-                 keep=self.keep, unit=self.unit, centre=self.centre, end=self.end, L=self.L, kS=self.kS, V=self.V,
-                 role=self.info["role"], spec=f"fitq/format/specs/{sp.parent.name}/{sp.name}",
-                 spec_sha256=spec_sha(self.name, self.snapshot))
+        d = dict(
+            code=self.name, bits=self.bits_per_weight, rate=self.rate, kind=self.kind, effort=self.effort,
+            keep=self.keep, unit=self.unit, centre=self.centre, end=self.end, L=self.L, kS=self.kS, V=self.V,
+            role=self.info["role"], spec=f"fitq/format/specs/{sp.parent.name}/{sp.name}",
+            spec_sha256=spec_sha(self.name, self.snapshot),
+        )
         d.update(mode=self.pm.mode, kernel=self.kernel, kernel_plan=self.pm.kernel_plan())
+        if self.starts != 1:
+            d["starts"] = int(self.starts)
         if self.std is not None:
             d["effort_std"] = dict(self.std, unit_x=float(self.std.get("unit_x", 1.0)), table_sha256=self.table_sha256)
         if self.setting is not None and self.describes_setting:

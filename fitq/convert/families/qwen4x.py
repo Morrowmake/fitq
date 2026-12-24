@@ -335,11 +335,16 @@ class Qwen4ExpArch(Qwen35Arch):
             yield
             return
         saved = []
+        per_layer_max = (
+            max(1, int(max_bytes) // len(hit))
+            if (max_bytes is not None and int(max_bytes) > 0)
+            else max_bytes
+        )
         try:
             for l in hit:
                 ng = self.ngram(l)
                 saved.append((ng, ng._cache))
-                ng.preload(*ids_list, max_bytes=max_bytes)
+                ng.preload(*ids_list, max_bytes=per_layer_max)
             yield
         finally:
             for ng, prev in saved:
@@ -415,8 +420,10 @@ class Qwen4ExpArch(Qwen35Arch):
             raise ValueError("MTP layer got a PLE block")
         m = self._fill(m, pre, expert_prefix="layers.0.")
         ex = self.experts(m.layers[0])
-        ex.forward = grouped_experts_forward.__get__(ex)
-        pin_router(self.router(m.layers[0]), self.st.arch["routers"])
+        if ex is not None:
+            ex.forward = grouped_experts_forward.__get__(ex)
+            if self.st.arch.get("routers"):
+                pin_router(self.router(m.layers[0]), self.st.arch["routers"])
         self.patch_layer(m.layers[0], self.n_layers)
         return m
 

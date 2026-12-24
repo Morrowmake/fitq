@@ -1,0 +1,835 @@
+{
+ "_doc": "FITQ 2.0-dev unified Option-1 code ladder (fq0p5..fq6 + plain8): V16/V8 low-rate family (fq0p5..fq1p5), Q2/Q3/Q4 V=4 unified family (fq1p75..fq6), and plain8. Measured normalized Gaussian MSE (512 tiles = 131,072 unit-RMS N(0,1) values at default 1x keep, starts=1).",
+ "schema": "fitq20-calc-codes/1",
+ "source_contract": "FITQ 2.0-dev unified code ladder (fq0p5..fq6 + plain8)",
+ "shared_multipliers": {
+  "name": "K_FITQ10",
+  "K0_hex": [
+   "0xA4B0A0D3",
+   "0x56A38BFB",
+   "0x67BC822D",
+   "0xED744423"
+  ],
+  "K1_hex": [
+   "0xCA260199",
+   "0xE0A3BAE7",
+   "0x30541CA5",
+   "0x6764AA37"
+  ]
+ },
+ "plain6_ref_gauss_measured": 0.00126706,
+ "fitq10_ref_gauss_measured": {
+  "t2": 0.07090616,
+  "t2p5": 0.03736295,
+  "t3": 0.01985703,
+  "t3p5": 0.00919249,
+  "t4": 0.00450784,
+  "t5": 0.0011619,
+  "t6": 0.00031018
+ },
+ "codes": {
+  "0.5": {
+   "code": "fq0p5",
+   "bits": 0.5,
+   "variant": "fq0p5_v16_lin",
+   "adopted": true,
+   "geometry": {
+    "V": 16,
+    "L": 32,
+    "kS_c": 8,
+    "f_bits": 0,
+    "kS": 8,
+    "W": 4,
+    "W_c": 4,
+    "W_f": 0,
+    "coarse": "V16_LIN",
+    "mode_id": 19,
+    "sc": 1,
+    "delta": 0,
+    "max_c": 3,
+    "q_max": 3,
+    "centre": 1.5,
+    "centre256": 384,
+    "unit_f32": 0.7529288530349731,
+    "unit_f32_hex": "3F40BFF2"
+   },
+   "efforts_keep": {
+    "1x": 2048,
+    "2x": 2048,
+    "fast": 1024
+   },
+   "e1_keep": 2048,
+   "vs_plain6": 435.7037,
+   "vs_plain6_role": {
+    "attn": 479.8631,
+    "linear_attn": 464.9223,
+    "shared": 513.7434,
+    "mixer": 469.5049,
+    "head": 482.1408,
+    "experts": 527.7177,
+    "experts_down": 593.2022,
+    "experts_gate_up": 475.2678,
+    "glm_experts": 470.178
+   },
+   "mse_1x_measured": {
+    "gauss": 0.55206275,
+    "gauss_raw": 0.55310196
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 90.57,
+    "rate_eff": 0.8571
+   }
+  },
+  "0.75": {
+   "code": "fq0p75",
+   "bits": 0.75,
+   "variant": "fq0p75_v16_tern",
+   "adopted": true,
+   "geometry": {
+    "V": 16,
+    "L": 32,
+    "kS_c": 12,
+    "f_bits": 0,
+    "kS": 12,
+    "W": 6,
+    "W_c": 6,
+    "W_f": 0,
+    "coarse": "V16_TERN",
+    "mode_id": 17,
+    "sc": 1,
+    "delta": 0,
+    "max_c": 2,
+    "q_max": 2,
+    "centre": 1.0,
+    "centre256": 256,
+    "unit_f32": 1.2829744815826416,
+    "unit_f32_hex": "3FA43882"
+   },
+   "efforts_keep": {
+    "1x": 512,
+    "2x": 1024,
+    "fast": 256
+   },
+   "e1_keep": 512,
+   "vs_plain6": 304.7731,
+   "vs_plain6_role": {
+    "attn": 335.6624,
+    "linear_attn": 325.2113,
+    "shared": 359.3616,
+    "mixer": 328.4169,
+    "head": 337.2557,
+    "experts": 369.1364,
+    "experts_down": 414.9427,
+    "experts_gate_up": 332.448,
+    "glm_experts": 328.8877
+   },
+   "mse_1x_measured": {
+    "gauss": 0.38616577,
+    "gauss_raw": 0.38692141
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 91.55,
+    "rate_eff": 0.9151
+   }
+  },
+  "1": {
+   "code": "fq1",
+   "bits": 1.0,
+   "variant": "fq1_u4_v8",
+   "adopted": true,
+   "geometry": {
+    "V": 8,
+    "L": 32,
+    "kS_c": 8,
+    "f_bits": 0,
+    "kS": 8,
+    "W": 8,
+    "W_c": 8,
+    "W_f": 0,
+    "coarse": "U4_V8",
+    "mode_id": 16,
+    "sc": 1,
+    "delta": 0,
+    "max_c": 15,
+    "q_max": 15,
+    "centre": 7.5,
+    "centre256": 1920,
+    "unit_f32": 0.20955482125282288,
+    "unit_f32_hex": "3E56958A"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 223.2036,
+   "vs_plain6_role": {
+    "attn": 245.8257,
+    "linear_attn": 238.1718,
+    "shared": 263.1821,
+    "mixer": 240.5194,
+    "head": 246.9926,
+    "experts": 270.3408,
+    "experts_down": 303.8874,
+    "experts_gate_up": 243.4716,
+    "glm_experts": 240.8642
+   },
+   "mse_1x_measured": {
+    "gauss": 0.28281239,
+    "gauss_raw": 0.28353882
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 88.4,
+    "rate_eff": 0.911
+   }
+  },
+  "1.25": {
+   "code": "fq1p25",
+   "bits": 1.25,
+   "variant": "fq1p25_q2",
+   "adopted": true,
+   "geometry": {
+    "V": 8,
+    "L": 32,
+    "kS_c": 10,
+    "f_bits": 0,
+    "kS": 10,
+    "W": 10,
+    "W_c": 10,
+    "W_f": 0,
+    "coarse": "Q2",
+    "mode_id": 1,
+    "sc": 1,
+    "delta": 0,
+    "max_c": 30,
+    "q_max": 30,
+    "centre": 15.0,
+    "centre256": 3840,
+    "unit_f32": 0.1490979939699173,
+    "unit_f32_hex": "3E18AD25"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 152.5966,
+   "vs_plain6_role": {
+    "attn": 168.0627,
+    "linear_attn": 162.8299,
+    "shared": 179.9285,
+    "mixer": 164.4349,
+    "head": 168.8604,
+    "experts": 184.8227,
+    "experts_down": 207.7574,
+    "experts_gate_up": 166.4532,
+    "glm_experts": 164.6705
+   },
+   "mse_1x_measured": {
+    "gauss": 0.19334909,
+    "gauss_raw": 0.19386995
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 91.43,
+    "rate_eff": 0.9483
+   }
+  },
+  "1.5": {
+   "code": "fq1p5",
+   "bits": 1.5,
+   "variant": "fq1p5_q2",
+   "adopted": true,
+   "geometry": {
+    "V": 8,
+    "L": 32,
+    "kS_c": 12,
+    "f_bits": 0,
+    "kS": 12,
+    "W": 12,
+    "W_c": 12,
+    "W_f": 0,
+    "coarse": "Q2",
+    "mode_id": 1,
+    "sc": 1,
+    "delta": 0,
+    "max_c": 30,
+    "q_max": 30,
+    "centre": 15.0,
+    "centre256": 3840,
+    "unit_f32": 0.15032513439655304,
+    "unit_f32_hex": "3E19EED5"
+   },
+   "efforts_keep": {
+    "1x": 512,
+    "2x": 1024,
+    "fast": 256
+   },
+   "e1_keep": 512,
+   "vs_plain6": 121.1106,
+   "vs_plain6_role": {
+    "attn": 120.7934,
+    "linear_attn": 117.0324,
+    "shared": 129.3219,
+    "mixer": 118.186,
+    "head": 121.3668,
+    "experts": 132.8396,
+    "experts_down": 149.3237,
+    "experts_gate_up": 119.6366,
+    "glm_experts": 118.3554
+   },
+   "mse_1x_measured": {
+    "gauss": 0.13896789,
+    "gauss_raw": 0.13898891
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 89.95,
+    "rate_eff": 0.9491
+   }
+  },
+  "1.75": {
+   "code": "fq1p75",
+   "bits": 1.75,
+   "variant": "fq1p75_q2",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 32,
+    "kS_c": 7,
+    "f_bits": 0,
+    "kS": 7,
+    "W": 14,
+    "W_c": 14,
+    "W_f": 0,
+    "coarse": "Q2",
+    "mode_id": 1,
+    "sc": 1,
+    "delta": 0,
+    "max_c": 30,
+    "q_max": 30,
+    "centre": 15.0,
+    "centre256": 3840,
+    "unit_f32": 0.16106264293193817,
+    "unit_f32_hex": "3E24ED9B"
+   },
+   "efforts_keep": {
+    "1x": 2048,
+    "2x": 2048,
+    "fast": 1024
+   },
+   "e1_keep": 2048,
+   "vs_plain6": 87.3425,
+   "vs_plain6_role": {
+    "attn": 87.1137,
+    "linear_attn": 84.4014,
+    "shared": 93.2643,
+    "mixer": 85.2333,
+    "head": 87.5272,
+    "experts": 95.8012,
+    "experts_down": 107.6892,
+    "experts_gate_up": 86.2795,
+    "glm_experts": 85.3555
+   },
+   "mse_1x_measured": {
+    "gauss": 0.10022081,
+    "gauss_raw": 0.1003668
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 88.19,
+    "rate_eff": 0.9482
+   }
+  },
+  "2": {
+   "code": "fq2",
+   "bits": 2.0,
+   "variant": "fq2_q3",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 32,
+    "kS_c": 8,
+    "f_bits": 0,
+    "kS": 8,
+    "W": 16,
+    "W_c": 16,
+    "W_f": 0,
+    "coarse": "Q3",
+    "mode_id": 2,
+    "sc": 1,
+    "delta": 0,
+    "max_c": 45,
+    "q_max": 45,
+    "centre": 22.5,
+    "centre256": 5760,
+    "unit_f32": 0.1252448558807373,
+    "unit_f32_hex": "3E004030"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 60.9138,
+   "vs_plain6_role": {
+    "attn": 60.7543,
+    "linear_attn": 58.8626,
+    "shared": 65.0438,
+    "mixer": 59.4428,
+    "head": 61.0426,
+    "experts": 66.813,
+    "experts_down": 75.1039,
+    "experts_gate_up": 60.1725,
+    "glm_experts": 59.5281
+   },
+   "mse_1x_measured": {
+    "gauss": 0.06989529,
+    "gauss_raw": 0.06991372
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 89.42,
+    "rate_eff": 0.9597
+   },
+   "vs_fitq10_gauss": 0.985744
+  },
+  "2.5": {
+   "code": "fq2p5",
+   "bits": 2.5,
+   "variant": "fq2p5_q3",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 32,
+    "kS_c": 10,
+    "f_bits": 0,
+    "kS": 10,
+    "W": 20,
+    "W_c": 20,
+    "W_f": 0,
+    "coarse": "Q3",
+    "mode_id": 2,
+    "sc": 1,
+    "delta": 0,
+    "max_c": 45,
+    "q_max": 45,
+    "centre": 22.5,
+    "centre256": 5760,
+    "unit_f32": 0.13025465607643127,
+    "unit_f32_hex": "3E05617A"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 30.9692,
+   "vs_plain6_role": {
+    "attn": 30.8881,
+    "linear_attn": 29.9264,
+    "shared": 33.0689,
+    "mixer": 30.2213,
+    "head": 31.0347,
+    "experts": 33.9684,
+    "experts_down": 38.1836,
+    "experts_gate_up": 30.5923,
+    "glm_experts": 30.2647
+   },
+   "mse_1x_measured": {
+    "gauss": 0.03553551,
+    "gauss_raw": 0.0355458
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 87.94,
+    "rate_eff": 0.9629
+   },
+   "vs_fitq10_gauss": 0.95109
+  },
+  "3": {
+   "code": "fq3",
+   "bits": 3.0,
+   "variant": "fq3_q2",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 32,
+    "kS_c": 8,
+    "f_bits": 1,
+    "kS": 12,
+    "W": 24,
+    "W_c": 16,
+    "W_f": 8,
+    "coarse": "Q2",
+    "mode_id": 1,
+    "sc": 1,
+    "delta": 8,
+    "max_c": 30,
+    "q_max": 38,
+    "centre": 19.0,
+    "centre256": 4864,
+    "unit_f32": 0.14904826879501343,
+    "unit_f32_hex": "3E18A01C"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 16.0162,
+   "vs_plain6_role": {
+    "attn": 15.9004,
+    "linear_attn": 15.4459,
+    "shared": 16.8983,
+    "mixer": 16.0038,
+    "head": 15.9235,
+    "experts": 17.4397,
+    "experts_down": 19.5497,
+    "experts_gate_up": 15.7498,
+    "glm_experts": 15.5353
+   },
+   "mse_1x_measured": {
+    "gauss": 0.01837767,
+    "gauss_raw": 0.01838623
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 85.02,
+    "rate_eff": 0.961
+   },
+   "vs_fitq10_gauss": 0.925499
+  },
+  "3.5": {
+   "code": "fq3p5",
+   "bits": 3.5,
+   "variant": "fq3p5_q2",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 24,
+    "kS_c": 6,
+    "f_bits": 2,
+    "kS": 14,
+    "W": 28,
+    "W_c": 12,
+    "W_f": 16,
+    "coarse": "Q2",
+    "mode_id": 1,
+    "sc": 1,
+    "delta": 4,
+    "max_c": 30,
+    "q_max": 42,
+    "centre": 21.0,
+    "centre256": 5376,
+    "unit_f32": 0.14546477794647217,
+    "unit_f32_hex": "3E14F4B8"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 8.0113,
+   "vs_plain6_role": {
+    "attn": 7.8652,
+    "linear_attn": 7.6392,
+    "shared": 8.5241,
+    "mixer": 8.098,
+    "head": 7.9735,
+    "experts": 8.6906,
+    "experts_down": 9.7566,
+    "experts_gate_up": 7.8368,
+    "glm_experts": 7.7539
+   },
+   "mse_1x_measured": {
+    "gauss": 0.00919249,
+    "gauss_raw": 0.00919511
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 84.99,
+    "rate_eff": 0.9665
+   },
+   "vs_fitq10_gauss": 1.0
+  },
+  "4": {
+   "code": "fq4",
+   "bits": 4.0,
+   "variant": "fq4_q3",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 32,
+    "kS_c": 8,
+    "f_bits": 2,
+    "kS": 16,
+    "W": 32,
+    "W_c": 16,
+    "W_f": 16,
+    "coarse": "Q3",
+    "mode_id": 2,
+    "sc": 1,
+    "delta": 4,
+    "max_c": 45,
+    "q_max": 57,
+    "centre": 28.5,
+    "centre256": 7296,
+    "unit_f32": 0.12019883841276169,
+    "unit_f32_hex": "3DF62ACF"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 3.9286,
+   "vs_plain6_role": {
+    "attn": 3.8086,
+    "linear_attn": 3.7347,
+    "shared": 4.178,
+    "mixer": 4.0278,
+    "head": 3.909,
+    "experts": 4.2754,
+    "experts_down": 4.7744,
+    "experts_gate_up": 3.8757,
+    "glm_experts": 3.7829
+   },
+   "mse_1x_measured": {
+    "gauss": 0.00450784,
+    "gauss_raw": 0.00450962
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 86.65,
+    "rate_eff": 0.9742
+   },
+   "vs_fitq10_gauss": 1.0
+  },
+  "4.5": {
+   "code": "fq4p5",
+   "bits": 4.5,
+   "variant": "fq4p5_q3",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 32,
+    "kS_c": 10,
+    "f_bits": 2,
+    "kS": 18,
+    "W": 36,
+    "W_c": 20,
+    "W_f": 16,
+    "coarse": "Q3",
+    "mode_id": 2,
+    "sc": 1,
+    "delta": 4,
+    "max_c": 45,
+    "q_max": 57,
+    "centre": 28.5,
+    "centre256": 7296,
+    "unit_f32": 0.12347698956727982,
+    "unit_f32_hex": "3DFCE181"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 2.0093,
+   "vs_plain6_role": {
+    "attn": 1.9479,
+    "linear_attn": 1.9101,
+    "shared": 2.1369,
+    "mixer": 2.0601,
+    "head": 1.9993,
+    "experts": 2.1867,
+    "experts_down": 2.4419,
+    "experts_gate_up": 1.9822,
+    "glm_experts": 1.9347
+   },
+   "mse_1x_measured": {
+    "gauss": 0.0023055,
+    "gauss_raw": 0.00230621
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 84.72,
+    "rate_eff": 0.9734
+   }
+  },
+  "5": {
+   "code": "fq5",
+   "bits": 5.0,
+   "variant": "fq5_q3",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 32,
+    "kS_c": 8,
+    "f_bits": 3,
+    "kS": 20,
+    "W": 40,
+    "W_c": 16,
+    "W_f": 24,
+    "coarse": "Q3",
+    "mode_id": 2,
+    "sc": 4,
+    "delta": 7,
+    "max_c": 45,
+    "q_max": 229,
+    "centre": 114.5,
+    "centre256": 29312,
+    "unit_f32": 0.033017490059137344,
+    "unit_f32_hex": "3D073D59"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 1.0126,
+   "vs_plain6_role": {
+    "attn": 0.9556,
+    "linear_attn": 0.9662,
+    "shared": 1.0703,
+    "mixer": 1.0679,
+    "head": 1.0026,
+    "experts": 1.1038,
+    "experts_down": 1.1967,
+    "experts_gate_up": 1.0294,
+    "glm_experts": 0.9544
+   },
+   "mse_1x_measured": {
+    "gauss": 0.0011619,
+    "gauss_raw": 0.00116233
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 84.05,
+    "rate_eff": 0.9749
+   },
+   "vs_fitq10_gauss": 1.0
+  },
+  "5.5": {
+   "code": "fq5p5",
+   "bits": 5.5,
+   "variant": "fq5p5_q3",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 24,
+    "kS_c": 6,
+    "f_bits": 4,
+    "kS": 22,
+    "W": 44,
+    "W_c": 12,
+    "W_f": 32,
+    "coarse": "Q3",
+    "mode_id": 2,
+    "sc": 3,
+    "delta": 4,
+    "max_c": 45,
+    "q_max": 195,
+    "centre": 97.5,
+    "centre256": 24960,
+    "unit_f32": 0.03854004666209221,
+    "unit_f32_hex": "3D1DDC2B"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 0.5185,
+   "vs_plain6_role": {
+    "attn": 0.488,
+    "linear_attn": 0.5023,
+    "shared": 0.5444,
+    "mixer": 0.5482,
+    "head": 0.5089,
+    "experts": 0.5722,
+    "experts_down": 0.6084,
+    "experts_gate_up": 0.5431,
+    "glm_experts": 0.4855
+   },
+   "mse_1x_measured": {
+    "gauss": 0.00059492,
+    "gauss_raw": 0.00059514
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 82.08,
+    "rate_eff": 0.9741
+   }
+  },
+  "6": {
+   "code": "fq6",
+   "bits": 6.0,
+   "variant": "fq6_q4",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 32,
+    "kS_c": 8,
+    "f_bits": 4,
+    "kS": 24,
+    "W": 48,
+    "W_c": 16,
+    "W_f": 32,
+    "coarse": "Q4",
+    "mode_id": 3,
+    "sc": 3,
+    "delta": 4,
+    "max_c": 60,
+    "q_max": 240,
+    "centre": 120.0,
+    "centre256": 30720,
+    "unit_f32": 0.0354977548122406,
+    "unit_f32_hex": "3D116618"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 0.2587,
+   "vs_plain6_role": {
+    "attn": 0.2428,
+    "linear_attn": 0.2544,
+    "shared": 0.2698,
+    "mixer": 0.2742,
+    "head": 0.2517,
+    "experts": 0.289,
+    "experts_down": 0.3014,
+    "experts_gate_up": 0.279,
+    "glm_experts": 0.2406
+   },
+   "mse_1x_measured": {
+    "gauss": 0.00029689,
+    "gauss_raw": 0.00029699
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 82.23,
+    "rate_eff": 0.9765
+   },
+   "vs_fitq10_gauss": 0.957157
+  },
+  "8": {
+   "code": "plain8",
+   "bits": 8.0,
+   "variant": "plain8_row_fp32_scale",
+   "adopted": true,
+   "geometry": {
+    "V": 1,
+    "family": "plain8",
+    "q_max": 255,
+    "centre": 128.0
+   },
+   "vs_plain6": 0.066337,
+   "mse_1x_measured": {
+    "gauss": 7.612e-05
+   }
+  }
+ }
+}

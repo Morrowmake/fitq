@@ -25,7 +25,7 @@ _NAMES_DICT = {
     "head": "lm_head.weight",
 }
 _NAMES = hx.Names.of(_NAMES_DICT)
-_META = {"snapshot": "1.0", "partial": None, "names": _NAMES_DICT, "model": {"model_type": "qwen3"}}
+_META = {"snapshot": "2.0-dev", "partial": None, "names": _NAMES_DICT, "model": {"model_type": "qwen3"}}
 
 
 # ====================================================================================================
@@ -36,7 +36,7 @@ def test_sm_direct_writer_and_writer_and_writepool_lifecycle(tmp_path):
     rec = ExactTensor(name="model.norm.weight", tensor=torch.ones(16, dtype=torch.float32), role="norms")
 
     # 1. DirectWriter: finish() before begin() raises HxFormatError (not AttributeError)
-    dw0 = DirectWriter(tmp_path / "a.fitq", _NAMES)
+    dw0 = DirectWriter(tmp_path / "a_ckpt", _NAMES)
     with pytest.raises(hx.HxFormatError, match="phase 'planning'"):
         dw0.finish()
     with pytest.raises(hx.HxFormatError, match="phase 'planning'"):
@@ -47,7 +47,8 @@ def test_sm_direct_writer_and_writer_and_writepool_lifecycle(tmp_path):
         dw0.plan(rec)
 
     # 2. DirectWriter: double begin() refused, post-finish put/put_done/finish refused, abort idempotent
-    dw = DirectWriter(tmp_path / "b.fitq", _NAMES)
+    (tmp_path / "b_ckpt").mkdir()
+    dw = DirectWriter(tmp_path / "b_ckpt", _NAMES)
     dw.plan(rec)
     dw.begin(_META)
     with pytest.raises(hx.HxFormatError, match="phase 'writing'"):
@@ -63,7 +64,8 @@ def test_sm_direct_writer_and_writer_and_writepool_lifecycle(tmp_path):
         dw.finish()
 
     # 3. Writer: post-close add/close refused, abort idempotent
-    wr = Writer(tmp_path / "c.fitq", tmp_path / "spool", _NAMES)
+    (tmp_path / "c_ckpt").mkdir()
+    wr = Writer(tmp_path / "c_ckpt", tmp_path / "spool", _NAMES)
     wr.add(rec)
     wr.close(_META)
     wr.abort()
@@ -73,7 +75,7 @@ def test_sm_direct_writer_and_writer_and_writepool_lifecycle(tmp_path):
         wr.close(_META)
 
     # 4. WritePool: plan() after close() raises HxFormatError (no silent 1-proc fallback)
-    dw_p = DirectWriter(tmp_path / "d.fitq", _NAMES)
+    dw_p = DirectWriter(tmp_path / "d_ckpt", _NAMES)
     wp = WritePool(dw_p, [], procs=1, threads=1)
     wp.close()
     with pytest.raises(hx.HxFormatError, match="phase 'closed'"):
@@ -163,38 +165,6 @@ def test_sm_upstream_tap_and_spilled_calls(tmp_path):
             raise RuntimeError("body boom")
     assert sc._th is None
     assert len(sc) == 1
-
-
-# ====================================================================================================
-# Tier 2: LayerQuality parity-keyed checkpointing
-# ====================================================================================================
-
-def test_sm_layer_quality_parity_preserves_input_on_mid_layer_crash(tmp_path):
-    from fitq.convert.quality import LayerQuality, QualityState
-
-    class _FakeArch:
-        def embed(self, ids):
-            return torch.ones(ids.shape[0], ids.shape[1], 8)
-
-        def run_layer(self, _layer, l, x, _ids):
-            return x + float(l + 1)
-
-    arch = _FakeArch()
-    q = LayerQuality(rows=2, tokens=4, warn=3.0, log=lambda _m: None, work=tmp_path)
-    assert q._state == QualityState.CONFIGURED
-    q.set_rows(None, torch.zeros(4, 8, dtype=torch.long), explicit=False)
-    q.start(arch, 0, "cpu")
-    assert q._state == QualityState.TRACKING
-    q.capture(arch, None, 0, measure=True, device="cpu")  # writes quality_x.1.pt (next=1)
-    q.capture(arch, None, 1, measure=True, device="cpu")  # writes quality_x.0.pt (next=2), leaving quality_x.1.pt (next=1) INTACT!
-
-    # Simulate crash during layer 1 rounding (state["next"] is still 1!)
-    q_resume = LayerQuality(rows=2, tokens=4, warn=3.0, log=lambda _m: None, work=tmp_path)
-    q_resume.set_rows(None, torch.zeros(4, 8, dtype=torch.long), explicit=False)
-    q_resume.start(arch, 1, "cpu")
-    assert q_resume._state == QualityState.TRACKING
-    assert q_resume.x_next == 1
-    assert torch.allclose(q_resume.x, torch.full((2, 4, 8), 2.0))
 
 
 # ====================================================================================================
@@ -307,8 +277,7 @@ def test_sm_run_role_phase_and_mtp_stats_restore(tmp_path):
         restore_layer_stats,
     )
 
-    assert resolve_run_role(types.SimpleNamespace(worker=True, swap_verify=None)) == RunRole.WORKER
-    assert resolve_run_role(types.SimpleNamespace(worker=True, swap_verify=0)) == RunRole.SWAP_VERIFY
+    assert resolve_run_role(types.SimpleNamespace(worker=True)) == RunRole.WORKER
     assert resolve_run_role(types.SimpleNamespace(worker=False, record_to="/x")) == RunRole.LEAD_RECORD
     assert resolve_run_role(types.SimpleNamespace(worker=False, record_to=None, round_from="/y")) == RunRole.LEAD_ROUND_FROM
     assert resolve_run_role(types.SimpleNamespace(worker=False, record_to=None, round_from=None, dense_only=True)) == RunRole.LEAD_DENSE_ONLY
@@ -380,11 +349,15 @@ def test_sm_quantize_follow_resume_sensitivity_skip_and_plan_map_refusal(tmp_pat
     assert len(captured_calls) == 1
     assert "--follow" in captured_calls[0][1] and "--consume" in captured_calls[0][1]
 
-    # 3. Completed sensitivity shard is skipped on resume
+    # 3. Completed sensitivity shard is skipped on resume (and invalid partial shard JSON is NOT skipped!)
     s0 = tmp_path / "sens_shard_0"
     s1 = tmp_path / "sens_shard_1"
     s0.mkdir()
-    (s0 / "shard_0_of_2.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+    s1.mkdir()
+    (s0 / "shard_0_of_2.json").write_text(
+        json.dumps({"schema": "fitq-fisher-shard/1", "shard": 0, "num_shards": 2}), encoding="utf-8"
+    )
+    (s1 / "shard_1_of_2.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
     sens_stage = {
         "name": "sensitivity",
         "module": "fitq.budget.auto_sensitivity",
@@ -418,27 +391,25 @@ def test_sm_quantize_follow_resume_sensitivity_skip_and_plan_map_refusal(tmp_pat
 def test_sm_hout_next_step_transitions():
     from fitq.convert.hout import HoutError, HoutPhase, _next_hout_step
 
-    # Single-layer, K=2 draws, 2 chunks, with MTP: trace full state machine from (fwd, 0, draw=0, chunk=0) -> FINAL
-    st = dict(phase=HoutPhase.FWD.value, next=0, gpar=0, draw=0, chunk=0, ce_acc=[1.0, 2.0], ce_mtp_acc=[0.5, 0.6])
+    # 2-layer, 1-draw Fisher, 2 chunks, with MTP: trace full state machine from (fwd, 0, chunk=0) -> FINAL
+    st = dict(phase=HoutPhase.FWD.value, next=0, gpar=0, chunk=0, ce_acc=[1.0], ce_mtp_acc=[0.5])
     seen = []
     while st["phase"] != HoutPhase.FINAL.value:
-        seen.append((st["phase"], st["next"], st["draw"], st["chunk"]))
+        seen.append((st["phase"], st["next"], st["chunk"]))
         upd = _next_hout_step(
-            st["phase"], cur_next=st["next"], gpar=st["gpar"], draw=st["draw"], chunk=st["chunk"],
-            A=2, K=2, nchunks=2, mtp=True, ce_acc=st["ce_acc"], ce_mtp_acc=st["ce_mtp_acc"],
+            st["phase"], cur_next=st["next"], gpar=st["gpar"], chunk=st["chunk"],
+            A=2, nchunks=2, mtp=True, ce_acc=st["ce_acc"], ce_mtp_acc=st["ce_mtp_acc"],
         )
         st.update(upd)
     assert seen == [
-        ("fwd", 0, 0, 0), ("fwd", 1, 0, 0),
-        ("head", 2, 0, 0), ("mtp", 2, 0, 0), ("bwd", 1, 0, 0), ("bwd", 0, 0, 0),
-        ("head", 2, 1, 0), ("mtp", 2, 1, 0), ("bwd", 1, 1, 0), ("bwd", 0, 1, 0),
-        ("fwd", 0, 0, 1), ("fwd", 1, 0, 1),
-        ("head", 2, 0, 1), ("mtp", 2, 0, 1), ("bwd", 1, 0, 1), ("bwd", 0, 0, 1),
-        ("head", 2, 1, 1), ("mtp", 2, 1, 1), ("bwd", 1, 1, 1), ("bwd", 0, 1, 1),
+        ("fwd", 0, 0), ("fwd", 1, 0),
+        ("head", 2, 0), ("mtp", 2, 0), ("bwd", 1, 0), ("bwd", 0, 0),
+        ("fwd", 0, 1), ("fwd", 1, 1),
+        ("head", 2, 1), ("mtp", 2, 1), ("bwd", 1, 1), ("bwd", 0, 1),
     ]
     assert st["phase"] == HoutPhase.FINAL.value and st["next"] == -1
     with pytest.raises(HoutError, match="terminal phase"):
-        _next_hout_step(HoutPhase.FINAL, cur_next=-1, gpar=0, draw=0, chunk=1, A=2, K=2, nchunks=2, mtp=True)
+        _next_hout_step(HoutPhase.FINAL, cur_next=-1, gpar=0, chunk=1, A=2, nchunks=2, mtp=True)
 
 
 # ====================================================================================================
@@ -638,33 +609,21 @@ def test_hout_shard_cleanup_after_verified_merge_and_preserved_on_failure(tmp_pa
     assert sh1_noman.is_dir()
 
 
-def test_mtp_defaults_to_keep_and_omit_is_optional():
-    """fitq plan / fitq quantize keep built-in MTP heads by default (--mtp keep -> packed4);
-    --mtp omit is an explicit opt-in."""
+def test_drafter_defaults_to_fq6_and_omit_is_optional():
+    """Both commands keep a built-in drafter at fq6 unless explicitly omitted."""
     import inspect
     from fitq import plan, quantize
     from fitq.budget import automap
 
-    p_plan = plan.parser()
-    a_default = p_plan.parse_args(["--model", "/tmp/m", "--bpw", "4.0"])
-    assert a_default.mtp == "keep"
-    assert plan.parse_targeting_options(a_default)["mtp"] == "keep"
+    for parser, extra in [(plan.parser(), []), (quantize.parser(), ["--out", "out"])]:
+        for flags, expected in [([], "fq6"), (["--drafter", "omit"], "omit"), (["--mtp", "omit"], "omit")]:
+            args = parser.parse_args(["--model", "model", "--bpw", "4.0", *extra, *flags])
+            assert args.drafter == expected
+            options = plan.parse_targeting_options(args)
+            assert options["mtp"] == options["drafter"] == expected
+            assert quantize._DRAFTER_TO_DRIVER.get(args.drafter, args.drafter) == expected
 
-    a_omit = p_plan.parse_args(["--model", "/tmp/m", "--bpw", "4.0", "--mtp", "omit"])
-    assert a_omit.mtp == "omit"
-    assert plan.parse_targeting_options(a_omit)["mtp"] == "omit"
-
-    p_q = quantize.parser()
-    q_default = p_q.parse_args(["--model", "/tmp/m", "--bpw", "4.0", "--out", "/tmp/o"])
-    assert q_default.mtp == "keep"
-    assert quantize._MTP_TO_DRIVER[q_default.mtp] == "packed4"
-
-    q_omit = p_q.parse_args(["--model", "/tmp/m", "--bpw", "4.0", "--out", "/tmp/o", "--mtp", "omit"])
-    assert q_omit.mtp == "omit"
-    assert quantize._MTP_TO_DRIVER[q_omit.mtp] == "omit"
-
-    sig = inspect.signature(automap.generate)
-    assert sig.parameters["mtp"].default == "keep"
+    assert inspect.signature(automap.generate).parameters["mtp"].default == "fq6"
 
 
 

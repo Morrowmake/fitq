@@ -6,6 +6,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import math
 import os
 import platform
 import shutil
@@ -15,19 +16,21 @@ from pathlib import Path
 
 import torch
 
-from fitq.convert.cli_args import exact_stored, fp32_ieee, vision_record
+from fitq.convert.cli_args import effective_starts, exact_stored, fp32_ieee, vision_records
 from fitq.convert.runtime.version import deploy_record, version as converter_version
 from fitq.convert.sources import pathfree
 from fitq.format.codes import CodeChoice
 from fitq.format.container import (
+    MANIFEST_NAME,
     STATS_NAME,
     WEIGHTS_NAME,
     DirectWriter,
     Names,
     WritePool,
-    _unlink_source_with_sidecars,
+    check_source_files,
     copy_source_files,
     read as fitq_read,
+    render_config_with_quantization_config,
     source_files_meta,
     write_stats_sidecar,
 )
@@ -40,8 +43,47 @@ SHM_STREAMS_RAM_HEADROOM_BYTES = 16 << 30  # 16 GiB host RAM headroom above 2-pa
 SHM_STREAMS_PREFIX = "fitq-streams-"
 
 
+def _exact_stream(ck, key, role, budget=64 << 20):
+    """Stream plain safetensors and supported row-local decoders in both assembly passes."""
+    from fitq.convert.ckpt import Checkpoint
+    from fitq.format.writer import DiskPartRef, ExactStream
+
+    if not isinstance(ck, Checkpoint):
+        return None
+    src = ck.blockfp(key)
+    if src is None:
+        h = ck.info(key)
+        a, b = h["data_offsets"]
+        if b - a < budget:
+            return None
+        ref = DiskPartRef(str(ck.path / ck.map[key]), b - a, h["base"] + a)
+        return ExactStream(key, role, tuple(h["shape"]), ref, ck.dtype(key))
+    if len(src.shape) != 2 or math.prod(src.shape) * 4 < budget:
+        return None
+    if src.kind not in ("mxfp4", "mxfp8", "nvfp4", "fp8_f32", "fp8_e8m0_2d"):
+        return None
+    n, width = src.shape
+    align = 1
+    if src.kind in ("fp8_f32", "fp8_e8m0_2d"):
+        scale = src.raw[src.scale_name or (key + "_scale_inv")]["shape"]
+        if len(scale) == 2 and scale[0] != n and math.prod(scale) > 1:
+            if src.block_size:
+                align = int(src.block_size[0])
+            elif scale[0] > 0 and n % scale[0] == 0:
+                align = n // scale[0]
+            else:
+                return None
+    step = max(1, budget // (32 * width * align)) * align
+
+    def decoded():
+        for start in range(0, n, step):
+            yield torch.from_numpy(src.values(rows=slice(start, min(n, start + step))))
+
+    return ExactStream(key, role, tuple(src.shape), decoded)
+
+
 class InsufficientDiskError(RuntimeError):
-    """Raised before writing model.fitq when free disk space is below the safety threshold without --low-disk."""
+    """Raised before writing output checkpoint when free disk space is below the safety threshold without --low-disk-noresume."""
 
 
 def resolve_auto_stream_roots(
@@ -57,6 +99,7 @@ def resolve_auto_stream_roots(
     log=print,
     shm_root: Path | None = None,
     shm_free_override: int | None = None,
+    shm_reserved_bytes: int = 0,
     avail_ram_override: int | None = None,
 ) -> tuple[dict[int, Path], Path | None]:
     """Resolve 2-parity stream directories, auto-routing to ``/dev/shm/fitq-streams-<hash>`` when safe headroom fits.
@@ -77,7 +120,13 @@ def resolve_auto_stream_roots(
         have = json.loads(rec.read_text())
         r0, r1 = Path(have["h0"]), Path(have["h1"])
         auto_dir = r0 if (r0 == r1 and r0.name.startswith(SHM_STREAMS_PREFIX)) else None
-        return {0: r0, 1: r1}, auto_dir
+        if auto_dir is not None and not auto_dir.is_dir() and not resumed:
+            rec.unlink(missing_ok=True)
+        else:
+            if auto_dir is not None and auto_dir.is_dir():
+                from fitq.convert.runtime.ux import register_shm_owner
+                register_shm_owner(auto_dir, kind="streams")
+            return {0: r0, 1: r1}, auto_dir
     disk_dir = Path(tdir) / "streams"
     if disk_dir.is_dir() and any(disk_dir.glob("*.h[01].bin")):
         return stream_roots(None, tdir), None
@@ -93,11 +142,12 @@ def resolve_auto_stream_roots(
         shm_free = int(shm_free_override) if shm_free_override is not None else int(shutil.disk_usage(shm_base).free)
     except OSError:
         return stream_roots(None, tdir), None
+    shm_free = max(0, shm_free - max(0, int(shm_reserved_bytes)))
     two_par = int(2 * int(est_stream_bytes))
     if shm_free < two_par + SHM_STREAMS_HEADROOM_BYTES:
         return stream_roots(None, tdir), None
     avail_ram = int(avail_ram_override) if avail_ram_override is not None else available_host_ram_bytes()
-    if avail_ram is not None and avail_ram < two_par + SHM_STREAMS_RAM_HEADROOM_BYTES:
+    if avail_ram is not None and (avail_ram < two_par + SHM_STREAMS_RAM_HEADROOM_BYTES or two_par > (avail_ram // 4)):
         return stream_roots(None, tdir), None
     from fitq.convert.runtime.ux import make_fitq_shm_dir, write_shm_owner_meta
 
@@ -109,6 +159,103 @@ def resolve_auto_stream_roots(
         f"(/dev/shm free {shm_free / (1 << 30):.1f} GiB)"
     )
     return {0: shm_dir, 1: shm_dir}, shm_dir
+
+
+def persist_active_shm_streams_to_disk(
+    shm_dir: Path | None,
+    streams: dict | None,
+    tdir: Path,
+    *,
+    state_path: Path,
+    exit_phases: set[str] | frozenset[str] | tuple[str, ...],
+) -> bool:
+    """Before unlinking ``/dev/shm/fitq-streams-*`` on interrupt/exit, copy the committed active parity stream(s)
+    back to ``<tdir>/streams/`` and atomically update ``placement.json`` so crash-resume stays 100% intact.
+
+    When the run has not committed layer 0 yet (``next == 0``) or has already finished trunk/ends
+    (``phase in exit_phases``), removes any stale ``placement.json`` pointing to the unlinked shm dir instead.
+    """
+    if shm_dir is None:
+        return False
+    from fitq.convert.runtime.workers import PLACEMENT
+
+    disk_dir = Path(tdir) / "streams"
+    rec_p = disk_dir / PLACEMENT
+    disk_next, disk_par, disk_phase = 0, 0, None
+    try:
+        if state_path.is_file():
+            doc = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                disk_next = int(doc.get("next", 0))
+                disk_par = int(doc.get("parity", 0))
+                disk_phase = doc.get("phase")
+    except (OSError, ValueError, TypeError):
+        disk_next = 0
+
+    need_persist = bool(disk_next > 0 and disk_phase not in exit_phases and streams)
+    if not need_persist:
+        try:
+            if rec_p.is_file():
+                have = json.loads(rec_p.read_text(encoding="utf-8"))
+                if Path(have.get("h0", "")) == Path(shm_dir) or Path(have.get("h1", "")) == Path(shm_dir):
+                    rec_p.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+        return False
+
+    try:
+        disk_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    copied = 0
+    for st_obj in list(streams.values()):
+        tmp: Path | None = None
+        try:
+            src = st_obj.path(disk_par)
+            if not (src.is_file() and src.stat().st_size == st_obj.nbytes):
+                continue
+            dst = disk_dir / src.name
+            tmp = disk_dir / f".{src.name}.{os.getpid()}.tmp"
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+            tmp = None
+            copied += 1
+        except OSError:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+    if copied > 0:
+        from fitq.convert.runtime.atomic import atomic_write_json
+
+        resolved = str(disk_dir.resolve())
+        try:
+            atomic_write_json(rec_p, {"h0": resolved, "h1": resolved})
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def teardown_auto_shm_streams(
+    shm_dir: Path | None,
+    streams: dict | None,
+    tdir: Path,
+    *,
+    state_path: Path,
+    exit_phases: set[str] | frozenset[str] | tuple[str, ...],
+    persist: bool = True,
+) -> None:
+    """Persist committed active parity streams (best-effort) and ALWAYS unlink ``/dev/shm/fitq-streams-*``."""
+    try:
+        if persist:
+            persist_active_shm_streams_to_disk(
+                shm_dir, streams, tdir, state_path=state_path, exit_phases=exit_phases,
+            )
+    finally:
+        cleanup_auto_shm_streams(shm_dir, streams, keep=False)
 
 
 def cleanup_auto_shm_streams(shm_dir: Path | None, streams: dict | None = None, *, keep: bool = False) -> None:
@@ -127,7 +274,7 @@ def cleanup_auto_shm_streams(shm_dir: Path | None, streams: dict | None = None, 
 
 
 def estimate_planned_fitq_bytes(arch, st, choice, *, prot=None) -> int:
-    """Fast header-only estimate of planned ``model.fitq`` size in bytes (reuses ``prot.file_bytes`` when present)."""
+    """Fast header-only estimate of planned output checkpoint size in bytes (reuses ``prot.file_bytes`` when present)."""
     if prot is not None and getattr(prot, "file_bytes", 0):
         return int(prot.file_bytes)
     bpw = float(getattr(choice, "bits_per_weight", 4.0))
@@ -161,7 +308,7 @@ def preflight_disk_advisory(
     same_fs_override: bool | None = None,
     existing_layers_override: int | None = None,
 ) -> str | None:
-    """Upfront disk headroom check before Layer 0: returns a loud WARNING advising ``--low-disk`` when tight, else None."""
+    """Upfront disk headroom check before Layer 0: returns a loud WARNING advising ``--low-disk-noresume`` when tight, else None."""
     if low_disk or partial or record_to or int(planned_bytes) <= 0:
         return None
     out_probe = Path(folder)
@@ -201,16 +348,16 @@ def preflight_disk_advisory(
         action = (
             "Move --work to another drive or free disk space before continuing."
             if keep_work
-            else "Pass --low-disk now, move --work to another drive, or free disk space before continuing."
+            else "Pass --low-disk-noresume now, move --work to another drive, or free disk space before continuing."
         )
         return (
             f"WARNING: tight free disk space on target filesystem before Layer 0: "
             f"{free_bytes / 1e9:.2f} GB free vs ~{planned / 1e9:.2f} GB planned {WEIGHTS_NAME} "
-            f"(~{need / 1e9:.2f} GB recommended without --low-disk"
+            f"(~{need / 1e9:.2f} GB recommended without --low-disk-noresume"
             + (f", incl. ~{scratch / 1e9:.2f} GB scratch" if scratch > 0 else "")
             + ").\n"
             f"WARNING: Final assembly requires >= {DELETE_AS_WRITTEN_FREE_RATIO:.2f}x planned size free "
-            f"alongside work/layers/*.pt and will refuse after conversion unless space is freed or --low-disk is set.\n"
+            f"alongside work/layers/*.pt and will refuse after conversion unless space is freed or --low-disk-noresume is set.\n"
             f"WARNING: {action}"
         )
     need_out = int(DELETE_AS_WRITTEN_FREE_RATIO * planned)
@@ -349,7 +496,7 @@ def _reclaim_pre_assembly_scratch(
     partial: bool = False,
     log=print,
 ) -> int:
-    """Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE final model.fitq assembly.
+    """Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE final checkpoint assembly.
 
     Never deletes anything when ``keep_work`` or ``partial`` is True, never deletes a ``--round-from`` /
     ``--record-to`` recording, never deletes a user-supplied external ``--hout`` directory, and never touches
@@ -491,7 +638,7 @@ def _resolve_assembly_disk_policy(
     """
     if low_disk and keep_work:
         raise ValueError(
-            "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
+            "--low-disk-noresume and --keep-work are mutually exclusive: --low-disk-noresume deletes layer checkpoints during final assembly"
         )
     if same_fs_override is not None:
         same_fs = bool(same_fs_override)
@@ -536,7 +683,7 @@ def _format_low_disk_error(free_bytes: int, planned_bytes: int, layers_dir: Path
         f"To finish writing {WEIGHTS_NAME}, choose one of:\n"
         f"  1. Free disk space on the target filesystem and re-run the same command;\n"
         f"  2. Move --work to another drive and re-run; or\n"
-        f"  3. Re-run the same command with --low-disk, which deletes each work/layers/*.pt "
+        f"  3. Re-run the same command with --low-disk-noresume, which deletes each work/layers/*.pt "
         f"checkpoint immediately after copying it into {WEIGHTS_NAME} "
         f"(WARNING: resuming from a crash will not be possible if interrupted during final assembly)."
     )
@@ -550,16 +697,193 @@ def _format_low_disk_warning(free_bytes: int | None, planned_bytes: int) -> str:
         else f" ({plan_gb:.2f} GB planned {WEIGHTS_NAME})"
     )
     return (
-        f"WARNING: --low-disk mode active{space_info}.\n"
+        f"WARNING: --low-disk-noresume mode active{space_info}.\n"
         f"WARNING: Each work/layers/*.pt file will be deleted immediately after its bytes are written into "
         f"{WEIGHTS_NAME} to minimize peak disk usage.\n"
         f"WARNING: Resuming from a crash will NOT be possible if interrupted during final assembly."
     )
 
 
+def _skip_partial_tensor(
+    k: str,
+    role: str,
+    kind: str,
+    *,
+    layer_re,
+    todo,
+    with_ends: bool,
+) -> bool:
+    """Return True when ``exact_records`` should skip checkpoint tensor ``k`` during a ``partial`` (--layers) write.
+
+    Host lookup tables (``table`` / ``table_const``, e.g. ``layers.1.engram.embed.weight``) are treated as
+    outside-layer ends even when their tensor name matches ``layer_re``, so ``--layers 0,1`` without
+    ``--with-ends`` never materializes multi-hundred-GiB tables into host RAM, while ``--with-ends`` (or a
+    full non-partial conversion) includes them normally.
+    """
+    mm = layer_re.match(k)
+    outside = not mm or role in ("table", "table_const")
+    if outside and not with_ends:
+        return True
+    if not outside and (int(mm.group(1)) not in todo or kind != "exact"):
+        return True
+    return False
+
+
 def table_key(k: str, unique_leaf: bool) -> str:
     """Short unique part key for a host-side lookup table tensor."""
     return k.split(".")[-2] if unique_leaf else k.replace(".", "_")
+
+
+_DEFAULT_TABLE_STRIPE_MIN_BYTES = 512 << 20  # >= 512 MiB packed table -> disk-backed row-sharded stripes
+_DEFAULT_TABLE_STRIPE_BYTES = 2 << 30        # ~2 GiB packed rows per stripe (good balance across 1..16 GPUs)
+
+
+def _table_stripe_thresholds() -> tuple[int, int]:
+    """Return ``(min_bytes_to_stripe, target_stripe_bytes)`` with optional env overrides for testing/tuning."""
+    raw_min = os.environ.get("FITQ_TABLE_STRIPE_MIN_BYTES")
+    raw_sz = os.environ.get("FITQ_TABLE_STRIPE_BYTES")
+    min_b = int(raw_min) if (raw_min and raw_min.strip().isdigit()) else _DEFAULT_TABLE_STRIPE_MIN_BYTES
+    stripe_b = int(raw_sz) if (raw_sz and raw_sz.strip().isdigit()) else _DEFAULT_TABLE_STRIPE_BYTES
+    return max(1, min_b), max(1, stripe_b)
+
+
+def is_striped_table(arch, k: str, choice) -> bool:
+    """True when table ``k`` should use disk-backed multi-GPU row-striped encoding."""
+    if choice not in ("int8row",) and not isinstance(choice, CodeChoice):
+        return False
+    sh = arch.ck.shape(k)
+    if len(sh) != 2:
+        return False
+    from fitq.format.tables import table_packed_row_bytes
+
+    _, row_b = table_packed_row_bytes(int(sh[1]), choice)
+    min_b, _ = _table_stripe_thresholds()
+    return int(sh[0]) * int(row_b) >= min_b
+
+
+def _table_stripe_ranges(R: int, row_b: int) -> list[tuple[int, int]]:
+    _, stripe_b = _table_stripe_thresholds()
+    rows_per_stripe = max(128, (max(1, stripe_b // max(1, row_b)) // 128) * 128)
+    return [(r0, min(R, r0 + rows_per_stripe)) for r0 in range(0, R, rows_per_stripe)]
+
+
+def _make_table_row_reader(arch, k: str, dev: str):
+    import numpy as np
+
+    if k in arch.ck.blocks:
+        blk_src = arch.ck.blocks[k]
+        if (
+            torch.device(dev).type == "cuda"
+            and getattr(blk_src, "kind", None) in ("mxfp8", "nvfp4", "mxfp4")
+        ):
+            from fitq.format.blockfp import dequant_torch
+
+            def _prefetch_blk_cuda(r0: int, r1: int, _src=blk_src):
+                return _src.raw_bytes(None, slice(r0, r1))
+
+            def _to_chunk_blk_cuda(raw, _src=blk_src, _dev=dev):
+                d_np, s_np, ts = raw
+                d_t = torch.from_numpy(d_np).to(_dev)
+                s_t = torch.from_numpy(s_np).to(_dev)
+                return dequant_torch(_src.kind, d_t, s_t, ts=ts, elem=_src.elem, check_finite=True)
+
+            def _read_rows(r0: int, r1: int):
+                return _to_chunk_blk_cuda(_prefetch_blk_cuda(r0, r1))
+
+            _read_rows.prefetch_cpu = _prefetch_blk_cuda
+            _read_rows.to_chunk = _to_chunk_blk_cuda
+            return _read_rows
+
+        def _read_rows_blk(r0: int, r1: int, _src=blk_src):
+            return torch.from_numpy(_src.values(None, slice(r0, r1)))
+
+        _read_rows_blk.prefetch_cpu = _read_rows_blk
+        _read_rows_blk.to_chunk = lambda x: x
+        return _read_rows_blk
+
+    mm = arch.ck.memmap(k)
+    dt = arch.ck.dtype(k)
+
+    def _read_rows_mm(r0: int, r1: int, _mm=mm, _dt=dt):
+        t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
+        return t.view(torch.bfloat16) if _dt == "BF16" else t
+
+    _read_rows_mm.prefetch_cpu = _read_rows_mm
+    _read_rows_mm.to_chunk = lambda x: x
+    return _read_rows_mm
+
+
+def _table_jobs(tables, directory, *, shared, worker_state=None, lock_name: str = ".table-locks"):
+    """Claim shards or row stripes. Only the lead waits for other encoders before assembly."""
+    if not shared:
+        yield from tables
+        return
+    try:
+        import fcntl
+    except ImportError:
+        if worker_state is None:
+            yield from tables
+        return
+    from fitq.convert.runtime.workers import RunPhase
+
+    # All workers use the same sorted manifest order. Byte-range locks release on
+    # process death. Hold each through both the part save and its plan sidecar.
+    todo = list(enumerate(tables))
+    if lock_name == ".table-stripe-locks":
+        # A completed table may have disappeared from another worker's todo list.
+        todo = [(int.from_bytes(hashlib.sha256(f"{item[0]}:{item[4]}".encode()).digest()[:7], "little"), item)
+                for _, item in todo]
+    with (directory / lock_name).open("a+b") as lock:
+        for blocking in (False, True):
+            busy = []
+            for i, name in todo:
+                try:
+                    fcntl.lockf(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB), 1, i)
+                except BlockingIOError:
+                    if blocking:
+                        raise
+                    busy.append((i, name))
+                    continue
+                try:
+                    # During low-disk assembly the writer may already be deleting
+                    # parts. A worker waking up late must never recreate them.
+                    if worker_state is not None:
+                        if json.loads(worker_state.read_bytes())["phase"] != RunPhase.TABLES.value:
+                            return
+                    yield name
+                finally:
+                    fcntl.lockf(lock, fcntl.LOCK_UN, 1, i)
+            if worker_state is not None or not busy:
+                return
+            todo = busy
+
+
+def _ensure_preallocated_table_files(directory: Path, key: str, data_key: str, want_s: int, want_d: int) -> tuple[Path, Path]:
+    """Idempotently pre-allocate sparse scale/data backing files for concurrent disjoint-stripe pwrite."""
+    s_path = directory / f"{key}.scale.bin"
+    d_path = directory / f"{key}.{data_key}.bin"
+    lock_p = directory / f".{key}.alloc.lock"
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    with lock_p.open("a+b") as lf:
+        if fcntl is not None:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            for p, want in ((s_path, want_s), (d_path, want_d)):
+                fd = os.open(str(p), os.O_CREAT | os.O_RDWR, 0o644)
+                try:
+                    if os.fstat(fd).st_size != want:
+                        if (directory / f"{key}.stripes" / "plan.json").exists():
+                            raise ValueError(f"{key}: partial stripe backing size changed")
+                        os.ftruncate(fd, want)
+                finally:
+                    os.close(fd)
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    return s_path, d_path
 
 
 def encode_tables(
@@ -571,43 +895,187 @@ def encode_tables(
     clock,
     chunk_store_cls,
     log,
+    *,
+    worker_state=None,
 ) -> bool:
     """Encode host-side n-gram lookup tables (e.g. PLE / Engram) into TABLE.parts/. Returns unique_leaf."""
     unique_leaf = len({k.split(".")[-2] for k in tables}) == len(tables)
     if a.table != "exact" and tables:
-        import numpy as np
-        from fitq.format.tables import encode_table_streamed, int6_rows, int8_rows, packed_rows
+        from fitq.format.tables import (
+            encode_table_streamed,
+            encode_table_stripe_to_files,
+            finalize_disk_table_record,
+            int8_rows,
+            packed_rows,
+            table_packed_row_bytes,
+        )
+        from fitq.format.writer import PrepackedRecord, pack_record, plan_sidecar_path, write_plan_sidecar
+        file_names = Names.of(st.record_names())
         tstore = chunk_store_cls("TABLE")
+        multi_gpu = bool(worker_state is not None or getattr(a, "expert_workers", False))
+        c = a.table_choice
+        from fitq.convert.runtime import direct_tables, low_disk
+        direct = [k for k in tables if direct_tables.eligible(a, arch, k, tstore.dir, table_key(k, unique_leaf))]
+        tables_all = tables
+        tables = [k for k in tables if k not in direct]
+        large_tables = [k for k in tables if is_striped_table(arch, k, c)]
+        small_tables = [k for k in tables if k not in set(large_tables)]
+        shared_small = ((len(small_tables) > 1 or bool(direct)) and (isinstance(c, CodeChoice) or c == "int8row") and multi_gpu)
+        encoded = 0
+        stripes_done_here = 0
         with clock.phase("rounding"):
-            for k in tables:
-                key = table_key(k, unique_leaf)
-                if (tstore.dir / f"{key}.pt").exists():
+            if direct:
+                log("--low-disk-noresume: interrupted direct tables may need re-encoding")
+            for k in _table_jobs(direct, tstore.dir, shared=multi_gpu and bool(direct), worker_state=worker_state,
+                                 lock_name=".direct-table-locks"):
+                path = low_disk.safe(tstore.dir / f"{table_key(k, unique_leaf)}.pt")
+                if path.exists():
                     continue
                 tstore.before()
-                c = a.table_choice
+                shape = tuple(map(int, arch.ck.shape(k)))
+                row_b = table_packed_row_bytes(shape[1], c)[1]
+                ranges = (_table_stripe_ranges(shape[0], row_b) if is_striped_table(arch, k, c)
+                          else [(0, shape[0])])
+                direct_tables.encode(path, Path(a.out), k, shape, c, _make_table_row_reader(arch, k, dev),
+                                     ranges, file_names, dev, snapshot=getattr(a, "format", None))
+                encoded += 1
+            # 1. Giant 2-D tables (>= 512 MiB packed): disk-backed row-sharded stripes across ALL GPUs (< 0.5 GiB RAM)
+            if large_tables:
+                from fitq.convert.runtime import stripes
+                plans = {}
+                stripe_items: list[tuple[str, str, int, int, int, int, int, str, Path, Path, Path]] = []
+                large_meta: list[tuple[str, str, int, int, str, Path, Path, Path]] = []
+                for k in large_tables:
+                    key = table_key(k, unique_leaf)
+                    pt_path = tstore.dir / f"{key}.pt"
+                    if pt_path.exists():
+                        if multi_gpu and not plan_sidecar_path(pt_path).exists():
+                            saved = torch.load(pt_path, map_location="cpu", weights_only=False)
+                            if not isinstance(saved, PrepackedRecord) or saved.name != k:
+                                raise ValueError(f"unexpected table part for {k}")
+                            write_plan_sidecar(pt_path, [saved], file_names)
+                            del saved
+                        continue
+                    sh = arch.ck.shape(k)
+                    R, d = int(sh[0]), int(sh[1])
+                    data_key, row_b = table_packed_row_bytes(d, c)
+                    s_path, d_path = _ensure_preallocated_table_files(tstore.dir, key, data_key, R * 2, R * row_b)
+                    s_dir = tstore.dir / f"{key}.stripes"
+                    s_dir.mkdir(parents=True, exist_ok=True)
+                    ranges = _table_stripe_ranges(R, row_b)
+                    identity = stripes.plan(s_dir, k, (R, d), c.describe() if isinstance(c, CodeChoice) else c,
+                                            (s_path, d_path), ranges)
+                    plans[k] = (identity, ranges, row_b)
+                    large_meta.append((k, key, R, d, data_key, s_path, d_path, s_dir))
+                    for s_idx, (r0, r1) in enumerate(ranges):
+                        stripe_items.append((k, key, R, d, s_idx, r0, r1, data_key, s_path, d_path, s_dir))
+                can_share_stripes = multi_gpu and hasattr(os, "pwrite")
+                if worker_state is None and stripe_items:
+                    log(f"tables: encoding {len(large_meta)} large table(s) ({len(stripe_items)} stripes total)")
+                readers: dict[str, object] = {}
+                role_lbl = "lead" if worker_state is None else "worker"
+                for k, key, R, d, s_idx, r0, r1, data_key, s_path, d_path, s_dir in _table_jobs(
+                    stripe_items, tstore.dir, shared=can_share_stripes, worker_state=worker_state,
+                    lock_name=".table-stripe-locks",
+                ):
+                    pt_path = tstore.dir / f"{key}.pt"
+                    identity = plans[k][0]
+                    if pt_path.exists() or stripes.receipt(s_dir, s_idx, (r0, r1), identity) is not None:
+                        continue
+                    tstore.before()
+                    t_st = time.time()
+                    if k not in readers:
+                        readers[k] = _make_table_row_reader(arch, k, dev)
+                    hashes = [hashlib.sha256(), hashlib.sha256()]
+                    encode_table_stripe_to_files(
+                        k, (R, d), r0, r1, readers[k], c,
+                        scale_path=s_path, data_path=d_path, role="table", device=dev, stripe_hashes=hashes,
+                    )
+                    stripes.receipt(s_dir, s_idx, (r0, r1), identity, [h.hexdigest() for h in hashes])
+                    stripes_done_here += 1
+                    n_tot_st = len(plans[k][1])
+                    n_done_st = sum(1 for _ in s_dir.glob("s*.done"))
+                    log(f"{role_lbl}: table {key} stripe {s_idx + 1}/{n_tot_st} ({n_done_st}/{n_tot_st} done, {time.time() - t_st:.1f}s)")
+                if worker_state is None:
+                    pending_large = [
+                        item for item in large_meta
+                        if not (tstore.dir / f"{item[1]}.pt").exists()
+                    ]
+                    t_fin = time.time()
+                    digests: dict[str, str] = {}
+                    if len(pending_large) > 1:
+                        from concurrent.futures import ThreadPoolExecutor
+
+                        def _digest_one(item):
+                            k_i, _key_i, R_i, _d_i, _dk_i, sp_i, dp_i, sd_i = item
+                            ident_i, rng_i, rb_i = plans[k_i]
+                            return k_i, stripes.checked_digest(sd_i, ident_i, rng_i, (sp_i, dp_i), (2, rb_i), R_i)
+
+                        with ThreadPoolExecutor(max_workers=min(len(pending_large), 4), thread_name_prefix="fitq-tbl-sha") as dpool:
+                            for k_i, dig_i in dpool.map(_digest_one, pending_large):
+                                digests[k_i] = dig_i
+                    for k, key, R, d, data_key, s_path, d_path, s_dir in pending_large:
+                        pt_path = tstore.dir / f"{key}.pt"
+                        identity, ranges, row_b = plans[k]
+                        pre_dig = digests.get(k)
+                        trec = finalize_disk_table_record(
+                            k, (R, d), c, scale_path=s_path, data_path=d_path, role="table", names=file_names,
+                            verified_digest=(
+                                (lambda _d=pre_dig: _d)
+                                if pre_dig is not None
+                                else (lambda _sd=s_dir, _id=identity, _rg=ranges, _sp=s_path, _dp=d_path, _rb=row_b, _R=R:
+                                      stripes.checked_digest(_sd, _id, _rg, (_sp, _dp), (2, _rb), _R))
+                            ),
+                        )
+                        tstore.save(key, trec)
+                        dp_tmp = tstore.dir / f"{key}.pt.diskparts.{os.getpid()}.tmp"
+                        dp_tmp.write_text(json.dumps([s_path.name, d_path.name]), encoding="utf-8")
+                        os.replace(dp_tmp, Path(str(pt_path) + ".diskparts.json"))
+                        if isinstance(trec, PrepackedRecord) and pt_path.is_file():
+                            write_plan_sidecar(pt_path, [trec], file_names)
+                        shutil.rmtree(s_dir, ignore_errors=True)
+                        del trec
+                        encoded += 1
+                    if pending_large:
+                        log(f"tables: verified & finalized {len(pending_large)} large table(s) in {time.time() - t_fin:.1f}s")
+
+            # 2. Regular/small tables (< 512 MiB packed): original per-table path
+            for k in _table_jobs(small_tables, tstore.dir, shared=shared_small, worker_state=worker_state):
+                key = table_key(k, unique_leaf)
+                pt_path = tstore.dir / f"{key}.pt"
+                if pt_path.exists():
+                    # A process can stop after committing a part but before its sidecar.
+                    if shared_small and not plan_sidecar_path(pt_path).exists():
+                        saved = torch.load(pt_path, map_location="cpu", weights_only=False)
+                        if not isinstance(saved, PrepackedRecord) or saved.name != k:
+                            raise ValueError(f"unexpected table part for {k}")
+                        write_plan_sidecar(pt_path, [saved], file_names)
+                        del saved
+                    continue
+                tstore.before()
                 sh = arch.ck.shape(k)
                 if len(sh) == 2:
-                    if k in arch.ck.blocks:
-                        blk_src = arch.ck.blocks[k]
-                        def _read_rows(r0: int, r1: int, _src=blk_src):
-                            return torch.from_numpy(_src.values(None, slice(r0, r1)))
-                    else:
-                        mm = arch.ck.memmap(k)
-                        dt = arch.ck.dtype(k)
-                        def _read_rows(r0: int, r1: int, _mm=mm, _dt=dt):
-                            t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
-                            return t.view(torch.bfloat16) if _dt == "BF16" else t
-                    trec = encode_table_streamed(k, (int(sh[0]), int(sh[1])), _read_rows, c, role="table", device=dev)
+                    trec = encode_table_streamed(
+                        k, (int(sh[0]), int(sh[1])), _make_table_row_reader(arch, k, dev), c,
+                        role="table", device=dev, prepack=True, names=file_names,
+                    )
                 else:
                     E = arch.ck.get(k).to(dev)
                     if isinstance(c, CodeChoice):   # packedrow
                         trec, _ = packed_rows(k, E, role="table", device=dev, choice=c, need_recon=False)
+                    elif c == "int8row":
+                        trec, _ = int8_rows(k, E, role="table")
                     else:
-                        trec, _ = (int8_rows if c == "int8row" else int6_rows)(k, E, role="table")
+                        raise ValueError(f"unsupported table mode {c!r} for {k}")
                     del E
+                    trec = pack_record(trec, file_names)
                 tstore.save(key, trec)
+                if isinstance(trec, PrepackedRecord) and pt_path.is_file():
+                    write_plan_sidecar(pt_path, [trec], file_names)
                 del trec
-        log(f"n-gram table: {len(tables)} shards as {a.table}")
+                encoded += 1
+        stripe_note = f", {stripes_done_here} row stripes encoded here" if stripes_done_here else ""
+        log(f"n-gram table: {len(tables_all)} shards as {a.table}, {encoded} encoded here{stripe_note}")
     return unique_leaf
 
 
@@ -645,7 +1113,6 @@ def assemble_and_write(
     trim,
     precision: dict,
     hsrc,
-    qual,
     clock,
     dev: str,
     t0: float,
@@ -663,7 +1130,7 @@ def assemble_and_write(
     on_head_done=None,
     on_done=None,
 ) -> None:
-    """Quantize ends (lm_head + embedding) if not precomputed, assemble metadata/sidecars, write model.fitq, and verify."""
+    """Quantize ends (lm_head + embedding) if not precomputed, assemble metadata/sidecars, write FITQ 2.0 checkpoint, and verify."""
     from fitq.convert.ends import convert_ends
     from fitq.convert.protect import table as protect_table
 
@@ -704,10 +1171,15 @@ def assemble_and_write(
                          else None),
                 model_sums=model_sums,                         # checkpoint matched checksum record
                 **({"trim": trim} if trim else {}),            # cut checkpoint marker
-                source_files=source_files_meta(a.model))       # source files copied beside model.fitq
-    if a.format in ("0.2", "1.0"):   # 1.0 = FITQ 1.0 header form
-        meta["snapshot"] = a.format
-    file_names = Names.of(st.record_names())   # SPEC §4.2.3: meta.names is always explicit in FITQ 1.0
+                source_files=source_files_meta(a.model))       # source files copied beside fitq_manifest.json
+    meta["snapshot"] = a.format
+    from fitq.convert.a8 import A8_BLOCK_SIZE_20
+    meta["a8_block_size"] = A8_BLOCK_SIZE_20
+    shard_gb = float(getattr(a, "shard_gb", 0.0) or 0.0)
+    if shard_gb < 0.0 or not math.isfinite(shard_gb):
+        raise SystemExit(f"--shard-gb {shard_gb!r}: must be a finite number >= 0")
+    shard_bytes = int(round(shard_gb * float(1 << 30))) if shard_gb > 0.0 else 0
+    file_names = Names.of(st.record_names())
     meta["names"] = file_names.as_dict()
     for line in protect_table(stats):   # --protect: what was protected, at what width, at what cost (estimate)
         log(f"protect: {line}")
@@ -718,7 +1190,7 @@ def assemble_and_write(
     if a.stop_before_write and dev != "cpu":   # release the GPU: the rest is disk and CPU (rerun with --device cpu)
         log("rounding complete; stopping before the write (exit 4): rerun the same command with --device cpu")
         sys.exit(4)
-    # Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE DirectWriter writes model.fitq.
+    # Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE DirectWriter writes output shards.
     _reclaim_pre_assembly_scratch(
         work=work,
         tdir=tdir,
@@ -738,20 +1210,43 @@ def assemble_and_write(
     with clock.phase("writing"):
         folder.mkdir(parents=True, exist_ok=True)
         src_files = dict(meta["source_files"])   # model's own files, copied byte-exact from source directory
-        if a.format == "1.0":   # SPEC §4.2.1: stats leave the 1.0 header for the sidecar, listed in meta.source_files
-            stats_extra = None
-            if getattr(a, "text", None):
-                tman = Path(a.text) / "manifest.json"
-                if tman.is_file():
-                    try:
-                        dh = json.loads(tman.read_text(encoding="utf-8")).get("calib_doc_hashes")
-                        if isinstance(dh, list) and dh:
-                            stats_extra = {"calib_doc_hashes": sorted({str(x) for x in dh if isinstance(x, str) and x})}
-                    except Exception:
-                        pass
-            meta["source_files"] = dict(
-                src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"), extra=stats_extra)}
+        v2_config_bytes: bytes | None = None
+        if "config.json" in src_files:
+            v2_config_bytes = render_config_with_quantization_config(
+                (Path(a.model) / "config.json").read_bytes(),
+                snapshot=a.format,
+                manifest=MANIFEST_NAME,
             )
+            src_files["config.json"] = {
+                "bytes": len(v2_config_bytes),
+                "sha256": hashlib.sha256(v2_config_bytes).hexdigest(),
+            }
+            meta["source_files"] = dict(src_files)
+
+        def _publish_source_files() -> None:
+            if v2_config_bytes is None:
+                copy_source_files(a.model, folder, src_files)
+            else:
+                non_cfg = {k: v for k, v in src_files.items() if k != "config.json"}
+                from fitq.convert.runtime.atomic import atomic_write_bytes
+
+                copy_source_files(a.model, folder, non_cfg)
+                atomic_write_bytes(folder / "config.json", v2_config_bytes)
+                check_source_files({"source_files": src_files}, str(folder), folder)
+
+        stats_extra = None
+        if getattr(a, "text", None):
+            tman = Path(a.text) / "manifest.json"
+            if tman.is_file():
+                try:
+                    dh = json.loads(tman.read_text(encoding="utf-8")).get("calib_doc_hashes")
+                    if isinstance(dh, list) and dh:
+                        stats_extra = {"calib_doc_hashes": sorted({str(x) for x in dh if isinstance(x, str) and x})}
+                except Exception:
+                    pass
+        meta["source_files"] = dict(
+            src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"), extra=stats_extra)}
+        )
         files = [work / "layers" / f"L{l:03d}.pt" for l in todo]
         if ends_too and arch.has_mtp and mtp_choice is not None:
             files.append(work / "layers" / "MTP.pt")
@@ -766,7 +1261,7 @@ def assemble_and_write(
                 low_disk=bool(getattr(a, "low_disk", False)),
                 keep_work=bool(a.keep_work),
                 partial=bool(partial),
-                save_orig=bool(a.save_orig),
+                save_orig=False,
                 fingerprint=bool(a.fingerprint),
                 free_bytes_override=free_bytes_override,
                 same_fs_override=same_fs_override,
@@ -778,7 +1273,6 @@ def assemble_and_write(
                 return set()
             log(_format_low_disk_warning(free_b, planned_bytes))
             layers_root = (work / "layers").resolve()
-            reuse_res = Path(a.write_reuse).resolve() if a.write_reuse else None
             out_set: set[Path] = set()
             for p in files + tparts:
                 try:
@@ -787,32 +1281,15 @@ def assemble_and_write(
                     continue
                 if pres == layers_root or not pres.is_relative_to(layers_root):
                     continue
-                if reuse_res is not None and pres == reuse_res:
-                    continue
                 out_set.add(p)
             return out_set
 
-        def records_out():
-            """Every record of the file, same sequence on every call; raises if a checkpoint tensor would be missing."""
-            names_done = set()
-            for f in files:
-                d = torch.load(f, weights_only=False)
-                for r in d["records"]:
-                    names_done.add(getattr(r, "name", None))
-                    yield r
-                del d
-            for r in ends["records"]:
-                names_done.add(getattr(r, "name", None))
-                yield r
-            if ends_too and a.table != "exact":
-                for k in tables:
-                    names_done.add(k)
-                    yield torch.load(work / "layers" / "TABLE.parts" / f"{table_key(k, tbl_unique_leaf)}.pt",
-                                     weights_only=False)
-            yield from exact_records(names_done)
+        from fitq.convert.vision_cache import PreQuantizedVisionIndex, VisionRecordCache
+        vision_cache = VisionRecordCache(file_names, spill_dir=tdir / ".vision_cache")
+        pre_vision = PreQuantizedVisionIndex(work / "layers" / "VISION.parts", sig=sig, mode=a.vision)
 
         def main_records(file_names_fn):
-            """--write-procs > 1: records_out() without the work-directory files (WritePool handles file sources)."""
+            """--write-procs > 1: records outside the work-directory files (WritePool handles file sources)."""
             yield from ends["records"]
             names_done = set(file_names_fn()) | {getattr(r, "name", None) for r in ends["records"]} | (
                 set(tables) if tparts else set())
@@ -820,36 +1297,63 @@ def assemble_and_write(
 
         def exact_records(names_done):
             # Every checkpoint tensor is accounted for: quantised (records), or exact by its role
+            vision_rots = None
             for k in sorted(arch.ck.map):
                 role, kind = st.classify(k)
                 if a.mtp == "omit" and role in ("mtp", "mtp_experts", "mtp_fc"):
                     continue   # --mtp omit: all mtp.* tensors omitted (external drafter; 0 MTP tensors written)
                 if a.vision == "omit" and role == "vision":
                     continue   # --vision omit: all vision-tower tensors omitted (text-only file)
-                if a.mtp == "asshipped" and role in ("mtp", "mtp_experts", "mtp_fc"):
-                    kind = "exact"   # --mtp asshipped: the MTP block as shipped (per-expert tensors too)
+                if a.mtp in ("asshipped", "exact") and role in ("mtp", "mtp_experts", "mtp_fc"):
+                    kind = "exact"   # --mtp exact / asshipped: the MTP block as shipped (per-expert tensors too)
                 if role == "table":
                     kind = a.table
                 if role_choice.get(role) == "exact" or k in prot_exact or f"{k}.weight" in prot_exact:
                     kind = "exact"   # --role-code ROLE=exact / --protect: tensor as shipped (not rounded in layers)
                 if partial:   # a layer set: exact tensors of those layers (+ with --with-ends everything outside them)
-                    mm = st.layer_re.match(k)
-                    outside = not mm or (a.with_ends and role in ("table", "table_const"))
-                    if outside and not a.with_ends:
-                        continue
-                    if not outside and (int(mm.group(1)) not in todo or kind != "exact"):
+                    if _skip_partial_tensor(
+                        k, role, kind, layer_re=st.layer_re, todo=todo, with_ends=bool(a.with_ends),
+                    ):
                         continue
                 if kind == "exact":
                     if k in names_done:
                         continue
                     names_done.add(k)
                     if role == "vision" and a.vision != "exact":
-                        yield vision_record(k, arch.ck.get(k), a.vision)
+                        if k in vision_cache:
+                            yield from vision_cache.get(
+                                k, verify_bytes=(not w.verify_prepacked), consume=True,
+                            )
+                        else:
+                            raw_v = pre_vision.pop(k)
+                            if raw_v is None:
+                                if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
+                                    from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
+                                    vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
+                                    vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
+                                raw_v = vision_records(
+                                    k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
+                                )
+                            yield from vision_cache.store(k, raw_v)
                     else:
+                        exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role
+                        stream = _exact_stream(arch.ck, k, exact_role)
+                        if stream is not None:
+                            yield stream
+                            continue
+                        t_exact = arch.ck.get(k)
+                        if (
+                            hasattr(arch.ck, "blockfp")
+                            and arch.ck.blockfp(k) is not None
+                            and t_exact.dtype == torch.float32
+                        ):
+                            t_bf16 = t_exact.to(torch.bfloat16)
+                            if bool(torch.isfinite(t_bf16).all()):
+                                t_exact = t_bf16
                         yield ExactTensor(
                             name=k,
-                            tensor=arch.ck.get(k),
-                            role="mtp" if role in ("mtp_experts", "mtp_fc") else role,
+                            tensor=t_exact,
+                            role=exact_role,
                         )
                 elif role in ("experts", "mtp_experts"):
                     continue    # fused / per-expert source tensors: stored per expert, gate and up stacked
@@ -858,113 +1362,187 @@ def assemble_and_write(
                       and not (role == "head" and arch.tied)):
                     raise RuntimeError(f"checkpoint tensor {k} (role {role}, kind {kind}) was not written")
 
+        from fitq.convert.runtime import low_disk
+        journaled = low_disk.active(work, sig, getattr(a, "low_disk", False) and not
+                                    (partial or a.keep_work or a.fingerprint))
+        if not journaled and verify_prepacked and state.get("phase") == "write" and not (folder / MANIFEST_NAME).exists():
+            # Clean up uncommitted partial shards/index left if an earlier run crashed mid-DirectWriter.finish().
+            from fitq.format.writer import find_existing_checkpoint_files
+
+            for stale_out in find_existing_checkpoint_files(folder):
+                if stale_out.name != MANIFEST_NAME and stale_out.is_file():
+                    stale_out.unlink(missing_ok=True)
         # Written once (no spool): prepacked sources skip pass-1 payload read & double pack/hash; verify_prepacked=False
         # trusts records just packed by save_prepacked_source in this process, while resumed runs re-verify disk blobs.
-        w = DirectWriter(out, file_names, reuse=a.write_reuse, verify_prepacked=verify_prepacked)
+        w = DirectWriter(
+            out, file_names, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes, defer_exact_hash=True,
+        )
         t_w = time.time()
         if a.write_procs is None:   # default: 12 processes x 2 threads, fewer when fewer cores are available
+            from fitq.convert.runner import available_host_ram_bytes
             ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
             a.write_procs = min(12, ncores // 2)
             a.write_procs, a.write_threads = (a.write_procs, 2) if a.write_procs > 1 else (1, 1)
+            log(f"write pool default: {a.write_procs} processes x {a.write_threads} threads on {ncores} cores "
+                f"({available_host_ram_bytes() / 2 ** 30:.0f} GiB host RAM available)")
         wstats = None
-        if a.write_procs == 1:
-            for r in records_out():
-                w.plan(r)
-            log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
-            try:
-                w.begin(meta)
+        try:
+            if journaled:
+                ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+                j_workers = max(1, min(int(a.write_procs or 1), int(ncores)))
+                log(f"--low-disk-noresume mode active: shard-batched journaled assembly ({j_workers} worker(s))")
+                journal = low_disk.Journal(work, folder, sig)
+                w.verify_prepacked = True
+                names = set()
+                for f in files + tparts:
+                    names.update(journal.plan(w, f))
+                w.plan_many(main_records(lambda: names), workers=j_workers)
                 try:
-                    deletable = _resolve_deletable_sources(int(w.total))
-                except InsufficientDiskError:
+                    _publish_source_files()
+                    w.begin(meta, journal=journal)
+                    if not journal.ready:
+                        journal.transfer(w, workers=j_workers)
+                        journal.put_inline_many(w, files + tparts, workers=j_workers)
+                        w.put_many(main_records(lambda: names), workers=j_workers)
+                        w.finish()
+                finally:
                     w.abort()
-                    w.tmp.unlink(missing_ok=True)
-                    raise
-                copy_source_files(a.model, folder, src_files)
+            elif a.write_procs == 1:
+                from fitq.format.writer import plan_file, put_file
+
+                planned_files = {}
                 names_done = set()
                 for f in files:
-                    d = torch.load(f, weights_only=False)
-                    for r in d["records"]:
-                        names_done.add(getattr(r, "name", None))
-                        w.put(r)
-                    del d
-                    if f in deletable:
-                        w._f.flush()
-                        _unlink_source_with_sidecars(f)
+                    planned_files[f], attrs = plan_file(w, f)
+                    names_done.update(attrs)
                 for r in ends["records"]:
+                    w.plan(r)
                     names_done.add(getattr(r, "name", None))
-                    w.put(r)
-                if ends_too and a.table != "exact":
-                    for k, tp in zip(tables, tparts):
-                        names_done.add(k)
-                        w.put(torch.load(tp, weights_only=False))
-                        if tp in deletable:
-                            w._f.flush()
-                            _unlink_source_with_sidecars(tp)
-                for r in exact_records(names_done):
-                    w.put(r)
-                w.finish()
-            finally:
-                w.abort()
-        else:
-            ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-            if a.write_procs * a.write_threads > ncores:
-                raise SystemExit(f"--write-procs {a.write_procs} x --write-threads {a.write_threads} > the {ncores} cores "
-                                 f"this process may use")
-            try:
-                with WritePool(w, files + tparts, a.write_procs, a.write_threads) as pool:
-                    pool.plan(main_records)
-                    log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s, {a.write_procs} "
-                        f"processes x {a.write_threads} threads)")
-                    log(f"write pool {pool.summary('plan')}")
+                for k, tp in zip(tables, tparts):
+                    planned_files[tp], _ = plan_file(w, tp)
+                    names_done.add(k)
+                # exact_records adds each yielded key. Keep the write pass independent.
+                w.plan_many(exact_records(names_done.copy()))
+                log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
+                try:
                     w.begin(meta)
+                    planned_out_b = int(w.total) + sum(int(s["bytes"]) for s in w.shards_meta)
                     try:
-                        deletable = _resolve_deletable_sources(int(w.total))
+                        deletable = _resolve_deletable_sources(planned_out_b)
                     except InsufficientDiskError:
                         w.abort()
                         w.tmp.unlink(missing_ok=True)
+                        for stmp in w.shard_tmps:
+                            stmp.unlink(missing_ok=True)
                         raise
-                    copy_source_files(a.model, folder, src_files)
-                    pool.put(main_records, delete_sources=(deletable if deletable else False))
-                    log(f"write pool {pool.summary('put')}")
-                    wstats = pool.stats
-                w.finish()
-            finally:
-                w.abort()
+                    _publish_source_files()
+                    if deletable:
+                        # Use the same verified, fsynced source writes and space checks
+                        # as the pool. Preserve the serial pass-one tensor order.
+                        from fitq.format.disk_credits import disk_waves
+                        from fitq.format.writer import _put_source
+
+                        sources = files + tparts
+                        by_index = [planned_files[f] for f in sources]
+                        remove = {i for i, f in enumerate(sources) if f in deletable}
+                        for wave in disk_waves(w, sources, by_index, remove, [0] * len(sources), 0, 1):
+                            i = wave[0]
+                            plan = {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n], w.shard_map[n])
+                                    for n in by_index[i]}
+                            for name in _put_source(sources[i], w.shard_tmps, w.base, plan, {}, w.names, True, i in remove):
+                                w.put_done(name)
+                    else:
+                        for f in files:
+                            put_file(w, f, planned_files[f])
+                    for r in ends["records"]:
+                        w.put(r)
+                    if not deletable:
+                        for tp in tparts:
+                            put_file(w, tp, planned_files[tp])
+                    w.put_many(exact_records(names_done))
+                    w.finish()
+                finally:
+                    w.abort()
+            else:
+                ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+                if a.write_procs * a.write_threads > ncores:
+                    raise SystemExit(f"--write-procs {a.write_procs} x --write-threads {a.write_threads} > the {ncores} cores "
+                                     f"this process may use")
+                try:
+                    with WritePool(w, files + tparts, a.write_procs, a.write_threads) as pool:
+                        pool.plan(main_records)
+                        log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s, {a.write_procs} "
+                            f"processes x {a.write_threads} threads)")
+                        log(f"write pool {pool.summary('plan')}")
+                        w.begin(meta)
+                        planned_out_b = int(w.total) + sum(int(s["bytes"]) for s in w.shards_meta)
+                        try:
+                            deletable = _resolve_deletable_sources(planned_out_b)
+                        except InsufficientDiskError:
+                            w.abort()
+                            w.tmp.unlink(missing_ok=True)
+                            for stmp in w.shard_tmps:
+                                stmp.unlink(missing_ok=True)
+                            raise
+                        _publish_source_files()
+                        pool.put(main_records, delete_sources=(deletable if deletable else False))
+                        log(f"write pool {pool.summary('put')}")
+                        wstats = pool.stats
+                    w.finish()
+                finally:
+                    w.abort()
+        finally:
+            pre_vision.close()
+            vision_cache.close()
     clock.progress(complete=not partial)
+    if not partial:
+        try:
+            from fitq.convert.model_card import write_model_card
+
+            mc_path = write_model_card(folder, source_model_dir=Path(a.model))
+            if mc_path is not None:
+                log(f"wrote model card: {mc_path.name}")
+        except Exception as exc:
+            log(f"WARNING: failed to write auto-generated README.md: {exc}")
     if on_done is not None:
         on_done()
-    if w.reuse is not None:
-        pooled = sum(s.get("reused", 0) for s in (wstats if a.write_procs > 1 else {}).get("put", []))
-        log(f"write reuse: {w.reuse.hits} records ({w.reuse.bytes / 1e9:.3f} GB) copied from {w.reuse.ref} in this "
-            f"process; {pooled} in the pool processes")
-    log(f"wrote {folder}: {WEIGHTS_NAME} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
+    if w.shards_meta:
+        tot_out_b = out.stat().st_size + sum(int(s["bytes"]) for s in w.shards_meta)
+        out_label = out.name
+        log(f"wrote {folder}: {out_label} + {len(w.shards_meta)} shard(s) ({tot_out_b / 1e9:.3f} GB total) "
+            f"+ {len(meta['source_files'])} model files")
+    else:
+        log(f"wrote {folder}: {out.name} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
     log(clock.summary())
+    from fitq.convert.runtime.preflight import collect_toolchain_metadata
     atomic_write_json(work / "run.json", dict(
         converter=converter_version(), deploy=deploy_record(), host=platform.node(),
+        toolchain=collect_toolchain_metadata(),
         gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None, seconds_this_job=time.time() - t0,
         write_procs=a.write_procs, write_threads=a.write_threads if a.write_procs > 1 else None,
         write_pool=wstats if a.write_procs > 1 else None,
-        paths=dict(model=a.model, text=a.text, text_legacy=a.text_legacy, coverage=a.coverage, hout=a.hout or
+        paths=dict(model=a.model, text=a.text, coverage=a.coverage, hout=a.hout or
                    (str(work / "hout") if hsrc is not None and not getattr(a, "hout_legacy", None) else getattr(a, "hout_legacy", None)), out=str(out),
                    work=str(work), transient=str(tdir)),
-        clock=clock.d, stats=state["stats"] | ends["stats"], quality=qual.summary(), pipeline=a.pipeline,
+        clock=clock.d, stats=state["stats"] | ends["stats"], quality={}, pipeline=a.pipeline,
         capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
     _cleanup_work_after_verify(
         out, folder, work, tdir,
-        keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.save_orig or a.fingerprint),
+        keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.fingerprint),
         log=log,
     )
 
 
 def _cleanup_work_after_verify(out: Path, folder: Path, work: Path, tdir: Path | None = None,
                                keep_work: bool = False, log=print) -> bool:
-    """Verify final model.fitq is readable and complete, then remove the work directory unless keep_work is True.
+    """Verify final FITQ 2.0 checkpoint is readable and complete, then remove the work directory unless keep_work is True.
     Never removes work if verification fails, if work contains folder, or if keep_work is True. Returns True if removed."""
     if keep_work:
         return False
-    if not out.is_file() or out.stat().st_size < 16:
+    target = (out / "fitq_manifest.json") if out.is_dir() else out
+    if not target.is_file() or target.stat().st_size < 16:
         raise RuntimeError(f"{out}: post-write verification failed (missing or truncated); work dir {work} retained")
-    with fitq_read(out) as verified:
+    with fitq_read(target) as verified:
         if not verified.tensors:
             raise RuntimeError(f"{out}: post-write verification failed (0 tensors); work dir {work} retained")
     wres, fres = work.resolve(), folder.resolve()

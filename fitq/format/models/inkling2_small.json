@@ -316,7 +316,7 @@
   "protect": {
     "share_min": 0.99,
     "floor_bits": 4,
-    "source": "FITQ 1.0 MoE default"
+    "source": "FITQ MoE default"
   },
   "verified": true,
   "tp_sharding": {

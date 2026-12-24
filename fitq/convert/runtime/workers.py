@@ -182,7 +182,6 @@ class RunRole(str, Enum):
     LEAD_ROUND_FROM = "lead_round_from"
     LEAD_DENSE_ONLY = "lead_dense_only"
     WORKER = "worker"
-    SWAP_VERIFY = "swap_verify"
 
 
 class RunPhase(str, Enum):
@@ -218,8 +217,6 @@ WORKER_EXIT_PHASES = frozenset({
 def resolve_run_role(a) -> RunRole:
     """Resolve the converter's single explicit RunRole from parsed CLI args."""
     if getattr(a, "worker", False):
-        if getattr(a, "swap_verify", None) is not None:
-            return RunRole.SWAP_VERIFY
         return RunRole.WORKER
     if getattr(a, "record_to", None):
         return RunRole.LEAD_RECORD
@@ -291,15 +288,62 @@ def claim_file(p: Path) -> bool:
 WORKERS_DIR = "workers"   # <work>/workers/<host>.<pid>.json: the run's --worker processes (the pipelined lead's rule)
 
 
+_PCIE_ROOT_CACHE: str | None = None
+
+
+def parse_pcie_root_from_sysfs(real_path: str) -> str:
+    """Extract the upstream PCIe root-bus/root-port identifier from a resolved ``/sys/devices/pci...`` path."""
+    parts = [p for p in str(real_path).split("/") if p]
+    for i, seg in enumerate(parts):
+        if seg.startswith("pci") and ":" in seg:
+            if i + 2 < len(parts):
+                return f"{seg}/{parts[i + 1]}"
+            return seg
+    return ""
+
+
+def gpu_pcie_root_group(dev: int = 0) -> str:
+    """Return this process's CUDA GPU upstream PCIe root port (e.g. ``'pci0000:00/0000:00:02.0'``), or ``''``."""
+    global _PCIE_ROOT_CACHE
+    if dev == 0 and _PCIE_ROOT_CACHE is not None:
+        return _PCIE_ROOT_CACHE
+    root = ""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            p = torch.cuda.get_device_properties(int(dev))
+            dom = int(getattr(p, "pci_domain_id", 0))
+            bus = int(getattr(p, "pci_bus_id", -1))
+            slot = int(getattr(p, "pci_device_id", -1))
+            if bus >= 0 and slot >= 0:
+                sysfs = Path(f"/sys/bus/pci/devices/{dom:04x}:{bus:02x}:{slot:02x}.0")
+                if sysfs.exists():
+                    root = parse_pcie_root_from_sysfs(os.path.realpath(sysfs))
+    except Exception:
+        root = ""
+    if dev == 0:
+        _PCIE_ROOT_CACHE = root
+    return root
+
+
 def worker_beat(work: Path, t_start: float) -> None:
-    """A --worker's registry entry {host, pid, start, t_start, t_active}: written when it starts and whenever it claims
-    or saves work (t_active = now), atomically (tmp + rename)."""
+    """A --worker's registry entry {host, pid, start, t_start, t_active, pcie_root}: written atomically."""
     d = Path(work) / WORKERS_DIR
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{platform.node()}.{os.getpid()}.json"
     tmp = p.with_name(f"{p.name}.tmp")
-    tmp.write_text(json.dumps({"host": platform.node(), "pid": os.getpid(), "start": proc_start(os.getpid()),
-                               "t_start": t_start, "t_active": time.time()}))
+    rec = {
+        "host": platform.node(),
+        "pid": os.getpid(),
+        "start": proc_start(os.getpid()),
+        "t_start": t_start,
+        "t_active": time.time(),
+    }
+    pcie_root = gpu_pcie_root_group()
+    if pcie_root:
+        rec["pcie_root"] = pcie_root
+    tmp.write_text(json.dumps(rec))
     os.replace(tmp, p)
 
 
@@ -377,34 +421,70 @@ def save_part(path: Path, obj) -> str:
     the lead may be reading it. 'saved' | 'same' (another process saved it first, same content: this copy dropped) |
     'conflict' (saved first with DIFFERENT content: the first one stays; <path>.conflict.json records it)."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    torch.save(obj, tmp)
     try:
-        os.link(tmp, path)
-    except FileExistsError:
-        tmp.unlink()
-        if same_obj(obj, torch.load(path, map_location="cpu", weights_only=False)):
-            return "same"
-        rec = path.with_name(path.name + ".conflict.json")
-        rec.write_text(json.dumps({"kept": "the first copy linked in", "dropped_by":
-                                   {"host": platform.node(), "pid": os.getpid()}}))
-        return "conflict"
-    tmp.unlink()
-    return "saved"
+        torch.save(obj, tmp)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            tmp.unlink(missing_ok=True)
+            if same_obj(obj, torch.load(path, map_location="cpu", weights_only=False)):
+                return "same"
+            rec = path.with_name(path.name + ".conflict.json")
+            rec.write_text(json.dumps({"kept": "the first copy linked in", "dropped_by":
+                                       {"host": platform.node(), "pid": os.getpid()}}))
+            return "conflict"
+        tmp.unlink(missing_ok=True)
+        return "saved"
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def save_dense_task(p: Path, hres: dict) -> None:
-    """--pipeline: a captured layer's dense task (<transient>/capture/L###.dense.pt = {'hres': HessianHooks.result()},
-    host fp32 tensors and plain dicts, pickled exactly), written atomically next to its expert calls."""
-    torch.save({"hres": hres}, p.with_name(p.name + ".tmp"))
-    os.replace(p.with_name(p.name + ".tmp"), p)
+    """--pipeline: a captured layer's dense task (<transient>/capture/L###.dense.pt), packing bit-exact symmetric
+    2D H_in matrices as upper triangles (2x smaller & faster) and written atomically next to its expert calls."""
+    from fitq.convert.hout import pack_sym_triu
+
+    h_raw = hres.get("H") or {}
+    h_triu, h_dim, h_full = {}, {}, {}
+    for k, H in h_raw.items():
+        H_cpu = H.detach().cpu() if isinstance(H, torch.Tensor) else H
+        if (isinstance(H_cpu, torch.Tensor) and H_cpu.dim() == 2 and H_cpu.shape[0] == H_cpu.shape[1]
+                and torch.equal(H_cpu, H_cpu.T)):
+            h_triu[k] = pack_sym_triu(H_cpu)
+            h_dim[k] = int(H_cpu.shape[0])
+        else:
+            h_full[k] = H_cpu
+    payload = {k: v for k, v in hres.items() if k != "H"}
+    payload["H"] = h_full
+    if h_triu:
+        payload["H_triu"] = h_triu
+        payload["H_dim"] = h_dim
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    try:
+        torch.save({"hres": payload}, tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_dense_task(p: Path) -> dict | None:
     """The hres of a dense task; None when the file is gone (the layer was assembled, or the task was never written)."""
+    from fitq.convert.hout import unpack_sym_triu
+
     try:
-        return torch.load(p, weights_only=False)["hres"]
+        hres = torch.load(p, weights_only=False)["hres"]
     except FileNotFoundError:
         return None
+    if "H_triu" in hres:
+        H_map = dict(hres.get("H") or {})
+        dims = hres.get("H_dim") or {}
+        for k, triu in hres["H_triu"].items():
+            H_map[k] = unpack_sym_triu(triu, int(dims[k]))
+        hres = {k: v for k, v in hres.items() if k not in ("H_triu", "H_dim")}
+        hres["H"] = H_map
+    return hres
 
 
 RECORDING = "recording.json"   # --record-to: {format, inputs, converter, layers: {L###: {coverage, calls, ...}}}

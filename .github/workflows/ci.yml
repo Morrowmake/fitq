@@ -26,18 +26,18 @@ jobs:
           pip install numpy safetensors "transformers>=4.45,<6" huggingface_hub xxhash pytest
           pip install --no-deps -e .
 
-      - name: Verify C99 reference decoder and 19 spec vectors
+      - name: Verify FITQ 2.0 C99 reference decoder and spec vectors
         run: |
-          python check_spec.py FORMAT.md
-          if python check_spec.py --plant-fault FORMAT.md; then
-            echo "ERROR: planted fault unexpectedly passed" >&2
+          python check_spec_20.py
+          if python check_spec_20.py --plant-fault; then
+            echo "ERROR: FITQ 2.0 planted fault unexpectedly passed" >&2
             exit 1
           fi
 
-      - name: Verify independent Python reader (reader2)
+      - name: Verify independent Python reader (reader2) — FITQ 2.0
         run: |
-          python reader2/fitq_golden.py --vectors FORMAT.md
-          python reader2/fitq_golden.py --check vectors/EXPECTED.json
+          python reader2/fitq_golden.py --vectors-v2 FORMAT.md
+          python reader2/fitq_golden.py --check vectors_v2/EXPECTED.json
 
       - name: Run CPU unit test suite
         env:

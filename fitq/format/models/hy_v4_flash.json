@@ -153,11 +153,7 @@
  },
  "rounding": {
   "onesided": [],
-  "shared_expert_inputs": [
-   "mlp.shared_experts.gate_proj",
-   "mlp.shared_experts.up_proj",
-   "mlp.routed_expert_down_proj"
-  ]
+  "shared_expert_inputs": []
  },
  "engine_groups": [
   [
@@ -255,6 +251,7 @@
   "host_table": {
    "has_ple": true,
    "layer_ids_key": "engram_layer_ids",
+   "layer_id_offset": -1,
    "skip_prefixes": [
     "engram_layer.multi_head_embedding.embedding.weight",
     "engram_layer.lookup_table"

@@ -58,7 +58,7 @@ def _all_family_modules() -> list[str]:
 def test_tp_sharding_completeness_across_all_models_and_families():
     """Every linear_roles entry in all models/*.json is classified via declarative tp_sharding / hadamard.py."""
     from fitq.convert import settings
-    from fitq.convert.arch import _FAMILY_CLASSES
+    from fitq.convert.families import _FAMILY_CLASSES
     from fitq.convert.settings import CODE_PATHS, discover_family_code_paths
     from fitq.format.hadamard import Rotations, is_tp_col_sharded, is_tp_row_sharded
 
@@ -95,7 +95,7 @@ def test_tp_sharding_completeness_across_all_models_and_families():
 
     assert checked_roles > 0
     assert not unclassified, f"Unclassified linear_roles across models/*.json: {unclassified}"
-    assert {"qwen35", "decoder", "glm5n", "inkling2_loop", "inkling2_small", "deepseek_v41", "ergo", "glimmer", "qwen4x"}.issubset(
+    assert {"qwen35", "decoder", "glm5n", "inkling2_loop", "inkling2_small", "deepseek_v41", "ergo", "qwen4x"}.issubset(
         seen_code_paths
     )
 
@@ -116,34 +116,24 @@ def test_tp_sharding_completeness_across_all_models_and_families():
 
 # ---------------------------------------------------------------------------------------------------- 2. Code-table
 def test_code_table_effort_completeness_dense_and_routed():
-    """All 7 canonical FITQ codes resolve cleanly through resolve_effort() for dense and routed-MoE roles."""
+    """All canonical FITQ 2.0 codes resolve cleanly through resolve_effort() for dense and routed-MoE roles."""
     from fitq.convert.widthmap import MOE_KEEP_CODES, apply_moe_keep
-    from fitq.format.codes import ASYM_MAX_EFFORT, FITQ10_NEW_CODES, CodeChoice, resolve_effort
+    from fitq.format.codes import ASYM_MAX_EFFORT, CODES_20, CodeChoice, resolve_effort
 
-    expected_codes = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
-    assert tuple(FITQ10_NEW_CODES) == expected_codes
-    assert set(ASYM_MAX_EFFORT.keys()) == set(expected_codes)
-    assert MOE_KEEP_CODES == frozenset({"t3p5", "t4", "t5", "t6"})
+    expected_codes = tuple(CODES_20.keys())
+    assert expected_codes
+    assert set(expected_codes).issubset(set(ASYM_MAX_EFFORT.keys()))
+    assert {"fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"}.issubset(MOE_KEEP_CODES)
 
     for code in expected_codes:
         eff_2x = resolve_effort(code, "2x")
         assert isinstance(eff_2x, str) and eff_2x
         dense_c = CodeChoice(code, eff_2x)
         routed_c = apply_moe_keep(dense_c, 512)
-
-        if code == "t2":
-            assert dense_c.keep == 2048 and dense_c.end == "constrained"
-            assert routed_c.keep == 2048 and routed_c.end == "constrained"
-        elif code == "t2p5":
-            assert dense_c.keep == 1024 and dense_c.end == "constrained"
-            assert routed_c.keep == 1024 and routed_c.end == "constrained"
-        elif code == "t3":
-            assert dense_c.keep == 512 and dense_c.end == "constrained"
-            assert routed_c.keep == 512 and routed_c.end == "constrained"
-        else:
-            # t3p5..t6: dense <= 1024, routed capped <= 512
-            assert dense_c.keep <= 1024 and dense_c.keep == 1024
-            assert routed_c.keep <= 512 and routed_c.keep == 512
+        assert dense_c.end == "constrained"
+        assert routed_c.end == "constrained"
+        if code in MOE_KEEP_CODES:
+            assert routed_c.keep <= 512
 
         # Value-equality batch_key() groups distinct CodeChoice instances with identical resolved parameters
         dense_dup = CodeChoice(code, eff_2x)
@@ -151,7 +141,7 @@ def test_code_table_effort_completeness_dense_and_routed():
         assert dense_dup.quantizer(f"{code}_a").batch_key() == dense_c.quantizer(f"{code}_b").batch_key()
 
     # Planted-fault RED control: distinct keep levels MUST NOT share a batch_key
-    c_1024 = CodeChoice("t4", "1x")
+    c_1024 = CodeChoice("fq4", "keep1024")
     c_512 = apply_moe_keep(c_1024, 512)
     assert c_1024.quantizer("dense").batch_key() != c_512.quantizer("routed").batch_key()
 
@@ -159,10 +149,9 @@ def test_code_table_effort_completeness_dense_and_routed():
 # ---------------------------------------------------------------------------------------------------- 3. FP32 contract
 def test_fp32_preservation_contract_all_families():
     """Qwen35Arch/DecoderArch and every custom family preserve FP32 on A_log, dt_bias, e_score_correction_bias."""
-    from fitq.convert.arch import DecoderArch, Qwen35Arch
+    from fitq.convert.families import DecoderArch, Qwen35Arch
     from fitq.convert.families.deepseek_v41 import DeepSeekV41Arch
     from fitq.convert.families.ergo import ErgoArch
-    from fitq.convert.families.glimmer import MuseGlimmerArch
     from fitq.convert.families.glm5n import Glm5NextArch
     from fitq.convert.families.inkling2 import Inkling2LoopArch, Inkling2SmallArch
     from fitq.convert.families.qwen4x import Qwen4ExpArch
@@ -212,7 +201,6 @@ def test_fp32_preservation_contract_all_families():
         Inkling2SmallArch,
         DeepSeekV41Arch,
         ErgoArch,
-        MuseGlimmerArch,
         Qwen4ExpArch,
     )
     probe_p = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
@@ -294,7 +282,7 @@ def _make_packed_experts(kind: str, E: int, I: int, D: int, seed: int) -> tuple[
 @pytest.mark.parametrize("kind", ["mxfp4", "nvfp4"])
 def test_packed_blockfp_and_cpu_offload_composition_bit_exact(kind: str):
     """PackedBlockFP (MXFP4 + NVFP4) MoE layer with --offload-experts always is bit-identical to never (0 bit diffs)."""
-    from fitq.convert.arch import Qwen35Arch, _route_softmax_f32
+    from fitq.convert.families import Qwen35Arch, _route_softmax_f32
 
     dev = _test_device()
     dtype = torch.bfloat16
@@ -446,20 +434,48 @@ def test_packed_blockfp_and_cpu_offload_composition_bit_exact(kind: str):
 
 
 # ---------------------------------------------------------------------------------------------------- 5. Tool schema
-def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path):
-    """load_prompt_seeds + ingest_calibration_text preserve tools, tool_calls, tool_call_id, and name with 0 key loss."""
-    from fitq.text import ingest, self_calib as sc
+def test_rich_multiturn_tool_schema_preservation_ingest(tmp_path: Path):
+    """ingest_calibration_text preserves tools, tool_calls, tool_call_id, and name with 0 key loss."""
+    from fitq.text import ingest
 
-    # 1. Bundled multi-turn tool seeds preserve every required key through load_prompt_seeds()
-    seeds = sc.load_prompt_seeds()
-    mt_seeds = [s for s in seeds if s["category"] == "agentic" and len(s["messages"]) >= 3]
-    assert len(mt_seeds) >= 90
-
-    sample_recs = [
-        next(s for s in mt_seeds if len(s["messages"]) == 3),
-        next(s for s in mt_seeds if len(s["messages"]) == 5),
+    sample_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_info",
+                "description": "Retrieve info record by numeric key.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"k": {"type": "integer"}},
+                    "required": ["k"],
+                },
+            },
+        }
     ]
-    # Add a fresh multi-turn seed with assistant reply so ingest receives full multi-turn conversations
+    sample_recs = [
+        {
+            "id": "rich_3turn",
+            "category": "agentic",
+            "tools": sample_tools,
+            "messages": [
+                {"role": "user", "content": "Run primary lookup."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_info", "arguments": '{"k": 1}'}}]},
+                {"role": "tool", "tool_call_id": "c1", "name": "get_info", "content": '{"ok": true}'},
+            ],
+        },
+        {
+            "id": "rich_5turn",
+            "category": "agentic",
+            "tools": sample_tools,
+            "messages": [
+                {"role": "user", "content": "Run two lookups."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_info", "arguments": '{"k": 1}'}}]},
+                {"role": "tool", "tool_call_id": "c1", "name": "get_info", "content": '{"ok": true}'},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "get_info", "arguments": '{"k": 2}'}}]},
+                {"role": "tool", "tool_call_id": "c2", "name": "get_info", "content": '{"ok": false}'},
+            ],
+        },
+    ]
     rich_records: list[dict[str, Any]] = []
     for base in sample_recs:
         rec = json.loads(json.dumps(base))
@@ -469,26 +485,7 @@ def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path)
     seed_jsonl = tmp_path / "rich_tools.jsonl"
     seed_jsonl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rich_records) + "\n", encoding="utf-8")
 
-    # Round-trip through load_prompt_seeds(path)
-    reloaded = sc.load_prompt_seeds(seed_jsonl)
-    assert len(reloaded) == len(rich_records)
-    for orig, got in zip(rich_records, reloaded):
-        assert got.get("tools") == orig["tools"]
-        assert len(got["messages"]) == len(orig["messages"])
-        for om, gm in zip(orig["messages"], got["messages"]):
-            assert gm["role"] == om["role"]
-            if om.get("tool_calls"):
-                assert len(gm.get("tool_calls") or []) == len(om["tool_calls"])
-                for otc, gtc in zip(om["tool_calls"], gm["tool_calls"]):
-                    assert gtc["id"] == otc["id"]
-                    assert gtc["function"]["name"] == otc["function"]["name"]
-                    assert isinstance(gtc["function"]["arguments"], str)
-                    assert json.loads(gtc["function"]["arguments"]) == json.loads(otc["function"]["arguments"])
-            if om["role"] == "tool":
-                assert gm.get("tool_call_id") == om["tool_call_id"]
-                assert gm.get("name") == om["name"]
-
-    # 2. Recording tokenizer verifies ingest_calibration_text forwards tools, tool_calls, tool_call_id, and name intact
+    # Recording tokenizer verifies ingest_calibration_text forwards tools, tool_calls, tool_call_id, and name intact
     class _RecordingToolTok:
         eos_token_id = 2
         vocab_size = 512
