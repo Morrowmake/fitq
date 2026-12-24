@@ -190,6 +190,8 @@ def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) -> 
 
     ls = _first(cs.get("loop_start_keys") or ("loop_layer_index_start", "core_start", "loop_start_layer"))
     le = _first(cs.get("loop_end_keys") or ("loop_layer_index_end", "core_end", "loop_end_layer"))
+    if ls is not None and (count := _first(cs.get("loop_count_keys") or ())) is not None:
+        le = int(ls) + int(count)
     passes = _first(cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes", "num_loop_passes"))
     block = _first(cs.get("attn_res_block_keys") or ("n_layers_per_attn_res_block",))
 

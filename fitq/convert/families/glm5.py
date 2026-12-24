@@ -120,5 +120,5 @@ class Glm5Arch(DecoderArch):
     def run_mtp(self, m, h_final: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         emb = super().embed(ids[:, 1:])
         x = m.eh_proj(torch.cat((m.enorm(emb), m.hnorm(h_final[:, :-1].to(self.dev))), dim=-1))
-        y, _ = m(x, **self.layer_kwargs(*x.shape[:2])["indexed_attention"])
+        y, *_ = m(x, **self.layer_kwargs(*x.shape[:2])["indexed_attention"])
         return m.shared_head.norm(y)

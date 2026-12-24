@@ -319,6 +319,31 @@ def _standin_cache_budget_bytes(num_shards: int, *, max_host_ram_bytes: int | No
     return min(per_shard, 12 << 30)
 
 
+def check_direct_probe_memory(
+    layer_params: int, dev: torch.device, *, free_bytes: int | None = None, shared_memory: bool | None = None,
+) -> None:
+    """Refuse the direct probe before anything is loaded when its largest layer cannot fit.
+
+    A layer is held in FP32 next to two FP32 stand-in copies. The stand-ins are always on ``dev``; the original can
+    stay on the host, which helps only where the card has memory of its own.
+    """
+    if shared_memory is None:
+        from fitq.convert.runtime.compat import is_unified_memory_device
+
+        shared_memory = dev.type != "cuda" or is_unified_memory_device(dev)
+    if free_bytes is None:
+        from fitq.convert.runner import available_host_ram_bytes, free_vram_bytes
+
+        free_bytes = available_host_ram_bytes(fallback=None) if shared_memory else free_vram_bytes(dev)
+    need = (3 if shared_memory else 2) * 4 * int(layer_params)
+    if free_bytes and need > int(free_bytes):
+        raise FisherSensitivityError(
+            f"the direct sensitivity probe for looped models needs at least {need / (1 << 30):.0f} GiB for this model's "
+            f"largest layer ({3 if shared_memory else 2} FP32 copies), {int(free_bytes) / (1 << 30):.0f} GiB are free; "
+            f"use --sensitivity-method fisher"
+        )
+
+
 def _standin_cache_bytes(standin_cache_cpu: dict[int, dict[str, Any]]) -> int:
     total = 0
     for entry in standin_cache_cpu.values():
@@ -562,6 +587,7 @@ def run_looped_qbg_direct(
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
             dev = torch.device("cuda", torch.cuda.current_device())
+        check_direct_probe_memory(max((sum(int(u.numel) for u in us) for us in units_by_layer.values()), default=0), dev)
         old_tf32_mm = torch.backends.cuda.matmul.allow_tf32 if dev.type == "cuda" else False
         old_tf32_cn = torch.backends.cudnn.allow_tf32 if dev.type == "cuda" else False
         arch = own_pool = None
@@ -574,6 +600,7 @@ def run_looped_qbg_direct(
                 offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
                 expert_source=expert_source,
             )
+            arch.configure_sequence_length(S)
             arch.expert_taps_alloc = False
             if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
                 own_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qbg-rd")

@@ -445,6 +445,7 @@ def main(argv=None):
         l_act = int(long_vm.sum().item()) if long_vm is not None else int(long_ids.numel())
         log(f"long_context calibration pass: {int(long_ids.shape[0])}x{int(long_ids.shape[1])} rows "
             f"(active={l_act:,} tokens, batch_size={long_bs})")
+    arch.configure_sequence_length(max(int(t.shape[1]) for t in (base, pool, long_ids) if t is not None))
     from fitq.convert.cli_args import effective_rot_in_max
     from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max
     a.rot_in_max = effective_rot_in_max(a)
@@ -567,7 +568,7 @@ def main(argv=None):
         log(f"resuming at layer {state['next']} (phase {state['phase']})")
     from fitq.convert.runtime import carry
     if (not resumed and looped and not up_on and not a.keep_work and not a.layers and not a.record_to
-            and not a.round_from and not a.stream_dirs and getattr(arch, "compact_history_slots", False)):
+            and not a.round_from and not a.stream_dirs and carry.supported(arch)):
         state["carry_storage"] = carry.VERSION
     if "carry_storage" in state and state["carry_storage"] != carry.VERSION:
         raise SystemExit("unknown stream history storage")
@@ -1274,25 +1275,24 @@ def main(argv=None):
     def layers_done():
         return sum((work / "layers" / f"L{j:03d}.pt").exists() for j in todo)
 
+    def loop_kw(l: int) -> dict:
+        return dict(work=work, capd=capd, sched=sched, tap_chunk=a.tap_chunk, expert_chunk=a.expert_chunk, ctx=ctx,
+                    layer_prefix=arch.layer_prefix(l), experts_module=st.experts_module, dev=dev, sig=sig, log=log)
+
     def loop_save(l: int, ai: int, hres: dict, calls, ex=None) -> None:
-        save_loop_application(
-            l, ai, hres, calls, ex, work=work, capd=capd, sched=sched, dense_only=bool(a.dense_only),
-            tap_chunk=a.tap_chunk, expert_chunk=a.expert_chunk, ctx=ctx, layer_prefix=arch.layer_prefix(l),
-            experts_module=st.experts_module, dev=dev, sig=sig,
-            atomic_torch_save_fn=atomic_torch_save, drop_spill_fn=drop_spill, log=log,
-        )
+        save_loop_application(l, ai, hres, calls, ex, dense_only=bool(a.dense_only), atomic_torch_save_fn=atomic_torch_save,
+                              drop_spill_fn=drop_spill, **loop_kw(l))
 
-    def loop_merge(l: int, ai: int, hres: dict, calls):
-        return merge_loop_applications(l, ai, hres, calls, work=work, capd=capd, sched=sched, log=log)
-
-    def loop_drop(l: int) -> None:
-        drop_loop_state(work, l)
+    def loop_merge(l: int, ai: int, hres: dict, calls, ex):
+        return merge_loop_applications(l, ai, hres, calls, ex, **loop_kw(l))
 
     # layers the lead captured (reached their last application) and left to card workers in an earlier job
     last_app_of = {l: max(j for j, (m, _) in enumerate(sched) if m == l) for l in todo}
     pending = [l for l in todo if a.expert_workers and last_app_of[l] < state["next"]
                and not (work / "layers" / f"L{l:03d}.pt").exists()]
     if role != RunRole.WORKER:
+        for l in (l for l in todo if looped and last_app_of[l] < state["next"]):   # killed before its loop files went
+            drop_loop_state(work, l, capd)
         # a layer (or MTP) assembled after the last state save (kill / budget exit in between): restore its stats
         mtp_pfx = st.drafting["prefix"] if (arch.has_mtp and st.drafting) else None
         got = restore_layer_stats(state, work / "layers", todo, st.prefix + "layers.", mtp_prefix=mtp_pfx)
@@ -1775,7 +1775,7 @@ def main(argv=None):
                 calls = recd.calls if recd is not None else None
                 prior_etap = prior_etap_apps = None
                 if looped:   # the sums over every application of l (the earlier ones from the work directory)
-                    hres, calls, prior_etap, prior_etap_apps = loop_merge(l, ai, hres, calls)
+                    hres, calls, prior_etap, prior_etap_apps = loop_merge(l, ai, hres, calls, ex)
                     if (a.expert_workers and calls is not None
                             and not (work / "layers" / f"L{l:03d}.pt").exists()):
                         capd.mkdir(parents=True, exist_ok=True)
@@ -1844,7 +1844,7 @@ def main(argv=None):
             shutil.rmtree(capshard.comp_dir(shard_root, l), ignore_errors=True)
         if looped and last_of_l:   # only after the state is past layer l's last application: a kill before this
             _committer.flush()
-            loop_drop(l)           # save reruns that application, and its merge needs the earlier ones' files
+            drop_loop_state(work, l, capd)   # save reruns that application, and its merge needs the earlier ones' files
         t_layer.append(time.time() - t1)
         _elastic.record_timings(cap_sec=max(0.01, time.time() - tc))
         layer_prog.record(t_layer[-1], done=state["next"])

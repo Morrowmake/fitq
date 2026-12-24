@@ -1154,6 +1154,7 @@ def run_fisher_sensitivity(
                 offload_experts=eff_offload_experts, offload_expert_chunk=offload_expert_chunk,
                 expert_source=expert_source,
             )
+            arch.configure_sequence_length(S)
             if emit_hout is not None:
                 from fitq.budget.fisher_hout import FisherHoutAccumulator
                 hout_acc = FisherHoutAccumulator(

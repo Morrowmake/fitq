@@ -599,13 +599,74 @@ def write_and_cleanup_layer_commit(
         atomic_write_json_fn(work / "fp" / f"{name}.json", fp, indent=1, sort_keys=True)
 
 
+def _call_bytes(calls) -> int:
+    from fitq.convert.capture import SpilledCalls
+
+    if isinstance(calls, SpilledCalls):
+        return sum(int(s["bytes"]) for s in calls.shards)
+    return sum(t.numel() * t.element_size() for c in calls for t in c if t is not None)
+
+
+def _loop_sums_bytes(ex) -> int:
+    """Stored size of one looped layer's expert sums (packed upper triangles in FP64, see ``ExpertTap.save_state``)."""
+    E, _, D = (int(s) for s in ex.gate_up_proj.shape)
+    inter = int(ex.down_proj.shape[2])
+    return 8 * E * (D * (D + 1) // 2 + inter * (inter + 1))
+
+
+def _keep_loop_calls(calls, capd: Path, name: str) -> dict:
+    """Put one application's recorded calls aside under a name of their own, out of reach of the layer's later captures."""
+    from fitq.convert.capture import SpilledCalls
+
+    quota = dict(topup_start=getattr(calls, "topup_start", None), topup_quota=getattr(calls, "topup_quota", None))
+    if not isinstance(calls, SpilledCalls):
+        return dict(quota, calls=list(calls))
+    calls.flush()
+    kept = Path(capd) / f"loop.{name}"
+    shutil.rmtree(kept, ignore_errors=True)   # an earlier attempt at this application
+    if calls.dir.resolve() == Path(capd).resolve():   # merged slices: shards in several directories below capd
+        kept.mkdir(parents=True)
+        for sub in sorted({Path(s["file"]).parts[0] for s in calls.shards}):
+            (calls.dir / sub).rename(kept / sub)
+    else:
+        calls.dir.rename(kept)
+    return dict(quota, dir=kept.name, shards=list(calls.shards))
+
+
+def _add_kept_loop_calls(l: int, apps: list[int], ex, etap_dir: Path, tap_plans, *, work: Path, capd: Path, dev: str,
+                         sig: str, ad_cap: int) -> None:
+    """Add the calls that ``apps`` kept to the layer's expert sums, application by application: the arithmetic and its
+    order are those of adding each application right after its capture, so the sums are the same bits."""
+    from fitq.convert.capture import SpilledCalls, _RecordedCallList, accumulate_loop_etap
+
+    hall = etap_dir / "hall.pt"
+    done = torch.load(hall, weights_only=False).get("apps") if hall.is_file() else []
+    for i, j in enumerate(apps):
+        kept = torch.load(work / "loop" / f"L{l:03d}.a{j:03d}.pt", weights_only=False).get("kept_calls")
+        if kept is None or len(done) > i + 1:   # added at its capture, or by an interrupted later application
+            continue
+        quota = dict(topup_start=kept["topup_start"], topup_quota=kept["topup_quota"])
+        if "dir" in kept:
+            calls = SpilledCalls(Path(capd) / kept["dir"], kept["shards"], **quota)
+        else:
+            calls = _RecordedCallList(kept["calls"])
+            for k, v in quota.items():
+                setattr(calls, k, v)
+        accumulate_loop_etap(ex, calls, etap_dir, tap_plans, device=dev, sig=sig, prev_apps=apps[:i], app_idx=j,
+                             ad_cap=ad_cap)
+
+
 def save_loop_application(
     l: int, ai: int, hres: dict, calls, ex, *,
     work: Path, capd: Path, sched, dense_only: bool, tap_chunk: int, expert_chunk: int,
     ctx, layer_prefix: str, experts_module: str, dev: str, sig: str,
     atomic_torch_save_fn, drop_spill_fn, log: Callable[[str], None],
 ) -> None:
-    """Persist one non-final application of a looped layer (online FP64 ExpertTap when MoE)."""
+    """Persist one non-final application of a looped layer.
+
+    Expert statistics are kept as whichever is smaller: the recorded calls of the layer's applications so far, or their
+    FP64 sums (``ExpertTap``). The sums grow with the experts' dimensions, the calls with the calibration tokens. Kept
+    calls hold the experts' inputs in the activations' own dtype, unrounded, and are added before the layer is rounded."""
     from fitq.convert.capture import SpilledCalls, accumulate_loop_etap
     from fitq.convert.layer import plan_expert_tap_chunks
 
@@ -617,9 +678,20 @@ def save_loop_application(
         E = int(ex.gate_up_proj.shape[0])
         tp = plan_expert_tap_chunks(E, tap_chunk, expert_chunk, ctx, layer_prefix, experts_module)
         etap_dir = d / f"L{l:03d}.etap"
+        earlier = [torch.load(d / f"L{l:03d}.a{j:03d}.pt", weights_only=False) for j in prev_apps]
+        kept_b = _call_bytes(calls) + sum(int(e.get("kept_bytes", 0)) for e in earlier)
+        if all("kept_calls" in e for e in earlier) and kept_b < _loop_sums_bytes(ex):
+            own_b = _call_bytes(calls)
+            kept = _keep_loop_calls(calls, capd, f"L{l:03d}.a{ai:03d}")
+            atomic_torch_save_fn({"hres": hres, "calls": None, "kept_calls": kept, "kept_bytes": own_b}, p)
+            log(f"  layer {l} application {ai}: expert calls kept ({own_b / 1e9:.2f} GB; the sums would take "
+                f"{_loop_sums_bytes(ex) / 1e9:.2f} GB)")
+            return
+        ad_cap = int(getattr(ctx, "ad_cap", 0) or 0)
+        _add_kept_loop_calls(l, prev_apps, ex, etap_dir, tp, work=work, capd=capd, dev=dev, sig=sig, ad_cap=ad_cap)
         etap_b = accumulate_loop_etap(
             ex, calls, etap_dir, tp, device=dev, sig=sig, prev_apps=prev_apps, app_idx=ai,
-            ad_cap=int(getattr(ctx, "ad_cap", 0) or 0),
+            ad_cap=ad_cap,
         )
         atomic_torch_save_fn(
             {"hres": hres, "calls": None, "etap_dir": str(etap_dir), "etap_apps": prev_apps + [ai]}, p
@@ -641,14 +713,24 @@ def save_loop_application(
 
 
 def merge_loop_applications(
-    l: int, ai: int, hres: dict, calls, *,
-    work: Path, capd: Path, sched, log: Callable[[str], None],
+    l: int, ai: int, hres: dict, calls, ex=None, *,
+    work: Path, capd: Path, sched, log: Callable[[str], None], ctx=None, tap_chunk: int = 0, expert_chunk: int = 0,
+    layer_prefix: str = "", experts_module: str = "", dev: str = "cpu", sig: str = "",
 ):
     """Merge ``(statistics, expert calls, prior_etap_dir, prev_apps)`` of looped layer ``l`` over all applications."""
     from fitq.convert.capture import SpilledCalls, merge_results
 
     apps = [j for j, (m, _) in enumerate(sched) if m == l and j < ai]
     parts = [torch.load(work / "loop" / f"L{l:03d}.a{j:03d}.pt", weights_only=False) for j in apps]
+    if calls is not None and any("kept_calls" in p for p in parts):
+        from fitq.convert.layer import plan_expert_tap_chunks
+
+        etap_dir = work / "loop" / f"L{l:03d}.etap"
+        tp = plan_expert_tap_chunks(int(ex.gate_up_proj.shape[0]), tap_chunk, expert_chunk, ctx, layer_prefix, experts_module)
+        _add_kept_loop_calls(l, apps, ex, etap_dir, tp, work=work, capd=capd, dev=dev, sig=sig,
+                             ad_cap=int(getattr(ctx, "ad_cap", 0) or 0))
+        for i, p in enumerate(parts):
+            p.update(etap_dir=str(etap_dir), etap_apps=apps[: i + 1])
     etap_flags = [bool(p.get("etap_dir")) for p in parts]
     prior_etap, prior_apps = None, None
     if calls is None:
@@ -693,7 +775,9 @@ def merge_loop_applications(
     return merged, all_calls, prior_etap, prior_apps
 
 
-def drop_loop_state(work: Path, l: int) -> None:
+def drop_loop_state(work: Path, l: int, capd: Path) -> None:
+    for d in Path(capd).glob(f"loop.L{l:03d}.a*"):
+        shutil.rmtree(d, ignore_errors=True)
     for p in (work / "loop").glob(f"L{l:03d}.a*.pt"):
         p.unlink()
     shutil.rmtree(work / "loop" / f"L{l:03d}.etap", ignore_errors=True)

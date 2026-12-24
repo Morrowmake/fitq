@@ -235,6 +235,14 @@ class FamilyAdapter(ABC):
         )
 
     @property
+    def history_width(self) -> int:
+        """Width of one stored history entry (``history_out``)."""
+        return self.D
+
+    def configure_sequence_length(self, length: int) -> None:
+        """The longest row a run will carry, given before anything is sized by ``W`` or ``history_width``."""
+
+    @property
     def carry_width_mult(self) -> int:
         return max(1, (self.W + self.D - 1) // max(1, self.D))
 

@@ -875,6 +875,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                         f"{tuple(getattr(ids, 'shape', ()))}")
     ids = ids.cpu().contiguous()
     N, S = ids.shape
+    if hasattr(arch, "configure_sequence_length"):
+        arch.configure_sequence_length(S)
     rows_sha = ids_sha256(ids)
     if not text or not {"text_id", "ids_sha256", "rows"} <= set(text):
         raise HoutError(f"text must give text_id, ids_sha256 and rows, got {text!r}")
@@ -1083,7 +1085,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         # history-carried layers (looped or unlooped AttnRes): x<j> holds only history entry j
         # (application j-1's output hidden state, width D); every application's input state is
         # rebuilt from the history (arch.history_refs / history_pack), not stored at full width CW.
-        return _Rows(wdir / f"x{l:03d}.bin", (span()[1], S, arch.D if compact_history else CW), arch.dtype, create, dev=dev)
+        return _Rows(wdir / f"x{l:03d}.bin", (span()[1], S, arch.history_width if compact_history else CW), arch.dtype, create, dev=dev)
 
     def G(par: int, create=False) -> _Rows:
         return _Rows(gdir / f"g{par}.bin", (span()[1], S, CW), arch.dtype, create, dev=dev)

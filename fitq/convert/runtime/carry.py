@@ -92,11 +92,71 @@ class CarryLayout:
             dst[:, slot] = 0 if idx is None else packed[:, idx]
 
 
+class FieldLayout(CarryLayout):
+    """Each row contains the fields a later application still reads (``arch.carry_fields``: start and width in
+    elements) and a digest. Everything else in the carried state is scratch: not stored, and read back as zero."""
+
+    def __init__(self, stream, arch, generation, sig):
+        t = stream.h[0]
+        item = t.element_size()
+        self.tokens = t.size(1)
+        self.full_bytes = t.size(2) * item
+        self.row_bytes = self.tokens * self.full_bytes
+        self.fields, stored, end = [], 0, 0
+        for start, width in sorted(arch.carry_fields(generation)):
+            if start < end or width <= 0 or start + width > t.size(2):
+                raise ValueError("invalid carried field")
+            end = start + width
+            self.fields.append((start * item, stored, width * item))
+            stored += width * item
+        self.token_bytes = stored
+        self.size = self.tokens * stored + 32
+        identity = ("history-fields-v1", sig, stream.name, generation, tuple(t.shape), str(t.dtype), self.fields)
+        self.tag = hashlib.sha256(repr(identity).encode()).digest()
+
+    def write(self, row, full, dest):
+        src = np.frombuffer(full, np.uint8).reshape(self.tokens, self.full_bytes)
+        packed = np.frombuffer(dest[:-32], np.uint8).reshape(self.tokens, self.token_bytes)
+        for at, to, n in self.fields:
+            packed[:, to : to + n] = src[:, at : at + n]
+        dest[-32:] = self.digest(row, dest[:-32])
+
+    def read(self, row, src, full):
+        if src[-32:] != self.digest(row, src[:-32]):
+            raise ValueError("history row digest or generation mismatch")
+        packed = np.frombuffer(src[:-32], np.uint8).reshape(self.tokens, self.token_bytes)
+        dst = np.frombuffer(full, np.uint8).reshape(self.tokens, self.full_bytes)
+        dst[:] = 0
+        for at, to, n in self.fields:
+            dst[:, at : at + n] = packed[:, to : to + n]
+
+    def transfer(self, buf, values, *, writing):
+        import torch
+        raw = buf[: len(values) * self.size].view(len(values), self.size)
+        for row, full in zip(raw, values):
+            host = row[:-32].view(self.tokens, self.token_bytes)
+            wide = full.contiguous().view(torch.uint8) if writing else full.view(torch.uint8)
+            if writing:
+                host.copy_(torch.cat([wide[:, at : at + n] for at, _, n in self.fields], dim=-1), non_blocking=True)
+                continue
+            packed = host.to(values.device, non_blocking=True)
+            wide.zero_()
+            for at, to, n in self.fields:
+                wide[:, at : at + n].copy_(packed[:, to : to + n])
+        if writing:
+            raw[0, -1].zero_()     # the writer reads a nonzero flag as a refused row
+
+
+def supported(arch) -> bool:
+    return bool(getattr(arch, "compact_history_slots", False) or hasattr(arch, "carry_fields"))
+
+
 def configure(stream, arch, sig):
     # The terminal generation must remain directly readable through the mmap.
     stream.carry = {}
+    cls = FieldLayout if hasattr(arch, "carry_fields") else CarryLayout
     for generation in range(1, len(arch.schedule)):
-        layout = CarryLayout(stream, arch, generation, sig)
+        layout = cls(stream, arch, generation, sig)
         if layout.size < layout.row_bytes:
             stream.carry[generation] = layout
 

@@ -928,12 +928,14 @@ def chunk_plan(
     disk_fn = (lambda p: shutil.disk_usage(p).free) if disk_free_bytes_fn is None else disk_free_bytes_fn
     seg_fn = segment_plan if segment_plan_fn is None else segment_plan_fn
     seg_raw = str(getattr(a, "segment", "1"))
+    if hasattr(arch, "configure_sequence_length"):
+        arch.configure_sequence_length(seq_len)
     item = torch.empty((), dtype=arch.dtype).element_size()
     mem_div = max(1, int(getattr(a, "mem_divisor", 1) or 1))
     if a.row_chunk == "off":
         if _is_looped(arch) or _has_history(arch):
             n_apps_a = len(getattr(arch, "schedule", None) or range(int(arch.n_layers)))
-            per_row_off = (n_apps_a * arch.D + 2 * arch.W) * seq_len * item
+            per_row_off = (n_apps_a * arch.history_width + 2 * arch.W) * seq_len * item
         else:
             if seg_raw == "auto":
                 est_seg_off = max(1, int(seg_fn(a, arch, None, n_rows, log=lambda _m: None)))
@@ -955,7 +957,7 @@ def chunk_plan(
     if a.row_chunk == "auto":
         if _is_looped(arch):
             n_apps_a = len(getattr(arch, "schedule", None) or range(int(arch.n_layers)))
-            est_b = int(n_rows) * (n_apps_a * arch.D + 2 * arch.W) * seq_len * item
+            est_b = int(n_rows) * (n_apps_a * arch.history_width + 2 * arch.W) * seq_len * item
             cdir = _resolve_chunk_dir(
                 a, est_chunk_bytes=est_b, n_gpus=mem_div,
                 shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
@@ -1015,7 +1017,7 @@ def chunk_plan(
                     log(f"hout: --segment auto resolves to {est_seg} layers: "
                         f"--row-chunk auto falling back to one pass (off){hint}")
                     return None, None
-    per_row = ((arch.n_layers * arch.D + 2 * arch.W) if _has_history(arch) else ((arch.n_layers + 3) * arch.W)) * seq_len * item
+    per_row = ((arch.n_layers * arch.history_width + 2 * arch.W) if _has_history(arch) else ((arch.n_layers + 3) * arch.W)) * seq_len * item
     if a.row_chunk == "auto":
         avail = mem_fn()
         if a.chunk_mem_gib is not None:
