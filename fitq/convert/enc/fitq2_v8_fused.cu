@@ -3503,13 +3503,14 @@ struct DevInfo {
     int occ_fq1_1k = 4;
     int occ_fq1_1k_512 = 2;
     int occ_fq1_2k = 4;
-    int occ_fq1p25_1k = 8;
+    int occ_fq1p25_512 = 6;
+    int occ_fq1p25_1k = 5;
     int occ_fq1p25_1k_256 = 4;
     int occ_fq1p25_1k_512 = 2;
     int occ_fq1p25_2k = 4;
-    int occ_fq1p5_512 = 4;
+    int occ_fq1p5_512 = 3;
     int occ_fq1p5_512_512 = 2;
-    int occ_fq1p5_1k = 4;
+    int occ_fq1p5_1k = 5;
     int occ_fq1p5_1k_512 = 2;
     int occ_fq1p5_2k = 4;
     bool configured = false;
@@ -3573,13 +3574,14 @@ DevInfo ensure_dev_info(int dev) {
         info.occ_fq1_1k        = query_hip_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total);
         info.occ_fq1_1k_512    = query_hip_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 512, 2>, 512, LayV8<MODE_U4_V8, 8, 1024, 512>::total);
         info.occ_fq1_2k        = query_hip_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total);
-        info.occ_fq1p25_1k     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total);
+        info.occ_fq1p25_512    = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 512, 128, 6>,    128, LayV8<MODE_Q2, 10, 512, 128>::total);
+        info.occ_fq1p25_1k     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 5>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total);
         info.occ_fq1p25_1k_256 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>,   256, LayV8<MODE_Q2, 10, 1024, 256>::total);
         info.occ_fq1p25_1k_512 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 512, 2>,   512, LayV8<MODE_Q2, 10, 1024, 512>::total);
         info.occ_fq1p25_2k     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total);
         info.occ_fq1p5_512     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 3>,    256, LayV8<MODE_Q2, 12, 512, 256>::total);
         info.occ_fq1p5_512_512 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>,    512, LayV8<MODE_Q2, 12, 512, 512>::total);
-        info.occ_fq1p5_1k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 3>,   256, LayV8<MODE_Q2, 12, 1024, 256>::total);
+        info.occ_fq1p5_1k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 128, 5>,   128, LayV8<MODE_Q2, 12, 1024, 128>::total);
         info.occ_fq1p5_1k_512  = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>,   512, LayV8<MODE_Q2, 12, 1024, 512>::total);
         info.occ_fq1p5_2k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total);
 #else
@@ -3594,13 +3596,14 @@ DevInfo ensure_dev_info(int dev) {
         info.occ_fq1_1k        = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, "fq1_1k_256", small_smem_sm);
         info.occ_fq1_1k_512    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 512, 2>, 512, LayV8<MODE_U4_V8, 8, 1024, 512>::total, "fq1_1k_512", false);
         info.occ_fq1_2k        = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total, "fq1_2k",     true);
-        info.occ_fq1p25_1k     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total,   "fq1p25_1k",  true);
+        info.occ_fq1p25_512    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 512, 128, 6>,    128, LayV8<MODE_Q2, 10, 512, 128>::total,    "fq1p25_512", true);
+        info.occ_fq1p25_1k     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 5>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total,   "fq1p25_1k",  true);
         info.occ_fq1p25_1k_256 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>,   256, LayV8<MODE_Q2, 10, 1024, 256>::total,   "fq1p25_1k_256", small_smem_sm);
         info.occ_fq1p25_1k_512 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 512, 2>,   512, LayV8<MODE_Q2, 10, 1024, 512>::total,   "fq1p25_1k_512", false);
         info.occ_fq1p25_2k     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total,   "fq1p25_2k",  true);
         info.occ_fq1p5_512     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 3>,    256, LayV8<MODE_Q2, 12, 512, 256>::total,    "fq1p5_512",  small_smem_sm);
         info.occ_fq1p5_512_512 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>,    512, LayV8<MODE_Q2, 12, 512, 512>::total,    "fq1p5_512_512", false);
-        info.occ_fq1p5_1k      = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 3>,   256, LayV8<MODE_Q2, 12, 1024, 256>::total,   "fq1p5_1k",   small_smem_sm);
+        info.occ_fq1p5_1k      = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 128, 5>,   128, LayV8<MODE_Q2, 12, 1024, 128>::total,   "fq1p5_1k",   true);
         info.occ_fq1p5_1k_512  = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>,   512, LayV8<MODE_Q2, 12, 1024, 512>::total,   "fq1p5_1k_512", false);
         info.occ_fq1p5_2k      = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total,   "fq1p5_2k",   true);
 #endif
@@ -3715,7 +3718,9 @@ void encode_tiles_core(
     if (mode == MODE_U4_V8) {
         ctas_per_sm = (K <= 1024) ? (use_512 ? dinfo.occ_fq1_1k_512 : dinfo.occ_fq1_1k) : dinfo.occ_fq1_2k;
     } else if (kS_c == 10) {
-        ctas_per_sm = (K <= 1024) ? (use_512 ? dinfo.occ_fq1p25_1k_512 : (use_256_q2_10 ? dinfo.occ_fq1p25_1k_256 : dinfo.occ_fq1p25_1k)) : dinfo.occ_fq1p25_2k;
+        ctas_per_sm = (K <= 1024)
+            ? (use_512 ? dinfo.occ_fq1p25_1k_512 : (use_256_q2_10 ? dinfo.occ_fq1p25_1k_256 : ((K <= 512) ? dinfo.occ_fq1p25_512 : dinfo.occ_fq1p25_1k)))
+            : dinfo.occ_fq1p25_2k;
     } else {
         ctas_per_sm = (K <= 512)
             ? (use_512 ? dinfo.occ_fq1p5_512_512 : dinfo.occ_fq1p5_512)
@@ -3809,8 +3814,11 @@ void encode_tiles_core(
                 } else if (use_256_q2_10) {
                     fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>
                         <<<grid_fast, 256, LayV8<MODE_Q2, 10, 1024, 256>::total, stream>>>(io);
+                } else if (K <= 512) {
+                    fitq2_v8_fast_kernel<MODE_Q2, 10, 512, 128, 6>
+                        <<<grid_fast, 128, LayV8<MODE_Q2, 10, 512, 128>::total, stream>>>(io);
                 } else {
-                    fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>
+                    fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 5>
                         <<<grid_fast, 128, LayV8<MODE_Q2, 10, 1024, 128>::total, stream>>>(io);
                 }
             } else {
@@ -3831,8 +3839,8 @@ void encode_tiles_core(
                     fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>
                         <<<grid_fast, 512, LayV8<MODE_Q2, 12, 1024, 512>::total, stream>>>(io);
                 } else {
-                    fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 3>
-                        <<<grid_fast, 256, LayV8<MODE_Q2, 12, 1024, 256>::total, stream>>>(io);
+                    fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 128, 5>
+                        <<<grid_fast, 128, LayV8<MODE_Q2, 12, 1024, 128>::total, stream>>>(io);
                 }
             } else {
                 fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>
