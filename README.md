@@ -146,11 +146,9 @@ For full walkthroughs, hardware sizing tables, multi-machine sensitivity shardin
 | Component | Layer | Status | Notes |
 |---|---|---|---|
 | **FITQ 2.0 Spec, C99 Reference & Python Reader** | **Format** | **Frozen (`v2.0`) & verified** | [`FORMAT.md`](FORMAT.md), [`check_spec_20.py`](check_spec_20.py) (`19/19` vectors + signed-`i8` + block-128 `A8` + Container v2 + `--plant-fault` RED), [`reader2/`](reader2/), and [`vectors_v2/`](vectors_v2/) (incl. `256×512` E2E forward references). |
-| **`fitq` Quantizer (`v2.0.0`)** | **Quantizer** | **Released & tested** | 9-command CLI (`probe`, `plan`, `collect`, `convert`, `heal`, `verify`, `eval`, `eval-compare`, `drafter`) + [`SKILL.md`](SKILL.md); NVIDIA CUDA (`sm_80`–`sm_121`), AMD ROCm Wave32 (`RDNA3`/`RDNA4`), Apple Silicon (`MPS`); `compute-sanitizer 0/0/0`. |
-| **Inference — NVIDIA Ampere (`sm_80`/`sm_86`)** | **Serving** | **Hardware-tested** | First-generation decode kernels verified by contract tests, sanitizers, and serving benchmarks on Ampere; format is engine-agnostic for vLLM, SGLang, llama.cpp, MLX, and custom engines. |
-| **Inference — Ada / Hopper / Blackwell (`sm_89`–`sm_121`)** | **Serving** | **Early** | Quantizer is hardware-tested and tuned on Blackwell (`sm_120`/`sm_121`); serving kernels are not yet tuned for Ada/Hopper/Blackwell. |
-| **Inference — Apple Silicon (`Metal`)** | **Serving** | **Experimental** | Bit-exact Metal MPS quantizer covers all 15 codes; serving Metal shaders are experimental. |
-| **Inference — AMD, Intel, Vulkan, Fast CPU** | **Serving** | **Unbuilt** | ROCm Wave32 quantizer shipped; third-party inference engines and backend ports are very welcome. |
+| **`fitq` Quantizer — NVIDIA CUDA (`sm_80`–`sm_121`)** | **Quantizer** | **Released & tested** | Fused `V16`/`V8`/`V4` CUDA encoders (`compute-sanitizer 0/0/0`), Blackwell `sm_120`/`sm_121` search kernels, overlapped CPU-BLAS FP64 Cholesky prefetching, Triton SYRK, multi-GPU sharding, and [`SKILL.md`](SKILL.md). |
+| **`fitq` Quantizer — Apple Silicon (`Metal` MPS)** | **Quantizer** | **Released & tested** | Bit-exact Metal MPS trellis encoder covering all 15 FITQ 2.0 codes (`pip install -e ".[mps]"`). |
+| **`fitq` Quantizer — AMD ROCm / HIP (`RDNA3`/`RDNA4`)** | **Quantizer** | **Released & tested** | Wave32 ROCm/HIP trellis encoder covering all 15 FITQ 2.0 codes (CDNA Wave64 refused explicitly). |
 
 ---
 
