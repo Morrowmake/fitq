@@ -592,8 +592,9 @@ def test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end(tmp_path, 
         "--bpw", "4.0", "--sensitivity-method", "fisher", "--device", "cpu", "--dry-run",
     ]) == 0
     qm = json.loads(capsys.readouterr().out)
-    assert [s["name"] for s in qm["stages"]] == ["sensitivity", "plan_map", "hout", "convert", "verify"]
+    assert [s["name"] for s in qm["stages"]] == ["sensitivity", "plan_map", "convert", "verify"]
     assert qm["stages"][0]["module"] == "fitq.budget.fisher_sens"
+    assert "--emit-hout" in qm["stages"][0]["argv"]
     assert qm["stages"][1]["module"] == "fitq.budget.automap"
 
     # 2. Dry-run with raw text includes ingest first

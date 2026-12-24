@@ -1180,3 +1180,331 @@ def configure_multigpu_hout(a: argparse.Namespace, shards: list[dict], merge_arg
         hdir = (stage_dir / f"shard_{idx}") if stage_dir is not None else (Path(sh["out"]) / "hout")
         sh["argv"] = [*sh["argv"], *extra, "--emit-hout", str(hdir)]
     merge_argv += ["--emit-hout", str(a.emit_hout), "--prune-hout-shards"]
+
+
+def parse_blend_weights(raw: str) -> list[float]:
+    """Parse comma-separated non-negative finite blend weights (e.g. ``0.75,0.25``)."""
+    parts = [tok.strip() for tok in str(raw or "").split(",") if tok.strip()]
+    if len(parts) < 2:
+        raise FisherSensitivityError(f"--weights must contain at least 2 comma-separated floats, got {raw!r}")
+    out: list[float] = []
+    for tok in parts:
+        try:
+            val = float(tok)
+        except ValueError:
+            raise FisherSensitivityError(f"--weights: invalid float {tok!r}") from None
+        if not math.isfinite(val) or val < 0.0:
+            raise FisherSensitivityError(f"--weights: each weight must be finite and >= 0, got {val!r}")
+        out.append(val)
+    if sum(out) <= 0.0:
+        raise FisherSensitivityError(f"--weights: sum of weights must be > 0, got {out!r}")
+    return out
+
+
+def _blend_one_layer_file(
+    out_dir: Path,
+    fname: str,
+    in_dirs: list[Path],
+    shas: list[str],
+    weights: list[float],
+    prune_inputs: bool,
+) -> tuple[str, str]:
+    recs = [_load_verified_torch(in_dir / fname, want_sha) for in_dir, want_sha in zip(in_dirs, shas)]
+    ref_dense = recs[0]["dense"]
+    ref_keys = set(ref_dense.keys())
+    ref_triu = recs[0].get(HOUT_DENSE_TRIU_KEY) or {}
+    for idx, rec in enumerate(recs[1:], start=1):
+        if set(rec["dense"].keys()) != ref_keys:
+            raise FisherSensitivityError(
+                f"blend_hout_dirs: dense key mismatch on {fname} between input 0 and input {idx}"
+            )
+        if (rec.get(HOUT_DENSE_TRIU_KEY) or {}) != ref_triu:
+            raise FisherSensitivityError(
+                f"blend_hout_dirs: {HOUT_DENSE_TRIU_KEY} mismatch on {fname} between input 0 and input {idx}"
+            )
+    out_dense: dict[str, torch.Tensor] = {}
+    for k in sorted(ref_keys):
+        t0 = ref_dense[k]
+        if not torch.is_tensor(t0) or not t0.is_floating_point():
+            out_dense[k] = t0
+            continue
+        acc = torch.zeros_like(t0, dtype=torch.float64)
+        for w, rec in zip(weights, recs):
+            t_i = rec["dense"][k]
+            if not torch.is_tensor(t_i) or t_i.shape != t0.shape:
+                raise FisherSensitivityError(
+                    f"blend_hout_dirs: shape mismatch on {fname}:{k} ({getattr(t_i, 'shape', None)} vs {t0.shape})"
+                )
+            if w != 0.0:
+                acc.add_(t_i.to(dtype=torch.float64), alpha=float(w))
+        if not bool(torch.isfinite(acc).all().item()):
+            raise FisherSensitivityError(f"blend_hout_dirs: non-finite blended tensor on {fname}:{k}")
+        out_dense[k] = acc.to(dtype=t0.dtype)
+    out_rec: dict[str, Any] = {"dense": out_dense}
+    if ref_triu:
+        out_rec[HOUT_DENSE_TRIU_KEY] = dict(ref_triu)
+    sha = atomic_hash_torch_save(out_rec, out_dir / fname, fsync=bool(prune_inputs))
+    if prune_inputs:
+        out_res = out_dir.resolve()
+        for in_dir in in_dirs:
+            if in_dir.resolve() != out_res:
+                (in_dir / fname).unlink(missing_ok=True)
+    return fname, sha
+
+
+def blend_hout_dirs(
+    input_dirs: list[str | Path],
+    weights: list[float],
+    out_dir: Path | str,
+    *,
+    text_dir: Path | str | None = None,
+    procs: int | None = None,
+    prune_inputs: bool = False,
+) -> dict[str, Any]:
+    """Linearly combine verified ``H_out`` directories (``sum_i w_i * H_i``) atomically on CPU.
+
+    Accumulates every packed upper-triangle dense matrix in ``float64`` (storing back in the
+    input dtype, matching ``merge_fisher_hout_shards``), verifies every input file SHA-256 before
+    reading, writes an atomic ``HoutSource``-compatible ``manifest.json``, and optionally prunes
+    intermediate input directories only after the blended output is atomically finalized.
+    """
+    if len(input_dirs) < 2:
+        raise FisherSensitivityError(f"blend_hout_dirs requires at least 2 input dirs, got {len(input_dirs)}")
+    if len(weights) != len(input_dirs):
+        raise FisherSensitivityError(
+            f"blend_hout_dirs: len(weights)={len(weights)} != len(input_dirs)={len(input_dirs)}"
+        )
+    w_list: list[float] = []
+    for w in weights:
+        wf = float(w)
+        if not math.isfinite(wf) or wf < 0.0:
+            raise FisherSensitivityError(f"blend_hout_dirs: weights must be finite and >= 0, got {w!r}")
+        w_list.append(wf)
+    if sum(w_list) <= 0.0:
+        raise FisherSensitivityError(f"blend_hout_dirs: sum of weights must be > 0, got {w_list!r}")
+
+    in_paths = [Path(d) for d in input_dirs]
+    out_p = Path(out_dir)
+    if prune_inputs:
+        out_res = out_p.resolve()
+        for p in in_paths:
+            if p.resolve() == out_res or p.resolve() in out_res.parents:
+                raise FisherSensitivityError(
+                    f"blend_hout_dirs: cannot prune input dir {p} that overlaps --out {out_p}"
+                )
+
+    manifests: list[dict[str, Any]] = []
+    for p in in_paths:
+        mp = p / "manifest.json"
+        if not mp.is_file():
+            raise FisherSensitivityError(f"blend_hout_dirs: missing manifest.json in {p}")
+        try:
+            man = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise FisherSensitivityError(f"blend_hout_dirs: unreadable {mp}: {e}") from None
+        if not isinstance(man, dict) or not isinstance(man.get("files"), dict) or not man["files"]:
+            raise FisherSensitivityError(f"blend_hout_dirs: malformed manifest.json in {p}")
+        if man.get("probe_scaled") is False:
+            raise FisherSensitivityError(f"blend_hout_dirs: {p} has probe_scaled=False (finalize shards before blending)")
+        manifests.append(man)
+
+    ref = manifests[0]
+    ref_files = sorted(ref["files"].keys())
+    for p, m in zip(in_paths[1:], manifests[1:]):
+        for k in ("model", "estimator", "arith", "seed", "width_map_sha256"):
+            if pathfree(m.get(k)) != pathfree(ref.get(k)):
+                raise FisherSensitivityError(f"blend_hout_dirs: {p} mismatch on {k!r}")
+        if sorted(m["files"].keys()) != ref_files:
+            raise FisherSensitivityError(f"blend_hout_dirs: {p} layer file list mismatch")
+
+    bound_text = dict(ref.get("text") or {})
+    eff_rows = int(ref.get("rows") or bound_text.get("rows") or 0)
+    bound_km_sha = ref.get("kl_mask_sha256")
+    bound_vm_sha = ref.get("valid_mask_sha256")
+    if text_dir is not None:
+        tdir = Path(text_dir)
+        tmp_man = tdir / "manifest.json"
+        if not tmp_man.is_file():
+            raise FisherSensitivityError(f"blend_hout_dirs: --text-dir {tdir} missing manifest.json")
+        try:
+            tman = json.loads(tmp_man.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise FisherSensitivityError(f"blend_hout_dirs: unreadable {tmp_man}: {e}") from None
+        if not isinstance(tman, dict):
+            raise FisherSensitivityError(f"blend_hout_dirs: malformed manifest.json in {tdir}")
+        pb = tman.get("personal_blend")
+        if isinstance(pb, dict):
+            g_sha = pb.get("general_ids_sha256")
+            p_sha = pb.get("personal_ids_sha256")
+            if g_sha and (manifests[0].get("text") or {}).get("ids_sha256") != g_sha:
+                raise FisherSensitivityError(
+                    "blend_hout_dirs: general H_out corpus ids_sha256 does not match --text-dir personal_blend"
+                )
+            if p_sha and len(manifests) >= 2 and (manifests[1].get("text") or {}).get("ids_sha256") != p_sha:
+                raise FisherSensitivityError(
+                    "blend_hout_dirs: personal H_out corpus ids_sha256 does not match --text-dir personal_blend"
+                )
+        t_tok_meta = (tman.get("files") or {}).get("tokens.pt") if isinstance(tman.get("files"), dict) else None
+        t_ids_sha = (t_tok_meta.get("ids_sha256") if isinstance(t_tok_meta, dict) else None) or bound_text.get("ids_sha256")
+        t_base_rows = int(tman.get("base_rows") or tman.get("rows") or 0)
+        if t_base_rows > 0:
+            eff_rows = min(t_base_rows, eff_rows) if eff_rows > 0 else t_base_rows
+        bound_text = {
+            "text_id": tman.get("text_id") or bound_text.get("text_id"),
+            "ids_sha256": str(t_ids_sha) if t_ids_sha is not None else "",
+            "rows": eff_rows,
+            "base_ids_sha256": str(ref.get("rows_sha256") or bound_text.get("base_ids_sha256") or ""),
+        }
+        if (tdir / "kl_mask.pt").is_file():
+            t_km_meta = (tman.get("files") or {}).get("kl_mask.pt") if isinstance(tman.get("files"), dict) else None
+            bound_km_sha = (t_km_meta.get("mask_sha256") if isinstance(t_km_meta, dict) else None) or bound_km_sha
+        vm_p = tdir / "valid_mask.pt"
+        if vm_p.is_file():
+            vm_t = torch.load(vm_p, map_location="cpu", weights_only=True).to(torch.bool)
+            if t_base_rows > 0:
+                vm_t = vm_t[:t_base_rows].contiguous()
+            bound_vm_sha = None if bool(vm_t.all().item()) else _mask_sha256(vm_t)
+        else:
+            bound_vm_sha = None
+
+    out_p.mkdir(parents=True, exist_ok=True)
+    jobs = [(fn, [m["files"][fn] for m in manifests]) for fn in ref_files]
+    sample_bytes = 0
+    if jobs:
+        try:
+            sample_bytes = int((in_paths[0] / jobs[0][0]).stat().st_size)
+        except OSError:
+            sample_bytes = 0
+    max_workers = _resolve_merge_workers(procs, len(jobs), sample_bytes=sample_bytes)
+    blended_files: dict[str, str] = {}
+    if max_workers <= 1:
+        for fn, shas in jobs:
+            _, sha = _blend_one_layer_file(out_p, fn, in_paths, shas, w_list, prune_inputs)
+            blended_files[fn] = sha
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fhout-blend") as ex:
+            futs = [
+                ex.submit(_blend_one_layer_file, out_p, fn, in_paths, shas, w_list, prune_inputs)
+                for fn, shas in jobs
+            ]
+            try:
+                for fut in as_completed(futs):
+                    fn, sha = fut.result()
+                    blended_files[fn] = sha
+            except BaseException:
+                for fut in futs:
+                    fut.cancel()
+                raise
+
+    files_sorted = {fn: blended_files[fn] for fn in ref_files}
+    n_probes = int(ref.get("probes") or 1)
+    weights_desc = ",".join(f"{w:g}" for w in w_list)
+    blend_sources = [
+        {
+            "weight": float(w),
+            "rows": int(m.get("rows") or (m.get("text") or {}).get("rows") or 0),
+            "text": pathfree(m.get("text")),
+            "rows_sha256": m.get("rows_sha256"),
+            "kl_mask_sha256": m.get("kl_mask_sha256"),
+            "valid_mask_sha256": m.get("valid_mask_sha256"),
+        }
+        for w, m in zip(w_list, manifests)
+    ]
+    sig: dict[str, Any] = {
+        "builder": FISHER_HOUT_BUILDER,
+        "version": FISHER_HOUT_VERSION,
+        "estimator": str(ref.get("estimator") or FISHER_HOUT_ESTIMATOR),
+        "probes": n_probes,
+        "labels_k": int(ref.get("labels_k") or 1),
+        "model": ref["model"],
+        "text": dict(bound_text),
+        "rows": eff_rows,
+        "seq_len": int(ref.get("seq_len") or 0),
+        "seed": int(ref.get("seed") or 0),
+        "rows_sha256": ref.get("rows_sha256"),
+        "blend_weights": list(w_list),
+    }
+    man_out: dict[str, Any] = {
+        "builder": FISHER_HOUT_BUILDER,
+        "version": FISHER_HOUT_VERSION,
+        "estimator": str(ref.get("estimator") or FISHER_HOUT_ESTIMATOR),
+        "probes": n_probes,
+        "labels_k": int(ref.get("labels_k") or 1),
+        "probe_scaled": True,
+        "model": ref["model"],
+        "text": dict(bound_text),
+        "rows": eff_rows,
+        "seq_len": int(ref.get("seq_len") or 0),
+        "seed": int(ref.get("seed") or 0),
+        "rows_sha256": ref.get("rows_sha256"),
+        "row0": 0,
+        "files": files_sorted,
+        "blend": {"weights": list(w_list), "sources": blend_sources},
+        "commit": converter_commit(),
+        "labels": dict(ref.get("labels") or {"trunk": f"blended fused H_out (weights={weights_desc})", "mtp": None}),
+        "arithmetic": f"{ref.get('arithmetic', '')}; linear blend weights=[{weights_desc}] (float64)",
+        "signature": sig,
+    }
+    for k_opt, v_opt in (
+        ("kl_mask_sha256", bound_km_sha),
+        ("valid_mask_sha256", bound_vm_sha),
+        ("width_map_sha256", ref.get("width_map_sha256")),
+    ):
+        if v_opt is not None:
+            sig[k_opt] = man_out[k_opt] = v_opt
+    if ref.get("arith"):
+        sig["arith"] = man_out["arith"] = dict(ref["arith"])
+
+    atomic_write_json(out_p / "manifest.json", man_out, indent=1)
+    if prune_inputs:
+        out_res = out_p.resolve()
+        for p in in_paths:
+            p_res = p.resolve()
+            if p_res != out_res and p_res not in out_res.parents:
+                shutil.rmtree(p, ignore_errors=True)
+    return {"path": str(out_p), "manifest": man_out}
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python -m fitq.budget.fisher_hout",
+        description="Linearly blend verified fused H_out directories on CPU.",
+    )
+    p.add_argument("--blend-dirs", nargs="+", required=True, metavar="DIR", help="Input H_out directories to blend")
+    p.add_argument("--weights", required=True, metavar="W0,W1,...", help="Comma-separated blend weights (e.g. 0.75,0.25)")
+    p.add_argument("--out", required=True, metavar="DIR", help="Output blended H_out directory")
+    p.add_argument("--text-dir", default=None, metavar="DIR", help="Optional target blended calibration dir for manifest binding")
+    p.add_argument("--procs", type=int, default=None, help="Optional CPU worker threads")
+    p.add_argument("--prune-inputs", action="store_true", help="Remove input H_out directories after verified atomic blend")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    import sys
+
+    a = parser().parse_args(argv)
+    try:
+        weights = parse_blend_weights(a.weights)
+        res = blend_hout_dirs(
+            a.blend_dirs,
+            weights,
+            a.out,
+            text_dir=a.text_dir,
+            procs=a.procs,
+            prune_inputs=bool(a.prune_inputs),
+        )
+        w_s = ",".join(f"{w:g}" for w in weights)
+        print(
+            f"[fitq fisher_hout] blended {len(a.blend_dirs)} H_out dirs (weights={w_s}, "
+            f"{len(res['manifest']['files'])} layers) -> {res['path']}",
+            flush=True,
+        )
+        return 0
+    except Exception as e:
+        print(f"fitq fisher_hout: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    from fitq.convert.runtime.stage_exit import run_stage_main
+    run_stage_main(main)

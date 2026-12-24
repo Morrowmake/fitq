@@ -498,7 +498,8 @@ def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: P
         str(mdir), str(out), "--bpw", "2.0", "--sensitivity-method", "fisher",
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
-    assert [s["name"] for s in p_bal_fish["stages"]] == ["sensitivity", "plan_map", "hout", "convert", "verify"]
+    assert [s["name"] for s in p_bal_fish["stages"]] == ["sensitivity", "plan_map", "convert", "verify"]
+    assert "--emit-hout" in p_bal_fish["stages"][0]["argv"]
 
     p_fc = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "2.0", "--fast-conversion", "--calib", str(cdir), "--device", "cpu", "--dry-run",

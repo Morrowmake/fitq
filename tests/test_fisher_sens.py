@@ -602,7 +602,7 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
             str(mdir), str(out), "--bpw", "3.2", "--device", "cpu", "--dry-run", *extra,
         ]))
 
-    # Standard MoE: 1-bwd Fisher across default (256x4 + H_out + 1x beams) and --fast-conversion (128x2 + skip H_out + 1x beams)
+    # Standard MoE: fused 1-bwd Fisher+H_out across default (256x4) and --fast-conversion (128x2), both 2-sided + 1x beams
     p_fast = _plan(moe_dir, "--fast-conversion", "--calib", str(cdir))
     st_f = {s["name"]: s for s in p_fast["stages"]}
     assert p_fast["fast_conversion"] is True
@@ -612,9 +612,10 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     av_f = st_f["sensitivity"]["argv"]
     assert av_f[av_f.index("--max-rows") + 1] == "128"
     assert av_f[av_f.index("--probes") + 1] == "2"
+    assert "--emit-hout" in av_f
     assert "plan_map" in st_f and "hout" not in st_f
-    assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "onesided"
-    assert "--hout" not in st_f["convert"]["argv"]
+    assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "twosided"
+    assert "--hout" in st_f["convert"]["argv"]
     assert "--effort" not in st_f["convert"]["argv"]
 
     p_bal = _plan(moe_dir, "--calib", str(cdir))
@@ -627,11 +628,13 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     av_b = st_b["sensitivity"]["argv"]
     assert av_b[av_b.index("--max-rows") + 1] == "256"
     assert av_b[av_b.index("--probes") + 1] == "4"
-    assert "plan_map" in st_b and "hout" in st_b
+    assert "--emit-hout" in av_b
+    assert "plan_map" in st_b and "hout" not in st_b
     assert st_b["convert"]["argv"][st_b["convert"]["argv"].index("--rounding") + 1] == "twosided"
+    assert "--hout" in st_b["convert"]["argv"]
     assert "--effort" not in st_b["convert"]["argv"]
 
-    # Pure Dense: default auto uses fast structural allocation (0 s sensitivity), while explicit --sensitivity-method fisher still works
+    # Pure Dense: default auto uses fast structural allocation (0 s sensitivity), while explicit --sensitivity-method fisher fuses H_out
     p_d_auto = _plan(dense_dir, "--calib", str(cdir))
     st_da = {s["name"]: s for s in p_d_auto["stages"]}
     assert p_d_auto["sensitivity_method"] == "fast"
@@ -642,7 +645,8 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     st_df = {s["name"]: s for s in p_d_fish["stages"]}
     assert p_d_fish["sensitivity_method"] == "fisher"
     assert st_df["sensitivity"]["module"] == "fitq.budget.fisher_sens"
-    assert "plan_map" in st_df and "hout" in st_df
+    assert "--emit-hout" in st_df["sensitivity"]["argv"]
+    assert "plan_map" in st_df and "hout" not in st_df
 
     # --max-expert-codes stays orthogonal to --fast-conversion
     for extra_fc in ((), ("--fast-conversion",)):

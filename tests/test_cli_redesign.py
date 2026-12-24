@@ -270,7 +270,8 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert st_fast["sensitivity"]["module"] == "fitq.budget.fisher_sens"
     assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--max-rows") + 1] == "128"
     assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--probes") + 1] == "2"
-    assert "plan_map" in st_fast and "hout" in st_fast
+    assert "--emit-hout" in st_fast["sensitivity"]["argv"]
+    assert "plan_map" in st_fast and "hout" not in st_fast
     assert st_fast["convert"]["argv"][st_fast["convert"]["argv"].index("--rounding") + 1] == "twosided"
     assert st_fast["convert"]["argv"][st_fast["convert"]["argv"].index("--effort") + 1] == "fast"
     assert "eval" in st_fast and str(out / "eval_report.json") in st_fast["eval"]["argv"]

@@ -22,9 +22,9 @@ def test_fisher_rows_probes_fast_conversion_vs_default() -> None:
     assert fisher_rows_probes("fast", fast_conversion=False) == (128, 2)
 
 
-def test_moe_fast_conversion_skips_hout_keeps_full_beams_calib_and_personalize(tmp_path: Path, capsys) -> None:
-    """MoE --fast-conversion skips H_out (onesided), runs 128x2 Fisher, keeps full 1x beams + MoE calib rows,
-    and composes cleanly with --personalize."""
+def test_moe_fast_conversion_uses_fused_hout_keeps_full_beams_calib_and_personalize(tmp_path: Path, capsys) -> None:
+    """MoE --fast-conversion runs 128x2 fused Fisher+H_out (2-sided, no standalone hout stage),
+    keeps full 1x beams + MoE calib rows, and composes cleanly with fused --personalize H_out blending."""
     mdir = _make_stub_moe(tmp_path / "moe", n_layers=4, n_experts=16)
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     raw_calib = tmp_path / "raw_calib.jsonl"
@@ -54,13 +54,15 @@ def test_moe_fast_conversion_skips_hout_keeps_full_beams_calib_and_personalize(t
     sav = st_fc["sensitivity"]["argv"]
     assert sav[sav.index("--max-rows") + 1] == "128"
     assert sav[sav.index("--probes") + 1] == "2"
+    assert "--emit-hout" in sav
+    assert sav[sav.index("--hout-sums") + 1] == "split"
 
     cav = st_fc["convert"]["argv"]
-    assert cav[cav.index("--rounding") + 1] == "onesided"
-    assert "--hout" not in cav
-    assert "--hout-sums" not in cav
+    assert cav[cav.index("--rounding") + 1] == "twosided"
+    assert cav[cav.index("--hout") + 1] == sav[sav.index("--emit-hout") + 1]
+    assert cav[cav.index("--hout-sums") + 1] == "split"
     assert "--effort" not in cav
-    assert "1-sided H_in (skip H_out)" in err_fc
+    assert "fused 2-sided H_out" in err_fc
     assert "1-bwd Fisher 128x2" in err_fc
     assert "1x beams" in err_fc
     assert "fast 1/2 beams" not in err_fc
@@ -73,7 +75,7 @@ def test_moe_fast_conversion_skips_hout_keeps_full_beams_calib_and_personalize(t
     assert ingest_cfg["rows"] == fq_quantize.DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS
     assert ingest_cfg["extra_coverage_rows"] >= fq_quantize.DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS
 
-    # 3. MoE --fast-conversion + --personalize: skips H_out, uses 128x2 general + personal Fisher,
+    # 3. MoE --fast-conversion + --personalize: fused 128x2 gen + pers H_out + blend_hout (no standalone hout),
     #    keeps Reserve-Floor safe floor + full 1x beams + calib_personal_blend
     p_pers = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "3.2", "--fast-conversion", "--personalize", str(pdata),
@@ -85,19 +87,22 @@ def test_moe_fast_conversion_skips_hout_keeps_full_beams_calib_and_personalize(t
     assert p_pers.get("expert_safe_floor") is True
     assert "hout" not in st_p
     assert "blend_personal_calib" in st_p
+    assert "blend_hout" in st_p
     for sname in ("sensitivity", "sensitivity_personal"):
         av = st_p[sname]["argv"]
         assert av[av.index("--max-rows") + 1] == "128"
         assert av[av.index("--probes") + 1] == "2"
+        assert "--emit-hout" in av
     cav_p = st_p["convert"]["argv"]
-    assert cav_p[cav_p.index("--rounding") + 1] == "onesided"
-    assert "--hout" not in cav_p
+    assert cav_p[cav_p.index("--rounding") + 1] == "twosided"
+    assert "--hout" in cav_p
+    assert cav_p[cav_p.index("--hout-sums") + 1] == "split"
     assert "--effort" not in cav_p
 
 
 def test_dense_fast_conversion_keeps_hout_uses_128x2_fisher_and_fast_beams(tmp_path: Path, capsys) -> None:
-    """Dense --fast-conversion keeps 2-sided H_out, uses 128x2 Fisher when enabled, enables --effort fast,
-    and uses DEFAULT_DENSE_CALIB_ROWS on raw ingest."""
+    """Dense --fast-conversion fuses H_out into 128x2 Fisher when Fisher is enabled, keeps standalone H_out
+    on structural default, enables --effort fast, and uses DEFAULT_DENSE_CALIB_ROWS on raw ingest."""
     mdir = _make_stub_dense(tmp_path / "dense", n_layers=4)
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     raw_calib = tmp_path / "raw_calib.jsonl"
@@ -114,23 +119,25 @@ def test_dense_fast_conversion_keeps_hout_uses_128x2_fisher_and_fast_beams(tmp_p
     assert p_fc["fast_conversion"] is True
     assert p_fc["effort"] == "fast"
     st_fc = {s["name"]: s for s in p_fc["stages"]}
-    assert "hout" in st_fc
+    assert "hout" not in st_fc
     sav = st_fc["sensitivity"]["argv"]
     assert sav[sav.index("--max-rows") + 1] == "128"
     assert sav[sav.index("--probes") + 1] == "2"
+    assert "--emit-hout" in sav
 
     cav = st_fc["convert"]["argv"]
     assert cav[cav.index("--rounding") + 1] == "twosided"
     assert "--hout" in cav
     assert cav[cav.index("--effort") + 1] == "fast"
-    assert "2-sided H_out" in err_fc
+    assert "fused 2-sided H_out" in err_fc
     assert "1-bwd Fisher 128x2" in err_fc
     assert "fast 1/2 beams" in err_fc
 
-    # Raw calib on dense --fast-conversion uses DEFAULT_DENSE_CALIB_ROWS
+    # Raw calib on dense --fast-conversion uses DEFAULT_DENSE_CALIB_ROWS and standalone H_out
     p_raw = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "4.0", "--fast-conversion", "--calib", str(raw_calib), "--device", "cpu", "--dry-run",
     ]))
+    assert any(s["name"] == "hout" for s in p_raw["stages"])
     ingest_cfg = next(s for s in p_raw["stages"] if s["name"] == "ingest")["config"]
     assert ingest_cfg["rows"] == fq_quantize.DEFAULT_DENSE_CALIB_ROWS
 
@@ -151,9 +158,10 @@ def test_explicit_effort_override_respected_on_moe_and_dense(tmp_path: Path) -> 
         assert p_m["effort"] == eff
         st_m = {s["name"]: s for s in p_m["stages"]}
         assert "hout" not in st_m
+        assert "--emit-hout" in st_m["sensitivity"]["argv"]
         cav_m = st_m["convert"]["argv"]
         assert cav_m[cav_m.index("--effort") + 1] == eff
-        assert cav_m[cav_m.index("--rounding") + 1] == "onesided"
+        assert cav_m[cav_m.index("--rounding") + 1] == "twosided"
 
     # Dense + --fast-conversion + explicit --effort 1x / 2x
     for eff in ("1x", "2x"):
