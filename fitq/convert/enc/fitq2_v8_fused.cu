@@ -3577,9 +3577,9 @@ DevInfo ensure_dev_info(int dev) {
         info.occ_fq1p25_1k_256 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>,   256, LayV8<MODE_Q2, 10, 1024, 256>::total);
         info.occ_fq1p25_1k_512 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 512, 2>,   512, LayV8<MODE_Q2, 10, 1024, 512>::total);
         info.occ_fq1p25_2k     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total);
-        info.occ_fq1p5_512     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 4>,    256, LayV8<MODE_Q2, 12, 512, 256>::total);
+        info.occ_fq1p5_512     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 3>,    256, LayV8<MODE_Q2, 12, 512, 256>::total);
         info.occ_fq1p5_512_512 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>,    512, LayV8<MODE_Q2, 12, 512, 512>::total);
-        info.occ_fq1p5_1k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 4>,   256, LayV8<MODE_Q2, 12, 1024, 256>::total);
+        info.occ_fq1p5_1k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 3>,   256, LayV8<MODE_Q2, 12, 1024, 256>::total);
         info.occ_fq1p5_1k_512  = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>,   512, LayV8<MODE_Q2, 12, 1024, 512>::total);
         info.occ_fq1p5_2k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total);
 #else
@@ -3598,9 +3598,9 @@ DevInfo ensure_dev_info(int dev) {
         info.occ_fq1p25_1k_256 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>,   256, LayV8<MODE_Q2, 10, 1024, 256>::total,   "fq1p25_1k_256", small_smem_sm);
         info.occ_fq1p25_1k_512 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 512, 2>,   512, LayV8<MODE_Q2, 10, 1024, 512>::total,   "fq1p25_1k_512", false);
         info.occ_fq1p25_2k     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total,   "fq1p25_2k",  true);
-        info.occ_fq1p5_512     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 4>,    256, LayV8<MODE_Q2, 12, 512, 256>::total,    "fq1p5_512",  small_smem_sm);
+        info.occ_fq1p5_512     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 3>,    256, LayV8<MODE_Q2, 12, 512, 256>::total,    "fq1p5_512",  small_smem_sm);
         info.occ_fq1p5_512_512 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>,    512, LayV8<MODE_Q2, 12, 512, 512>::total,    "fq1p5_512_512", false);
-        info.occ_fq1p5_1k      = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 4>,   256, LayV8<MODE_Q2, 12, 1024, 256>::total,   "fq1p5_1k",   small_smem_sm);
+        info.occ_fq1p5_1k      = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 3>,   256, LayV8<MODE_Q2, 12, 1024, 256>::total,   "fq1p5_1k",   small_smem_sm);
         info.occ_fq1p5_1k_512  = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>,   512, LayV8<MODE_Q2, 12, 1024, 512>::total,   "fq1p5_1k_512", false);
         info.occ_fq1p5_2k      = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total,   "fq1p5_2k",   true);
 #endif
@@ -3823,7 +3823,7 @@ void encode_tiles_core(
                     fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>
                         <<<grid_fast, 512, LayV8<MODE_Q2, 12, 512, 512>::total, stream>>>(io);
                 } else {
-                    fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 4>
+                    fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 3>
                         <<<grid_fast, 256, LayV8<MODE_Q2, 12, 512, 256>::total, stream>>>(io);
                 }
             } else if (K <= 1024) {
@@ -3831,7 +3831,7 @@ void encode_tiles_core(
                     fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>
                         <<<grid_fast, 512, LayV8<MODE_Q2, 12, 1024, 512>::total, stream>>>(io);
                 } else {
-                    fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 4>
+                    fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 3>
                         <<<grid_fast, 256, LayV8<MODE_Q2, 12, 1024, 256>::total, stream>>>(io);
                 }
             } else {
