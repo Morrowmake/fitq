@@ -855,9 +855,12 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
     has_head = bool(ref.get("has_head"))
     domains = sorted({d for doc in docs for d in (doc.get("domains") or [])})
 
+    from fitq.budget.shard_split import check_same_run, model_key
+
+    check_same_run(docs, what="merge_fisher_shards", content=("model_sha256", "text_sha256"), sizes=("batch_sizes",))
     for doc in docs[1:]:
         for k in (
-            "model", "ref_spec", "specs", "probes", "seed", "seq_len", "n_layers", "n_experts",
+            *model_key(docs), "ref_spec", "specs", "probes", "seed", "seq_len", "n_layers", "n_experts",
             "unit_uids", "has_head", "within_layer_mode", "expert_accum_mode", "eb_k0",
             "domain_weights", "domain_weighting", "kl_mask",
         ):

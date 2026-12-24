@@ -52,6 +52,7 @@ from fitq.budget.fisher_sens import (
 )
 from fitq.budget.inspect_model import AllocUnit, inspect_model
 from fitq.budget.probe_math import PROBE_SPECS_20, _rotated_standin_multi_detail, width_mse_map
+from fitq.budget.shard_split import check_same_run, model_content_id, resolve_shards_here
 from fitq.convert.runtime.atomic import atomic_write_json
 
 LOOPED_HYBRID_METHOD = "looped_qbg_fisher_hybrid"
@@ -529,6 +530,7 @@ def run_looped_qbg_direct(
     qbg_max_tokens: int = DEFAULT_QBG_MAX_TOKENS,
     seed: int = 0,
     shard: str | None = None,
+    shards_here: int | None = None,
     offload_experts: str = "auto",
     offload_expert_chunk: int | None = None,
     expert_source: str = "auto",
@@ -544,6 +546,7 @@ def run_looped_qbg_direct(
 
     model_path, text_path = Path(model_dir), Path(text_dir)
     sh_idx, sh_num = parse_shard_spec(shard)
+    sh_here = resolve_shards_here(shards_here, sh_num)
     info = inspect_model(model_path, model_settings=model_settings, fmt="2.0-dev")
     units_meta: list[AllocUnit] = list(info["units"])
     st = info.get("settings")
@@ -582,6 +585,7 @@ def run_looped_qbg_direct(
 
     stream_kl_sums: dict[str, list[float]] = {jb.name: [] for jb in jobs}
     n_scored_by_row: list[int] = []
+    batch_sizes: list[int] | None = None  # streams per batch for chunks of 1..8 rows
 
     if B > 0:
         dev = torch.device(device)
@@ -614,7 +618,7 @@ def run_looped_qbg_direct(
             W_head_dev = arch.head_weight().detach().to(dev, dtype=torch.float32)
 
             standin_cache_cpu: dict[int, dict[str, Any]] = {}
-            max_standin_cache_bytes = _standin_cache_budget_bytes(sh_num, max_host_ram_bytes=eff_max_host_ram)
+            max_standin_cache_bytes = _standin_cache_budget_bytes(sh_here, max_host_ram_bytes=eff_max_host_ram)
             chunk_rows = min(B, 8)
             n_chunks = (B + chunk_rows - 1) // chunk_rows
             remaining_visits: dict[int, int] = defaultdict(int)
@@ -629,10 +633,14 @@ def run_looped_qbg_direct(
                 c_scored = scored_next[c0:c1].contiguous()
                 h_bg: torch.Tensor | None = arch.embed(c_ids).to(dev, dtype=torch.float32)
                 Bc_cur = int(c_ids.shape[0])
+                if chunk_idx == 0:
+                    batch_sizes = [
+                        _choose_qbg_stream_batch(Bc=b, S=S, carry_w=int(h_bg.shape[-1]), dev=dev) for b in range(1, 9)
+                    ]
                 stream_batch = _choose_qbg_stream_batch(
                     Bc=Bc_cur, S=S, carry_w=int(h_bg.shape[-1]), dev=dev,
                 )
-                if chunk_idx == 0 and (sh_idx == 0 or sh_num <= 1):
+                if chunk_idx == 0 and sh_idx % sh_here == 0:
                     print(
                         f"[fitq looped_hybrid_sens] {sh_lbl} qbg start: {B} rows x {S} tok, "
                         f"A={len(sched)} apps, {len(jobs)} streams (stream_batch={stream_batch})",
@@ -799,7 +807,7 @@ def run_looped_qbg_direct(
                             del h_fork_src, bg_packed, w_maps
                             release_layer_mod(arch, layer_mod)
                             del layer_mod
-                            if (sh_idx == 0 or sh_num <= 1) and ((app_idx + 1) % log_stride == 0 or app_idx + 1 == len(sched)):
+                            if sh_idx % sh_here == 0 and ((app_idx + 1) % log_stride == 0 or app_idx + 1 == len(sched)):
                                 print(
                                     f"[fitq looped_hybrid_sens] {sh_lbl} qbg chunk {chunk_idx + 1}/{n_chunks} "
                                     f"app {app_idx + 1}/{len(sched)} (active={len(active_h)}, elapsed={time.monotonic() - t_qbg0:.1f}s)",
@@ -856,6 +864,7 @@ def run_looped_qbg_direct(
         "row_domains": row_domains,
         "n_scored_by_row": n_scored_by_row,
         "stream_kl_sums": stream_kl_sums,
+        **({"stream_batch_by_rows": batch_sizes} if sh_num > 1 else {}),
     }
 
 
@@ -877,6 +886,7 @@ def run_looped_hybrid_sensitivity(
     depth_rebalance_beta: float = DEFAULT_LOOPED_HYBRID_DEPTH_BETA,
     seed: int = 0,
     shard: str | None = None,
+    shards_here: int | None = None,
     offload_experts: str = "auto",
     offload_expert_chunk: int | None = None,
     expert_source: str = "auto",
@@ -887,15 +897,16 @@ def run_looped_hybrid_sensitivity(
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     sh_idx, sh_num = parse_shard_spec(shard)
+    sh_here = resolve_shards_here(shards_here, sh_num)
 
     t0 = time.monotonic()
     qbg_res = run_looped_qbg_direct(
         model_dir, text_dir, device=device, model_settings=model_settings,
-        qbg_rows=qbg_rows, qbg_max_tokens=qbg_max_tokens, seed=seed, shard=shard,
+        qbg_rows=qbg_rows, qbg_max_tokens=qbg_max_tokens, seed=seed, shard=shard, shards_here=shards_here,
         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
         expert_source=expert_source, max_host_ram_bytes=max_host_ram_bytes, single_node=single_node,
     )
-    if sh_idx == 0 or sh_num <= 1:
+    if sh_idx % sh_here == 0:
         sh_lbl = f"shard {sh_idx + 1}/{sh_num}" if sh_num > 1 else "single"
         print(
             f"[fitq looped_hybrid_sens] {sh_lbl} qbg done ({time.monotonic() - t0:.1f}s) -> starting fisher",
@@ -906,7 +917,7 @@ def run_looped_hybrid_sensitivity(
     fisher_res = run_fisher_sensitivity(
         model_dir, text_dir, fisher_out, device=device, model_settings=model_settings,
         max_rows=max_rows, max_tokens=max_tokens, n_probes=n_probes, ref_spec=ref_spec,
-        within_layer_mode=within_layer_mode, eb_k0=eb_k0, seed=seed, shard=shard,
+        within_layer_mode=within_layer_mode, eb_k0=eb_k0, seed=seed, shard=shard, shards_here=shards_here,
         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
         expert_source=expert_source, max_host_ram_bytes=max_host_ram_bytes, single_node=single_node,
     )
@@ -921,6 +932,8 @@ def run_looped_hybrid_sensitivity(
             "model_settings": model_settings,
             "shard": int(sh_idx),
             "num_shards": int(sh_num),
+            "shards_here": int(sh_here),
+            "model_sha256": fisher_res["document"]["model_sha256"],
             "depth_rebalance_beta": float(depth_rebalance_beta),
             "qbg": qbg_res,
             "fisher_shard_path": str(fisher_res["path"]),
@@ -952,8 +965,13 @@ def run_looped_hybrid_sensitivity(
     return {"path": str(target_p), "document": doc}
 
 
-def merge_looped_hybrid_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> dict[str, Any]:
-    """Merge multi-GPU looped-hybrid shards (exact QBG row merge + Fisher shard merge + fusion)."""
+def merge_looped_hybrid_shards(
+    shard_inputs: list[str | Path], out_dir: Path | str, *, model_dir: Path | str | None = None
+) -> dict[str, Any]:
+    """Merge multi-GPU looped-hybrid shards (exact QBG row merge + Fisher shard merge + fusion).
+
+    ``model_dir``: where the model lies on this machine, if not at the path shard 0 was computed with.
+    """
     docs: list[dict[str, Any]] = []
     for raw in shard_inputs:
         p = Path(raw)
@@ -968,6 +986,10 @@ def merge_looped_hybrid_shards(shard_inputs: list[str | Path], out_dir: Path | s
             raise FisherSensitivityError(f"merge_looped_hybrid_shards: unreadable {p}: {e}") from None
         if not isinstance(doc, dict) or doc.get("schema") != LOOPED_HYBRID_SHARD_SCHEMA:
             raise FisherSensitivityError(f"merge_looped_hybrid_shards: {p} has unexpected schema")
+        # A shard folder copied from another machine brings its fisher shard along.
+        beside = p.parent / "fisher" / Path(str(doc["fisher_shard_path"])).name
+        if beside.is_file():
+            doc["fisher_shard_path"] = str(beside)
         docs.append(doc)
     if not docs:
         raise FisherSensitivityError("merge_looped_hybrid_shards: no shard files provided")
@@ -979,7 +1001,21 @@ def merge_looped_hybrid_shards(shard_inputs: list[str | Path], out_dir: Path | s
     if seen_ids != list(range(n_expected)):
         raise FisherSensitivityError(f"merge_looped_hybrid_shards: expected shards 0..{n_expected - 1}, got {seen_ids}")
 
-    model_path = Path(str(ref["model"]))
+    run = [
+        {
+            **{k: d.get(k) for k in ("shard", "num_shards", "shards_here", "model_sha256", "depth_rebalance_beta")},
+            **{k: d["qbg"].get(k) for k in ("seed", "n_layers", "qbg_max_tokens", "bg_spec", "pert_spec", "stream_batch_by_rows")},
+            "rows": len(d["qbg"].get("row_global_ids") or []),
+        }
+        for d in docs
+    ]
+    check_same_run(
+        run, what="merge_looped_hybrid_shards", sizes=("stream_batch_by_rows",),
+        content=("model_sha256", "depth_rebalance_beta", "seed", "n_layers", "qbg_max_tokens", "bg_spec", "pert_spec"),
+    )
+    model_path = Path(str(model_dir if model_dir is not None else ref["model"]))
+    if model_dir is not None and ref.get("model_sha256") and model_content_id(model_path) != ref["model_sha256"]:
+        raise FisherSensitivityError(f"merge_looped_hybrid_shards: {model_path} is not the model of the shards")
     model_settings = ref.get("model_settings")
     depth_beta = float(ref.get("depth_rebalance_beta", DEFAULT_LOOPED_HYBRID_DEPTH_BETA))
     n_layers = int(ref["qbg"]["n_layers"])
@@ -992,6 +1028,8 @@ def merge_looped_hybrid_shards(shard_inputs: list[str | Path], out_dir: Path | s
     row_recs.sort(key=lambda t: t[0])
     if len({t[0] for t in row_recs}) != len(row_recs):
         raise FisherSensitivityError("merge_looped_hybrid_shards: duplicate QBG row_global_ids across shards")
+    if [t[0] for t in row_recs] != list(range(len(row_recs))):
+        raise FisherSensitivityError("merge_looped_hybrid_shards: incomplete QBG row coverage across shards")
 
     all_streams = sorted({sn for d in docs for sn in (d["qbg"].get("stream_kl_sums") or {}).keys()})
     merged_kl_sums: dict[str, list[float]] = {sn: [] for sn in all_streams}
@@ -1045,6 +1083,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--depth-rebalance-beta", type=float, default=DEFAULT_LOOPED_HYBRID_DEPTH_BETA)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--shard", default=None)
+    p.add_argument("--shards-here", type=int, default=None, metavar="K",
+                   help="Shards that run on this machine and share its memory (default: all; pass the same K on every machine)")
     p.add_argument("--merge", nargs="+", default=None)
     p.add_argument("--max-host-ram", type=int, default=None)
     p.add_argument("--single-node", action="store_true")
@@ -1058,7 +1098,7 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
         if a.merge:
-            res = merge_looped_hybrid_shards(a.merge, a.out)
+            res = merge_looped_hybrid_shards(a.merge, a.out, model_dir=a.model)
             print(f"[fitq looped_hybrid_sens] merged -> {res['path']}", flush=True)
             return 0
         if not a.model or not a.text:
@@ -1069,7 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
             max_rows=a.max_rows, max_tokens=mt, n_probes=a.probes, ref_spec=a.ref_spec,
             within_layer_mode=a.within_layer_mode, eb_k0=a.eb_k0,
             qbg_rows=a.qbg_rows, qbg_max_tokens=a.qbg_max_tokens,
-            depth_rebalance_beta=a.depth_rebalance_beta, seed=a.seed, shard=a.shard,
+            depth_rebalance_beta=a.depth_rebalance_beta, seed=a.seed, shard=a.shard, shards_here=a.shards_here,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=a.max_host_ram, single_node=a.single_node,
         )
