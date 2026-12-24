@@ -444,8 +444,9 @@ def reclaim_dead_parity_streams(
     """
     if keep_work or not streams:
         return 0
-    from fitq.convert.runtime.streamio import punch
+    from fitq.convert.runtime.streamio import punch, tmpfs_keep_warm
 
+    single_parity_bytes = sum(int(getattr(st_obj, "nbytes", 0) or 0) for st_obj in streams.values())
     reclaimed = 0
     dead_p = int(dead_parity)
     live_p = 1 - dead_p
@@ -456,6 +457,10 @@ def reclaim_dead_parity_streams(
         for par in parities:
             p = st_obj.path(par)
             if not p.is_file():
+                continue
+            # Keep ping-pong tmpfs pages warm when roomy (avoiding per-layer zero-fault + i_rwsem stalls);
+            # always punch pool when drop_pool_both=True since pool is permanently retired.
+            if not (drop_pool_both and name == "pool") and tmpfs_keep_warm(p, single_parity_bytes):
                 continue
             before = file_allocated_bytes(p)
             if punch(p):
@@ -477,8 +482,16 @@ def should_reclaim_input_inflight(
 
     Only enabled when at least one active stream spans >= 2 batches (a single-batch stream reaches 2x
     peak before batch 0 completes anyway, so post-commit parity reclaim suffices without breaking retry).
+    Skipped on roomy ``tmpfs`` mounts where keeping both parities warm avoids per-batch ``fallocate``
+    inode-lock stalls while still protecting tight ``tmpfs`` mounts.
     """
     if not (low_disk and not keep_work and not record_to and streams):
+        return False
+    from fitq.convert.runtime.streamio import tmpfs_keep_warm
+
+    single_parity_bytes = sum(int(getattr(st_obj, "nbytes", 0) or 0) for st_obj in streams.values())
+    paths = [st_obj.path(0) for st_obj in streams.values() if hasattr(st_obj, "path")]
+    if paths and all(p.exists() and tmpfs_keep_warm(p, single_parity_bytes) for p in paths):
         return False
     for name, st_obj in streams.items():
         bs_s = max(1, int(long_bs if name == "long" else calib_bs))
