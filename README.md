@@ -28,7 +28,7 @@ This repository contains **two distinct but complementary projects**:
 
 ---
 
-## Part 1: The FITQ 2.0 Format
+## The FITQ 2.0 Format
 
 Scalar quantization formats (GGUF K-quants, GPTQ, AWQ) unpack cheaply but leave significant accuracy on the table below 4 bits per weight. Existing `FP16`-output trellis formats preserve more quality per bit, yet require many unpack instructions or shared-memory lookup tables that can bottleneck decode on high-bandwidth hardware and restrict inference to FP16 matrix units.
 
@@ -62,7 +62,7 @@ python3 reader2/fitq_golden.py --e2e-256x512
 
 ---
 
-## Part 2: The `fitq` Quantizer
+## The `fitq` Quantizer
 
 The `fitq` package is our reference converter for creating, verifying, and evaluating FITQ 2.0 checkpoints. Because the format and quantizer are decoupled, improvements to calibration, allocation, or healing require zero changes to FITQ 2.0 decoders or serving engines.
 
