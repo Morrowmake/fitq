@@ -468,14 +468,17 @@ def prebuild_missing(
     return built
 
 
-def start_background_prebuild(dev: torch.device | None, *, log=None) -> threading.Thread | None:
+def start_background_prebuild(dev: torch.device | str | None, *, log=None) -> threading.Thread | None:
     """Kick off parallel background compilation of missing CUDA/HIP extensions (returns None if warm/disabled)."""
     raw = os.environ.get("FITQ_PREBUILD_CUDA_EXT", "1").strip().lower()
     if raw in ("0", "false", "no", "off"):
         return None
-    if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+    if dev is None:
         return None
-    arch = torch.cuda.get_device_capability(dev)
+    dev_t = torch.device(dev)
+    if dev_t.type != "cuda" or not torch.cuda.is_available():
+        return None
+    arch = torch.cuda.get_device_capability(dev_t)
     if not is_supported_arch(arch):
         return None
     todo = missing_kernels(arch=arch)

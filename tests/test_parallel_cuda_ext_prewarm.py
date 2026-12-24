@@ -76,7 +76,9 @@ def test_start_background_prebuild_noop_when_warm_or_disabled(monkeypatch) -> No
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (8, 0))
     monkeypatch.setattr(bmod, "missing_kernels", lambda arch=None: [])
     assert bmod.start_background_prebuild(torch.device("cuda", 0)) is None
+    assert bmod.start_background_prebuild("cuda:0") is None
+    assert bmod.start_background_prebuild("cpu") is None
 
     monkeypatch.setattr(bmod, "missing_kernels", lambda arch=None: ["fitq2_v4_fused"])
     monkeypatch.setenv("FITQ_PREBUILD_CUDA_EXT", "0")
-    assert bmod.start_background_prebuild(torch.device("cuda", 0)) is None
+    assert bmod.start_background_prebuild("cuda:0") is None
