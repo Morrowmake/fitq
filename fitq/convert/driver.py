@@ -740,12 +740,7 @@ def main(argv=None):
                               ),
                               experts_optional=exp_opt)
             atexit.register(hsrc.close)
-            _fh_no_mtp = bool(
-                hsrc.manifest
-                and hsrc.manifest.get("estimator") == "fisher_hutchinson"
-                and (hsrc.manifest.get("labels") or {}).get("mtp") is None
-                and "mtp.pt" not in (hsrc.manifest.get("files") or {})
-            )
+            _fh_no_mtp = hsrc.fisher_hout_no_mtp()
             if role not in (RunRole.LEAD_RECORD, RunRole.WORKER):
                 prior_read = (state.get("hout") or {}).get("files_read")
                 hsrc.verify_available(
@@ -1891,7 +1886,7 @@ def main(argv=None):
     # hidden states, rounded by role with the MTP code whatever --bits is
     if ends_too and arch.has_mtp and mtp_choice is not None and not (work / "layers" / "MTP.pt").exists():
         set_phase(RunPhase.MTP)
-        ctx_m = _mtp_ctx(ctx, mtp_choice, a)
+        ctx_m = _mtp_ctx(ctx, mtp_choice, a, force_onesided=_fh_no_mtp)
         m = arch.build_mtp()
         exm = arch.experts(arch.mtp_layer(m))
         ml, kp = arch.mtp_records   # record layer field (-1 for 'mtp.' names) and the module prefix of its layer
