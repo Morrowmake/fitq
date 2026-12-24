@@ -1061,3 +1061,54 @@ def test_moe_coverage_topup_keeps_base_onpolicy_dedups_and_refuses_no_coverage_p
     args_np = quantize.parser().parse_args(["--model", str(tmp_path), "--out", str(tmp_path / "o"), "--no-coverage-pad"])
     assert args_def.no_coverage_pad is False
     assert args_np.no_coverage_pad is True
+
+
+class _EffortOnlyTok:
+    """Stub tokenizer with a Hy4-style template: no enable_thinking, reasoning_effort defaults to high."""
+
+    chat_template = "{%- if reasoning_effort is not defined %}{%- set reasoning_effort = 'high' %}{%- elif reasoning_effort not in ['no_think', 'high'] %}"
+
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, reasoning_effort="high", **ignored) -> str:
+        parts = [f"<system>reasoning_effort:{reasoning_effort}</system>"]
+        for m in msgs:
+            think = f"<think>{m.get('reasoning_content', '')}</think>" if m["role"] == "assistant" else ""
+            parts.append(f"<{m['role']}>{think}{m['content']}</{m['role']}>")
+        if add_generation_prompt:
+            parts.append("<assistant><think></think>" if reasoning_effort == "no_think" else "<assistant><think>")
+        return "".join(parts)
+
+
+def test_effort_only_template_renders_chats_without_reasoning_as_no_think():
+    from fitq.text.kl_mask import find_assistant_token_spans
+
+    tok = _EffortOnlyTok()
+    plain = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    reasoned = [plain[0], {"role": "assistant", "content": "hello", "reasoning_content": "greet back"}]
+    assert ingest._render_record_text({"messages": plain}, tok).startswith("<system>reasoning_effort:no_think</system>")
+    assert ingest._render_record_text({"messages": reasoned}, tok).startswith("<system>reasoning_effort:high</system>")
+    # An explicit setting wins.
+    assert "reasoning_effort:high" in ingest._render_chat_messages(plain, tok, reasoning_effort="high")
+
+    # Prefixes get the same header as the whole chat, so the scored span starts right at the answer.
+    class _Chars:
+        def __call__(self, text, **_):
+            return {"input_ids": [ord(c) for c in text], "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+        def encode(self, text, **_):
+            return [ord(c) for c in text]
+
+        def decode(self, ids, **_):
+            return "".join(map(chr, ids))
+
+    class _CharTok(_EffortOnlyTok, _Chars):
+        pass
+
+    full = ingest._render_chat_messages(plain, _CharTok())
+    spans = find_assistant_token_spans(plain, _CharTok(), full, [ord(c) for c in full])
+    assert [full[a:b] for a, b in spans] == ["hello</assistant>"]
+
+
+def test_template_with_enable_thinking_gets_no_effort():
+    tok = _EffortOnlyTok()
+    tok.chat_template = "{%- if enable_thinking %}" + _EffortOnlyTok.chat_template
+    assert "reasoning_effort:high" in ingest._render_chat_messages([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}], tok)

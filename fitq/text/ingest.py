@@ -185,6 +185,14 @@ def parse_text_specs(specs: str | list[str] | tuple[str, ...]) -> list[tuple[str
 _CHAT_TEMPLATE_TOOLS_FALLBACKS: int = 0
 
 
+def _effort_only_template(tok: Any) -> bool:
+    """True for a chat template that ignores ``enable_thinking`` and turns reasoning off with
+    ``reasoning_effort="no_think"`` (Hy4-flash): without it, a chat without reasoning is rendered as a
+    ``high`` request that was answered with an empty reasoning part."""
+    t = getattr(tok, "chat_template", None)
+    return isinstance(t, str) and "enable_thinking" not in t and "reasoning_effort" in t and "'no_think'" in t
+
+
 def _apply_chat_template_safe(
     tok: Any,
     msgs: list[dict[str, Any]],
@@ -207,6 +215,8 @@ def _apply_chat_template_safe(
     norm = _merge_leading_system_messages(msgs)
     has_tools = isinstance(tools, list) and len(tools) > 0
     extra_rc: dict[str, Any] = {}
+    if reasoning_effort is None and not enable_thinking and _effort_only_template(tok):
+        reasoning_effort = "no_think"
     if reasoning_effort is not None:
         extra_rc["reasoning_effort"] = str(reasoning_effort)
     if preserve_thinking is not None:
