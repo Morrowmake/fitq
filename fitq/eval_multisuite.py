@@ -36,6 +36,7 @@ from fitq.eval_shards import (
     OOM_PASS2_WARNING,
     _reconstruct_pass_from_shards,
     _slice_optional_list,
+    balance_cross_pass_ranges,
     compute_batch_aligned_ranges,
     load_shard_payload,
     pack_pass_result,
@@ -45,6 +46,7 @@ from fitq.eval_shards import (
     resolve_single_gpu_device,
     row_slice_sha256,
     save_shard_payload,
+    slice_compute_cost,
 )
 from fitq.eval_text import (
     EvalError,
@@ -761,9 +763,9 @@ def run_sharded_multisuite_eval(
         ti_p: dict[str, Any],
         rl_p: list[int],
         pass_name: str | None,
+        ranges: list[tuple[int, int]],
     ) -> dict[str, Any]:
         n_p, s_p = int(ids_p.shape[0]), int(ids_p.shape[1])
-        ranges = compute_batch_aligned_ranges(n_p, m_spawn, eff_bs, row_lens=rl_p)
         return {
             "pass_name": pass_name,
             "total_rows": n_p,
@@ -782,21 +784,43 @@ def run_sharded_multisuite_eval(
             "unpacked_single_doc": bool(ti_p.get("unpacked_single_doc", False)),
         }
 
+    # Compute per-pass contiguous batch-aligned slices, then balance across GPUs via cross-pass LPT
+    # so heavy slices from different passes never stack on the same GPU (while keeping slice contents & ref-cache keys identical).
+    raw_pass_ranges: list[list[tuple[int, int]]] = []
+    raw_pass_costs: list[list[float]] = []
+    suite_pass_slots: list[tuple[int, int | None]] = []
+    for s, (rl1, rl2) in zip(prepared_suites, suite_row_lens):
+        n1, s1 = int(s["ids_1"].shape[0]), int(s["ids_1"].shape[1])
+        r1 = compute_batch_aligned_ranges(n1, m_spawn, eff_bs, row_lens=rl1)
+        idx1 = len(raw_pass_ranges)
+        raw_pass_ranges.append(r1)
+        raw_pass_costs.append([slice_compute_cost(a, b, eff_bs, rl1, s1) for a, b in r1])
+        idx2: int | None = None
+        if s["dual_pass"] and s["ids_2"] is not None and s["score_mask_2"] is not None and s["text_info_2"] is not None:
+            n2, s2 = int(s["ids_2"].shape[0]), int(s["ids_2"].shape[1])
+            r2 = compute_batch_aligned_ranges(n2, m_spawn, eff_bs, row_lens=rl2)
+            idx2 = len(raw_pass_ranges)
+            raw_pass_ranges.append(r2)
+            raw_pass_costs.append([slice_compute_cost(a, b, eff_bs, rl2, s2) for a, b in r2])
+        suite_pass_slots.append((idx1, idx2))
+
+    balanced_ranges = balance_cross_pass_ranges(raw_pass_ranges, raw_pass_costs)
+
     suite_plans: list[dict[str, Any]] = []
     tensor_dict: dict[str, torch.Tensor] = {}
-    for si, (s, (rl1, rl2)) in enumerate(zip(prepared_suites, suite_row_lens)):
+    for si, (s, (rl1, rl2), (idx1, idx2)) in enumerate(zip(prepared_suites, suite_row_lens, suite_pass_slots)):
         sname = str(s["name"])
         p1_key = f"s{si}_p1"
         p1_name = f"{sname}:standard_4k" if s["dual_pass"] else sname
-        p1_plan = _build_pass_plan(s["ids_1"], s["text_info_1"], rl1, p1_name)
+        p1_plan = _build_pass_plan(s["ids_1"], s["text_info_1"], rl1, p1_name, balanced_ranges[idx1])
         tensor_dict[f"{p1_key}_ids"] = s["ids_1"]
         tensor_dict[f"{p1_key}_mask"] = s["score_mask_1"]
 
         p2_key: str | None = None
         p2_plan: dict[str, Any] | None = None
-        if s["dual_pass"] and s["ids_2"] is not None and s["score_mask_2"] is not None and s["text_info_2"] is not None:
+        if idx2 is not None:
             p2_key = f"s{si}_p2"
-            p2_plan = _build_pass_plan(s["ids_2"], s["text_info_2"], rl2, f"{sname}:long_16k")
+            p2_plan = _build_pass_plan(s["ids_2"], s["text_info_2"], rl2, f"{sname}:long_16k", balanced_ranges[idx2])
             tensor_dict[f"{p2_key}_ids"] = s["ids_2"]
             tensor_dict[f"{p2_key}_mask"] = s["score_mask_2"]
 
