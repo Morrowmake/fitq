@@ -312,6 +312,9 @@ def compute_batch_aligned_ranges(
     return ranges
 
 
+_PER_BATCH_LAUNCH_OVERHEAD_TOKS = 2048.0
+
+
 def slice_compute_cost(
     r0: int,
     r1: int,
@@ -319,7 +322,7 @@ def slice_compute_cost(
     row_lens: list[int] | None = None,
     seq_len: int = 0,
 ) -> float:
-    """Estimate compute cost of contiguous slice ``[r0, r1)`` using the same batch cost model as ``compute_batch_aligned_ranges``."""
+    """Estimate compute cost of contiguous slice ``[r0, r1)`` including fixed per-batch dispatch overhead."""
     a, b = int(r0), int(r1)
     if b <= a:
         return 0.0
@@ -332,7 +335,7 @@ def slice_compute_cost(
             max_l = max(1, max(int(row_lens[r]) for r in range(bi, be)))  # type: ignore[index]
         else:
             max_l = max(1, int(seq_len))
-        cost += float(be - bi) * float(max_l) * (1.0 + float(max_l) / 8192.0)
+        cost += _PER_BATCH_LAUNCH_OVERHEAD_TOKS + float(be - bi) * float(max_l) * (1.0 + float(max_l) / 8192.0)
     return cost
 
 

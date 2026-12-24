@@ -272,3 +272,24 @@ def test_merge_multisuite_reconstructs_permuted_shards_bit_exact_and_catches_tam
     bad_plan = {**plan_meta, "suites": [{**suite_plans[0], "pass1": {**p1_plan, "row_token_sha256s": list(reversed(p1_plan["row_token_sha256s"]))}}]}
     with pytest.raises(EvalError, match="row_token_sha256 mismatch"):
         merge_multisuite_shard_payloads(shard_paths, plan_meta=bad_plan)
+
+
+def test_slice_compute_cost_accounts_for_per_batch_launch_overhead() -> None:
+    """At equal token counts, many short bs=1 rows cost more than fewer longer rows so LPT avoids row-count stragglers."""
+    # 12 short rows x 1000 tok (12,000 tok) vs 3 rows x 4000 tok (12,000 tok)
+    rl_many = [1000] * 12
+    rl_few = [4000] * 3
+    c_many = slice_compute_cost(0, 12, 1, rl_many, 4096)
+    c_few = slice_compute_cost(0, 3, 1, rl_few, 4096)
+    assert c_many > c_few
+
+    # Cross-pass LPT must anti-correlate high-row-count pass-1 slices against high-row-count pass-2 slices
+    r_p1 = [(0, 3), (3, 15)]   # 3 rows (4k each) vs 12 rows (1k each)
+    c_p1 = [slice_compute_cost(0, 3, 1, rl_few + rl_many, 4096), slice_compute_cost(3, 15, 1, rl_few + rl_many, 4096)]
+    r_p2 = [(0, 2), (2, 10)]   # 2 rows vs 8 rows
+    rl_p2 = [2000] * 10
+    c_p2 = [slice_compute_cost(0, 2, 1, rl_p2, 4096), slice_compute_cost(2, 10, 1, rl_p2, 4096)]
+    bal1, bal2 = balance_cross_pass_ranges([r_p1, r_p2], [c_p1, c_p2])
+    # The GPU with 12 rows from pass 1 must get the 2-row slice from pass 2 (total 14 rows vs 11, not 20 vs 5!)
+    row_totals = sorted((a1[1] - a1[0]) + (a2[1] - a2[0]) for a1, a2 in zip(bal1, bal2))
+    assert row_totals == [11, 14]
