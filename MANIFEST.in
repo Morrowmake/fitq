@@ -8,7 +8,7 @@ include README.md
 include SKILL.md
 include CONTRIBUTING.md
 include check_spec_20.py
-include fitq/convert/enc/fitq2_common.cuh
+include fitq/convert/enc/*.cuh
 graft docs
 graft reader2
 graft vectors_v2

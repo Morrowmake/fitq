@@ -70,11 +70,13 @@ KERNELS = {   # name -> source (relative to the package), extra flags
 # Shared CUDA/HIP headers included by kernel sources; hashed into build cache keys and sources().
 EXTRA_DEPS: dict[str, tuple[str, ...]] = {
     "fitq2_enc": ("enc/fitq2_common.cuh",),
-    "fitq2_v16_fused": ("enc/fitq2_common.cuh",),
+    "fitq2_v16_fused": ("enc/fitq2_common.cuh", "enc/fitq2_v16_sm12x.cuh"),
     "fitq2_v8_fused": ("enc/fitq2_common.cuh",),
     "fitq2_v4_fused": ("enc/fitq2_common.cuh",),
     "fitq2_fast_cuda": ("enc/fitq2_common.cuh",),
 }
+# Kernels with their own search kernels for sm_120 / sm_121, selected by -DFITQ2_SM12X (`flags`).
+SM12X_KERNELS: frozenset[str] = frozenset({"fitq2_v16_fused"})
 # NVIDIA-only kernels (not ported to AMD ROCm / HIP).
 # All 4 core FITQ 2.0 compact fused kernels use <= 48 KiB SMEM and are HIP-clean.
 CUDA_ONLY_KERNELS: frozenset[str] = frozenset({
@@ -317,7 +319,8 @@ def flags(name: str, arch: tuple, pmap: list) -> tuple:
     host = [f"-ffile-prefix-map={old}={new}" for old, new in pmap]
     if is_hip():
         return host, [*NVCC, f"--offload-arch={rocm_arch()}", *host, *kernel_entry(name)[1]]
-    return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *(x for h in host for x in ("-Xcompiler", h)),
+    sm12x = ["-DFITQ2_SM12X"] if name in SM12X_KERNELS and tuple(arch) in ((12, 0), (12, 1)) else []
+    return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *sm12x, *(x for h in host for x in ("-Xcompiler", h)),
                   *kernel_entry(name)[1]]
 
 
