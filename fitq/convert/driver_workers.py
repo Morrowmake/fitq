@@ -56,7 +56,7 @@ from fitq.convert.runner import available_host_ram_bytes, free_cuda_mem
 from fitq.convert.runtime import capshard, prof
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
-from fitq.convert.runtime.streamio import stream_reader, stream_writer
+from fitq.convert.runtime.streamio import stream_reader, stream_valid_seq_lens, stream_writer
 from fitq.convert.runtime.workers import (
     WORKER_EXIT_PHASES,
     RunPhase,
@@ -835,6 +835,7 @@ class CaptureShardCoordinator:
         restore_sb_proxy = ensure_superbatch_proxy(ex) if ex is not None else (lambda: None)
         recd = ExpertRecorder(ex, inputs=plan["inputs"], spill=sp, ad_cap=slice_ad_cap) if ex is not None else None
         receipts = {}
+        trimmed_receipts: set[str] = set()
         clog = capshard.CallLog(recd, d, plan, j)
         _ps = prof.start("capture.slice")
         stream_order = ("base", "long", "pool") if "long" in plan else ("base", "pool")
@@ -872,6 +873,11 @@ class CaptureShardCoordinator:
                     up_this = with_up and name == "base"
                     clog_part = "base" if name in ("base", "long") else "pool"
                     seq_full = int(st_s.ids.shape[1])
+                    has_carry_s = (
+                        ai_s in getattr(st_s, "carry", {})
+                        or (ai_s + 1) in getattr(st_s, "carry", {})
+                    )
+                    sl_s = None if has_carry_s else stream_valid_seq_lens(st_s)
                     use_sb = bool(
                         can_superbatch_offloaded_capture(ex, recd=recd, with_up=up_this, device=self.dev)
                         and (r1 - r0) > bs_s
@@ -879,11 +885,12 @@ class CaptureShardCoordinator:
                     sb_max_m = 4 if name == "pool" else 8
                     src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1), generation=ai_s,
                                         compact_io=not up_this,
-                                        reclaim_consumed=bool(plan.get("reclaim_input"))) if ai_s > 0 else None
+                                        reclaim_consumed=bool(plan.get("reclaim_input")),
+                                        seq_lens=sl_s) if ai_s > 0 else None
                     csrc = (stream_reader(self.streams["comp"], par, bs_s, self.dev, rows=(r0, r1), drop=False)
                             if (up_this and ai_s > 0) else None)
                     with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1), generation=ai_s+1,
-                                        compact_io=True) as out,
+                                        compact_io=True, seq_lens=sl_s) as out,
                           (src or contextlib.nullcontext()), (csrc or contextlib.nullcontext())):
                         it = iter(src) if src is not None else None
                         cit = iter(csrc) if csrc is not None else None
@@ -909,7 +916,12 @@ class CaptureShardCoordinator:
                             if s_eff < seq_full:
                                 ids_in = ids_b[:, :s_eff].contiguous()
                                 vm_in = vm_raw[:, :s_eff].contiguous() if vm_raw is not None else None
-                                x_in = (x_b[:, :s_eff].contiguous() if x_b is not None else self.arch.embed(ids_in))
+                                if x_b is None:
+                                    x_in = self.arch.embed(ids_in)
+                                elif int(x_b.shape[1]) == s_eff:
+                                    x_in = x_b
+                                else:
+                                    x_in = x_b[:, :s_eff].contiguous()
                             else:
                                 ids_in = ids_b
                                 vm_in = vm_raw
@@ -937,7 +949,8 @@ class CaptureShardCoordinator:
                                         tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader), force_fp64=hooks._force_fp64)
                                         tap.valid_mask = vm_in
                                         x0_up = self.arch.embed(ids_in) if l == 0 else (
-                                            hx_b[:, :s_eff].contiguous().to(self.dev) if s_eff < seq_full else hx_b.to(self.dev)
+                                            hx_b.to(self.dev) if (s_eff < seq_full and int(hx_b.shape[1]) == s_eff)
+                                            else (hx_b[:, :s_eff].contiguous().to(self.dev) if s_eff < seq_full else hx_b.to(self.dev))
                                         )
                                         tap.pair(fwd, x0_up, xt)
                                     else:
@@ -948,7 +961,7 @@ class CaptureShardCoordinator:
                                     if recd is not None:
                                         recd.on = True
                             clog.after(clog_part)
-                            out.put(i_b, pad_trimmed_output(y_eff, seq_full))
+                            out.put(i_b, y_eff if out.seq_lens is not None else pad_trimmed_output(y_eff, seq_full))
 
                         if use_sb:
                             sb_buf: list[dict] = []
@@ -967,7 +980,10 @@ class CaptureShardCoordinator:
                                         hooks=hooks, recd=recd, app_kw=app_kw_s,
                                         should_stop_fn=_check_pool_stop,
                                         before_replay_fn=lambda _it: clog.before(),
-                                        after_replay_fn=lambda it, y_full: (clog.after(clog_part), out.put(it["i"], y_full)),
+                                        after_replay_fn=lambda it, y_full: (
+                                            clog.after(clog_part),
+                                            out.put(it["i"], y_full if out.seq_lens is not None else pad_trimmed_output(y_full, it["s_full"])),
+                                        ),
                                     )
                                 if not ran:
                                     use_sb = False
@@ -983,7 +999,7 @@ class CaptureShardCoordinator:
                                         clog.before()
                                         y_e = self.arch.run_layer(layer, l, x_dev, item["ids"], **app_kw_s)
                                         clog.after(clog_part)
-                                        out.put(item["i"], pad_trimmed_output(y_e, item["s_full"]))
+                                        out.put(i_b_it := item["i"], y_e if out.seq_lens is not None else pad_trimmed_output(y_e, item["s_full"]))
                                 sb_buf.clear()
                                 sb_bytes = 0
 
@@ -1021,6 +1037,8 @@ class CaptureShardCoordinator:
                                 _run_one_batch(i, rows, x_raw, hx_raw, vm_b)
                     if out.digest is not None:
                         receipts[name] = (out.end_row, out.digest.hexdigest())
+                        if out.seq_lens is not None:
+                            trimmed_receipts.add(name)
                     if name == "pool" and recd is not None and base_counts_j is not None:
                         capshard.save_slice_counts(
                             capshard.pool_counts_path(d, j),
@@ -1061,8 +1079,11 @@ class CaptureShardCoordinator:
             self.log(f"{who}: L{l:03d} capture slice {j}: the plan epoch changed during reduction, dropped")
             return
         try:
-            capshard.save_partial(d, j, capshard.partial(plan, j, hooks, recd, clog, sp, reduced=reduced, by=who, receipts=receipts,
-                                                         host=platform.node(), pid=os.getpid(), sec=round(time.time() - t0, 1)))
+            part_obj = capshard.partial(plan, j, hooks, recd, clog, sp, reduced=reduced, by=who, receipts=receipts,
+                                        host=platform.node(), pid=os.getpid(), sec=round(time.time() - t0, 1))
+            if trimmed_receipts:
+                part_obj["trimmed_receipts"] = sorted(trimmed_receipts)
+            capshard.save_partial(d, j, part_obj)
         except FileNotFoundError:
             if capshard.read_plan(d) != plan:
                 if sp is not None:
