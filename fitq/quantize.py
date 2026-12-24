@@ -1293,9 +1293,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         eff_carry_i = max(1, int(carry_mult)) if carry_mult is not None else max(hc_mult, 9)
         h_dim_l = int(info.get("hidden_size") or 4096)
         long_tok_est = (eff_long_rows * eff_long_seq_len) if eff_long_rows > 0 else 0
-        conv_stage["looped_scratch_bytes"] = int(
-            (max(0, n_apps_i - n_layers_i) + 2 * eff_carry_i) * (n_est_rows * eff_seq_len + long_tok_est) * h_dim_l * 2
-        )
+        tok_x_d2 = (n_est_rows * eff_seq_len + long_tok_est) * h_dim_l * 2
+        loop_work_b = int(max(0, n_apps_i - n_layers_i) * tok_x_d2)
+        loop_streams_b = int((2 * eff_carry_i) * tok_x_d2)
+        conv_stage["looped_work_bytes"] = loop_work_b
+        conv_stage["looped_streams_bytes"] = loop_streams_b
+        conv_stage["looped_scratch_bytes"] = loop_work_b + loop_streams_b
     if len(gpus) > 1:
         cap_shards = ["--capture-shards", str(len(gpus))]
         if is_looped and not is_moe:
@@ -1943,16 +1946,24 @@ def main(argv: list[str] | None = None) -> int:
                     rc = 0
                 else:
                     req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
-                    if req_loop_b > 0:
-                        if not (conv_work_p / "state.json").is_file():
-                            free_b = _free_disk_bytes(conv_work_p)
-                            if free_b is not None and req_loop_b > 0.95 * free_b:
-                                return _fail_stage(
-                                    sname,
-                                    f"looped convert requires ~{req_loop_b / 1e9:.1f} GB scratch disk for work/loop + streams "
-                                    f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
-                                    f"Point --work to a larger filesystem or reduce --calib-rows.",
-                                )
+                    if req_loop_b > 0 and not (conv_work_p / "state.json").is_file():
+                        from fitq.convert.runtime.stream_budget import effective_looped_disk_scratch_bytes
+
+                        eff_disk_b, shm_streams = effective_looped_disk_scratch_bytes(
+                            req_loop_b,
+                            int(stage.get("looped_streams_bytes") or 0),
+                            keep_work=bool(plan.get("keep_work", False)),
+                            low_disk=("--low-disk-noresume" in c_argv_p),
+                        )
+                        free_b = _free_disk_bytes(conv_work_p)
+                        if free_b is not None and eff_disk_b > 0.95 * free_b:
+                            scope = "work/loop (streams in /dev/shm)" if shm_streams else "work/loop + streams"
+                            return _fail_stage(
+                                sname,
+                                f"looped convert requires ~{eff_disk_b / 1e9:.1f} GB scratch disk for {scope} "
+                                f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
+                                f"Point --work to a larger filesystem or reduce --calib-rows.",
+                            )
                     try:
                         mg = stage.get("multi_gpu")
                         if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):

@@ -285,6 +285,56 @@ def can_use_shm_for_bytes(
     return dec.allowed
 
 
+def effective_looped_disk_scratch_bytes(
+    total_scratch_bytes: int,
+    streams_bytes: int = 0,
+    *,
+    keep_work: bool = False,
+    low_disk: bool = False,
+    shm_root: Path | None = None,
+    shm_free_override: int | None = None,
+    cgroup_headroom_override: int | None = None,
+    host_avail_override: int | None = None,
+    unified_override: bool | None = None,
+    hole_punch_override: bool | None = None,
+) -> tuple[int, bool]:
+    """Return ``(effective_disk_bytes, streams_in_shm)`` for looped convert scratch preflight.
+
+    When ``driver.py``'s cgroup-aware stream budget allows auto-routing hidden-state streams to
+    ``/dev/shm``, subtract ``streams_bytes`` so the disk preflight checks only the on-disk
+    ``work/loop`` scratch requirement. Fails closed (keeps full ``total_scratch_bytes``) when
+    ``keep_work`` is set, ``FITQ_SHM_STREAMS`` disables tmpfs routing, ``/dev/shm`` is
+    unavailable, or ``/dev/shm`` / cgroup / host RAM headroom cannot safely hold the streams.
+    """
+    total_b = max(0, int(total_scratch_bytes))
+    streams_2p = max(0, min(total_b, int(streams_bytes)))
+    work_loop_b = total_b - streams_2p
+    if streams_2p <= 0 or keep_work:
+        return total_b, False
+    if os.environ.get("FITQ_SHM_STREAMS", "auto").strip().lower() in ("0", "off", "false", "no"):
+        return total_b, False
+    shm_base = Path("/dev/shm") if shm_root is None else Path(shm_root)
+    if shm_free_override is None and not (shm_base.is_dir() and os.access(shm_base, os.W_OK | os.X_OK)):
+        return total_b, False
+    streams_1p = streams_2p // 2
+    can_punch = bool(hole_punch_override) if hole_punch_override is not None else supports_hole_punch(shm_base)
+    if low_disk and can_punch:
+        required_shm = min(streams_2p, int(streams_1p * LOW_DISK_SHM_PEAK_MULT))
+    else:
+        required_shm = streams_2p
+    dec = compute_effective_shm_budget(
+        required_shm,
+        shm_root=shm_base,
+        shm_free_override=shm_free_override,
+        cgroup_headroom_override=cgroup_headroom_override,
+        host_avail_override=host_avail_override,
+        unified_override=unified_override,
+    )
+    if dec.allowed:
+        return work_loop_b, True
+    return total_b, False
+
+
 def resolve_cgroup_aware_stream_roots(
     *,
     stream_dirs: str | None,
