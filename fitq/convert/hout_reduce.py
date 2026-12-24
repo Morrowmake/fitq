@@ -706,7 +706,10 @@ class SharedHoutReducer:
         self._state_lock = threading.Lock()
         self.state: dict[str, Any] = {}
         self._write_pool: ThreadPoolExecutor | None = None
-        self._pending_write: Future[str] | None = None
+        self._pending_writes: list[Future[str]] = []
+        self._max_pending_writes: int = 1
+        self._write_workers: int | None = None
+        self._async_writes: bool = False
 
     def stop(self) -> None:
         self._stop_ev.set()
@@ -886,10 +889,44 @@ class SharedHoutReducer:
                     return markers
             time.sleep(self.poll_sec)
 
+    @staticmethod
+    def _resolve_write_workers(sample_layer_bytes: int) -> int:
+        """Choose RAM- and CPU-safe parallel writer thread count (1..4) for ``_commit_reduced_item``."""
+        try:
+            n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        except OSError:
+            n_cpu = os.cpu_count() or 1
+        cap = min(4, max(1, int(n_cpu) // 2))
+        if sample_layer_bytes > 0:
+            from fitq.convert.runner import available_host_ram_bytes
+
+            avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+            if avail is not None and int(avail) > 0:
+                # Each queued writer holds ~2x layer bytes transiently until atomic_hash_torch_save frees acc.
+                per_w = max(1, int(sample_layer_bytes) * 2)
+                cap = min(cap, max(1, int((int(avail) * 0.15) // per_w)))
+        return max(1, cap)
+
+    def _ensure_write_pool(self, sample_layer_bytes: int) -> None:
+        if self._write_pool is not None:
+            return
+        nw = self._resolve_write_workers(sample_layer_bytes) if self._write_workers is None else max(1, int(self._write_workers))
+        self._max_pending_writes = nw
+        self._write_pool = ThreadPoolExecutor(max_workers=nw, thread_name_prefix="hout-save")
+
+    def _reap_done_writes(self) -> None:
+        still: list[Future[str]] = []
+        for fut in self._pending_writes:
+            if fut.done():
+                fut.result()
+            else:
+                still.append(fut)
+        self._pending_writes = still
+
     def _flush_pending_write(self) -> None:
-        if self._pending_write is not None:
-            fut = self._pending_write
-            self._pending_write = None
+        futs = self._pending_writes
+        self._pending_writes = []
+        for fut in futs:
             fut.result()
 
     def _commit_reduced_item(
@@ -923,7 +960,7 @@ class SharedHoutReducer:
             if prev_carry_path is not None:
                 self.state["carry_files"].pop(prev_carry_path.name, None)
             state_snap = copy.deepcopy(self.state)
-        _fsync_atomic_json(self.state_path, state_snap)
+            _fsync_atomic_json(self.state_path, state_snap)
 
         # Immediately unlink superseded carry c{c-1} AND all N staging files + ready markers
         if prev_carry_path is not None:
@@ -993,19 +1030,31 @@ class SharedHoutReducer:
                 if torch.is_tensor(v) and v.dtype == torch.float64 and k not in fp64_orig:
                     acc["dense"][k] = v.to(torch.float32)
 
-        # Overlap final save + SHA-256 + fsync on a bounded 1-slot writer thread when running async
-        if self._write_pool is not None and self.on_commit is None:
-            self._flush_pending_write()
-            self._pending_write = self._write_pool.submit(
-                self._commit_reduced_item,
-                acc=acc,
-                chunk=chunk,
-                item=item,
-                out_name=out_name,
-                is_last=is_last,
-                fp64_orig=set(fp64_orig),
-                prev_carry_path=prev_carry_path,
-                markers=markers,
+        # Overlap final save + SHA-256 + fsync across a RAM-bounded parallel writer pool when running async
+        if self._async_writes and self.on_commit is None:
+            sample_b = 0
+            if markers:
+                try:
+                    sample_b = int(markers[0][0].stat().st_size)
+                except OSError:
+                    sample_b = 0
+            self._ensure_write_pool(sample_b)
+            assert self._write_pool is not None
+            self._reap_done_writes()
+            while len(self._pending_writes) >= self._max_pending_writes:
+                self._pending_writes.pop(0).result()
+            self._pending_writes.append(
+                self._write_pool.submit(
+                    self._commit_reduced_item,
+                    acc=acc,
+                    chunk=chunk,
+                    item=item,
+                    out_name=out_name,
+                    is_last=is_last,
+                    fp64_orig=set(fp64_orig),
+                    prev_carry_path=prev_carry_path,
+                    markers=markers,
+                )
             )
             return ""
         return self._commit_reduced_item(
@@ -1143,13 +1192,13 @@ class SharedHoutReducer:
 
             sched = self._item_schedule(n_layers, has_mtp)
             all_files = [f"layer{l:03d}.pt" for l in range(n_layers)] + (["mtp.pt"] if has_mtp else [])
-            if self.on_commit is None:
-                self._write_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hout-save")
+            self._async_writes = self.on_commit is None
             try:
                 for chunk, item, out_name in sched:
                     self.reduce_item(chunk, item, out_name)
                 self._flush_pending_write()
             finally:
+                self._async_writes = False
                 if self._write_pool is not None:
                     self._write_pool.shutdown(wait=True)
                     self._write_pool = None
@@ -1332,6 +1381,14 @@ def run_shared_reduce_orchestrator(
         write_shm_owner_meta(stage_dir, kind="hout-reduce")
         register_shm_cleanup_path(stage_dir)
         _ACTIVE_REDUCE_SHM_DIRS.add(stage_dir)
+        if max_inflight == DEFAULT_MAX_INFLIGHT:
+            try:
+                stv = os.statvfs(stage_dir)
+                shm_avail = int(stv.f_bavail) * int(stv.f_frsize)
+                if shm_avail >= max(16 << 30, per_layer_b * max(1, n_ranks) * 8):
+                    max_inflight = 4
+            except OSError:
+                pass
 
     sr_work.mkdir(parents=True, exist_ok=True)
     (sr_work / ABORT_FILE).unlink(missing_ok=True)
