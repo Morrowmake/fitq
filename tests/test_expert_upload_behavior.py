@@ -71,8 +71,10 @@ def test_upload_call_sites_use_the_helper():
     assert "ex.down_proj[c0:c1].to(dev" not in hout_src
 
     layer = _src("layer.py")
-    assert "Wp = expert_to_device((ex.down_proj[e] if down else" in layer
-    assert "I:]))), dev, torch.float32)" in layer
+    post_fast = _src("expert_post_fast.py")
+    assert "Ws.append(expert_to_device(src, dev, torch.float32))" in post_fast
+    assert "ex.down_proj[e].to(" not in layer and "ex.down_proj[e].to(" not in post_fast
+    assert "ex.gate_up_proj[e].to(" not in layer and "ex.gate_up_proj[e].to(" not in post_fast
 
 
 def test_shared_hout_upload_is_not_guarded():

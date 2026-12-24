@@ -635,7 +635,7 @@ class Inkling2LoopArch(DecoderArch):
             # When cache is None, get_relative_distance is identical across full and sliding layers.
             rel_dist = self.M.get_relative_distance(x, None, is_sliding=False)
             pos_1d = torch.arange(S, device=self.dev)
-            if rel_dist.ndim == 2 and tuple(rel_dist.shape) == (S, S) and torch.equal(rel_dist, pos_1d[:, None] - pos_1d[None, :]):
+            if rel_dist is not None and rel_dist.ndim == 2 and tuple(rel_dist.shape) == (S, S) and torch.equal(rel_dist, pos_1d[:, None] - pos_1d[None, :]):
                 rel_dist._fitq_causal_toeplitz = True
             entry = {
                 t: dict(

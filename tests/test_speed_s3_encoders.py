@@ -63,7 +63,7 @@ def test_s3_source_invariants():
     assert "__stcs" in v16, "v16: missing streaming L2-evict-first bt_tile stores"
     assert "template <int KM, bool IS_TERN, int NT = 256>" in v16, "v16: expected multi-tier NT=256/512 template"
     assert "fitq2_v16_fused_kernel<2048, false, 256, 4>" in v16, "v16: expected 4 CTAs/SM (NT=256) launch bounds for LIN"
-    assert "fitq2_v16_fused_kernel<512, true, 256, 4>" in v16, "v16: expected 4 CTAs/SM (NT=256) launch bounds for TERN"
+    assert "fitq2_v16_fused_kernel<512, true, 256, 3>" in v16, "v16: expected 3 CTAs/SM (NT=256) launch bounds for TERN"
     assert "fitq2_v16_fused_kernel<2048, false, 512, 2>" in v16, "v16: expected 2 CTAs/SM (NT=512) launch bounds for LIN"
     assert "fitq2_v16_fused_kernel<512, true, 512, 2>" in v16, "v16: expected 2 CTAs/SM (NT=512) launch bounds for TERN"
     assert "__CUDA_ARCH__ >= 1000" in v4, (

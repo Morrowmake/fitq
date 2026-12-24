@@ -170,12 +170,19 @@ def test_capshard_finalize_accum_unlinks_bins_eagerly_and_matches_hessian_sum(tm
     # Spy on _mmap_f64 to prove prior .bin files are already unlinked before the next matrix is opened.
     orig_mmap = capshard._mmap_f64
     seen_exists_at_open: list[tuple[str, bool]] = []
+    seen_labels: set[str] = set()
 
     def spy_mmap(path: Path, shape: tuple[int, ...], create_zero: bool):
         if path.name == "H_0001.bin":
-            seen_exists_at_open.append(("H_0000_exists_when_H_0001_opens", (path.parent / "H_0000.bin").exists()))
+            lbl = "H_0000_exists_when_H_0001_opens"
+            if lbl not in seen_labels:
+                seen_labels.add(lbl)
+                seen_exists_at_open.append((lbl, (path.parent / "H_0000.bin").exists()))
         if path.name == "C_0000.bin":
-            seen_exists_at_open.append(("H_0001_exists_when_C_0000_opens", (path.parent / "H_0001.bin").exists()))
+            lbl = "H_0001_exists_when_C_0000_opens"
+            if lbl not in seen_labels:
+                seen_labels.add(lbl)
+                seen_exists_at_open.append((lbl, (path.parent / "H_0001.bin").exists()))
         return orig_mmap(path, shape, create_zero)
 
     monkeypatch.setattr(capshard, "_mmap_f64", spy_mmap)

@@ -7,10 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import threading
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 from fitq.format.header import (
     TILE,
@@ -30,6 +32,8 @@ def _stage_cpu_tensor(
 ) -> torch.Tensor | None:
     if t is None:
         return None
+    import torch
+
     if not t.is_cuda:
         return t
     src = t.detach().contiguous()
@@ -49,6 +53,8 @@ def _stage_common_cpu(
     pin_memory: bool,
     copy_stream: Any,
 ) -> dict[str, Any]:
+    import torch
+
     out = dict(common)
     if "s_row" in out and isinstance(out["s_row"], torch.Tensor):
         out["s_row"] = _stage_cpu_tensor(out["s_row"], pin_memory=pin_memory, copy_stream=copy_stream)
@@ -229,6 +235,7 @@ def expert_record_batch_async(
     CPU thread to finish ``pack_packed_matrix_u32`` + SHA-256. Produces 0-bit identical packed bytes
     and SHA-256 vs synchronous :func:`fitq.format.writer.expert_record`.
     """
+    import torch
     from fitq.format.tables import _pack_rows_torch
 
     if not items:

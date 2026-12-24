@@ -337,6 +337,8 @@ def test_eval_mixed_length_split_flips_dual_pass_true(tmp_path: Path, monkeypatc
         "score_tokens_mode": "all", "kl_mask_mode": "off",
     }
     monkeypatch.setattr(fq_eval, "_load_eval_tokens", lambda *a, **k: (ids, vm, sm, ti))
+    monkeypatch.setattr("fitq.eval_multisuite._load_eval_tokens", lambda *a, **k: (ids, vm, sm, ti))
+    monkeypatch.setattr("fitq.eval_multisuite._load_tokenizer", lambda *a, **k: SimpleNamespace())
 
     class _FakeHx:
         header = {"meta": {}}

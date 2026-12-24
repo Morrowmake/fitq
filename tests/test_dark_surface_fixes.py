@@ -925,7 +925,7 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
     from fitq.budget import memory as mem
     from fitq.format.container import DirectWriter
     from fitq.format.header import Names
-    from fitq.format.records import ExactTensor
+    from fitq.format.records import ExactTensor, Plain8Tensor
     from fitq.verify import verify_target
 
     # 1. Verify fitq.verify excludes mtp_fc, mtp_experts, AND mtp from text_gpu_vram_gib
@@ -933,7 +933,8 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
     fitq_path.mkdir(parents=True, exist_ok=True)
     trunk_t = torch.ones(256, 256, dtype=torch.bfloat16)  # 131,072 bytes
     mtp_fc_t = torch.ones(1024, 1024, dtype=torch.bfloat16)  # 2,097,152 bytes (16x trunk — unmistakable!)
-    mtp_ex_t = torch.ones(512, 512, dtype=torch.bfloat16)
+    mtp_ex_u8 = torch.full((512, 512), 129, dtype=torch.uint8)
+    mtp_ex_s = torch.ones(512, dtype=torch.float32)
     mtp_t = torch.ones(512, 512, dtype=torch.bfloat16)
 
     names = Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight")
@@ -941,7 +942,21 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
     recs = [
         ExactTensor("model.layers.0.self_attn.q_proj.weight", trunk_t, "attn"),
         ExactTensor("mtp.fc.weight", mtp_fc_t, "mtp_fc"),
-        ExactTensor("mtp.layers.0.mlp.experts.0.gate_proj.weight", mtp_ex_t, "mtp_experts"),
+        *(
+            Plain8Tensor(
+                f"mtp.layers.0.mlp.experts.0.{proj}_proj.weight",
+                layer=-1,
+                shape=(512, 512),
+                u8=mtp_ex_u8,
+                s_row=mtp_ex_s,
+                sign_in=None,
+                rot_in=1,
+                out_neg=None,
+                rot_out=1,
+                role="mtp_experts",
+            )
+            for proj in ("gate", "up", "down")
+        ),
         ExactTensor("mtp.layers.0.self_attn.q_proj.weight", mtp_t, "mtp"),
     ]
     for r in recs:
