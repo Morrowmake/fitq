@@ -991,7 +991,10 @@ def run_fisher_sensitivity(
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
-    from fitq.budget.sens_fast import allow_fisher_next_prefetch, release_layer_mod, should_drop_fisher_read_cache
+    from fitq.budget.sens_fast import (
+        accum_dense_dot_gpu, allow_fisher_next_prefetch, flush_dense_dot_gpu,
+        release_layer_mod, should_drop_fisher_read_cache,
+    )
     from fitq.convert.families import load_arch
     from fitq.convert.hout import _set_experts
     from fitq.convert.runner import (
@@ -1161,6 +1164,9 @@ def run_fisher_sensitivity(
                     emit_hout, arch=arch, ids_all=ids_all, text_dir=text_path, n_probes=n_probes, seed=seed,
                     sh_idx=sh_idx, sh_num=sh_num, my_pos=my_pos, sums=hout_sums, width_map=hout_width_map,
                     kl_mask_all=km_all, valid_mask_all=vm_all,
+                    max_host_ram_bytes=eff_max_host_ram,
+                    persist_carry=(False if not _chunk_ckpt_enabled() else None),
+                    huge_layer_vram=huge_layer_vram,
                 )
             # Multi-GPU sharded MoE sensitivity: share ONE read-only CPU expert store (W and stand-in q_t)
             # across all shards via SharedExpertStore so N GPUs hold 1x expert RAM instead of Nx.
@@ -1266,7 +1272,7 @@ def run_fisher_sensitivity(
             chunk_rows, fwd_bs = align_chunk_and_fwd_bs(chunk_rows, bwd_bs, fwd_bs, shard_block)
             act_spill = _DiskActSpill(out_path / f".act_spill_{os.getpid()}") if use_act_spill else None
 
-            ckpt_on = _chunk_ckpt_enabled()
+            ckpt_on = _chunk_ckpt_enabled() and (hout_acc is None or hout_acc.persist_carry)
             ckpt_sig = _build_chunk_ckpt_signature(
                 model_path=model_path, text_path=text_path, sh_idx=sh_idx, sh_num=sh_num,
                 B=B, S=S, n_probes=n_probes, seed=seed, ref_spec=ref_spec, specs=list(specs),
@@ -1527,6 +1533,7 @@ def run_fisher_sensitivity(
 
                                 cur_p_box = [0]
                                 handles: list[Any] = []
+                                dense_dot_gpu: dict[tuple[str, str], torch.Tensor] = {}
                                 ex_cap: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
                                 g_ex_mb: list[torch.Tensor] = []
                                 routed = []
@@ -1551,10 +1558,7 @@ def run_fisher_sensitivity(
                                                         return
                                                     gf = grad.detach().float()
                                                     for sp, uid_k, dy in dy_by_sp:
-                                                        dots = (gf * dy).sum(dim=-1, dtype=torch.float64)
-                                                        a_unit_by_spec[sp][uid_k][p_i, c0 + i : c0 + j] += (
-                                                            dots.reshape(bs_cur, -1).sum(dim=1).cpu().numpy()
-                                                        )
+                                                        accum_dense_dot_gpu(dense_dot_gpu, sp, uid_k, p_i, n_probes, bs_cur, gf, dy)
                                                 out.register_hook(_bh)
                                         return _fh
                                     handles.append(mod_l.register_forward_hook(_make_dense_hook(entries_l)))
@@ -1614,6 +1618,7 @@ def run_fisher_sensitivity(
                                         torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
                                     for h in handles:
                                         h.remove()
+                                flush_dense_dot_gpu(dense_dot_gpu, a_unit_by_spec, c0 + i, c0 + j)
                                 if rtap is not None:
                                     rtap.accumulate(route_counts, l_i, row_domains[c0 + i : c0 + j], n_experts, valid_mask=c_vm[i:j, :Si])
 

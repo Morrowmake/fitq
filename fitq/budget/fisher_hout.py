@@ -156,6 +156,95 @@ def _add_packed_records_inplace(acc: dict[str, Any], rec: dict[str, Any]) -> dic
     return acc
 
 
+def _record_nbytes(rec: dict[str, Any]) -> int:
+    total = 0
+    for t in (rec.get("dense") or {}).values():
+        if torch.is_tensor(t):
+            total += int(t.numel()) * int(t.element_size())
+    return total
+
+
+def _fadvise_dontneed_path(path: Path) -> None:
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _resolve_carry_ram_budget_bytes(
+    sh_num: int,
+    *,
+    max_host_ram_bytes: int | None = None,
+    avail_host_ram_bytes: int | None = None,
+    unified_override: bool | None = None,
+) -> int:
+    """Per-shard CPU RAM budget for caching packed ``H_out`` carry tensors across chunks."""
+    raw = os.environ.get("FITQ_FISHER_HOUT_CARRY_RAM", "auto").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return 0
+    if raw not in ("", "auto", "1", "on", "true", "yes"):
+        try:
+            return max(0, int(float(raw) * (1 << 30)))
+        except ValueError:
+            pass
+    is_uni = unified_override
+    if is_uni is None and torch.cuda.is_available():
+        try:
+            from fitq.convert.runtime.compat import is_unified_memory_device
+
+            is_uni = bool(is_unified_memory_device(torch.device("cuda", torch.cuda.current_device())))
+        except Exception:
+            is_uni = False
+    if is_uni and raw == "auto":
+        return 0
+    avail = avail_host_ram_bytes
+    if avail is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True, max_host_ram_bytes=max_host_ram_bytes)
+    elif max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        avail = min(int(avail), int(max_host_ram_bytes))
+    if avail is None or int(avail) <= 0:
+        return 4 << 30
+    return min(16 << 30, int((int(avail) * 0.30) // max(1, int(sh_num))))
+
+
+def resolve_hout_persist_carry(
+    *,
+    ckpt_on: bool,
+    huge_layer_vram: bool = False,
+    mem_carry_budget: int = 0,
+) -> bool:
+    """Decide whether intermediate per-chunk ``.fisher_hout_carry`` files are written to disk.
+
+    When an explicit env override (``FITQ_FISHER_HOUT_DISK_CARRY`` or ``FITQ_FISHER_CHUNK_CKPT``)
+    is set, honors it strictly. Otherwise keeps carry in RAM with zero intermediate disk writes
+    on non-huge models whenever a RAM carry budget is available (eliminating multi-100 GiB NVMe
+    carry thrashing & 2x peak disk usage), while preserving disk carry for huge-layer runs and
+    tight-RAM overflow.
+    """
+    raw_hc = os.environ.get("FITQ_FISHER_HOUT_DISK_CARRY", "").strip().lower()
+    if raw_hc in ("0", "off", "false", "no"):
+        return False
+    if raw_hc in ("1", "on", "true", "yes"):
+        return True
+    if not ckpt_on:
+        return False
+    if os.environ.get("FITQ_FISHER_CHUNK_CKPT", "").strip() != "":
+        return True
+    if huge_layer_vram or int(mem_carry_budget) <= 0:
+        return True
+    return False
+
+
 def _scale_packed_record_inplace(rec: dict[str, Any], denom: float) -> dict[str, Any]:
     """Divide all floating dense tensors in a packed layer record in-place by ``denom``."""
     inv_d = float(denom)
@@ -189,6 +278,9 @@ class FisherHoutAccumulator:
         kl_mask_all: torch.Tensor | None = None,
         valid_mask_all: torch.Tensor | None = None,
         spike_cap: float | None = None,
+        max_host_ram_bytes: int | None = None,
+        persist_carry: bool | None = None,
+        huge_layer_vram: bool = False,
     ) -> None:
         if sums not in SUM_MODES:
             raise FisherSensitivityError(f"--hout-sums must be one of {SUM_MODES}, got {sums!r}")
@@ -242,6 +334,21 @@ class FisherHoutAccumulator:
         self._mb_energies: dict[int, dict[str, list[float]]] = {}
         self._layer_spikes: dict[int, dict[str, Any]] = {}
         self._cur_chunk_spikes: dict[str, Any] = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set()}
+        self._cur_pending_e: dict[str, list[torch.Tensor]] = {}
+        self._mem_carry_budget: int = _resolve_carry_ram_budget_bytes(
+            self.sh_num, max_host_ram_bytes=max_host_ram_bytes,
+        )
+        self.persist_carry: bool = (
+            bool(persist_carry)
+            if persist_carry is not None
+            else resolve_hout_persist_carry(
+                ckpt_on=True, huge_layer_vram=huge_layer_vram, mem_carry_budget=self._mem_carry_budget,
+            )
+        )
+        self._mem_carry: dict[int, dict[str, Any]] = {}
+        self._loop_mem_carry: dict[int, dict[str, Any]] = {}
+        self._mem_carry_bytes: int = 0
+        self._mem_carry_hits: int = 0
         self._io_pool: ThreadPoolExecutor | None = None
         self._pending_io: Any = None
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -333,6 +440,35 @@ class FisherHoutAccumulator:
         self._cur_layer, self._cur_linears, self._cur_names = li, lin, [n for n, _ in lin]
         self._cur_dense, self._cur_ran_grad, self._cur_ran_nograd = {}, set(), set()
         self._cur_chunk_spikes = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set()}
+        self._cur_pending_e = {}
+
+    def _flush_pending_energies(self, li: int, names: list[str] | None = None) -> None:
+        """Batch-transfer deferred warmup gradient energies to host in a single CUDA-CPU sync."""
+        pend_map = self._cur_pending_e
+        if not pend_map:
+            return
+        keys = [k for k in (names if names is not None else list(pend_map.keys())) if pend_map.get(k)]
+        if not keys:
+            return
+        flat_keys: list[str] = []
+        flat_tensors: list[torch.Tensor] = []
+        for k in keys:
+            ts = pend_map.pop(k)
+            for t in ts:
+                flat_keys.append(k)
+                flat_tensors.append(t)
+        vals = torch.stack(flat_tensors).detach().cpu().tolist()
+        layer_energies = self._mb_energies.setdefault(li, {})
+        sp_rec = self._cur_chunk_spikes
+        for loc_name, e_tok in zip(flat_keys, vals):
+            e_f = float(e_tok)
+            if not math.isfinite(e_f):
+                raise FisherSensitivityError(
+                    f"fused hout layer {li}.{loc_name}: non-finite gradient energy"
+                )
+            if e_f > 0.0:
+                layer_energies.setdefault(loc_name, []).append(e_f)
+                sp_rec["total"] += 1
 
     def attach_microbatch_hooks(
         self, cur_p_box: list[int], vm_mb_dev: torch.Tensor | None, *, has_pad: bool,
@@ -382,24 +518,32 @@ class FisherHoutAccumulator:
                                 (g2.shape[1], g2.shape[1]), dtype=torch.float32, device=g2.device
                             )
                         if cap_mult > 0.0:
-                            g_norm = float(torch.linalg.vector_norm(g2, dtype=torch.float32).item())
-                            e_tok = (g_norm * g_norm) / float(g2.shape[0])
-                            if not math.isfinite(e_tok):
-                                raise FisherSensitivityError(
-                                    f"fused hout layer {cur_li}.{loc_name}: non-finite gradient energy"
-                                )
-                            if e_tok > 0.0:
-                                hist = layer_energies.setdefault(loc_name, [])
-                                sp_rec["total"] += 1
-                                if len(hist) >= SPIKE_MIN_SAMPLES:
-                                    med = float(statistics.median(hist))
-                                    if med > 0.0 and e_tok > cap_mult * med:
-                                        scale = math.sqrt((cap_mult * med) / e_tok)
-                                        g2 = g2 * scale
-                                        sp_rec["clamped"] += 1
-                                        sp_rec["max_ratio"] = max(sp_rec["max_ratio"], e_tok / med)
-                                        sp_rec["linears"].add(loc_name)
-                                hist.append(e_tok)
+                            g_norm_t = torch.linalg.vector_norm(g2, dtype=torch.float32)
+                            hist = layer_energies.setdefault(loc_name, [])
+                            pend = self._cur_pending_e.setdefault(loc_name, [])
+                            if len(hist) + len(pend) < SPIKE_MIN_SAMPLES:
+                                # Warmup samples can never trigger clamping; defer D2H to one batched sync.
+                                pend.append(g_norm_t.to(torch.float64).pow(2) / float(g2.shape[0]))
+                            else:
+                                if pend:
+                                    self._flush_pending_energies(cur_li, [loc_name])
+                                g_norm = float(g_norm_t.item())
+                                e_tok = (g_norm * g_norm) / float(g2.shape[0])
+                                if not math.isfinite(e_tok):
+                                    raise FisherSensitivityError(
+                                        f"fused hout layer {cur_li}.{loc_name}: non-finite gradient energy"
+                                    )
+                                if e_tok > 0.0:
+                                    sp_rec["total"] += 1
+                                    if len(hist) >= SPIKE_MIN_SAMPLES:
+                                        med = float(statistics.median(hist))
+                                        if med > 0.0 and e_tok > cap_mult * med:
+                                            scale = math.sqrt((cap_mult * med) / e_tok)
+                                            g2 = g2 * scale
+                                            sp_rec["clamped"] += 1
+                                            sp_rec["max_ratio"] = max(sp_rec["max_ratio"], e_tok / med)
+                                            sp_rec["linears"].add(loc_name)
+                                    hist.append(e_tok)
                         syrk_add_inplace(acc, g2, sums)
 
                     out.register_hook(_bh)
@@ -414,22 +558,47 @@ class FisherHoutAccumulator:
             fut.result()
 
     def _persist_layer(self, li: int, rec: dict[str, Any], rem: int, c1: int, is_last: bool) -> None:
-        if li in self._loop_carry:
+        if li in self._loop_mem_carry:
+            prev_loop = self._loop_mem_carry.pop(li)
+            self._mem_carry_bytes = max(0, self._mem_carry_bytes - _record_nbytes(prev_loop))
+            rec = _add_packed_records_inplace(prev_loop, rec)
+            self._mem_carry_hits += 1
+        elif li in self._loop_carry:
             prev_p, prev_sha = self._loop_carry.pop(li)
             rec = _add_packed_records_inplace(_load_verified_torch(prev_p, prev_sha), rec)
             prev_p.unlink(missing_ok=True)
         if rem > 0:
+            rec_b = _record_nbytes(rec)
+            if self._mem_carry_budget > 0 and (self._mem_carry_bytes + rec_b) <= self._mem_carry_budget:
+                self._loop_mem_carry[li] = rec
+                self._mem_carry_bytes += rec_b
+                return
             self.carry_dir.mkdir(parents=True, exist_ok=True)
             lp = self.carry_dir / f"r{c1}_loop{rem}_layer{li:03d}.pt"
             self._loop_carry[li] = (lp, atomic_hash_torch_save(rec, lp, fsync=False))
             return
-        if self.committed_tag is not None and li in self.committed_shas:
+        if li in self._mem_carry:
+            prev_rec = self._mem_carry.pop(li)
+            self._mem_carry_bytes = max(0, self._mem_carry_bytes - _record_nbytes(prev_rec))
+            rec = _add_packed_records_inplace(prev_rec, rec)
+            self._mem_carry_hits += 1
+        elif self.committed_tag is not None and li in self.committed_shas:
             prev_fp = self.carry_dir / f"{self.committed_tag}_layer{li:03d}.pt"
             rec = _add_packed_records_inplace(_load_verified_torch(prev_fp, self.committed_shas[li]), rec)
         if not is_last:
-            self.carry_dir.mkdir(parents=True, exist_ok=True)
-            cp = self.carry_dir / f"r{c1}_layer{li:03d}.pt"
-            self._pending_carry_shas[li] = atomic_hash_torch_save(rec, cp, fsync=False)
+            rec_b = _record_nbytes(rec)
+            kept_in_ram = False
+            if self._mem_carry_budget > 0 and (self._mem_carry_bytes + rec_b) <= self._mem_carry_budget:
+                self._mem_carry[li] = rec
+                self._mem_carry_bytes += rec_b
+                kept_in_ram = True
+            if self.persist_carry or not kept_in_ram:
+                self.carry_dir.mkdir(parents=True, exist_ok=True)
+                cp = self.carry_dir / f"r{c1}_layer{li:03d}.pt"
+                self._pending_carry_shas[li] = atomic_hash_torch_save(rec, cp, fsync=False)
+                if kept_in_ram:
+                    # Write-once crash-resume carry is already cached in RAM; avoid polluting OS page cache.
+                    _fadvise_dontneed_path(cp)
         else:
             if self.sh_num == 1:
                 _scale_packed_record_inplace(rec, float(self.n_probes))
@@ -441,6 +610,13 @@ class FisherHoutAccumulator:
         li = int(layer_idx)
         if self._cur_layer != li:
             raise FisherSensitivityError(f"fused hout end_layer({li}) does not match active layer {self._cur_layer}")
+        try:
+            self._flush_pending_energies(li)
+        except Exception:
+            self._cur_pending_e.clear()
+            self._cur_dense.clear()
+            self._cur_layer = None
+            raise
         names, dense_gpu = list(self._cur_names), self._cur_dense
         ran_grad, ran_nograd = set(self._cur_ran_grad), set(self._cur_ran_nograd)
         sp_chunk = self._cur_chunk_spikes
@@ -526,6 +702,10 @@ class FisherHoutAccumulator:
         self._cur_names.clear()
         self._cur_ran_grad.clear()
         self._cur_ran_nograd.clear()
+        self._cur_pending_e.clear()
+        self._mem_carry.clear()
+        self._loop_mem_carry.clear()
+        self._mem_carry_bytes = 0
         self._cur_layer = None
         if self._pending_io is not None:
             try:
@@ -540,6 +720,9 @@ class FisherHoutAccumulator:
     def finalize(self) -> Path:
         """Write atomic ``manifest.json`` (single shard) or ``hout_shard_manifest.json`` (multi-shard) and prune carry."""
         self._drain_io()
+        self._mem_carry.clear()
+        self._loop_mem_carry.clear()
+        self._mem_carry_bytes = 0
         if self._io_pool is not None:
             self._io_pool.shutdown(wait=True)
             self._io_pool = None
@@ -793,7 +976,14 @@ def merge_fisher_hout_shards(
     active_dirs = [d for d, _ in non_empty]
     jobs = [(fn, [m["files"][fn] for _, m in non_empty]) for fn in fnames]
 
-    eff_workers = min(4, max(1, os.cpu_count() or 1)) if procs is None else max(1, int(procs))
+    if procs is None:
+        try:
+            n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        except OSError:
+            n_cpu = os.cpu_count() or 1
+        eff_workers = min(8, max(1, int(n_cpu)))
+    else:
+        eff_workers = max(1, int(procs))
     max_workers = min(eff_workers, max(1, len(jobs)))
     merged_files: dict[str, str] = {}
     if max_workers <= 1:
