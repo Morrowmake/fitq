@@ -30,7 +30,7 @@ from fitq.convert.runtime.streamio import (
     RowWriter,
     _mem_available as _streamio_mem_available,
 )
-from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
+from fitq.convert.runtime.subprocess_orch import _sha256_stream, atomic_hash_torch_save
 from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, pathfree
 from fitq.text.kl_mask import (
     hout_domain_scales_sha256 as _hout_domain_scales_sha256,
@@ -432,11 +432,12 @@ def matching_experts(acc, rec):
 
 
 def _load_verified_torch(fp: Path, expected_sha: str) -> dict:
-    """Read a statistics shard ONCE into memory, verify its SHA-256, and deserialize via ``io.BytesIO``."""
-    raw = fp.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != expected_sha:
+    """Verify SHA-256 via GIL-free streaming digest, then deserialize via native C++ file reader."""
+    with open(fp, "rb") as fh:
+        got = _sha256_stream(fh)
+    if got != expected_sha:
         raise HoutError(f"{fp}: sha256 differs from its manifest")
-    return torch.load(io.BytesIO(raw), map_location="cpu")
+    return torch.load(str(fp), map_location="cpu")
 
 
 def _sum_file(n: str, parts: list, shas: list) -> dict:
@@ -457,13 +458,13 @@ def _sum_file(n: str, parts: list, shas: list) -> dict:
 
 
 def _verify_existing_merged_layer(fp: Path, expected_sha: str | None = None) -> str:
-    """Read an already-merged layer file once, verify SHA-256 (if recorded) and torch payload, and return SHA-256."""
-    raw = fp.read_bytes()
-    got_sha = hashlib.sha256(raw).hexdigest()
+    """Verify SHA-256 (if recorded) and torch payload via GIL-free streaming I/O, returning SHA-256."""
+    with open(fp, "rb") as fh:
+        got_sha = _sha256_stream(fh)
     if expected_sha is not None and got_sha != expected_sha:
         raise HoutError(f"{fp}: sha256 differs from merge state ({got_sha[:12]} != {expected_sha[:12]})")
     try:
-        obj = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+        obj = torch.load(str(fp), map_location="cpu", weights_only=False)
     except Exception as e:
         raise HoutError(f"{fp}: corrupted existing merged layer file ({e})") from None
     if not isinstance(obj, dict) or not isinstance(obj.get("dense"), dict):
@@ -486,7 +487,7 @@ def _merge_files(out: Path, jobs: list, procs: int | None, done, *, prune_shards
             n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
         except OSError:
             n_cpu = os.cpu_count() or 1
-        eff_workers = min(12, max(1, int(n_cpu)))
+        eff_workers = min(24, max(1, int(n_cpu)))
         if jobs:
             try:
                 sample_b = int((Path(jobs[0][1][0]) / jobs[0][0]).stat().st_size)
@@ -497,7 +498,7 @@ def _merge_files(out: Path, jobs: list, procs: int | None, done, *, prune_shards
 
                 avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
                 if avail is not None and int(avail) > 0:
-                    eff_workers = min(eff_workers, max(1, int((int(avail) * 0.25) // max(1, sample_b * 3))))
+                    eff_workers = min(eff_workers, max(1, int((int(avail) * 0.25) // max(1, sample_b * 2))))
     else:
         eff_workers = max(1, int(procs))
     max_workers = min(eff_workers, len(jobs))
@@ -511,18 +512,25 @@ def _merge_files(out: Path, jobs: list, procs: int | None, done, *, prune_shards
         return
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="hout-merge") as ex:
-        futs = [
-            ex.submit(_merge_one, (out, n, parts, shas, 1, bool(prune_shards)))
-            for n, parts, shas in jobs
-        ]
-        try:
-            for f in as_completed(futs):
-                done(*f.result())
-        except BaseException:
-            for f in futs:
-                f.cancel()
-            raise
+    prev_threads = torch.get_num_threads()
+    if prev_threads != 1:
+        torch.set_num_threads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="hout-merge") as ex:
+            futs = [
+                ex.submit(_merge_one, (out, n, parts, shas, 1, bool(prune_shards)))
+                for n, parts, shas in jobs
+            ]
+            try:
+                for f in as_completed(futs):
+                    done(*f.result())
+            except BaseException:
+                for f in futs:
+                    f.cancel()
+                raise
+    finally:
+        if prev_threads != 1:
+            torch.set_num_threads(prev_threads)
 
 
 def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int,

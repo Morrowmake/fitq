@@ -80,9 +80,9 @@ def test_cli_merge_with_prune_hout_shards_unlinks_shard_layers_and_matches_exact
 def test_resolve_merge_workers_scales_with_cpus_and_bounds_ram(monkeypatch) -> None:
     monkeypatch.setattr("os.sched_getaffinity", lambda _pid: set(range(32)), raising=False)
     monkeypatch.setattr("fitq.convert.runner.available_host_ram_bytes", lambda **kw: 256 << 30)
-    # 178 MiB layers on 32 cores + 256 GiB RAM -> scales cleanly to 12 workers (vs old hardcoded 4)
-    assert _resolve_merge_workers(None, 40, sample_bytes=178 << 20) == 12
-    # Tight 2 GiB RAM with 256 MiB layers -> 0.25 * 2 GiB / (768 MiB) = 1 worker (OOM-safe!)
+    # 178 MiB layers on 32 cores + 256 GiB RAM -> scales cleanly to 24 workers with GIL-free streaming I/O
+    assert _resolve_merge_workers(None, 40, sample_bytes=178 << 20) == 24
+    # Tight 2 GiB RAM with 256 MiB layers -> 0.25 * 2 GiB / (512 MiB) = 1 worker (OOM-safe!)
     monkeypatch.setattr("fitq.convert.runner.available_host_ram_bytes", lambda **kw: 2 << 30)
     assert _resolve_merge_workers(None, 40, sample_bytes=256 << 20) == 1
     # Explicit procs override honored
