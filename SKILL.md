@@ -102,7 +102,7 @@ Once you understand the user's intent and have agreed on the choices, **STOP bef
 | Technical Plan | What This Means For You |
 |---|---|
 | **Mode:** All-Rounder *(or Personalized on `proj-a`, `proj-b`)* | Plain-English explanation of what the model will be optimized for (and safety floor if personalized) |
-| **Target Size:** e.g. `2.75 bpw` (`11.8 GiB` GPU weights) | Fits inside your `16 GB` GPU with `~4 GiB` left for long coding sessions / multi-turn context |
+| **Target Size:** e.g. `2.75 bpw` (`12.7 GB` GPU weights) | Fits inside your `16 GB` GPU with `~3.3 GB` left for long coding sessions / multi-turn context |
 | **System-RAM Table:** e.g. `--table exact` (`41 GB` host RAM) *(omit row if model has no table)* | Untouched in regular PC RAM for zero accuracy loss (comfortable in your `64 GB` RAM) |
 | **Extras:** `--vision fq6`, `--drafter fq6` *(only list parts present)* | Full image support + built-in fast drafting included (~`1 GB` on disk, zero extra GPU text VRAM) |
 | **Quality & Polish:** Standard 2-sided *(or `--fast-conversion`)*; `--heal` (`+0 B`) *(recommended for `< 3 bpw` or Personalized; optional)* | Maximum accuracy; zero-size polish improves quality with no extra VRAM or disk—your choice now, and if you skip it you can always heal the finished model later |
