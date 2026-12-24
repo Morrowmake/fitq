@@ -199,20 +199,26 @@ def _strip_argv_flags(
 
 
 def _normalize_stage_for_signature(stage: dict) -> dict:
-    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, hout --segment, --offload-experts*, --expert-source, --stream-wave-size, --clean-shard, --pipeline, disk/cleanup flags) from plan_signature."""
+    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, hout --segment, --offload-experts*, --expert-source, --stream-wave-size, --clean-shard, --pipeline, disk/cleanup flags) and the --work location from plan_signature.
+
+    --work is a location, not configuration: the same plan must produce the same signature under a
+    moved or copied work directory (stage argvs carry --work; the pipeline state lives inside the
+    work dir it names).
+    """
     ephemeral_offload = ("--offload-experts", "--offload-expert-chunk", "--expert-source")
     ephemeral_sens = (*ephemeral_offload, "--stream-wave-size", "--clean-shard")
+    path_free = ("--work",)
     name = stage.get("name")
     if name == "hout":
         return {
             "name": "hout",
             "module": stage.get("module"),
-            "argv": _strip_argv_flags(list(stage.get("argv") or ()), ("--row-chunk", "--mem-divisor", "--segment", "--chunk-dir", "--grad-dir", *ephemeral_offload)),
+            "argv": _strip_argv_flags(list(stage.get("argv") or ()), (*path_free, "--row-chunk", "--mem-divisor", "--segment", "--chunk-dir", "--grad-dir", *ephemeral_offload)),
         }
     val_strip = (
-        (*ephemeral_offload, "--pipeline")
+        (*path_free, *ephemeral_offload, "--pipeline")
         if name == "convert"
-        else (ephemeral_sens if name == "sensitivity" else ephemeral_offload)
+        else ((*path_free, *ephemeral_sens) if name == "sensitivity" else (*path_free, *ephemeral_offload))
     )
     bool_strip = _CONVERT_SIGNATURE_STRIP_FLAGS if name == "convert" else ()
     out = {
