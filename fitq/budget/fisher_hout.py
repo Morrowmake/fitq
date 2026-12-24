@@ -1389,19 +1389,26 @@ def blend_hout_dirs(
             _, sha = _blend_one_layer_file(out_p, fn, in_paths, shas, w_list, prune_inputs)
             blended_files[fn] = sha
     else:
-        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fhout-blend") as ex:
-            futs = [
-                ex.submit(_blend_one_layer_file, out_p, fn, in_paths, shas, w_list, prune_inputs)
-                for fn, shas in jobs
-            ]
-            try:
-                for fut in as_completed(futs):
-                    fn, sha = fut.result()
-                    blended_files[fn] = sha
-            except BaseException:
-                for fut in futs:
-                    fut.cancel()
-                raise
+        prev_threads = torch.get_num_threads()
+        if prev_threads != 1:
+            torch.set_num_threads(1)
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fhout-blend") as ex:
+                futs = [
+                    ex.submit(_blend_one_layer_file, out_p, fn, in_paths, shas, w_list, prune_inputs)
+                    for fn, shas in jobs
+                ]
+                try:
+                    for fut in as_completed(futs):
+                        fn, sha = fut.result()
+                        blended_files[fn] = sha
+                except BaseException:
+                    for fut in futs:
+                        fut.cancel()
+                    raise
+        finally:
+            if prev_threads != 1:
+                torch.set_num_threads(prev_threads)
 
     files_sorted = {fn: blended_files[fn] for fn in ref_files}
     n_probes = int(ref.get("probes") or 1)

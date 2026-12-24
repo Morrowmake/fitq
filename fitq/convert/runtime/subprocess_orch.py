@@ -565,10 +565,55 @@ def run_parallel_shard_merge(
     shm_clean_dir: Path | None = None
     clean_argv_eff = list(mg.get("clean_argv") or [])
 
+    fhout_shm_dir: Path | None = None
+    if (
+        is_sens
+        and not keep_work
+        and len(waves) == 1
+        and len(waves[0]) > 1
+        and "--emit-hout" in merge_argv
+        and all(_extract_flag_value(sh.get("argv") or [], "--emit-hout") is not None for sh in waves[0])
+    ):
+        has_existing_disk_hout = any(
+            (Path(eh) / "hout_shard_manifest.json").is_file()
+            or (sh.get("out") and (Path(sh["out"]) / "chunk_ckpt.json").is_file())
+            for sh in waves[0]
+            if (eh := _extract_flag_value(sh.get("argv") or [], "--emit-hout")) is not None
+        )
+        if not has_existing_disk_hout:
+            from fitq.budget.fisher_hout import _SHM_SHARD_STAGE_PREFIX, resolve_multigpu_hout_staging_root
+
+            max_ram_raw = _extract_flag_value(waves[0][0].get("argv") or [], "--max-host-ram")
+            max_ram_b = (
+                int(str(max_ram_raw).strip())
+                if (max_ram_raw is not None and str(max_ram_raw).strip().isdigit())
+                else None
+            )
+            shm_base = resolve_multigpu_hout_staging_root(
+                len(waves[0]), shm_root=shm_root, max_host_ram_bytes=max_ram_b,
+            )
+            if shm_base is not None:
+                import uuid
+
+                cand_dir = shm_base / f"{_SHM_SHARD_STAGE_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                try:
+                    cand_dir.mkdir(parents=True, exist_ok=True)
+                    fhout_shm_dir = cand_dir
+                    _ACTIVE_SHM_DIRS.add(fhout_shm_dir)
+                    for sh_idx, sh in enumerate(waves[0]):
+                        sh["argv"] = _rewrite_flag_value(
+                            sh["argv"], "--emit-hout", str(fhout_shm_dir / f"shard_{sh_idx}"),
+                        )
+                except OSError:
+                    fhout_shm_dir = None
+
     from fitq.convert.runtime.ux import shm_signal_guard, write_shm_owner_meta
     if shm_clean_dir is not None:
         write_shm_owner_meta(shm_clean_dir, kind="clean")
-    _shm_cm = shm_signal_guard((shm_clean_dir,) if shm_clean_dir is not None else ())
+    if fhout_shm_dir is not None:
+        write_shm_owner_meta(fhout_shm_dir, kind="fhout")
+    _guarded_shm = tuple(d for d in (shm_clean_dir, fhout_shm_dir) if d is not None)
+    _shm_cm = shm_signal_guard(_guarded_shm)
     _shm_cm.__enter__()
     try:
         if mg.get("clean_argv") and eff_clean_cache_dir is not None and not (eff_clean_cache_dir / "clean_meta.json").is_file():
@@ -806,6 +851,9 @@ def run_parallel_shard_merge(
         if shm_clean_dir is not None:
             shutil.rmtree(shm_clean_dir, ignore_errors=True)
             _ACTIVE_SHM_DIRS.discard(shm_clean_dir)
+        if fhout_shm_dir is not None:
+            shutil.rmtree(fhout_shm_dir, ignore_errors=True)
+            _ACTIVE_SHM_DIRS.discard(fhout_shm_dir)
 
 
 def _sha256_stream(fh: Any) -> str:
