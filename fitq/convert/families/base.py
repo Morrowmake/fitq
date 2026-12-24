@@ -60,6 +60,8 @@ class FamilyAdapter(ABC):
     # False = this run never allocates ExpertTap/expert_hessians buffers (e.g. hout --experts off):
     # _plan_layer_offload then plans without the tap term; None/True = unknown or present (conservative default).
     expert_taps_alloc: bool | None = None
+    # Multiplier applied to routed-expert VRAM footprint in _plan_layer_offload (e.g. 2.0 for BF16 A8 eval hi+lo).
+    expert_vram_mult: float = 1.0
     offload_vram_headroom_bytes: int = DEFAULT_OFFLOAD_HEADROOM_BYTES
     offload_chunk_budget_bytes: int = DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES
     offload_log = None
@@ -385,7 +387,9 @@ class FamilyAdapter(ABC):
         tap_bytes, round_bytes = estimate_moe_working_bytes(tap_c, D, I, I2=I2)
         eff_phase = self._current_offload_phase(phase)
         work_bytes = tap_bytes if eff_phase == "capture" else max(tap_bytes, round_bytes)
-        need_bytes = exp_bytes + dense_bytes + work_bytes
+        exp_vram_mult = max(1.0, float(getattr(self, "expert_vram_mult", 1.0) or 1.0))
+        eff_exp_bytes = int(round(exp_bytes * exp_vram_mult))
+        need_bytes = eff_exp_bytes + dense_bytes + work_bytes
         avail_vram = self._free_vram_bytes()
         trigger = False
         usable = 0
@@ -423,10 +427,15 @@ class FamilyAdapter(ABC):
             chunk_size = (raw_chunk // 16) * 16 if (raw_chunk >= 16 and raw_chunk < E) else raw_chunk
         log_fn = getattr(self, "offload_log", None) or (lambda msg: print(msg, file=sys.stderr, flush=True))
         phase_sfx = f" [phase={eff_phase}]" if eff_phase == "capture" else ""
+        exp_desc = (
+            f"experts {eff_exp_bytes / (1 << 30):.2f} ({exp_bytes / (1 << 30):.2f}x{exp_vram_mult:.1f})"
+            if exp_vram_mult > 1.0
+            else f"experts {exp_bytes / (1 << 30):.2f}"
+        )
         reason = (
             "forced (--offload-experts always)" if mode == "always" else
             f"auto{phase_sfx}: experts+dense+work {need_bytes / (1 << 30):.2f} GiB "
-            f"(experts {exp_bytes / (1 << 30):.2f} + dense {dense_bytes / (1 << 30):.2f} + "
+            f"({exp_desc} + dense {dense_bytes / (1 << 30):.2f} + "
             f"tap[{tap_c}] {tap_bytes / (1 << 30):.2f} / round[{tap_c}] {round_bytes / (1 << 30):.2f}) > "
             f"usable VRAM {usable / (1 << 30):.2f} GiB (free {avail_vram / (1 << 30):.2f} GiB)"
         )
