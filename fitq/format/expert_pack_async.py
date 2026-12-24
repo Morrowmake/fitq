@@ -6,6 +6,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -111,6 +112,7 @@ class PendingExpertBatch:
         self._events = list(events or ())
         self._est_bytes = int(est_bytes)
         self._result: list[Any] | None = None
+        self._lock = threading.Lock()
 
     @property
     def count(self) -> int:
@@ -135,74 +137,80 @@ class PendingExpertBatch:
         if self._result is not None:
             return list(self._result)
 
-        for ev in self._events:
-            if ev is not None:
-                ev.synchronize()
-        self._events.clear()
+        with self._lock:
+            if self._result is not None:
+                return list(self._result)
 
-        if self._fallback_plans is not None:
-            out: list[Any] = []
-            for fp in self._fallback_plans:
-                common = dict(fp.common)
-                common["s_row"] = _unpin_if_pinned(common.get("s_row"))
-                common["out_neg"] = _unpin_if_pinned(common.get("out_neg"))
-                st = _unpin_if_pinned(fp.states_host)
-                out.append(PackedTensor(code=fp.choice.describe(), states=st, **common))
-            self._fallback_plans = None
-            self._result = out
-            return list(out)
+            for ev in self._events:
+                if ev is not None:
+                    ev.synchronize()
+            self._events.clear()
 
-        plans = self._packed_plans or []
-        names = self._names
-        if not plans:
-            self._packed_plans = None
-            self._result = []
-            return []
+            if self._fallback_plans is not None:
+                fb_plans = self._fallback_plans
+                out: list[Any] = []
+                for fp in fb_plans:
+                    common = dict(fp.common)
+                    common["s_row"] = _unpin_if_pinned(common.get("s_row"))
+                    common["out_neg"] = _unpin_if_pinned(common.get("out_neg"))
+                    st = _unpin_if_pinned(fp.states_host)
+                    out.append(PackedTensor(code=fp.choice.describe(), states=st, **common))
+                # Publish _result BEFORE dropping _fallback_plans so concurrent readers never observe empty plans.
+                self._result = out
+                self._fallback_plans = None
+                return list(out)
 
-        from fitq.format.writer import pack_packed_matrix_u32
+            plans = self._packed_plans or []
+            names = self._names
+            if not plans:
+                self._result = []
+                self._packed_plans = None
+                return []
 
-        def _build_one(plan: _PackedItemPlan):
-            name = plan.common["name"]
-            # Always copy out of any pinned staging tensor into pageable numpy memory so pinned
-            # host buffers are released immediately after materialize() completes.
-            if len(plan.segments) == 1:
-                host_flat, status_idx, off, r0, r1 = plan.segments[0]
-                if int(host_flat[status_idx].item()) != 0:
-                    raise HxFormatError(f"{name}: invalid expert ring")
-                n_words = plan.nc * (r1 - r0) * plan.nw
-                sl = host_flat[off:off + n_words].numpy().view(np.uint32).reshape(plan.nc, plan.nr, plan.nw)
-                words = np.array(sl, dtype=np.uint32, copy=True)
-            else:
-                words = np.empty((plan.nc, plan.nr, plan.nw), dtype=np.uint32)
-                for host_flat, status_idx, off, r0, r1 in plan.segments:
+            from fitq.format.writer import pack_packed_matrix_u32
+
+            def _build_one(plan: _PackedItemPlan):
+                name = plan.common["name"]
+                # Always copy out of any pinned staging tensor into pageable numpy memory so pinned
+                # host buffers are released immediately after materialize() completes.
+                if len(plan.segments) == 1:
+                    host_flat, status_idx, off, r0, r1 = plan.segments[0]
                     if int(host_flat[status_idx].item()) != 0:
                         raise HxFormatError(f"{name}: invalid expert ring")
                     n_words = plan.nc * (r1 - r0) * plan.nw
-                    sl = host_flat[off:off + n_words].numpy().view(np.uint32).reshape(plan.nc, r1 - r0, plan.nw)
-                    words[:, r0:r1] = sl
-            common = dict(plan.common)
-            common["s_row"] = _unpin_if_pinned(common.get("s_row"))
-            common["out_neg"] = _unpin_if_pinned(common.get("out_neg"))
-            return pack_packed_matrix_u32(
-                **common,
-                code=plan.choice.describe(),
-                streams_u32=words,
-                names=names,
-                tile_order=TILE_ORDER_V2,
-            )
+                    sl = host_flat[off:off + n_words].numpy().view(np.uint32).reshape(plan.nc, plan.nr, plan.nw)
+                    words = np.array(sl, dtype=np.uint32, copy=True)
+                else:
+                    words = np.empty((plan.nc, plan.nr, plan.nw), dtype=np.uint32)
+                    for host_flat, status_idx, off, r0, r1 in plan.segments:
+                        if int(host_flat[status_idx].item()) != 0:
+                            raise HxFormatError(f"{name}: invalid expert ring")
+                        n_words = plan.nc * (r1 - r0) * plan.nw
+                        sl = host_flat[off:off + n_words].numpy().view(np.uint32).reshape(plan.nc, r1 - r0, plan.nw)
+                        words[:, r0:r1] = sl
+                common = dict(plan.common)
+                common["s_row"] = _unpin_if_pinned(common.get("s_row"))
+                common["out_neg"] = _unpin_if_pinned(common.get("out_neg"))
+                return pack_packed_matrix_u32(
+                    **common,
+                    code=plan.choice.describe(),
+                    streams_u32=words,
+                    names=names,
+                    tile_order=TILE_ORDER_V2,
+                )
 
-        nw = max(1, min(int(workers), len(plans)))
-        try:
-            if nw > 1:
-                with ThreadPoolExecutor(max_workers=nw, thread_name_prefix="fitq-epack") as ex:
-                    out = list(ex.map(_build_one, plans))
-            else:
-                out = [_build_one(p) for p in plans]
-        finally:
-            # Release staging pinned buffers even if a planted invalid ring raises HxFormatError.
-            self._packed_plans = None
-        self._result = out
-        return list(out)
+            nw = max(1, min(int(workers), len(plans)))
+            try:
+                if nw > 1:
+                    with ThreadPoolExecutor(max_workers=nw, thread_name_prefix="fitq-epack") as ex:
+                        out = list(ex.map(_build_one, plans))
+                else:
+                    out = [_build_one(p) for p in plans]
+                self._result = out
+            finally:
+                # Release staging pinned buffers even if a planted invalid ring raises HxFormatError.
+                self._packed_plans = None
+            return list(out)
 
 
 def expert_record_batch_async(
