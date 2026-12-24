@@ -766,6 +766,7 @@ class CaptureShardCoordinator:
         self.enabled, self.shard_root = a.capture_shards > 1, tdir / "capshard"
         self._active_accum_dirs: set[Path] = set()
         self.last_stream_receipts: dict | None = None
+        self.last_capture_slice_secs: dict[int, float] = {}
 
     @staticmethod
     def _drop_accum_dir(d: Path) -> None:
@@ -1284,8 +1285,12 @@ class CaptureShardCoordinator:
                          f"of {sum(p['pool_calls'] for p in parts)}"
                          + (f"; {freed / 1e9:.2f} GB of surplus shards deleted" if freed else ""))
             by: dict[str, list[str]] = {}
+            per_pid_sec: dict[int, float] = {}
             for p in parts:
                 by.setdefault(f"{p['by']}:{p['pid']}", []).append(f"{p['slice']}:{p['sec']:.0f}s")
+                pid_i = int(p.get("pid") or 0)
+                per_pid_sec[pid_i] = per_pid_sec.get(pid_i, 0.0) + max(0.0, float(p.get("sec") or 0.0))
+            self.last_capture_slice_secs = per_pid_sec
             self.log(f"layer {l}: captured in {self.a.capture_shards} slices in {t1 - t0:.0f}s, merged in {time.time() - t1:.1f}s "
                      f"({'; '.join(f'{k} {v}' for k, v in by.items())})")
             from fitq.convert.runtime.stream_budget import build_capshard_stream_receipts
@@ -1298,10 +1303,12 @@ class CaptureShardCoordinator:
         finally:
             prof.stop(_ps)
 
-    def sharded_capture(self, l: int, layer, ex, par: int, app: int | None = None):
+    def sharded_capture(self, l: int, layer, ex, par: int, app: int | None = None, *, idle_work_fn=None):
         ex_e = int(ex.gate_up_proj.shape[0]) if ex is not None else None
         for attempt in range(2):
-            d, plan, stop_at, t0, t1, corrupt_err = self.sharded_capture_slices_only(l, layer, ex, par, app=app, attempt=attempt)
+            d, plan, stop_at, t0, t1, corrupt_err = self.sharded_capture_slices_only(
+                l, layer, ex, par, app=app, attempt=attempt, idle_work_fn=idle_work_fn,
+            )
             if corrupt_err is not None:
                 if attempt == 0 and not plan.get("reclaim_input"):
                     self.log(f"layer {l}: shared Gram accumulator corrupted ({corrupt_err}); resetting layer capture cleanly")

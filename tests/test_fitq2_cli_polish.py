@@ -436,9 +436,10 @@ def test_fast_conversion_keeps_fisher_hout_and_knee_safe_starts1(tmp_path: Path)
     assert sav[sav.index("--max-rows") + 1] == "128"
     assert sav[sav.index("--probes") + 1] == "2"
     assert "hout" not in st_fc
+    assert "--emit-hout" in sav
     cav = st_fc["convert"]["argv"]
-    assert cav[cav.index("--rounding") + 1] == "onesided"
-    assert "--hout" not in cav
+    assert cav[cav.index("--rounding") + 1] == "twosided"
+    assert "--hout" in cav
     assert "--effort" not in cav
     assert p_fc["effort"] is None
     assert cav[cav.index("--starts") + 1] == "1"
@@ -518,7 +519,7 @@ def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_pat
                 ]))
                 assert pl["starts"] == 1
                 st = {s["name"]: s for s in pl["stages"]}
-                assert ("hout" not in st if fc_argv else "hout" in st) and "sensitivity" in st
+                assert "hout" not in st and "sensitivity" in st and "--emit-hout" in st["sensitivity"]["argv"]
                 if txt_src != cdir:
                     assert "ingest" in st and str(txt_src) in st["ingest"]["config"]["specs"]
 

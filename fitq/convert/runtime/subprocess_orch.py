@@ -565,10 +565,55 @@ def run_parallel_shard_merge(
     shm_clean_dir: Path | None = None
     clean_argv_eff = list(mg.get("clean_argv") or [])
 
+    fhout_shm_dir: Path | None = None
+    if (
+        is_sens
+        and not keep_work
+        and len(waves) == 1
+        and len(waves[0]) > 1
+        and "--emit-hout" in merge_argv
+        and all(_extract_flag_value(sh.get("argv") or [], "--emit-hout") is not None for sh in waves[0])
+    ):
+        has_existing_disk_hout = any(
+            (Path(eh) / "hout_shard_manifest.json").is_file()
+            or (sh.get("out") and (Path(sh["out"]) / "chunk_ckpt.json").is_file())
+            for sh in waves[0]
+            if (eh := _extract_flag_value(sh.get("argv") or [], "--emit-hout")) is not None
+        )
+        if not has_existing_disk_hout:
+            from fitq.budget.fisher_hout import _SHM_SHARD_STAGE_PREFIX, resolve_multigpu_hout_staging_root
+
+            max_ram_raw = _extract_flag_value(waves[0][0].get("argv") or [], "--max-host-ram")
+            max_ram_b = (
+                int(str(max_ram_raw).strip())
+                if (max_ram_raw is not None and str(max_ram_raw).strip().isdigit())
+                else None
+            )
+            shm_base = resolve_multigpu_hout_staging_root(
+                len(waves[0]), shm_root=shm_root, max_host_ram_bytes=max_ram_b,
+            )
+            if shm_base is not None:
+                import uuid
+
+                cand_dir = shm_base / f"{_SHM_SHARD_STAGE_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                try:
+                    cand_dir.mkdir(parents=True, exist_ok=True)
+                    fhout_shm_dir = cand_dir
+                    _ACTIVE_SHM_DIRS.add(fhout_shm_dir)
+                    for sh_idx, sh in enumerate(waves[0]):
+                        sh["argv"] = _rewrite_flag_value(
+                            sh["argv"], "--emit-hout", str(fhout_shm_dir / f"shard_{sh_idx}"),
+                        )
+                except OSError:
+                    fhout_shm_dir = None
+
     from fitq.convert.runtime.ux import shm_signal_guard, write_shm_owner_meta
     if shm_clean_dir is not None:
         write_shm_owner_meta(shm_clean_dir, kind="clean")
-    _shm_cm = shm_signal_guard((shm_clean_dir,) if shm_clean_dir is not None else ())
+    if fhout_shm_dir is not None:
+        write_shm_owner_meta(fhout_shm_dir, kind="fhout")
+    _guarded_shm = tuple(d for d in (shm_clean_dir, fhout_shm_dir) if d is not None)
+    _shm_cm = shm_signal_guard(_guarded_shm)
     _shm_cm.__enter__()
     try:
         if mg.get("clean_argv") and eff_clean_cache_dir is not None and not (eff_clean_cache_dir / "clean_meta.json").is_file():
@@ -680,6 +725,10 @@ def run_parallel_shard_merge(
                             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                                 pass
                         if skip_shard:
+                            sh_emit_h = _extract_flag_value(sh.get("argv") or [], "--emit-hout")
+                            if sh_emit_h and not (Path(sh_emit_h) / "hout_shard_manifest.json").is_file():
+                                skip_shard = False
+                        if skip_shard:
                             continue
                     env_i = dict(extra_env or {})
                     gid = sh.get("gpu")
@@ -735,11 +784,11 @@ def run_parallel_shard_merge(
         elif merge_mode == MergeMode.FOLLOW_CONSUME:
             merge_rc = _run(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
         else:
-            eff_merge_argv = (
-                [*merge_argv, "--prune-shards"]
-                if (is_hout and not keep_work and "--merge" in merge_argv and "--prune-shards" not in merge_argv)
-                else merge_argv
-            )
+            eff_merge_argv = list(merge_argv)
+            if is_hout and not keep_work and "--merge" in eff_merge_argv and "--prune-shards" not in eff_merge_argv:
+                eff_merge_argv.append("--prune-shards")
+            elif is_sens and not keep_work and "--emit-hout" in eff_merge_argv and "--prune-hout-shards" not in eff_merge_argv:
+                eff_merge_argv.append("--prune-hout-shards")
             merge_rc = _run(mod, eff_merge_argv, extra_env=extra_env)
 
         if merge_rc == 0 and is_hout and has_valid_hout_manifest(merge_out_dir):
@@ -764,7 +813,9 @@ def run_parallel_shard_merge(
                     sens_ok = isinstance(sens_doc, dict) and bool(sens_doc.get("units"))
                 except (OSError, json.JSONDecodeError):
                     sens_ok = False
-            if sens_ok:
+            merge_emit_h = _extract_flag_value(merge_argv, "--emit-hout")
+            hout_emit_ok = (merge_emit_h is None) or has_valid_hout_manifest(Path(merge_emit_h))
+            if sens_ok and hout_emit_ok:
                 merged_res, removed = merge_out_dir.resolve(), 0
                 to_clean: list[Path] = []
                 if eff_clean_cache_dir is not None:
@@ -800,6 +851,25 @@ def run_parallel_shard_merge(
         if shm_clean_dir is not None:
             shutil.rmtree(shm_clean_dir, ignore_errors=True)
             _ACTIVE_SHM_DIRS.discard(shm_clean_dir)
+        if fhout_shm_dir is not None:
+            shutil.rmtree(fhout_shm_dir, ignore_errors=True)
+            _ACTIVE_SHM_DIRS.discard(fhout_shm_dir)
+
+
+def _sha256_stream(fh: Any) -> str:
+    """Compute SHA-256 hex digest of an open binary stream without holding the GIL."""
+    fd_fn = getattr(hashlib, "file_digest", None)
+    if fd_fn is not None:
+        return fd_fn(fh, "sha256").hexdigest()
+    h = hashlib.sha256()
+    buf = bytearray(1 << 20)
+    mv = memoryview(buf)
+    while True:
+        n = fh.readinto(buf)
+        if not n:
+            break
+        h.update(mv[:n])
+    return h.hexdigest()
 
 
 def atomic_hash_torch_save(
@@ -809,7 +879,7 @@ def atomic_hash_torch_save(
     tmp_path: Path | None = None,
     fsync: bool = False,
 ) -> str:
-    """Save ``obj`` via ``torch.save`` while hashing bytes in-memory, then atomically replace ``dst_path``."""
+    """Save ``obj`` via native C++ ``torch.save``, hash without GIL contention, and atomically replace ``dst_path``."""
     import threading
     import torch
 
@@ -819,27 +889,16 @@ def atomic_hash_torch_save(
         if tmp_path is not None
         else dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     )
-    h = hashlib.sha256()
-
-    class _HashWriter:
-        def __init__(self, fh):
-            self._f = fh
-        def write(self, b):
-            h.update(b)
-            return self._f.write(b)
-        def flush(self):
-            return self._f.flush()
-        def tell(self):
-            return self._f.tell()
-
     try:
-        with open(tmp, "wb") as fh:
-            torch.save(obj, _HashWriter(fh))
+        with open(tmp, "w+b") as fh:
+            torch.save(obj, fh)
+            fh.flush()
+            fh.seek(0)
+            digest = _sha256_stream(fh)
             if fsync:
-                fh.flush()
                 os.fsync(fh.fileno())
         os.replace(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    return h.hexdigest()
+    return digest

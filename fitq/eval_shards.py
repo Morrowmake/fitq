@@ -312,6 +312,105 @@ def compute_batch_aligned_ranges(
     return ranges
 
 
+def slice_compute_cost(
+    r0: int,
+    r1: int,
+    batch_size: int,
+    row_lens: list[int] | None = None,
+    seq_len: int = 0,
+) -> float:
+    """Estimate compute cost of contiguous slice ``[r0, r1)`` using the same batch cost model as ``compute_batch_aligned_ranges``."""
+    a, b = int(r0), int(r1)
+    if b <= a:
+        return 0.0
+    bs = max(1, int(batch_size))
+    cost = 0.0
+    has_rl = row_lens is not None and len(row_lens) >= b
+    for bi in range(a, b, bs):
+        be = min(b, bi + bs)
+        if has_rl:
+            max_l = max(1, max(int(row_lens[r]) for r in range(bi, be)))  # type: ignore[index]
+        else:
+            max_l = max(1, int(seq_len))
+        cost += float(be - bi) * float(max_l) * (1.0 + float(max_l) / 8192.0)
+    return cost
+
+
+def balance_cross_pass_ranges(
+    pass_ranges: list[list[tuple[int, int]]],
+    pass_costs: list[list[float]],
+) -> list[list[tuple[int, int]]]:
+    """Permute per-pass contiguous shard slices across GPUs to minimize total multi-pass makespan.
+
+    Every slice ``(r0, r1)`` within each pass is kept bit-for-bit identical (preserving batch
+    boundaries, GEMM shapes, and ``ref-cache`` keys), while LPT assignment + 2-opt pairwise swap
+    polish prevents heavy slices from multiple passes from stacking onto the same GPU.
+    """
+    n_passes = len(pass_ranges)
+    if n_passes <= 1:
+        return [list(r) for r in pass_ranges]
+    if len(pass_costs) != n_passes:
+        raise EvalError(f"balance_cross_pass_ranges: pass count mismatch ({n_passes} != {len(pass_costs)})")
+    m = len(pass_ranges[0])
+    if m <= 1:
+        return [list(r) for r in pass_ranges]
+    for p_idx in range(n_passes):
+        if len(pass_ranges[p_idx]) != m or len(pass_costs[p_idx]) != m:
+            raise EvalError(f"balance_cross_pass_ranges: pass {p_idx} shard count mismatch (expected {m})")
+
+    orig_loads = [sum(float(pass_costs[p][g]) for p in range(n_passes)) for g in range(m)]
+    orig_max = max(orig_loads)
+
+    # Order passes by descending cost spread so high-variance passes (e.g. long_16k) anchor placement first.
+    pass_order = sorted(
+        range(n_passes),
+        key=lambda p: (-(max(pass_costs[p]) - min(pass_costs[p])), -max(pass_costs[p]), p),
+    )
+    assign_idx: list[list[int]] = [list(range(m)) for _ in range(n_passes)]
+    loads = [0.0] * m
+    for p in pass_order:
+        slices_desc = sorted(range(m), key=lambda s: (-float(pass_costs[p][s]), s))
+        gpus_asc = sorted(range(m), key=lambda g: (loads[g], g))
+        perm = [0] * m
+        for g, s in zip(gpus_asc, slices_desc):
+            perm[g] = s
+            loads[g] += float(pass_costs[p][s])
+        assign_idx[p] = perm
+
+    # Deterministic 2-opt swap polish to further tighten makespan / spread across GPUs.
+    for _ in range(16):
+        improved = False
+        for p in pass_order:
+            perm = assign_idx[p]
+            costs_p = pass_costs[p]
+            for g1 in range(m):
+                c1 = float(costs_p[perm[g1]])
+                for g2 in range(g1 + 1, m):
+                    c2 = float(costs_p[perm[g2]])
+                    if c1 == c2:
+                        continue
+                    old_pair_max = max(loads[g1], loads[g2])
+                    new_l1 = loads[g1] - c1 + c2
+                    new_l2 = loads[g2] - c2 + c1
+                    new_pair_max = max(new_l1, new_l2)
+                    if new_pair_max + 1e-9 < old_pair_max or (
+                        abs(new_pair_max - old_pair_max) <= 1e-9
+                        and abs(new_l1 - new_l2) + 1e-9 < abs(loads[g1] - loads[g2])
+                    ):
+                        perm[g1], perm[g2] = perm[g2], perm[g1]
+                        loads[g1], loads[g2] = new_l1, new_l2
+                        improved = True
+                        c1 = c2
+        if not improved:
+            break
+
+    # Zero-regression guarantee: keep exact original assignment unless makespan strictly improves.
+    if max(loads) >= orig_max - 1e-9:
+        return [list(r) for r in pass_ranges]
+
+    return [[pass_ranges[p][assign_idx[p][g]] for g in range(m)] for p in range(n_passes)]
+
+
 def row_slice_sha256(ids: torch.Tensor, row_lens: list[int], r0: int, r1: int) -> str:
     """Deterministic SHA-256 over trimmed unpadded token rows ``[r0, r1)``."""
     h = hashlib.sha256()
@@ -873,6 +972,14 @@ def run_sharded_eval(
     use_gpus = list(gpu_ids[:m_spawn])
     ranges_1 = compute_batch_aligned_ranges(n1, m_spawn, eff_bs_1, row_lens=row_lens_1)
     ranges_2 = compute_batch_aligned_ranges(n2, m_spawn, eff_bs_2, row_lens=row_lens_2) if (dual_pass and ids_2 is not None) else None
+    if ranges_2 is not None:
+        ranges_1, ranges_2 = balance_cross_pass_ranges(
+            [ranges_1, ranges_2],
+            [
+                [slice_compute_cost(a, b, eff_bs_1, row_lens_1, s1) for a, b in ranges_1],
+                [slice_compute_cost(a, b, eff_bs_2, row_lens_2, s2) for a, b in ranges_2],
+            ],
+        )
 
     pass1_plan: dict[str, Any] = {
         "pass_name": "standard_4k" if dual_pass else None,

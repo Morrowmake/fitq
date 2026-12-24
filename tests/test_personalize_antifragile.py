@@ -477,14 +477,23 @@ def test_quantize_personalize_plan_wires_blend_guard_and_rollback(tmp_path: Path
     ]))
     by_name = {s["name"]: s for s in plan["stages"]}
     assert "blend_personal_calib" in by_name
-    # General sensitivity MUST remain 100% pure general calib
+    assert "blend_hout" in by_name
+    assert "hout" not in by_name
+    # General sensitivity MUST remain 100% pure general calib and emit fused hout_general
     sens_av = by_name["sensitivity"]["argv"]
     assert sens_av[sens_av.index("--text") + 1] == str(work / "calib")
-    # Both H_out and convert (H_in) MUST share the exact same joint calib_personal_blend
-    hout_av = by_name["hout"]["argv"]
+    assert sens_av[sens_av.index("--emit-hout") + 1] == str(work / "hout_general")
+    pers_av = by_name["sensitivity_personal"]["argv"]
+    assert pers_av[pers_av.index("--emit-hout") + 1] == str(work / "hout_personal")
+    # Fused H_out blend binds to the exact same joint calib_personal_blend and outputs work/hout
+    bh_av = by_name["blend_hout"]["argv"]
+    assert bh_av[bh_av.index("--weights") + 1] == "0.75,0.25"
+    assert bh_av[bh_av.index("--out") + 1] == str(work / "hout")
+    assert bh_av[bh_av.index("--text-dir") + 1] == str(work / "calib_personal_blend")
     conv_av = by_name["convert"]["argv"]
-    assert hout_av[hout_av.index("--text") + 1] == str(work / "calib_personal_blend")
     assert conv_av[conv_av.index("--text") + 1] == str(work / "calib_personal_blend")
+    assert conv_av[conv_av.index("--hout") + 1] == str(work / "hout")
+    assert conv_av[conv_av.index("--hout-sums") + 1] == "split"
     # Heal MUST get personal text, general guard-text, and reversible rollback-out
     heal_av = by_name["heal"]["argv"]
     assert heal_av[heal_av.index("--text") + 1] == str(work / "personal_calib")

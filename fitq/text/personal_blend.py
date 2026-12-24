@@ -132,6 +132,14 @@ def blend_personal_calib_dir(
 
     gen_ids = torch.load(gen_p / "tokens.pt", map_location="cpu", weights_only=True)
     pers_ids = torch.load(pers_p / "tokens.pt", map_location="cpu", weights_only=True)
+    gen_ids_sha = (
+        ((gen_man.get("files") or {}).get("tokens.pt") or {}).get("ids_sha256")
+        or hashlib.sha256(gen_ids.numpy().tobytes()).hexdigest()
+    )
+    pers_ids_sha = (
+        ((pers_man.get("files") or {}).get("tokens.pt") or {}).get("ids_sha256")
+        or hashlib.sha256(pers_ids.numpy().tobytes()).hexdigest()
+    )
     n_gen_total, seq_len = int(gen_ids.shape[0]), int(gen_ids.shape[1])
     n_gen_base = min(n_gen_total, int(gen_man.get("base_rows") or n_gen_total))
     n_pers_avail = int(pers_ids.shape[0])
@@ -145,6 +153,8 @@ def blend_personal_calib_dir(
             "blend_frac_effective": 0.0,
             "personal_rows": 0,
             "general_base_rows": n_gen_base,
+            "general_ids_sha256": str(gen_ids_sha),
+            "personal_ids_sha256": str(pers_ids_sha),
             **rel_meta,
         })
 
@@ -313,6 +323,8 @@ def blend_personal_calib_dir(
         "personal_rows": len(take_pers_idx),
         "general_base_rows": len(keep_gen_idx),
         "extra_coverage_rows": len(extra_gen_idx),
+        "general_ids_sha256": str(gen_ids_sha),
+        "personal_ids_sha256": str(pers_ids_sha),
         **rel_meta,
     }
     atomic_write_json(out_p / "manifest.json", man, indent=2, sort_keys=True, trailing_newline=True)

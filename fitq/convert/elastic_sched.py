@@ -263,6 +263,7 @@ class ElasticScheduler:
         self._log_fn = log_fn
         self._cap_ema: float | None = None
         self._round_ema: float | None = None
+        self._stolen_cap_ema: float = 0.0
         self._last_plan: ElasticPlan | None = None
         self._opened_at: dict[int, float] = {}
         self._last_done_at: float | None = None
@@ -281,8 +282,34 @@ class ElasticScheduler:
                 float(round_sec) if self._round_ema is None else (a * float(round_sec) + (1.0 - a) * self._round_ema)
             )
 
-    def record_capture_wall(self, cap_wall_sec: float) -> None:
-        """Convert one layer's capture wall time into split-invariant card-seconds and update ``_cap_ema``."""
+    def record_capture_wall(
+        self,
+        cap_wall_sec: float,
+        *,
+        slice_secs_by_pid: dict[int, float] | None = None,
+    ) -> None:
+        """Record one layer's capture work (card-seconds) and update ``_cap_ema`` + stolen-capture EMA.
+
+        When ``slice_secs_by_pid`` is supplied (exact measured per-PID slice durations from sharded
+        capture), uses the true sum of slice durations rather than ``cap_wall_sec * cap_gpus``, and
+        tracks capture card-seconds stolen by rounding-affinity workers so ``sync_pending`` never
+        double-counts stolen capture time as rounding work.
+        """
+        if slice_secs_by_pid:
+            true_cap = sum(max(0.0, float(v)) for v in slice_secs_by_pid.values())
+            if true_cap > 0.0:
+                self.record_timings(cap_sec=true_cap)
+                stolen = 0.0
+                if self._last_plan is not None and self._last_plan.round_pids:
+                    rnd_set = {int(p) for p in self._last_plan.round_pids}
+                    stolen = sum(
+                        max(0.0, float(v)) for pid, v in slice_secs_by_pid.items() if int(pid) in rnd_set
+                    )
+                a = self.ema_alpha
+                self._stolen_cap_ema = (
+                    stolen if self._stolen_cap_ema == 0.0 else (a * stolen + (1.0 - a) * self._stolen_cap_ema)
+                )
+                return
         if cap_wall_sec <= 0.0:
             return
         cap_g = max(1, int(self._last_plan.cap_gpus)) if self._last_plan is not None else 1
@@ -300,11 +327,14 @@ class ElasticScheduler:
                 else 1
             )
             n_fin = len(finished)
+            stolen_per_layer = self._stolen_cap_ema / float(n_fin)
             for l in finished:
                 opened = self._opened_at.pop(l)
                 base_t = max(opened, self._last_done_at) if self._last_done_at is not None else opened
                 dt_wall = max(0.01, (t_now - base_t) / float(n_fin))
-                self.record_timings(round_sec=dt_wall * float(rnd_g))
+                raw_rnd = dt_wall * float(rnd_g)
+                eff_rnd = max(dt_wall * 0.5, raw_rnd - stolen_per_layer)
+                self.record_timings(round_sec=eff_rnd)
             self._last_done_at = t_now
         for l in sorted(cur):
             self._opened_at.setdefault(l, t_now)

@@ -1451,10 +1451,16 @@ def run_time_probe(
         gen_sens = stage_map.get("sensitivity")
         pers_sens = stage_map.get("sensitivity_personal")
         sens_active = (gen_sens is not None) or (pers_sens is not None)
+        probe_hout_dir = scratch_dir / "probe_hout"
+        ref_sens_stage = gen_sens if gen_sens is not None else pers_sens
+        fused_hout_active = bool(
+            sens_active and (stage_map.get("hout") is None)
+            and ref_sens_stage is not None and ("--emit-hout" in (ref_sens_stage.get("argv") or ()))
+        )
         sens_probe_ctx: dict[str, Any] | None = None
         sens_stage_idx = len(stages_out)
         if sens_active:
-            ref_stage = gen_sens if gen_sens is not None else pers_sens
+            ref_stage = ref_sens_stage
             assert ref_stage is not None
             target_sens_rows = _parse_int_flag(ref_stage["argv"], "--max-rows", 256) or 256
             target_sens_probes = _parse_int_flag(ref_stage["argv"], "--probes", 4) or 4
@@ -1466,6 +1472,8 @@ def run_time_probe(
                 "--device", probe_device, "--format", DEFAULT_FORMAT, "--max-rows", str(actual_probe_rows),
                 "--max-tokens", str(eff_seq_len), "--probes", str(probe_sens_probes),
             ]
+            if fused_hout_active:
+                sens_argv += ["--emit-hout", str(probe_hout_dir), "--hout-sums", "split"]
             if opts.get("single_node"):
                 sens_argv.append("--single-node")
             if opts.get("model_settings"):
@@ -1497,6 +1505,7 @@ def run_time_probe(
             sens_est, sens_scale = s_proj["estimated_s"], s_proj["scale_factor"]
             sens_mode = (
                 f"{q_plan.get('sensitivity_method', 'fisher')} ({target_sens_rows}x{target_sens_probes}"
+                + ("+fused H_out" if fused_hout_active else "")
                 + (f" x{n_sens_passes} gen+pers" if n_sens_passes > 1 else "")
                 + (f", {n_gpus} GPUs" if n_gpus > 1 else "") + ")"
             )
@@ -1524,7 +1533,6 @@ def run_time_probe(
         # ------------------------------------------------------------------
         hout_stage = stage_map.get("hout")
         hout_active = hout_stage is not None
-        probe_hout_dir = scratch_dir / "probe_hout"
         probe_hout_rows = actual_probe_rows
         hout_parsed: dict[str, Any] | None = None
         hout_fwd_layer_read_s: float | None = None
@@ -1604,13 +1612,17 @@ def run_time_probe(
                     "breakdown_s": {"fixed_io_s": round(s_ref["fixed_proj_s"], 2), "compute_s": round(s_ref["compute_proj_s"], 2)},
                 })
         else:
-            skip_reason = (
-                "skipped (MoE --fast-conversion uses one-sided rounding)"
-                if (is_moe and fast_conv) else "skipped (one-sided rounding or precomputed --hout)"
-            )
+            if fused_hout_active:
+                hout_mode, skip_reason = "fused", "fused into sensitivity backward pass (zero separate H_out pass)"
+            else:
+                hout_mode = "skipped"
+                skip_reason = (
+                    "skipped (MoE --fast-conversion uses one-sided rounding)"
+                    if (is_moe and fast_conv) else "skipped (one-sided rounding or precomputed --hout)"
+                )
             stages_out.append({
                 "name": "hout", "active": False, "measured_probe_s": 0.0, "scale_factor": 0.0,
-                "estimated_s": 0.0, "low_s": 0.0, "high_s": 0.0, "mode": "skipped", "notes": skip_reason,
+                "estimated_s": 0.0, "low_s": 0.0, "high_s": 0.0, "mode": hout_mode, "notes": skip_reason,
             })
 
         # ------------------------------------------------------------------
@@ -1659,7 +1671,7 @@ def run_time_probe(
             )
         rounding_mode = _parse_str_flag(conv_stage["argv"], "--rounding", "twosided") or "twosided"
         if rounding_mode == "twosided":
-            if hout_active:
+            if hout_active or fused_hout_active:
                 conv_argv += ["--hout", str(probe_hout_dir), "--hout-sums", "split"]
             else:
                 ext_h = _parse_str_flag(conv_stage["argv"], "--hout")
