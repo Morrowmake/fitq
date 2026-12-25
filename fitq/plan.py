@@ -178,20 +178,28 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     }
 
 
-def _validate_plan_inputs(model_path: Path, opts: dict) -> None:
-    """Validate model-wide inputs and flag exclusivity before running plan sizing."""
-    if not model_path.is_dir() or not (model_path / "config.json").is_file():
-        raise PlanError(f"MODEL {model_path}: directory with config.json not found")
+def _validate_plan_options(opts: dict) -> None:
+    """Check local inputs before a Hub lookup or full --time-probe download."""
     validate_targeting_opts(opts, check_sensitivity_exists=True, error_cls=PlanError)
     if opts.get("personalize"):
         from fitq.budget.modes import hash_personal_data_source
         hash_personal_data_source(opts["personalize"], error_cls=PlanError)
 
 
+def _validate_model_dir(model_path: Path) -> None:
+    if not model_path.is_dir() or not (model_path / "config.json").is_file():
+        raise PlanError(f"MODEL {model_path}: directory with config.json not found")
+
+
 def compute_plan(model_dir: Path | str, opts: dict) -> dict:
     """Compute a complete header-only FITQ 2.0 plan dict (width_map + size/TP/conversion summary)."""
     model_path = Path(model_dir)
-    _validate_plan_inputs(model_path, opts)
+    _validate_plan_options(opts)
+    _validate_model_dir(model_path)
+    return _compute_plan(model_path, opts)
+
+
+def _compute_plan(model_path: Path, opts: dict) -> dict:
     spec_count = sum(opts.get(k) is not None for k in ("target_gb", "bpw", "bits"))
     bpw = opts["bpw"]
     if spec_count == 0:
@@ -539,9 +547,10 @@ def _linear_attention_advisory(model_dir: Path, model_settings: str | None) -> s
 def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
-        model_dir = resolve_model_dir(a.model, headers_only=not bool(getattr(a, "time_probe", False)))
         opts = parse_targeting_options(a)
-        _validate_plan_inputs(model_dir, opts)
+        _validate_plan_options(opts)
+        model_dir = resolve_model_dir(a.model, headers_only=not bool(getattr(a, "time_probe", False)))
+        _validate_model_dir(model_dir)
         no_target = all(opts.get(k) is None for k in ("target_gb", "bpw", "bits"))
         all_pinned = False
         if no_target and opts.get("role_widths"):
@@ -558,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
             if (la_warn := _linear_attention_advisory(model_dir, opts["model_settings"])):
                 print(f"[fitq plan] {la_warn}", file=sys.stderr, flush=True)
             return 0
-        plan = compute_plan(model_dir, opts)
+        plan = _compute_plan(model_dir, opts)
         if a.write_map:
             automap.write_width_map(plan["width_map"], Path(a.write_map))
         if bool(getattr(a, "time_probe", False)):
