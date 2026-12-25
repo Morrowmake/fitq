@@ -1,14 +1,16 @@
 ## Summary
-<!-- Briefly describe what this PR changes and why. -->
+<!-- Briefly describe the single logical change in this PR and why it is needed. Link any related issue (`Fixes #...`). -->
 
-## PR Track (check all that apply)
+## Scope & Track (check one primary track; split unrelated changes into separate PRs)
 - [ ] **Track 1 — Speed, Memory & Kernel**
 - [ ] **Track 2 — Quality, Algorithm & Default-Changing**
 - [ ] **Track 3 — New Model Architecture Plugin**
 - [ ] **Bug Fix / Docs / Tooling**
 
+<!-- Non-test diff > ~400 lines or touching FORMAT.md? Link the pre-approved design issue here: -->
+
 ## Evidence & Verification
-<!-- Fill in the section(s) matching your track; see CONTRIBUTING.md for full details. -->
+<!-- Fill in the section matching your track; see CONTRIBUTING.md for full details. Report only commands actually run. -->
 
 ### Track 1 (Speed / Memory / Kernel)
 - **0-bit exact parity:** <!-- e.g. torch.equal / max_abs == 0.0 on N > 0 tiles vs reference, or identical fitq_manifest.json / weights_sha256 -->
@@ -23,14 +25,15 @@
 
 ### Track 3 (New Model Plugin)
 - **Plugin footprint:** <!-- 1-2 files under fitq/format/models/ and fitq/convert/families/, zero core edits -->
-- **Real checkpoint coverage:** <!-- `fitq plan --model <MODEL>` = 0 unknown tensors (state header-only vs full conversion) -->
+- **Real checkpoint coverage:** <!-- `fitq plan <MODEL>` = 0 unknown tensors (state header-only vs full conversion) -->
 - **Contract tests:** <!-- `test_arch_plugin_contract.py` + `test_architecture_invariants.py` PASS -->
 - **Checkpoint receipt (if converted):** <!-- `fitq verify` PASS + `fitq eval` summary -->
 
 ## Checklist
+- [ ] Single focused change (no unrelated refactors/formatting churn; `<= ~400` non-test lines or pre-discussed in an issue)
 - [ ] Reviewed **Already Tested & Disproved** in `CONTRIBUTING.md`
 - [ ] No silent fallbacks (invalid inputs / NaN / mismatched options fail loudly)
 - [ ] Included unit test(s) with at least one planted-fault control
 - [ ] `python3 check_spec_20.py` & `--plant-fault` verified (if format/decoder touched)
-- [ ] `pytest` passes cleanly (state exact pass/skip counts and hardware used)
+- [ ] `pytest` + `pytest tests/test_public_hygiene.py` pass cleanly (state exact pass/skip counts and hardware used)
 - [ ] FITQ 2.0 binary compatibility preserved (`fitq_manifest.json` + sharded safetensors layout)

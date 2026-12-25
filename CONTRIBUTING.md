@@ -1,6 +1,21 @@
 # Contributing to FITQ 2.0
 
-Thank you for contributing to **FITQ**! This repository contains the open **FITQ 2.0** format specification ([`FORMAT.md`](FORMAT.md)), normative C99 reference decoder & conformance checker ([`check_spec_20.py`](check_spec_20.py)), independent Python + NumPy reference reader ([`reader2/`](reader2/)), binary conformance checkpoints ([`vectors_v2/`](vectors_v2/)), and the open-source `fitq` converter (`fitq/`).
+Thank you for contributing to **FITQ**! This repository contains the open **FITQ 2.0** format specification ([`FORMAT.md`](FORMAT.md)), normative C99 reference decoder & conformance checker ([`check_spec_20.py`](check_spec_20.py)), independent Python + NumPy reference reader ([`reader2/`](reader2/)), binary conformance checkpoints ([`vectors_v2/`](vectors_v2/)), the open-source `fitq` quantizer (`fitq/`), and the official coding-agent skill ([`SKILL.md`](SKILL.md)).
+
+**License terms:** By submitting a pull request, you agree that code contributions are licensed under the **Apache License 2.0** ([`LICENSE`](LICENSE)), and contributions to `FORMAT.md` or conformance vectors (`vectors_v2/`) are licensed under **CC-BY-4.0** ([`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0)).
+
+---
+
+## PR Scope, Size & Reviewability
+
+Small, focused pull requests get reviewed and merged much faster than large multi-purpose ones. Please follow these scope rules before opening a PR:
+
+- **One logical change per PR:** Do not mix unrelated tracks in a single PR (e.g., keep speedups, algorithm/quality changes, refactors, docs cleanup, and new model plugins in separate PRs).
+- **Keep diffs tight:** Aim for **`<= ~400` non-test lines changed** (excluding unit tests, JSON model profiles, and conformance vectors). If a change genuinely needs to be larger, **open an issue first** to align on the design and split it into small, reviewable commits or stacked PRs.
+- **No drive-by refactors or formatting churn:** Do not reformat, rename, or reorganize untouched files outside the scope of your fix.
+- **Open an issue first for format or architectural changes:** Any change touching [`FORMAT.md`](FORMAT.md), container v2 binary layout, codebook/decoder math, or core pipeline contracts requires an issue and maintainer sign-off before coding.
+- **Target `main` cleanly:** Rebase onto the latest `main` with no merge conflicts. PRs are typically squash-merged.
+- **AI-assisted & agent-submitted PRs:** Coding-agent contributions are welcome (including fixes surfaced while using [`SKILL.md`](SKILL.md)), provided the change stays strictly minimal and scoped, every reported test/benchmark command was **actually executed** (never fabricated or extrapolated), and `pytest tests/test_public_hygiene.py` passes with zero leaks (no local home/machine paths, private hostnames, or AI co-author trailers).
 
 ---
 
@@ -17,9 +32,11 @@ Thank you for contributing to **FITQ**! This repository contains the open **FITQ
 | [`fitq/convert/enc/`](fitq/convert/enc/) | Multi-arch FITQ 2.0 CUDA/HIP trellis Viterbi search kernels (`fitq2_v16_fused.cu`, `fitq2_v8_fused.cu`, `fitq2_v4_fused.cu`, `fitq2_viterbi.cu`, dispatch `pmvit.py`; `fitq2_*_sm12x.cuh`: search kernels of the `sm_120` / `sm_121` builds) and Apple Silicon Metal MPS backend (`metal/fitq2_viterbi.metal`, `metal/fitq2_viterbi_mps.mm`) |
 | [`fitq/convert/`](fitq/convert/) | Streaming layer-by-layer driver (`driver.py`), CLI/recipe parsing (`cli_args.py`), container assembly (`assembly.py`), worker/stream runtime (`runtime/`), backward output-sensitivity statistics (`hout.py`, `H_out`), block error-feedback LDLQ rounding (`rounding.py`, `twosided.py`, `layer.py`), and checkpoint loader (`ckpt.py`) |
 | [`fitq/budget/`](fitq/budget/) | Unified FITQ 2.0 mixed-width allocator (`automap.py`, `global_alloc.py`, `solver.py`, `modes.py`, `rules.py`, `memory.py`, `fisher_sens.py`, `looped_hybrid_sens.py`, `sens_fast.py`) |
+| [`fitq/text/`](fitq/text/) | Bundled 7-domain calibration & eval packs (`default_calib.jsonl.gz`, `default_eval.jsonl.gz`), chat-template ingestion, prompt/assistant masking (`kl_mask.py`), personalization blending (`personal_blend.py`), and local session collector (`fitq collect`) |
 | [`fitq/heal/`](fitq/heal/) | Zero-byte (`+0 B`) FITQ 2.0 FP32 `s_row` post-quantization healing (`engine.py`, `teacher.py`, `multi_gpu.py`, `patcher.py`, `cli.py`) |
 | [`fitq/eval.py`](fitq/eval.py) | Streaming held-out evaluation (forward/reverse KL, equal-domain macro KL, top-1/top-5 agreement, high-confidence token flips, perplexity) + paired `fitq eval-compare` (`eval_compare.py`) |
 | [`fitq/verify.py`](fitq/verify.py) | Independent FITQ 2.0 manifest, shard alignment, SHA-256, scale finiteness, and multi-GPU tensor-parallel alignment verifier |
+| [`SKILL.md`](SKILL.md) | Official AI coding-agent skill for guided planning, personalization, conversion monitoring, and safe upstream reporting |
 
 ---
 
@@ -83,9 +100,10 @@ python3 reader2/fitq_read.py --check vectors_v2/EXPECTED.json
 python3 reader2/fitq_read.py vectors_v2/single --list
 ```
 
-### 2. Python Unit Suite (CPU)
+### 2. Python Unit Suite & Public Hygiene Gate (CPU)
 ```bash
 CUDA_VISIBLE_DEVICES="" pytest -v
+CUDA_VISIBLE_DEVICES="" pytest tests/test_public_hygiene.py -v
 ```
 All tests in `tests/` run cleanly from the repository root on CPU (GPU-only kernel proofs skip automatically when CUDA/ROCm/MPS is unavailable).
 
@@ -135,16 +153,16 @@ The following ideas look appealing on paper, were tested in controlled equal-byt
 - **Local per-layer MoE `YAQA` `H_out`:** Approximating MoE output Hessians locally per layer was consistently beaten by exact global backward `H_out` (and shared `[D, D]` `H_out` on routed `down_proj`).
 - **`SpinQuant`-style learned sign optimization:** Gradient-optimized Hadamard signs added substantial complexity and compute without beating FITQ's deterministic RHT + two-sided LDLQ at equal bytes.
 - **Diagonal `OAS` Hessian shrinkage at production coverage:** Oracle Approximating Shrinkage toward the diagonal over-regularized well-conditioned production Hessians compared to FITQ's tuned damping.
-- **4-probe Hutchinson `H_out` as default:** Increasing Hutchinson/label probes from `2` to `4` doubled `H_out` cost for negligible quality delta on full conversions.
-- **Assistant-only sensitivity masking inside finite-probe sensitivity:** Masking sensitivity probes strictly to assistant tokens starved early/routing layers of signal; assistant masking stays in `hout` and `fitq eval` while sensitivity keeps full active-token coverage.
+- **Standalone extra-probe `H_out` passes (`> 4` probes or separate un-fused passes):** Running a separate multi-probe `H_out` backward pass on top of the default 4-probe fused `fisher_sens --emit-hout` pass added major wall time for negligible quality delta.
 - **Closed-loop quantized `X_q` Hessians:** Capturing `H_in` from already-quantized upstream activations (`X_q`) amplified error drift on deep/MoE trunks compared to clean teacher-forced Hessians.
-- **Simple closed-form row-scale refit:** Post-rounding analytical row-scale refitting without end-to-end KL distillation failed to improve (and occasionally worsened) full-model KL (use `fitq heal` for true KL-distilled FP32 `s_row` healing).
+- **Un-distilled post-hoc whole-model row-scale refit:** Analytical post-conversion scale refitting outside per-matrix Hessian rounding (`refit_row_scales`) without end-to-end KL distillation failed to improve (and occasionally worsened) full-model KL (use `fitq heal` for true KL-distilled FP32 `s_row` healing).
 
 ---
 
 ## Pull Request Checklist
 
+- **Focused scope & size:** One logical change per PR (`<= ~400` non-test lines unless pre-discussed in an issue), zero unrelated formatting or refactor churn.
 - **No silent fallbacks:** Unrecognized tensors, unknown MoE router classes, NaN/Inf values, and mismatched options must fail loudly with actionable errors.
 - **Proofs must be able to fail:** Include at least one planted-fault test (e.g., corrupting a weight, scale, or cross-layer carry slice) that asserts a non-trivial failure or output divergence.
-- **Honest verification labels:** Clearly state what was measured on real GPU hardware vs. verified on CPU/synthetic checkpoints.
-- **Format stability:** Do not change the container v2 layout or decoder math in `FORMAT.md` without matching updates to `check_spec_20.py`, `reader2/`, and `vectors_v2/`.
+- **Honest verification labels:** Clearly state what was measured on real GPU hardware vs. verified on CPU/synthetic checkpoints, and pass `tests/test_public_hygiene.py`.
+- **Format stability:** Do not change the container v2 layout or decoder math in `FORMAT.md` without prior maintainer sign-off and matching updates to `check_spec_20.py`, `reader2/`, and `vectors_v2/`.
