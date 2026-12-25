@@ -202,6 +202,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if a.dry_run:
+        dry_rollback = a.rollback_out
+        if dry_rollback is None and a.personalize:
+            target_base = Path(a.out) if a.out is not None else (
+                Path(a.quant) if a.in_place else Path(a.quant).with_name(Path(a.quant).name + "-healed")
+            )
+            dry_rollback = str(target_base / "pre_personal_heal_rollback.safetensors")
         plan: dict[str, Any] = {
             "command": "fitq heal",
             "orig": str(a.orig),
@@ -214,6 +220,10 @@ def main(argv: list[str] | None = None) -> int:
             "steps": int(a.steps),
             "batch_rows": int(a.batch_rows),
             "lr_max": float(a.lr_max),
+            **({"personalize": str(a.personalize)} if a.personalize else {}),
+            **({"calib": str(a.text)} if a.text else {}),
+            **({"guard_text": str(a.guard_text)} if a.guard_text else {}),
+            **({"rollback_out": str(dry_rollback)} if dry_rollback else {}),
         }
         print(json.dumps(plan, indent=2))
         return 0

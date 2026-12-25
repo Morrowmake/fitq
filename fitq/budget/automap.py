@@ -967,6 +967,8 @@ def generate(
     _floor_dense_widths: dict[str, str] | None = None,
     _floor_expert_widths: dict[str, list[str]] | None = None,
     _return_floor_widths: bool = False,
+    n_gpus: int = 1,
+    fused_hout: bool | None = None,
 ) -> dict:
     """Generate a deterministic FITQ 2.0 mixed-width (or uniform-bits) map + size plan from headers only."""
     if (
@@ -1678,6 +1680,8 @@ def generate(
         a8_block_size=128,
     )
 
+    is_looped_am = bool(info.get("n_apps") is not None and int(info["n_apps"]) > int(info["n_layers"]))
+    eff_fused_hout = (bool(is_moe) and not is_looped_am) if fused_hout is None else bool(fused_hout and not is_looped_am)
     conv_est = mem.estimate_conversion_resources(
         n_layers=info["n_layers"], hidden_size=info["hidden_size"], max_layer_params=info["max_layer_params"],
         max_linear_dim=info["max_linear_dim"], is_moe=is_moe, total_params=total_params,
@@ -1685,6 +1689,8 @@ def generate(
         has_history=bool(info.get("has_history", False)),
         hout_dense_matrix_bytes=info.get("hout_dense_matrix_bytes"),
         orig_model_bytes=info.get("orig_model_bytes"),
+        n_gpus=max(1, int(n_gpus)),
+        fused_hout=eff_fused_hout,
     )
 
     code_shares = {
@@ -1715,6 +1721,7 @@ def generate(
         "predicted_gb": round(predicted_disk_bytes / float(mem.GB), 4),
         "disk_gb": round(predicted_disk_bytes / float(mem.GB), 4),
         "gpu_weights_gb": round(gpu_weights_bytes / float(mem.GB), 4),
+        "gpu_weights_gib": round(gpu_weights_bytes / float(mem.GIB), 4),
         "text_gpu_vram_gib": round(text_weights_bytes / float(mem.GIB), 4),
         "replicated_text_vram_gib": round(replicated_text_bytes / float(mem.GIB), 4),
         "vision_mode": vision, "vision_disk_gb": round(vis_disk_bytes / float(mem.GB), 4),

@@ -818,6 +818,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             opts,
             bpw=eff_bpw,
             per_expert=per_expert_opt if (opts["sensitivity"] is not None or per_expert_opt is False) else None,
+            n_gpus=max(1, len(gpus)),
+            fused_hout=(True if opts.get("personalize") else None),
         )
         try:
             gen = automap.generate(model_dir, **am_kw)
@@ -1371,6 +1373,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "embedding": opts["embedding"], "table": opts["table"],
         **({"role_widths": opts["role_widths"]} if opts.get("role_widths") else {}),
         "tp_safe": opts["tp_safe"], "gpus": gpus,
+        **({"single_node": True} if opts.get("single_node") else {}),
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": fitq_fmt,
         "starts": starts,
         "out": str(out_dir),

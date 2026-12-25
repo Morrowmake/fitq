@@ -168,6 +168,12 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
         help="List discovered projects and session counts without writing anything",
     )
     g_core.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit machine-readable JSON (with --list-projects)",
+    )
+    g_core.add_argument(
         "--eval-out",
         default=None,
         metavar="FILE",
@@ -195,12 +201,6 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
             f"Session sampling strategy (default: {DEFAULT_SAMPLING_MODE}): "
             "'balanced' stratifies across harnesses/weeks/projects; 'recent' takes newest first; 'all' scans everything."
         ),
-    )
-    g_adv.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        help=H("Emit machine-readable JSON (with --list-projects)"),
     )
     g_adv.add_argument(
         "--max-project-share",
@@ -580,6 +580,7 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
     out_path: Path | None = None
     eval_out_path: Path | None = None
     eval_count = 0
+    eval_preview: tuple[int, int, int] | None = None
     if not a.dry_run:
         out_path = Path(a.out or DEFAULT_OUT_FILE).expanduser()
         if res.sessions:
@@ -596,10 +597,20 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
             print(format_summary(res, dry_run=False, out_path=None))
             print("fitq collect: no usable sessions found; output file was not written.", file=sys.stderr)
             return 1
+    elif a.eval_out and res.sessions:
+        train_s, eval_s = split_sessions_chronological(res.sessions, eval_frac=float(a.eval_frac))
+        eval_toks = sum(s.estimated_tokens() for s in eval_s)
+        eval_preview = (len(train_s), len(eval_s), eval_toks)
 
     print(format_summary(res, dry_run=bool(a.dry_run), out_path=out_path))
     if eval_out_path is not None:
         print(f"  Held-out eval written:  {eval_out_path} ({eval_count} newest session slice(s), zero session overlap)")
+    elif eval_preview is not None:
+        n_tr, n_ev, ev_tok = eval_preview
+        print(
+            f"  Held-out eval preview:  {a.eval_out} "
+            f"(calib={n_tr}, eval={n_ev} newest session slice(s), ~{ev_tok:,} eval tokens, zero session overlap)"
+        )
     return 0
 
 

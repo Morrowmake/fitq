@@ -368,6 +368,8 @@ def build_automap_kwargs(
     opts: dict[str, Any], *, bpw: float | None = None, uniform_bits: int | float | None = None,
     alloc: str | None = None, sensitivity_dir: str | Path | None = None,
     per_expert: bool | None = None,
+    n_gpus: int | None = None,
+    fused_hout: bool | None = None,
 ) -> dict[str, Any]:
     """Build canonical keyword arguments for ``automap.generate(...)`` from normalized targeting ``opts``."""
     kw: dict[str, Any] = {
@@ -397,4 +399,10 @@ def build_automap_kwargs(
         kw["expert_safe_floor"] = True
     if opts.get("personal_sensitivity_dir") is not None:
         kw["personal_sensitivity_dir"] = Path(opts["personal_sensitivity_dir"])
+    eff_n_gpus = n_gpus if n_gpus is not None else opts.get("n_gpus")
+    if eff_n_gpus is not None:
+        kw["n_gpus"] = max(1, int(eff_n_gpus))
+    eff_fused = fused_hout if fused_hout is not None else opts.get("fused_hout")
+    if eff_fused is not None:
+        kw["fused_hout"] = bool(eff_fused)
     return kw

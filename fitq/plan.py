@@ -98,6 +98,28 @@ def add_targeting_arguments(
                        help=H("Restrict or pin widths per role (e.g. core=6,experts=4 or experts=fq3,fq4)"))
 
 
+def _resolve_plan_n_gpus(gpus_spec: str | None) -> int:
+    """Resolve planned GPU count without importing torch or allocating VRAM."""
+    raw = str(gpus_spec or "auto").strip()
+    if raw and raw.lower() != "auto":
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        return max(1, len(parts))
+    for env_k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        if env_k in os.environ:
+            ev = os.environ[env_k].strip()
+            if not ev or ev in ("-1", "none", "NoDevFiles"):
+                return 1
+            parts = [p.strip() for p in ev.split(",") if p.strip()]
+            return max(1, len(parts))
+    try:
+        from fitq.probe import probe_hardware
+
+        hw = probe_hardware(target_path=".")
+        return max(1, len(hw.get("gpus") or ()))
+    except Exception:
+        return 1
+
+
 def parse_targeting_options(a: argparse.Namespace) -> dict:
     """Parse and validate shared targeting options into normalized values."""
     try:
@@ -149,6 +171,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "sensitivity_method": str(getattr(a, "sensitivity_method", "auto") or "auto"),
         "fmt": DEFAULT_FORMAT,
         "fast_conversion": bool(getattr(a, "fast_conversion", False)),
+        "heal": bool(getattr(a, "heal", False)),
+        "n_gpus": _resolve_plan_n_gpus(getattr(a, "gpus", None)),
         "model_settings": a.model_settings,
         "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
     }
@@ -178,7 +202,13 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
     try:
         gen = automap.generate(
             model_path,
-            **build_automap_kwargs(opts, bpw=bpw, uniform_bits=opts["bits"]),
+            **build_automap_kwargs(
+                opts,
+                bpw=bpw,
+                uniform_bits=opts["bits"],
+                n_gpus=opts.get("n_gpus"),
+                fused_hout=(True if opts.get("personalize") else None),
+            ),
         )
     except (automap.AutoMapError, ValueError) as e:
         raise PlanError(str(e)) from None
@@ -188,6 +218,7 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
         "model": str(model_path),
         "uniform_bits": opts["bits"],
         "fast_conversion": bool(opts.get("fast_conversion", False)),
+        **({"heal": True} if opts.get("heal") else {}),
         **({"personalize": opts["personalize"]} if opts.get("personalize") else {}),
         "summary": gen["summary"],
         "width_map": gen["width_map"],
@@ -273,7 +304,8 @@ def format_plan_table(plan: dict) -> str:
         ),
         f"  {'Allocator:':30s} {s['alloc']} ({s['allocation_source']})"
         + (" / personalized" if plan.get("personalize") else "")
-        + (" / fast-conversion" if plan.get("fast_conversion") else ""),
+        + (" / fast-conversion" if plan.get("fast_conversion") else "")
+        + (" / +0 B heal" if plan.get("heal") else ""),
     ]
     tp_mode = "--single-node (uncapped)" if s.get("rot_in_sharded_max") is None else f"default multi-node (cut rot_in<={s['rot_in_sharded_max']})"
     ratio_s = (

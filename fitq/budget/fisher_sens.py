@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""1-Backward-Pass Hutchinson-Fisher Bit-Allocation Engine (FITQ 2.0-dev).
+"""1-Backward-Pass Hutchinson-Fisher Bit-Allocation Engine (FITQ 2.0).
 
 Computes per-unit (dense projections, shared experts, routed MoE experts, and ``lm_head``)
 and per-expert second-order Fisher KL sensitivity in a single layer-streamed backward pass:
@@ -9,7 +9,7 @@ and per-expert second-order Fisher KL sensitivity in a single layer-streamed bac
     flow backward through attention KV / linear-attention state into prompt features; empty-masked
     rows contribute exact ``0.0`` with zero unmasked fallback).
   - Single-reference-width rotated stand-in error (default ``fq3_eq``) projected across all FITQ
-    2.0-dev codes via measured Gaussian distortion ratios in ``presets/codes_fitq20.json``
+    2.0 codes via measured Gaussian distortion ratios in ``presets/codes_fitq20.json``
     (eliminating width-vs-width probe contradictions; optional multi-width verification mode).
   - Unified natural Fisher scale across all dense projections and routed experts in the same
     backward pass (zero fitted dense/expert multiplier and zero hardcoded depth ramp, ``beta = 0``).

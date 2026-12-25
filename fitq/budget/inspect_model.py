@@ -86,17 +86,20 @@ def format_missing_table_error(info: dict) -> str:
     const_b = float(info.get("host_table_const_bytes") or 0.0)
     gb_exact = (float(tbl_map.get("exact", 0.0)) + const_b) / float(mem.GB)
     gb_int8 = (float(tbl_map.get("int8row", 0.0)) + const_b) / float(mem.GB)
+    gb_fq6 = (float(tbl_map.get("fq6", 0.0)) + const_b) / float(mem.GB)
     gb_fq4 = (float(tbl_map.get("fq4", 0.0)) + const_b) / float(mem.GB)
     dtypes = list(info.get("table_source_dtypes") or [])
     dt_str = "/".join(dtypes) if dtypes else "unknown"
     is_fp8 = bool(dtypes) and all(d in ("F8_E4M3", "F8_E5M2", "U8", "I8") for d in dtypes)
     exact_note = " — recommended (already 1-byte FP8/8-bit, lossless)" if is_fp8 else " (lossless)"
-    int8_note = "" if is_fp8 else " — recommended (halves 16-bit table size)"
+    int8_note = " (slightly larger than exact due to per-row scales)" if is_fp8 else " — recommended (halves 16-bit table size)"
+    fq6_note = " — smaller 6-bit option" if is_fp8 else ""
     return (
         f"this model includes a {gb_exact:.2f} GB ({dt_str}) host-side lookup table; "
         f"pass --table explicitly to choose how to store it:\n"
         f"  --table exact   keep verbatim ({gb_exact:.2f} GB{exact_note})\n"
         f"  --table int8    per-row 8-bit ({gb_int8:.2f} GB{int8_note})\n"
+        f"  --table fq6     6-bit packed ({gb_fq6:.2f} GB{fq6_note})\n"
         f"  --table fq4     4-bit packed ({gb_fq4:.2f} GB)"
     )
 

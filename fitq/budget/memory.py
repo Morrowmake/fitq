@@ -451,6 +451,7 @@ def estimate_conversion_resources(
     n_gpus: int = 1,
     shared_hout_reduce: bool = True,
     unified_memory: bool = False,
+    fused_hout: bool = False,
 ) -> dict:
     """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and phase-peak transient scratch disk (GB)."""
     eff_calib_rows = int(calib_rows) if calib_rows is not None else 256
@@ -503,8 +504,12 @@ def estimate_conversion_resources(
             per_layer_triu_b = (4 * (base_hidden * (base_hidden + 1) // 2)) * 4
         hout_matrix_gb = (float(max(1, int(n_layers))) * float(per_layer_triu_b)) / float(GB)
 
+    eff_fused_hout = bool(fused_hout and not is_looped)
     use_shared_reduce = bool(n_gpus_i > 1 and shared_hout_reduce and not is_looped)
-    if uses_history:
+    if eff_fused_hout:
+        # Fused 1-bwd sensitivity + H_out accumulates output gradients per-layer without an all-layer activation spool
+        hout_act_gb = 0.0
+    elif uses_history:
         hout_act_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * eff_calib_rows * seq_len * 2.0 * 1.25) / float(GB)
     else:
         hout_act_gb = ((eff_apps + 3) * eff_calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
@@ -539,6 +544,7 @@ def estimate_conversion_resources(
         "orig_model_gb": round(orig_model_gb, 1),
         "n_gpus": n_gpus_i,
         "shared_hout_reduce": use_shared_reduce,
+        **({"fused_hout": True} if eff_fused_hout else {}),
         "recommended_row_chunk": "off" if is_looped else "auto",
         "recommended_segment": "1" if (uses_history or peak_gpu_vram_gib >= 16.0) else "auto",
         "basis": "calculated",

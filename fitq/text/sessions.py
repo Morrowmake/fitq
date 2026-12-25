@@ -662,42 +662,47 @@ class _ProjectFilter:
         """Fast 1-line header check for Codex/Pi/OMP JSONL so non-matching huge files skip full parsing."""
         if not self.rules or cand.slug_unambiguous:
             return False
-        if cand.harness not in ("codex", "pi", "omp"):
-            return False
-        low = cand.path.name.lower()
-        if not (low.endswith(".jsonl") or low.endswith(".jsonl.gz")):
-            return False
-        try:
-            with open_text_ro(cand.path) as f:
-                for _ in range(3):
-                    line = f.readline()
-                    if not line:
-                        break
-                    s = line.strip()
-                    if not s:
-                        continue
-                    obj = json.loads(s)
-                    if not isinstance(obj, dict):
-                        continue
-                    otype = obj.get("type")
-                    cwd_val: str | None = None
-                    if otype == "session_meta" and isinstance(obj.get("payload"), dict):
-                        raw_c = obj["payload"].get("cwd")
-                        if isinstance(raw_c, str) and raw_c.strip():
-                            cwd_val = raw_c.strip()
-                    elif otype == "session" and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
-                        cwd_val = obj["cwd"].strip()
-                    if cwd_val:
-                        return not self.matches(
-                            cwd=cwd_val,
-                            project=project_name_from_cwd(cwd_val),
-                            path=cand.path,
-                            encoded_slug=cand.encoded_slug,
-                        )
-                    break
-        except Exception:
-            return False
+        cwd_val = _peek_jsonl_cwd(cand.path, cand.harness)
+        if cwd_val:
+            return not self.matches(
+                cwd=cwd_val,
+                project=project_name_from_cwd(cwd_val),
+                path=cand.path,
+                encoded_slug=cand.encoded_slug,
+            )
         return False
+
+
+def _peek_jsonl_cwd(path: Path, harness: str) -> str | None:
+    """Fast 1-line header check for Codex/Pi/OMP JSONL to read ``cwd`` without full parsing."""
+    if harness not in ("codex", "pi", "omp"):
+        return None
+    low = path.name.lower()
+    if not (low.endswith(".jsonl") or low.endswith(".jsonl.gz")):
+        return None
+    try:
+        with open_text_ro(path) as f:
+            for _ in range(3):
+                line = f.readline()
+                if not line:
+                    break
+                s = line.strip()
+                if not s:
+                    continue
+                obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    continue
+                otype = obj.get("type")
+                if otype == "session_meta" and isinstance(obj.get("payload"), dict):
+                    raw_c = obj["payload"].get("cwd")
+                    if isinstance(raw_c, str) and raw_c.strip():
+                        return raw_c.strip()
+                elif otype == "session" and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                    return obj["cwd"].strip()
+                break
+    except Exception:
+        return None
+    return None
 
 
 def _harness_accepts_filename(harness: str, fname: str) -> bool:
@@ -1016,7 +1021,12 @@ def list_discovered_projects(
     for c in raw_candidates:
         if cutoff_ts is not None and not _is_multi_session_container(c) and c.mtime < cutoff_ts:
             continue
-        pname = c.project_hint or f"_{c.harness}"
+        pname = c.project_hint
+        if (not pname or pname.startswith("_")) and c.harness in ("codex", "pi", "omp"):
+            cwd_val = _peek_jsonl_cwd(c.path, c.harness)
+            if cwd_val:
+                pname = project_name_from_cwd(cwd_val)
+        pname = pname or f"_{c.harness}"
         entry = agg.get(pname)
         if entry is None:
             entry = {
