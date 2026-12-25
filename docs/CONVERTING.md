@@ -285,7 +285,9 @@ When you run `fitq convert`, it executes up to 8 resumable stages inside `<out>.
 8. **`eval`** *(optional, when `--eval` is passed)* — Runs held-out `fitq eval` and writes `<out>/eval_report.json`.
 
 ### Previewing before running (`--dry-run`)
-Pass `--dry-run` to `fitq convert` to validate all inputs and print the exact stage-by-stage execution plan JSON without touching a GPU.
+Pass `--dry-run` to `fitq convert` to validate inputs and print the stage-by-stage execution plan as JSON without running the conversion.
+
+For a Hub model, start with `fitq plan MODEL` to preview sizes using only the configuration and weight headers. Both `fitq convert --dry-run` and `fitq plan --time-probe` can download the full checkpoint. FITQ checks for conflicting size targets and rejects `--bpw` values outside 0.5–8.0 before contacting the Hub.
 
 ### Resuming an interrupted run
 Every layer and stage saves atomically into `<out>.work`. If you stop a run manually (Ctrl-C) or a machine reboots:

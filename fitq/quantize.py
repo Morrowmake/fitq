@@ -594,13 +594,6 @@ def _validate_end_opt(opt: str, val: str, fitq_fmt: str, named: tuple[str, ...])
 
 def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     """Validate inputs and construct the deterministic multi-stage plan plus optional auto width-map doc."""
-    try:
-        model_dir = resolve_model_dir(a.model)
-    except PlanError as e:
-        raise QuantizeError(str(e)) from None
-    cfg_path = model_dir / "config.json"
-    if not model_dir.is_dir() or not cfg_path.is_file():
-        raise QuantizeError(f"--model {model_dir}: directory with config.json not found")
     if a.width_map is not None and not Path(a.width_map).is_file():
         raise QuantizeError(f"--width-map {a.width_map}: file not found")
     if a.hout is not None and not Path(a.hout).is_dir():
@@ -687,8 +680,16 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     validate_targeting_opts(
         opts,
         width_map=a.width_map,
+        check_sensitivity_exists=True,
         error_cls=QuantizeError,
     )
+    has_sizing_target = any(opts[k] is not None for k in ("target_gb", "bpw"))
+    needs_pinned_roles = not has_sizing_target and opts["bits"] is None and a.width_map is None
+    if needs_pinned_roles and not opts.get("role_widths"):
+        raise QuantizeError(
+            "specify a target bitrate (--bpw, e.g. --bpw 3.5) or output size (--size, e.g. --size 14G); "
+            f"run 'fitq plan {a.model}' to preview sizes across bitrates"
+        )
     personalize_sha256: str | None = None
     personal_is_prebuilt: bool = False
     if opts.get("personalize"):
@@ -735,6 +736,15 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         offload_argv += ["--expert-source", expert_source]
 
     parsed_text, text_is_prebuilt, used_default_text, used_bundled_default = _validate_text_inputs(a.text, a.domain_weights)
+
+    # Hub resolution downloads the full checkpoint, even for --dry-run.
+    try:
+        model_dir = resolve_model_dir(a.model)
+    except PlanError as e:
+        raise QuantizeError(str(e)) from None
+    if not model_dir.is_dir() or not (model_dir / "config.json").is_file():
+        raise QuantizeError(f"--model {model_dir}: directory with config.json not found")
+
     if used_default_text:
         if used_bundled_default:
             print(
@@ -795,12 +805,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     all_roles_pinned = _is_all_model_roles_pinned(info, opts.get("role_widths"))
     per_expert_opt = None
 
-    # Require explicit target size (--bpw or --size) unless fixed --bits / --width-map / all-roles --role-widths is given
-    has_sizing_target = any(opts[k] is not None for k in ("target_gb", "bpw"))
-    if not has_sizing_target and opts["bits"] is None and a.width_map is None and not all_roles_pinned:
+    if needs_pinned_roles and not all_roles_pinned:
         raise QuantizeError(
-            "specify a target bitrate (--bpw, e.g. --bpw 3.5) or output size (--size, e.g. --size 14G); "
-            f"run 'fitq plan {a.model}' to preview sizes across bitrates"
+            "--role-widths must pin every model role when no target is given; "
+            "specify a target bitrate (--bpw) or output size (--size)"
         )
 
     # Auto mixed-width allocation when --size, --bpw, --sensitivity DIR, or all-pinned --role-widths is used
@@ -1411,7 +1419,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
 
 def build_plan(a: argparse.Namespace) -> dict:
-    """Validate inputs and construct the deterministic multi-stage execution plan (no filesystem side effects)."""
+    """Validate inputs and construct the execution plan, downloading Hub models if needed."""
     plan, _ = _build_plan_with_automap(a)
     return plan
 
@@ -1512,7 +1520,8 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--ad-cap", type=int, default=0, metavar="N",
                        help=H("Routed-expert Ad cap-once-warm threshold in routed tokens per expert (0 = off / unlimited)"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
-    g_adv.add_argument("--dry-run", action="store_true", help=H("Validate inputs and print stage plan JSON without running"))
+    g_adv.add_argument("--dry-run", action="store_true",
+                       help=H("Print the stage plan JSON without converting. Hub models may download in full."))
 
     # Quietly accepted internal / auto-tuned flags (kept working, omitted from --help)
     p.add_argument("--calib-bs", type=int, default=None, help=argparse.SUPPRESS)

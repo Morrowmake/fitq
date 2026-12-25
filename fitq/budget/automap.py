@@ -42,6 +42,7 @@ from fitq.budget.rules import (
 )
 from fitq.budget.solver import (
     solve_exact_dp_with_polish as _solve_exact_dp_with_polish,
+    validate_target_values,
 )
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.format.codes import VALID_BITS_20, parse_bits
@@ -1037,10 +1038,7 @@ def generate(
     norm_uniform_bits: int | float | None = (
         parse_bits(uniform_bits, snapshot=fmt) if uniform_bits is not None else None
     )
-    if bpw is not None and (isinstance(bpw, bool) or not math.isfinite(float(bpw)) or not (0.5 <= float(bpw) <= 8.0)):
-        raise AutoMapError(f"--bpw {bpw}: must be a finite number in [0.5, 8.0]")
-    if target_gb is not None and (isinstance(target_gb, bool) or not math.isfinite(float(target_gb)) or float(target_gb) <= 0.0):
-        raise AutoMapError(f"--size {target_gb}: must be a finite positive number")
+    validate_target_values(bpw, target_gb, error_cls=AutoMapError)
 
     info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
     if info.get("has_table") and table_norm is None:

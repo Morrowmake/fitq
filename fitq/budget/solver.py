@@ -300,6 +300,18 @@ def solve_exact_dp_with_polish(
     return best_res[2], best_res[1]
 
 
+def validate_target_values(
+    bpw: float | None, target_gb: float | None, *, error_cls: type[Exception] = ValueError,
+) -> None:
+    """Apply the same numeric limits in CLI preflight and direct allocator calls."""
+    if bpw is not None and (isinstance(bpw, bool) or not (0.5 <= float(bpw) <= 8.0)):
+        raise error_cls(f"--bpw {bpw}: must be a finite number in [0.5, 8.0]")
+    if target_gb is not None and (
+        isinstance(target_gb, bool) or not math.isfinite(float(target_gb)) or float(target_gb) <= 0.0
+    ):
+        raise error_cls(f"--size {target_gb}: must be a finite positive number")
+
+
 def validate_targeting_opts(
     opts: dict[str, Any], *, width_map: str | Path | None = None,
     check_sensitivity_exists: bool = False,
@@ -318,10 +330,7 @@ def validate_targeting_opts(
     if check_sensitivity_exists:
         if opts.get("sensitivity") and not Path(opts["sensitivity"]).exists():
             raise error_cls(f"--sensitivity {opts['sensitivity']}: path not found")
-    for key, flag in (("target_gb", "--size"), ("bpw", "--bpw")):
-        val = opts.get(key)
-        if val is not None and (isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0):
-            raise error_cls(f"{flag} must be a finite number > 0, got {val}")
+    validate_target_values(opts.get("bpw"), opts.get("target_gb"), error_cls=error_cls)
     mec = opts.get("max_expert_codes_per_layer")
     if mec is not None and (isinstance(mec, bool) or int(mec) not in (0, 1, 2, 3)):
         raise error_cls(f"--max-expert-codes must be one of 0, 1, 2, 3, got {mec}")
