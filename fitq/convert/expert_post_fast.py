@@ -141,6 +141,11 @@ def batch_prep_expert_sub(
             W_groups[pi].append(Wp)
             V_groups[pi].append(Vp)
             Vs.append(Vp)
+        if len(Vs) == 2 and Vs[0].b != Vs[1].b:
+            raise ValueError(
+                f"{full}: fused expert halves disagree on rot_out block size "
+                f"({projs[0]}={Vs[0].b}, {projs[1]}={Vs[1].b}); FITQ 2.0 stores one rot_out per tensor"
+            )
         Hob = torch.cat(Hps) if two else None
         U_list.append(U)
         meta_rows.append((i, e, kind, full, Ws, Vs, U, Hob, plain, c, two_e, shared_dn_e))
