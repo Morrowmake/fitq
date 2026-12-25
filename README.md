@@ -30,14 +30,14 @@ This repository contains **two distinct but complementary projects**:
 
 ## The FITQ 2.0 Format
 
-Scalar quantization formats (GGUF K-quants, GPTQ, AWQ) unpack cheaply but leave significant accuracy on the table below 4 bits per weight. Existing `FP16`-output trellis formats preserve more quality per bit, yet require many unpack instructions or shared-memory lookup tables that can bottleneck decode on high-bandwidth hardware and restrict inference to FP16 matrix units.
+Scalar quantization formats (GGUF K-quants, GPTQ, AWQ) dequantize cheaply but leave significant accuracy on the table below 4 bits per weight. Existing `FP16`-output trellis formats preserve more quality per bit, yet require many weight-decoding instructions or shared-memory lookup tables that can bottleneck token generation on high-bandwidth hardware and restrict inference to FP16 matrix units.
 
 **FITQ 2.0** is designed around four format-level properties:
 
-1. **Low-instruction, lookup-table-free unpacking (`0.31–2.95` integer ops/wt across `0.50–6.00` bits):**
-   Every FITQ 2.0 trellis code decodes `4`, `8`, or `16` weights per step using only 32-bit integer arithmetic — zero lookup tables, zero shared-memory bank conflicts, and no vendor-specific unpack instructions (`0.31–2.95` ops/wt across the full `0.50–6.00 bpw` ladder, compared to `~5` ops/wt in EXL3). Lower unpack overhead allows faster decode on high-bandwidth devices where compute might otherwise struggle to keep up.
+1. **Low-instruction, lookup-table-free weight decoding (`0.31–2.95` integer ops/wt across `0.50–6.00` bits):**
+   Every FITQ 2.0 trellis code decodes `4`, `8`, or `16` weights per step using only 32-bit integer arithmetic — zero lookup tables, zero shared-memory bank conflicts, and no vendor-specific decoding instructions (`0.31–2.95` ops/wt across the full `0.50–6.00 bpw` ladder, compared to `~5` ops/wt in EXL3). Lower weight-decoding overhead allows faster token generation on high-bandwidth devices where compute might otherwise struggle to keep up.
 2. **Direct `INT8` output (`2×` native matrix-unit ceiling, virtually lossless with Hadamard rotation):**
-   Instead of dequantizing back to `FP16`/`BF16`, FITQ unpacks directly to unsigned 8-bit integers ready for native `INT8` matrix units (NVIDIA Tensor Cores, Apple `Metal 4`, AMD `WMMA`/`MFMA`, Intel `XMX`), which deliver **2×** the theoretical throughput of `FP16`/`BF16` for prefill, multi-user concurrency, and speculative verification. Baked-in Hadamard rotations spread outlier channels evenly across vectors so block-128 dynamic `INT8` activations (`A8`) stay virtually lossless compared to `BF16`.
+   Instead of dequantizing back to `FP16`/`BF16`, FITQ decodes directly to unsigned 8-bit integers ready for native `INT8` matrix units (NVIDIA Tensor Cores, Apple `Metal 4`, AMD `WMMA`/`MFMA`, Intel `XMX`), which deliver **2×** the theoretical throughput of `FP16`/`BF16` for prefill, multi-user concurrency, and speculative verification. Baked-in Hadamard rotations spread outlier channels evenly across vectors so block-128 dynamic `INT8` activations (`A8`) stay virtually lossless compared to `BF16`.
 3. **Unified 15-code mixed-precision ladder (`0.50–6.00 bpw` + `8-bit`):**
    `fq0p5` through `fq6` (plus `plain8`, `int8row`, `packedrow`, `exact`, and `signs`), with unconditional FP32 linear row scales (`s_row`) and native multi-node tensor-parallel compatibility by default.
 4. **Standard Hugging Face sharded `safetensors` & cryptographic integrity (`version = 2`):**
