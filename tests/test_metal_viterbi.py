@@ -88,6 +88,28 @@ def test_metal_beam_matches_exhaustive_search(name):
         expected = _reference_pass(pm, tile, keep, 0, end)
         assert torch.equal(actual, expected)
     assert pm.check_tailbiting(result)
+    assert torch.equal(pm.qbytes(result.to("mps")).cpu(), pm.qbytes(result))
+    # A single corrupt symbol must break the overlap with its successor.
+    result[0, 0] ^= 1
+    assert not pm.check_tailbiting(result)
+
+
+@pytest.mark.skipif(not metal.is_mps_available(), reason="requires the Metal encoder")
+def test_metal_best_cyclic_start():
+    pm = CodeChoice("fq3", snapshot="2.0", starts=4).pm
+    keep = 33
+    x = torch.randn(16, pm.V, generator=torch.Generator().manual_seed(41))
+    paths = []
+    mid = len(x) // 2
+    for roll in range(0, len(x), 4):
+        first = _reference_pass(pm, x, keep, roll + mid)
+        end = int(first[mid - 1]) & pm.maskG
+        second = _reference_pass(pm, x, keep, roll, end)
+        paths.append(torch.roll(second, roll))
+    paths = torch.stack(paths)
+    mse = (x - pm.decode(paths)).square().double().mean((1, 2)).float()
+    result = pm.encode(x[None].to("mps"), keep=keep).cpu()
+    assert torch.equal(result[0], paths[mse.argmin()])
 
 
 @pytest.mark.skipif(not metal.is_mps_available(), reason="requires the Metal encoder")

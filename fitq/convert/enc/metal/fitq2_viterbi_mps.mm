@@ -257,6 +257,8 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     // Keep the dispatch work limit even when the transition space is large.
     // Scratch now scales with retained candidates, not all K * 2^k symbols.
     const int64_t scratch_stride = std::min<int64_t>(max_trans, FITQ2_MAX_CAND);
+    const int64_t span = L / kS_c;
+    const int64_t checkpoints = (nsteps + span - 1) / span;
     const int64_t dispatch_cost =
         max_trans * 8 + nsteps * K * 6 + (int64_t)CAND_BYTES_PER_TILE + nsteps * 8 + 32;
     int64_t chunk = (512LL << 20) / std::max<int64_t>(1, dispatch_cost);
@@ -276,8 +278,8 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
             std::lock_guard<std::mutex> lk(g_mu);
             ensureBuf(dev, g_ws.g_cost,   g_ws.g_cost_cap,   (size_t)chunk * (size_t)scratch_stride * sizeof(uint32_t));
             ensureBuf(dev, g_ws.g_tag,    g_ws.g_tag_cap,    (size_t)chunk * (size_t)scratch_stride * sizeof(uint32_t));
-            ensureBuf(dev, g_ws.gl,       g_ws.gl_cap,       (size_t)chunk * (size_t)nsteps * (size_t)K * sizeof(uint32_t));
-            ensureBuf(dev, g_ws.gp,       g_ws.gp_cap,       (size_t)chunk * (size_t)nsteps * (size_t)K * sizeof(uint16_t));
+            ensureBuf(dev, g_ws.gl,       g_ws.gl_cap,       (size_t)chunk * (size_t)checkpoints * (size_t)K * sizeof(uint32_t));
+            ensureBuf(dev, g_ws.gp,       g_ws.gp_cap,       (size_t)chunk * (size_t)(checkpoints + 1) * (size_t)K * sizeof(uint16_t));
             ensureBuf(dev, g_ws.cand,     g_ws.cand_cap,     (size_t)chunk * CAND_BYTES_PER_TILE);
             ensureBuf(dev, g_ws.st_tmp,   g_ws.st_tmp_cap,   (size_t)chunk * (size_t)nsteps * sizeof(uint32_t));
             ensureBuf(dev, g_ws.fi_tmp,   g_ws.fi_tmp_cap,   (size_t)chunk * (size_t)nsteps * sizeof(uint32_t));

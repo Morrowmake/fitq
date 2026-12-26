@@ -358,8 +358,13 @@ kernel void fitq2_viterbi_pass_kernel(
 
     device uint*   g_cost = g_cost_all + ulong(b) * ulong(scratch_stride);
     device uint*   g_tag  = g_tag_all  + ulong(b) * ulong(scratch_stride);
-    device uint*   gl     = gl_all     + ulong(b) * ulong(nsteps) * ulong(K);
-    device ushort* gp     = gp_all     + ulong(b) * ulong(nsteps) * ulong(K);
+    // A state already contains floor(L/kS_c) consecutive symbols. Keep
+    // just the last state of each such block, including a partial final block.
+    const int span = cfg.L / cfg.kS_c;
+    const int checkpoints = (nsteps + span - 1) / span;
+    const int mid = nsteps / 2 - 1;
+    device uint*   gl     = gl_all     + ulong(b) * ulong(checkpoints) * ulong(K);
+    device ushort* gp     = gp_all     + ulong(b) * ulong(checkpoints + 1) * ulong(K);
     device const float* xb = X         + ulong(b) * ulong(n_vals);
 
     // Fast in-kernel NaN / Inf check over the sequence's targets.
@@ -643,8 +648,23 @@ kernel void fitq2_viterbi_pass_kernel(
                 const uint s = ((bG[slot] << uint(cfg.kS_c)) | sym) & maskL;
                 g_cost[k] = u;
                 g_tag[k] = s;
-                gl[t * K + k] = s;
-                gp[t * K + k] = ushort(slot);
+                // Relay the previous checkpoint slot through each block. Alternate
+                // rows so all reads come from the preceding step, and arrange
+                // that the final link lands in row block, leaving block+1 free.
+                if (P.has_overlap_out != 0) {
+                    if (t == mid) gl[k] = s;
+                    if (t > mid) {
+                        const int side = (nsteps - 1 - t) & 1;
+                        gp[side * K + k] = (t == mid + 1) ? ushort(slot) : gp[(1 - side) * K + slot];
+                    }
+                } else {
+                    const int block = t / span;
+                    const int last = min(nsteps, (block + 1) * span) - 1;
+                    if (t == last) gl[block * K + k] = s;
+                    const int side = (last - t) & 1;
+                    gp[(block + side) * K + k] = (t == block * span)
+                        ? ushort(slot) : gp[(block + 1 - side) * K + slot];
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -675,17 +695,30 @@ kernel void fitq2_viterbi_pass_kernel(
             return;
         }
         int cur = 0;
+        if (P.has_overlap_out != 0) {
+            overlap_out[b] = gl[gp[0]] & maskG;
+            return;
+        }
         uint st_rev[FITQ2_MAX_NSTEPS];
+        uint packed = 0u;
+        const uint symbol_mask = (1u << uint(cfg.kS_c)) - 1u;
         for (int t = nsteps - 1; t >= 0; --t) {
-            st_rev[t] = gl[t * K + cur];
-            cur = int(gp[t * K + cur]);
+            if (t == nsteps - 1 || (t + 1) % span == 0) {
+                const int idx = (t / span) * K + cur;
+                packed = gl[idx];
+                cur = int(gp[idx]);
+            }
+            st_rev[t] = packed & symbol_mask;
+            packed >>= uint(cfg.kS_c);
+        }
+        // Replay the winning symbols in forward order from the original overlap.
+        uint prev = g0;
+        for (int t = 0; t < nsteps; ++t) {
+            prev = ((prev << uint(cfg.kS_c)) | st_rev[t]) & maskL;
+            st_rev[t] = prev;
         }
         if (has_end && ((st_rev[nsteps - 1] & maskG) != ge)) {
             status_out[b] = -2;
-        }
-        if (P.has_overlap_out != 0) {
-            const int mid_step = (nsteps / 2) - 1;
-            overlap_out[b] = st_rev[mid_step] & maskG;
         }
         if (P.unroll_output == 0) {
             if (P.has_states_out != 0) {
