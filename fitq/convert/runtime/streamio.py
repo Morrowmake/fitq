@@ -470,8 +470,30 @@ def _copy_stream(dev) -> torch.cuda.Stream:
 _STREAMS: dict = {}
 
 
+def _stream_pin_enabled() -> bool:
+    return os.environ.get("FITQ_STREAM_PIN", "1").strip().lower() not in _TMPFS_DISABLED
+
+
+def release_pinned_cache() -> None:
+    """Release freed pinned host buffers from PyTorch CachingHostAllocator back to the OS."""
+    fn = getattr(torch._C, "_host_emptyCache", None)
+    if fn is not None:
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _drain_queue(q: queue.Queue) -> None:
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+
+
 def _host(nbytes: int, pin: bool) -> torch.Tensor:
-    return torch.empty(nbytes, dtype=torch.uint8, pin_memory=(pin and not _IS_HIP))
+    return torch.empty(nbytes, dtype=torch.uint8, pin_memory=(pin and not _IS_HIP and _stream_pin_enabled()))
 
 
 def _get(q: queue.Queue, stop: threading.Event):
@@ -686,6 +708,10 @@ class RowReader:
         if self.fd >= 0:
             fd, self.fd = self.fd, -1
             os.close(fd)
+        _drain_queue(self.free)
+        _drain_queue(self.ready)
+        if self.cuda:
+            release_pinned_cache()
 
     def __enter__(self):
         return self
@@ -957,6 +983,10 @@ class RowWriter:
         if self.fd >= 0:
             fd, self.fd = self.fd, -1
             os.close(fd)
+        _drain_queue(self.free)
+        _drain_queue(self.work)
+        if self.cuda:
+            release_pinned_cache()
         if self.err is not None:
             raise RuntimeError("RowWriter: the writer thread failed") from self.err
 
@@ -976,6 +1006,10 @@ class RowWriter:
                 if self.fd >= 0:
                     fd, self.fd = self.fd, -1
                     os.close(fd)
+                _drain_queue(self.free)
+                _drain_queue(self.work)
+                if self.cuda:
+                    release_pinned_cache()
             return
         self.close()
 
@@ -998,7 +1032,7 @@ def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, gene
 
 def _pin(t, pool_slot: dict | None = None, idx: int = 0):
     """a host tensor in pinned memory (same values and layout), reusing ``pool_slot[idx]`` when shape/dtype match."""
-    if t is None or not t.is_contiguous():
+    if t is None or not t.is_contiguous() or not _stream_pin_enabled():
         return t
     if pool_slot is not None:
         p = pool_slot.get(idx)
@@ -1108,6 +1142,10 @@ def calls_on(calls, dev):
             except Exception:
                 pass
             th.join(timeout=0.1)
+        _drain_queue(q)
+        _drain_queue(free_slots)
+        if cuda:
+            release_pinned_cache()
 
 
 def _call_tuple_bytes(call: tuple) -> int:

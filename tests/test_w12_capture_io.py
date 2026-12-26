@@ -497,6 +497,68 @@ def test_row_writer_multithread_pwrite_and_trimmed_s_eff(tmp_path: Path, monkeyp
             wt.put(0, full[0:2, :8, :])  # row 1 requires 10!
 
 
+def test_streamio_reclaim_pinned_host_cache_and_stream_pin_toggle(tmp_path: Path, monkeypatch):
+    """RowReader/RowWriter close drains queues & releases CachingHostAllocator; FITQ_STREAM_PIN=0 disables pinning."""
+    from fitq.convert import runner
+
+    # 1. FITQ_STREAM_PIN toggle controls pin_memory flag in _host() and _pin() (0-bit identical tensor data).
+    seen_pins: list[bool] = []
+    orig_empty = torch.empty
+
+    def _spy_empty(*args, **kwargs):
+        if "pin_memory" in kwargs:
+            seen_pins.append(bool(kwargs["pin_memory"]))
+            kwargs = dict(kwargs, pin_memory=False)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(sio, "_IS_HIP", False)
+    monkeypatch.setattr(torch, "empty", _spy_empty)
+
+    monkeypatch.setenv("FITQ_STREAM_PIN", "0")
+    _ = sio._host(64, True)
+    src = torch.arange(16, dtype=torch.float32)
+    got_unpinned = sio._pin(src)
+    assert got_unpinned is src
+    assert seen_pins == [False]
+
+    # Planted control: default FITQ_STREAM_PIN=1 requests pin_memory=True in both _host() and _pin().
+    seen_pins.clear()
+    monkeypatch.delenv("FITQ_STREAM_PIN", raising=False)
+    _ = sio._host(64, True)
+    got_pinned = sio._pin(src)
+    assert torch.equal(got_pinned, src)
+    assert seen_pins == [True, True]
+    monkeypatch.setattr(torch, "empty", orig_empty)
+
+    # 2. RowWriter.close() and RowReader.close() drain staging queues and call release_pinned_cache().
+    p = tmp_path / "drain.bin"
+    shape = (4, 4, 8)
+    data = torch.randn(shape, dtype=torch.float32)
+    p.write_bytes(b"\0" * (data.numel() * data.element_size()))
+    rw = sio.RowWriter(p, shape, torch.float32, bs=2, dev="cpu")
+    rw.put(0, data[:2])
+    rw.put(2, data[2:])
+    rw.close()
+    assert rw.free.empty() and rw.work.empty()
+
+    rr = sio.RowReader(p, shape, torch.float32, bs=2, dev="cpu", drop=False)
+    chunks = [item[2].clone() for item in rr]
+    rr.close()
+    assert torch.equal(torch.cat(chunks, dim=0), data)
+    assert rr.free.empty() and rr.ready.empty()
+
+    # 3. release_pinned_cache() and free_cuda_mem() invoke torch._C._host_emptyCache even when VRAM headroom is ample.
+    calls = {"n": 0}
+    monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: calls.__setitem__("n", calls["n"] + 1), raising=False)
+    sio.release_pinned_cache()
+    assert calls["n"] == 1
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(runner, "free_vram_bytes", lambda _d: 64 << 30)
+    runner.free_cuda_mem(torch.device("cuda:0"), min_free_gib=16.0, collect_gc=False)
+    assert calls["n"] == 2
+
+
 # ---------------------------------------------------------------------------------------------------- 5. Vectorized OnlineExpertTap & bmm_f32 Ad
 def test_online_etap_segmented_sum_vectorized_loop_and_bmm_ad():
     """Segmented FP64 gsum, vectorized slab scaling, and batched bmm_f32 Ad match exact reference."""

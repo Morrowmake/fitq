@@ -436,6 +436,13 @@ def free_cuda_mem(
     (optionally only when free VRAM falls below ``min_free_gib``)."""
     if collect_gc:
         gc.collect()
+    if torch.cuda.is_available() and (dev is None or dev.type == "cuda"):
+        fn = getattr(torch._C, "_host_emptyCache", None)
+        if fn is not None:
+            try:
+                fn()
+            except Exception:
+                pass
     if min_free_gib is not None:
         if dev is None or dev.type != "cuda":
             return

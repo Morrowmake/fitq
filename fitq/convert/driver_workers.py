@@ -1509,6 +1509,12 @@ class WorkerCoordinator:
         dev_t = torch.device(self.dev)
         if dev_t.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
+            fn = getattr(torch._C, "_host_emptyCache", None)
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
         else:
             free_cuda_mem(dev_t, min_free_gib=16.0)
         _malloc_trim()
