@@ -147,6 +147,59 @@ def test_top_level_cli_commands_and_aliases(tmp_path: Path):
         assert plan["fast_conversion"] is False
 
 
+@pytest.mark.parametrize("truncated", [False, True])
+def test_hub_dry_run_reads_only_headers(tmp_path, monkeypatch, capsys, truncated):
+    """Exercise the real planner with an empty Hub cache and bounded HTTP reads."""
+    import urllib.request
+    import huggingface_hub as hub
+
+    source = _make_stub_dense(tmp_path / "source")
+    header = (source / "model.safetensors").read_bytes()
+    monkeypatch.setenv("FITQ_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    def snapshot_download(*, repo_id, local_files_only=False):
+        if not local_files_only:
+            pytest.fail("dry run requested a full Hub snapshot")
+        raise FileNotFoundError("empty cache")
+
+    def download_config(*, repo_id, filename):
+        assert filename == "config.json"
+        return str(source / filename)
+
+    ranges = []
+
+    def read_range(request, timeout):
+        ranges.append(request.get_header("Range"))
+        if len(ranges) == 1:
+            return io.BytesIO(header[:8])
+        return io.BytesIO(header[8:-1] if truncated else header[8:])
+
+    monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(hub, "hf_hub_download", download_config)
+    monkeypatch.setattr(hub.HfApi, "list_repo_files", lambda self, repo_id: ["model.safetensors"])
+    monkeypatch.setattr(urllib.request, "urlopen", read_range)
+    args = [str(tmp_path / "out"), "--bpw", "4", "--device", "cpu", "--dry-run"]
+    rc = fq_quantize.main(["org/model", *args])
+    captured = capsys.readouterr()
+    assert ranges == ["bytes=0-7", f"bytes=8-{len(header) - 1}"]
+    assert not (tmp_path / "out").exists()
+    if truncated:
+        assert rc == 2
+        assert "short read on header" in captured.err
+        assert not captured.out
+        return
+
+    assert rc == 0, captured.err
+    remote = json.loads(captured.out)
+    assert (Path(remote["model"]) / "model.safetensors").read_bytes() == header
+
+    assert fq_quantize.main([str(source), *args]) == 0
+    local = json.loads(capsys.readouterr().out)
+    assert remote["sizing"] == local["sizing"]
+    assert [s["name"] for s in remote["stages"]] == [s["name"] for s in local["stages"]]
+
+
 def test_fitq_probe_json_and_table_and_mps_mock(monkeypatch):
     # Real probe subprocess (must run fast and return valid JSON schema)
     r = subprocess.run([sys.executable, "-m", "fitq", "probe", "--json"], capture_output=True, text=True, timeout=15)

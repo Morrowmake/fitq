@@ -287,7 +287,9 @@ When you run `fitq convert`, it executes up to 8 resumable stages inside `<out>.
 ### Previewing before running (`--dry-run`)
 Pass `--dry-run` to `fitq convert` to validate inputs and print the stage-by-stage execution plan as JSON without running the conversion.
 
-For a Hub model, start with `fitq plan MODEL` to preview sizes using only the configuration and weight headers. Both `fitq convert --dry-run` and `fitq plan --time-probe` can download the full checkpoint. FITQ checks for conflicting size targets and rejects `--bpw` values outside 0.5–8.0 before contacting the Hub.
+For a Hub model, use `fitq plan MODEL` to compare sizes or `fitq convert MODEL OUT --bpw 4 --dry-run` to preview the conversion stages. Both reuse a cached checkpoint when available. Otherwise they fetch the configuration, optional shard index and safetensors headers without downloading weight payloads.
+
+The JSON may reference a header-only cache directory. Those files are sufficient for sizing but cannot verify weight contents or run the stages. Rerun the original command without `--dry-run` to convert. A real conversion or `fitq plan --time-probe` can download the full checkpoint.
 
 ### Resuming an interrupted run
 Every layer and stage saves atomically into `<out>.work`. If you stop a run manually (Ctrl-C) or a machine reboots:
