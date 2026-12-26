@@ -265,14 +265,30 @@ def _compute_head_fisher_probes_nograd(
     return g_fin, a_head
 
 
+def shrink_kl_pricing_enabled() -> bool:
+    """Opt-in flag to price least-squares scale shrinkage ``c(w)^2 * K_l`` alongside orthogonal noise ``m(1-m)``."""
+    import os
+    v = os.environ.get("FITQ_SHRINK_KL_PRICING", "0").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
 def project_single_width_curve(
     kl_ref: float,
     ref_width: str = "fq3",
     *,
     fmt: str = "2.0",
     allowed_widths: tuple[str, ...] | None = None,
+    shrink_kl: float | None = None,
+    shrink_gated: bool = False,
 ) -> dict[str, float]:
-    """Project a single measured Fisher KL at ``ref_width`` across all FITQ codes via ``codes_fitq20.json`` MSE ratios."""
+    """Project a single measured Fisher KL at ``ref_width`` across all FITQ codes via ``codes_fitq20.json`` MSE ratios.
+
+    When ``shrink_kl`` (``K_l = 0.5 * E[<g, y_layer>^2]``) is provided, decomposes least-squares quantization error
+    ``Q = (1 - m) W + N`` into orthogonal noise ``F_noise * m(1 - m)`` plus coherent signal shrinkage ``K_eff * m^2``,
+    clamping ``K_eff = max(K_l, F_noise)`` (``alpha >= 1``) so late layers stay exact linear while early layers with
+    elevated shrink sensitivity lift low-bit codes without inflating ``2.0-4.0 bpw``.
+    """
+    _ = shrink_gated
     w_mse = width_mse_map(fmt)
     w_order = allowed_widths if allowed_widths is not None else width_order_for(fmt)
     if ref_width not in w_mse:
@@ -282,10 +298,21 @@ def project_single_width_curve(
         raise FisherSensitivityError(f"non-finite Fisher KL value: {kl_ref!r}")
     base = max(0.0, ref_val)
     m_ref = max(float(w_mse[ref_width]), 1e-18)
+    sk_val: float | None = None
+    if shrink_kl is not None:
+        sk_f = float(shrink_kl)
+        if not math.isfinite(sk_f):
+            raise FisherSensitivityError(f"non-finite shrink Fisher KL value: {shrink_kl!r}")
+        sk_val = max(base / m_ref, max(0.0, sk_f))
     curve: dict[str, float] = {}
     run: float | None = None
     for w in w_order:
-        v = base * (float(w_mse[w]) / m_ref)
+        mw = float(w_mse[w])
+        if sk_val is None:
+            v = base * (mw / m_ref)
+        else:
+            m_c = min(1.0, max(0.0, mw))
+            v = (base / m_ref) * m_c * (1.0 - m_c) + sk_val * (m_c * m_c)
         run = v if run is None else min(run, v)
         curve[w] = round(max(0.0, run), 10)
     return curve
@@ -594,6 +621,8 @@ def _finalize_fisher_document(
     distinct_sessions: int | None = None,
     domain_weighting: str = "session",
     row_session_ids: list[str] | None = None,
+    a_shrink_by_uid: dict[str, np.ndarray] | None = None,
+    shrink_gated_uids: set[str] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-row signed Fisher scores + per-expert Fisher + EB shrinkage into ``fitq-sensitivity/2``."""
     use_session = str(domain_weighting).strip().lower() == "session"
@@ -603,6 +632,10 @@ def _finalize_fisher_document(
         else [f"row_{i}" for i in range(len(row_domains))]
     )
     ref_w = ref_width_for_spec(ref_spec)
+    use_shrink_pricing = shrink_kl_pricing_enabled()
+    gated_set = set(shrink_gated_uids or ())
+    m_ref_diag = max(float(width_mse_map("2.0")[ref_w]), 1e-18)
+    shrink_diag: dict[str, dict[str, Any]] = {}
     all_uids = [u.uid for u in units_meta]
     units_out: dict[str, dict[str, float]] = {}
     domain_units: dict[str, dict[str, dict[str, float]]] = {d: {} for d in domains}
@@ -623,9 +656,35 @@ def _finalize_fisher_document(
                 unit_score = float(s_agg["session_kl"])
             else:
                 unit_score = float(agg["macro_kl"])
-            units_out[uid] = project_single_width_curve(unit_score, ref_w, fmt="2.0")
+            sk_unit: float | None = None
+            sk_dom: dict[str, float] = {}
+            is_gated_u = uid in gated_set
+            if a_shrink_by_uid is not None and uid in a_shrink_by_uid:
+                sk_arr = a_shrink_by_uid[uid]
+                sk_agg = aggregate_linear_macro_kl(
+                    sk_arr, row_scored_tokens, row_domains, domain_weights=domain_weights,
+                )
+                if use_session:
+                    sk_s = aggregate_session_kl(sk_arr, row_scored_tokens, eff_session_ids)
+                    sk_val = float(sk_s["session_kl"])
+                else:
+                    sk_val = float(sk_agg["macro_kl"])
+                sk_dom = {d: float(sk_agg["per_domain"].get(d, 0.0)) for d in domains}
+                shrink_diag[uid] = {
+                    "shrink_kl": round(sk_val, 10),
+                    "alpha": round(sk_val * m_ref_diag / max(unit_score, 1e-30), 6),
+                    "gated": bool(is_gated_u),
+                }
+                if use_shrink_pricing:
+                    sk_unit = sk_val
+            units_out[uid] = project_single_width_curve(
+                unit_score, ref_w, fmt="2.0", shrink_kl=sk_unit, shrink_gated=is_gated_u,
+            )
             for d in domains:
-                domain_units[d][uid] = project_single_width_curve(agg["per_domain"].get(d, 0.0), ref_w, fmt="2.0")
+                d_sk = sk_dom.get(d) if (use_shrink_pricing and uid in (a_shrink_by_uid or {})) else None
+                domain_units[d][uid] = project_single_width_curve(
+                    agg["per_domain"].get(d, 0.0), ref_w, fmt="2.0", shrink_kl=d_sk, shrink_gated=is_gated_u,
+                )
                 domain_signed_diag[d][uid] = {
                     "kl_ref": round(float(agg["per_domain"].get(d, 0.0)), 10),
                     "mean_signed_a": round(float(agg["per_domain_signed"].get(d, 0.0)), 10),
@@ -813,6 +872,8 @@ def _finalize_fisher_document(
         "units": units_out,
         "domain_units": domain_units,
         "domain_signed_diagnostics": domain_signed_diag,
+        **({"shrink_kl_pricing": True} if use_shrink_pricing and shrink_diag else {}),
+        **({"shrink_diagnostics": shrink_diag} if shrink_diag else {}),
         **({"route_counts": route_counts} if route_counts else {}),
         **({"routed_energy": routed_energy} if routed_energy else {}),
         **({"expert_fisher": expert_fisher_out} if expert_fisher_out is not None else {}),
@@ -891,6 +952,13 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
     a_head_by_spec: dict[str, np.ndarray] | None = (
         {DEFAULT_HEAD_SPEC: np.zeros((n_probes, total_rows), dtype=np.float64)} if has_head else None
     )
+    shrink_uids = sorted({uid for doc in docs for uid in (doc.get("a_shrink") or {}).keys()})
+    a_shrink_by_uid: dict[str, np.ndarray] | None = (
+        {uid: np.zeros((n_probes, total_rows), dtype=np.float64) for uid in shrink_uids} if shrink_uids else None
+    )
+    shrink_gated_uids: set[str] = {
+        str(uid) for doc in docs for uid in (doc.get("shrink_gated_uids") or [])
+    }
 
     for out_r, (gid, di, loc_r) in enumerate(row_records):
         doc = docs[di]
@@ -906,6 +974,13 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
                 mat = doc["a_unit_by_spec"][sp][uid]
                 for p_i in range(n_probes):
                     a_unit_by_spec[sp][uid][p_i, out_r] = float(mat[p_i][loc_r])
+        if a_shrink_by_uid is not None and isinstance(doc.get("a_shrink"), dict):
+            sdoc = doc["a_shrink"]
+            for uid in shrink_uids:
+                smat = sdoc.get(uid)
+                if smat is not None:
+                    for p_i in range(n_probes):
+                        a_shrink_by_uid[uid][p_i, out_r] = float(smat[p_i][loc_r])
         if a_head_by_spec is not None and isinstance(doc.get("a_head_by_spec"), dict):
             hmat = doc["a_head_by_spec"][DEFAULT_HEAD_SPEC]
             for p_i in range(n_probes):
@@ -981,6 +1056,8 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         distinct_sessions=(int(ref["distinct_sessions"]) if ref.get("distinct_sessions") else None),
         domain_weighting=str(ref.get("domain_weighting") or "session"),
         row_session_ids=row_session_ids_merged,
+        a_shrink_by_uid=a_shrink_by_uid,
+        shrink_gated_uids=shrink_gated_uids,
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)

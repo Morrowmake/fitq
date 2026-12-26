@@ -352,6 +352,7 @@ def _score_fused_experts_chunked(
     e_dn_acc: torch.Tensor | None,
     e_gu_acc: torch.Tensor | None,
     w_dn_col_e: torch.Tensor | None,
+    a_shrink_by_uid: dict[str, np.ndarray] | None = None,
     chunk_size: int = 48,
 ) -> None:
     """Single-pass chunked MoE expert scorer fusing routing energy, clean output, and gate_up/down stand-ins.
@@ -448,6 +449,30 @@ def _score_fused_experts_chunked(
                 _det_scatter_add_1d_f64(e_gu_acc.reshape(-1), flat_key, gu_v)
                 cnt_acc.reshape(-1).add_(torch.bincount(flat_key, minlength=cnt_acc.numel()))
         del y_clean_unw
+
+        # 0. Exact layer shrink-direction Fisher projection: a_shrink[p, r] = sum_{t,e in r} <g_p, y_clean> * vc.
+        if a_shrink_by_uid is not None and (dn_uid is not None or gu_uid is not None):
+            n_c = s1 - s0
+            dots_s = torch.empty((n_probes, n_c), dtype=torch.float32, device=dev)
+            tc_all = tok_sorted[s0:s1]
+            vc_all = vm_f_all[s0:s1]
+            for q0 in range(0, n_c, 16384):
+                q1 = min(n_c, q0 + 16384)
+                tc = tc_all[q0:q1]
+                yc = y_clean[q0:q1].float()
+                vc = vc_all[q0:q1]
+                for p_idx in range(n_probes):
+                    ga = g_flat[p_idx].index_select(0, tc).float()
+                    dots_s[p_idx, q0:q1] = (ga * yc).sum(dim=-1) * vc
+            a_sr_np = _det_scatter_add_2d_f64(
+                n_probes, bs_cur, row_sorted[s0:s1], dots_s.double()
+            )
+            for s_uid in (dn_uid, gu_uid):
+                if s_uid is not None:
+                    if s_uid not in a_shrink_by_uid:
+                        a_shrink_by_uid[s_uid] = np.zeros((n_probes, B), dtype=np.float64)
+                    a_shrink_by_uid[s_uid][:, c_slice] += a_sr_np
+            del dots_s, a_sr_np
 
         # 1. gate_up stand-in(s): reuses w_dn_c still resident on GPU!
         if gu_uid is not None and gu_wq_by_sp is not None:
@@ -1097,6 +1122,9 @@ def run_fisher_sensitivity(
     a_unit_by_spec: dict[str, dict[str, np.ndarray]] = {
         sp: {u.uid: np.zeros((n_probes, B), dtype=np.float64) for u in units_meta} for sp in specs
     }
+    a_shrink_by_uid: dict[str, np.ndarray] = {}
+    shrink_gated_uids: set[str] = set()
+    experts_are_gated = bool(getattr(st.caps, "experts_gated", True)) if (st is not None and getattr(st, "caps", None) is not None) else True
     a_head_by_spec: dict[str, np.ndarray] | None = (
         {DEFAULT_HEAD_SPEC: np.zeros((n_probes, B), dtype=np.float64)} if head_unit is not None else None
     )
@@ -1282,8 +1310,17 @@ def run_fisher_sensitivity(
                     exp_signed_coh = resumed_ckpt["exp_signed_coh"]
                     exp_incoh_dom_acc = resumed_ckpt["exp_incoh_dom_acc"]
                     exp_hits_dom_acc = resumed_ckpt["exp_hits_dom_acc"]
+                    _ex_ckpt = resumed_ckpt.get("extra")
+                    if isinstance(_ex_ckpt, dict):
+                        if isinstance(_ex_ckpt.get("a_shrink_by_uid"), dict):
+                            a_shrink_by_uid = {
+                                str(k): np.asarray(v, dtype=np.float64)
+                                for k, v in _ex_ckpt["a_shrink_by_uid"].items()
+                            }
+                        if isinstance(_ex_ckpt.get("shrink_gated_uids"), list):
+                            shrink_gated_uids = {str(x) for x in _ex_ckpt["shrink_gated_uids"]}
                     if hout_acc is not None:
-                        hout_acc.restore_from_ckpt(done_rows, resumed_ckpt.get("extra"))
+                        hout_acc.restore_from_ckpt(done_rows, _ex_ckpt)
                     if here_idx == 0:
                         print(f"[fitq fisher_sens] resumed mid-shard checkpoint: done_rows={done_rows}/{B}", flush=True)
 
@@ -1701,8 +1738,11 @@ def run_fisher_sensitivity(
                                         e_dn_acc=e_dn_acc,
                                         e_gu_acc=e_gu_acc,
                                         w_dn_col_e=w_dn_col_e,
+                                        a_shrink_by_uid=a_shrink_by_uid,
                                         chunk_size=ex_chk,
                                     )
+                                    if gu_uid is not None and experts_are_gated:
+                                        shrink_gated_uids.add(gu_uid)
                                     del x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted, dom_sorted, vm_sorted
                                     del counts, offs, g_flat, W_gu_clean, W_dn_clean, gu_wq, dn_wq
 
@@ -1734,13 +1774,18 @@ def run_fisher_sensitivity(
                 if dev.type == "cuda":
                     free_cuda_mem(dev, collect_gc=False)
                 if ckpt_on:
+                    _ckpt_extra = dict(hout_acc.ckpt_extra_for_chunk() or {}) if hout_acc is not None else {}
+                    if a_shrink_by_uid:
+                        _ckpt_extra["a_shrink_by_uid"] = {k: v.tolist() for k, v in a_shrink_by_uid.items()}
+                    if shrink_gated_uids:
+                        _ckpt_extra["shrink_gated_uids"] = sorted(shrink_gated_uids)
                     _save_chunk_ckpt(
                         out_path, sh_idx=sh_idx, sh_num=sh_num, signature=ckpt_sig, done_rows=c1,
                         a_unit_by_spec=a_unit_by_spec, a_head_by_spec=a_head_by_spec,
                         route_counts=route_counts, routed_energy=routed_energy,
                         has_routed_energy=has_routed_energy, exp_signed_coh=exp_signed_coh,
                         exp_incoh_dom_acc=exp_incoh_dom_acc, exp_hits_dom_acc=exp_hits_dom_acc,
-                        extra=(hout_acc.ckpt_extra_for_chunk() if hout_acc is not None else None),
+                        extra=(_ckpt_extra or None),
                     )
                 if hout_acc is not None:
                     hout_acc.commit_chunk_after_ckpt()
@@ -1836,6 +1881,8 @@ def run_fisher_sensitivity(
                 sp: {uid: arr.tolist() for uid, arr in by_u.items()}
                 for sp, by_u in a_unit_by_spec.items()
             },
+            **({"a_shrink": {uid: arr.tolist() for uid, arr in a_shrink_by_uid.items()}} if a_shrink_by_uid else {}),
+            **({"shrink_gated_uids": sorted(shrink_gated_uids)} if shrink_gated_uids else {}),
             "a_head_by_spec": (
                 {sp: arr.tolist() for sp, arr in a_head_by_spec.items()}
                 if a_head_by_spec is not None else None
@@ -1891,6 +1938,8 @@ def run_fisher_sensitivity(
         distinct_sessions=manifest_distinct_sessions,
         domain_weighting=dw_mode,
         row_session_ids=row_session_ids,
+        a_shrink_by_uid=a_shrink_by_uid if a_shrink_by_uid else None,
+        shrink_gated_uids=shrink_gated_uids if shrink_gated_uids else None,
     )
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
