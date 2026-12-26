@@ -288,6 +288,7 @@ def plan_signature(plan: dict) -> str:
         "fitq_format": plan.get("fitq_format"),
         **({"starts": plan.get("starts")} if plan.get("starts", 1) != 1 else {}),
         "out": str(Path(plan["out"]).resolve()),
+        **({"also_out": plan.get("also_out")} if plan.get("also_out") else {}),
         "stages": [_normalize_stage_for_signature(s, work_dir=work_dir) for s in plan.get("stages", [])],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -1356,6 +1357,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             }
     stages.append(conv_stage)
     stages.append({"name": "verify", "module": "fitq.verify", "argv": [str(out_dir), "--write-sha256"]})
+    from fitq.convert.multi_output import wire_quantize_also_out
+    also_entries = wire_quantize_also_out(a, model_dir=model_dir, out_dir=out_dir, work_dir=work_dir, conv_argv=conv_argv, conv_stage=conv_stage, stages=stages, gpus=gpus, error_cls=QuantizeError)
     if getattr(a, "heal", False):
         from fitq.heal.cli import build_heal_stage_argv
         heal_text_dir = personal_text_dir if personal_text_dir is not None else effective_text_dir
@@ -1373,8 +1376,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         **({"max_expert_codes_per_layer": int(opts["max_expert_codes_per_layer"])} if opts.get("max_expert_codes_per_layer") is not None else {}),
         **({"expert_safe_floor": True} if (is_moe and opts.get("expert_safe_floor")) else {}),
         **({"personalize_sha256": personalize_sha256} if personalize_sha256 else {}),
-        "vision": opts["vision"],
-        "mtp": opts["mtp"],
+        "vision": opts["vision"], "mtp": opts["mtp"],
         **({"mtp_code": mtp_code_val} if mtp_code_val is not None else {}),
         **({"head": head_override} if head_override is not None else {}),
         **({"seed": seed_val} if seed_explicit else {}),
@@ -1382,14 +1384,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         **({"role_widths": opts["role_widths"]} if opts.get("role_widths") else {}),
         "tp_safe": opts["tp_safe"], "gpus": gpus,
         **({"single_node": True} if opts.get("single_node") else {}),
-        "coverage": eff_coverage, "sizing": sizing, "fitq_format": fitq_fmt,
-        "starts": starts,
-        "out": str(out_dir),
+        "coverage": eff_coverage, "sizing": sizing, "fitq_format": fitq_fmt, "starts": starts, "out": str(out_dir),
+        **({"also_out": also_entries} if also_entries else {}),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         **({"max_host_ram_bytes": max_host_ram_bytes} if max_host_ram_bytes is not None else {}),
-        "toolchain": _collect_toolchain_metadata(),
-        "calib_sources_sha256": calib_sources_sha256,
-        "stages": stages,
+        "toolchain": _collect_toolchain_metadata(), "calib_sources_sha256": calib_sources_sha256, "stages": stages,
     }
     if auto_map_summary is not None:
         plan["auto_width_map"] = auto_map_summary
@@ -1499,6 +1498,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--seed", type=int, default=0, action=_ExplicitFlagAction, metavar="N",
                        help=H("Random seed for sensitivity probes and rotation signs (default: 0)"))
     g_adv.add_argument("--width-map", default=None, help=H("Explicit mixed-width map JSON (from 'fitq plan --write-map')"))
+    g_adv.add_argument("--also-out", action="append", default=[], metavar="OUT=SPEC", help=H("Repeatable additional output folder sharing forward/Hessian/Cholesky pass (OUT=WIDTH_MAP|BITS|CODE)"))
     g_adv.add_argument("--hout", default=None, help=H("Precomputed H_out statistics dir (skips hout stage)"))
     g_adv.add_argument("--work", default=None, help=H("Work directory (default: <out>.work)"))
     g_adv.add_argument("--keep-work", action="store_true", help=H("Keep work directory after verified completion"))
@@ -2031,6 +2031,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not text_ingest.is_hf_dataset_spec(src):
                     protected_inputs.append(src)
         protected_inputs.extend(p for p in (a.hout, a.sensitivity, a.width_map, getattr(a, "personalize", None)) if p)
+        protected_inputs.extend(e["out"] for e in (plan.get("also_out") or ()))
         if a.coverage and a.coverage not in ("none", "auto") and Path(a.coverage).exists():
             protected_inputs.append(a.coverage)
         if a.model_settings and Path(a.model_settings).exists():

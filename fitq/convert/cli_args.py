@@ -300,6 +300,14 @@ def parser():
                    help="target FITQ 2.0 trellis bit-width (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)")
     p.add_argument("--out", required=True, help="output FITQ 2.0 model folder (fitq_manifest.json + .safetensors + "
                                                 "tokenizer / chat template / config files copied byte-exact)")
+    p.add_argument("--also-out", action="append", default=[], metavar="OUT=WIDTH_MAP|BITS|CODE[:EFFORT]",
+                   help="single-pass multi-output conversion (repeatable): emit an additional complete FITQ 2.0 "
+                        "output folder sharing the same layer forward pass, weight load/dequant, H_in/H_out capture, "
+                        "and Cholesky factorizations with primary --out; tensors resolving to identical quantization "
+                        "settings across outputs are encoded once and reused. SPEC is a qf-widthmap/1 JSON file or "
+                        "a uniform FITQ 2.0 width/code (e.g. 2, 1.5, fq2, fq2:1x, plain8). Activation carry follows "
+                        "the run's carry mode (clean teacher-forced activations on MoE / upstream-off runs, or "
+                        "primary-driven upstream error correction when upstream correction is enabled)")
     p.add_argument("--text", default=None, help="tokenized calibration text directory (tokens.pt + manifest.json)")
     p.add_argument("--coverage", default=None, help="MoE: calibration coverage pool dir | auto | none")
     p.add_argument("--hout", default=None, help="output statistics from fitq.convert.hout (default: built in --work)")

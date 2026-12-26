@@ -1129,6 +1129,9 @@ def assemble_and_write(
     ends: dict | None = None,
     on_head_done=None,
     on_done=None,
+    layer_files: list[Path] | None = None,
+    extra_meta: dict | None = None,
+    skip_work_cleanup: bool = False,
 ) -> None:
     """Quantize ends (lm_head + embedding) if not precomputed, assemble metadata/sidecars, write FITQ 2.0 checkpoint, and verify."""
     from fitq.convert.ends import convert_ends
@@ -1173,6 +1176,8 @@ def assemble_and_write(
                 **({"trim": trim} if trim else {}),            # cut checkpoint marker
                 source_files=source_files_meta(a.model))       # source files copied beside fitq_manifest.json
     meta["snapshot"] = a.format
+    if extra_meta:
+        meta.update(extra_meta)
     from fitq.convert.a8 import A8_BLOCK_SIZE_20
     meta["a8_block_size"] = A8_BLOCK_SIZE_20
     shard_gb = float(getattr(a, "shard_gb", 0.0) or 0.0)
@@ -1247,9 +1252,14 @@ def assemble_and_write(
         meta["source_files"] = dict(
             src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"), extra=stats_extra)}
         )
-        files = [work / "layers" / f"L{l:03d}.pt" for l in todo]
-        if ends_too and arch.has_mtp and mtp_choice is not None:
-            files.append(work / "layers" / "MTP.pt")
+        files = (
+            list(layer_files)
+            if layer_files is not None
+            else (
+                [work / "layers" / f"L{l:03d}.pt" for l in todo]
+                + ([work / "layers" / "MTP.pt"] if (ends_too and arch.has_mtp and mtp_choice is not None) else [])
+            )
+        )
         tparts = ([work / "layers" / "TABLE.parts" / f"{table_key(k, tbl_unique_leaf)}.pt" for k in tables]
                   if ends_too and a.table != "exact" else [])
 
@@ -1515,22 +1525,23 @@ def assemble_and_write(
         log(f"wrote {folder}: {out.name} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
     log(clock.summary())
     from fitq.convert.runtime.preflight import collect_toolchain_metadata
-    atomic_write_json(work / "run.json", dict(
-        converter=converter_version(), deploy=deploy_record(), host=platform.node(),
-        toolchain=collect_toolchain_metadata(),
-        gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None, seconds_this_job=time.time() - t0,
-        write_procs=a.write_procs, write_threads=a.write_threads if a.write_procs > 1 else None,
-        write_pool=wstats if a.write_procs > 1 else None,
-        paths=dict(model=a.model, text=a.text, coverage=a.coverage, hout=a.hout or
-                   (str(work / "hout") if hsrc is not None and not getattr(a, "hout_legacy", None) else getattr(a, "hout_legacy", None)), out=str(out),
-                   work=str(work), transient=str(tdir)),
-        clock=clock.d, stats=state["stats"] | ends["stats"], quality={}, pipeline=a.pipeline,
-        capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
-    _cleanup_work_after_verify(
-        out, folder, work, tdir,
-        keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.fingerprint),
-        log=log,
-    )
+    if not skip_work_cleanup:
+        atomic_write_json(work / "run.json", dict(
+            converter=converter_version(), deploy=deploy_record(), host=platform.node(),
+            toolchain=collect_toolchain_metadata(),
+            gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None, seconds_this_job=time.time() - t0,
+            write_procs=a.write_procs, write_threads=a.write_threads if a.write_procs > 1 else None,
+            write_pool=wstats if a.write_procs > 1 else None,
+            paths=dict(model=a.model, text=a.text, coverage=a.coverage, hout=a.hout or
+                       (str(work / "hout") if hsrc is not None and not getattr(a, "hout_legacy", None) else getattr(a, "hout_legacy", None)), out=str(out),
+                       work=str(work), transient=str(tdir)),
+            clock=clock.d, stats=state["stats"] | ends["stats"], quality={}, pipeline=a.pipeline,
+            capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
+        _cleanup_work_after_verify(
+            out, folder, work, tdir,
+            keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.fingerprint),
+            log=log,
+        )
 
 
 def _cleanup_work_after_verify(out: Path, folder: Path, work: Path, tdir: Path | None = None,

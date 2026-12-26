@@ -1241,6 +1241,7 @@ class Item:
     precomputed_in: tuple[torch.Tensor, ...] | None = None
     consume_w: bool = False
     precomputed_out: torch.Tensor | None = None
+    precomputed_ldlq: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
 
 
 @dataclass
@@ -1451,7 +1452,8 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                     job_inplace.append(can_inplace)
                 if len(jobs) == 1:
                     W, H, q, what = jobs[0]
-                    Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=None, inplace=job_inplace[0])]
+                    pre_one_ms = b[0][0].precomputed_ldlq
+                    Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=pre_one_ms, inplace=job_inplace[0])]
                 else:
                     cls = type(jobs[0][2])
                     cap_of = {id(c.q): c for c in caps}
@@ -1463,7 +1465,14 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                         return outs
 
                     quantize_many._fitq_default_capture = cap_of
-                    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
+                    pre_map_ms = {
+                        (id(u[0].H), getattr(u[0].q, "block_cols", 1)): u[0].precomputed_ldlq
+                        for u in b if u[0].precomputed_ldlq is not None
+                    }
+                    Qs = ldlq_multi(
+                        jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace,
+                        precomputed_by_id=(pre_map_ms or None),
+                    )
                 dt = time.time() - t0
                 ntot = sum(j[0].numel() for j in jobs)
                 for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
@@ -1655,6 +1664,10 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
             ):
                 one_prefetched.add(next_idx)
 
+    global_one_w_ptrs: dict[int, int] = {}
+    for it in items:
+        p = it.W.data_ptr()
+        global_one_w_ptrs[p] = global_one_w_ptrs.get(p, 0) + 1
     try:
         for bi, b in enumerate(batches):
             t0 = time.time()
@@ -1663,7 +1676,7 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                 for u in b:
                     if len(u) == 1:
                         W = u[0].W
-                        can_inplace = bool(u[0].consume_w)
+                        can_inplace = bool(u[0].consume_w) and global_one_w_ptrs.get(W.data_ptr(), 0) == 1
                     else:
                         W = torch.cat([it.W for it in u])
                         can_inplace = True
@@ -1681,8 +1694,8 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                         flag and ptr_counts.get(jW.data_ptr(), 0) == 1
                         for flag, (jW, _, _, _) in zip(job_inplace, jobs)
                     ]
-                pre_one = None
-                if len(jobs) == 1 and bi in one_prefetched and one_prefetcher is not None:
+                pre_one = b[0][0].precomputed_ldlq if len(jobs) == 1 else None
+                if pre_one is None and len(jobs) == 1 and bi in one_prefetched and one_prefetcher is not None:
                     pre_one = one_prefetcher.get(bi)
                     one_prefetched.discard(bi)
                 if bi + 1 < len(batches):
@@ -1701,7 +1714,14 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                         return outs
 
                     quantize_many._fitq_default_capture = cap_of
-                    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
+                    pre_map = {
+                        (id(u[0].H), getattr(u[0].q, "block_cols", 1)): u[0].precomputed_ldlq
+                        for u in b if u[0].precomputed_ldlq is not None
+                    }
+                    Qs = ldlq_multi(
+                        jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace,
+                        precomputed_by_id=(pre_map or None),
+                    )
                 dt = time.time() - t0
                 ntot = sum(j[0].numel() for j in jobs)
                 for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):

@@ -758,6 +758,7 @@ def ldlq_multi(
     lazy: int = 128,
     *,
     inplace: bool | Sequence[bool] = False,
+    precomputed_by_id: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] | None = None,
 ) -> list[torch.Tensor]:
     """Block LDLQ of several matrices in lockstep: column block s of every matrix that has one is quantised
     in one `quantize_many(qs, blocks, cols)` call (one encoder call over all their tiles; each tile is its own
@@ -772,7 +773,12 @@ def ldlq_multi(
         inplace_flags = [bool(v) for v in inplace]
         if len(inplace_flags) != len(jobs):
             raise ValueError(f"ldlq_multi: inplace length {len(inplace_flags)} != jobs length {len(jobs)}")
-    pre_by_key = _batch_precompute_ldlq_multi(jobs, damp)
+    if precomputed_by_id:
+        missing = [j for j in jobs if (id(j[1]), getattr(j[2], "block_cols", 1)) not in precomputed_by_id]
+        pre_by_key = _batch_precompute_ldlq_multi(missing, damp) if len(missing) > 1 else {}
+        pre_by_key.update(precomputed_by_id)
+    else:
+        pre_by_key = _batch_precompute_ldlq_multi(jobs, damp)
 
     if can_batch_onesided_jobs(jobs, quantize_many, lazy):
         batched_res = ldlq_multi_batched(jobs, quantize_many, pre_by_key, damp, lazy, inplace_flags)
