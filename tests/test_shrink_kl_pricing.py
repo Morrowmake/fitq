@@ -147,3 +147,64 @@ def test_shrink_kl_merge_parity_and_flag_off_exact(tmp_path: Path, monkeypatch):
     assert m_on["domain_units"] == ref_on["domain_units"]
     assert m_on["units"]["L0.down"]["fq0p5"] > 2.0 * m_off["units"]["L0.down"]["fq0p5"]
     assert m_on["units"]["L0.gate_up"]["fq0p5"] > 2.0 * m_off["units"]["L0.gate_up"]["fq0p5"]
+
+
+def test_looped_hybrid_fusion_propagates_shrink_alpha(monkeypatch):
+    """fuse_qbg_direct_and_fisher carries shrink_diagnostics alpha when FITQ_SHRINK_KL_PRICING=1."""
+    from fitq.budget.looped_hybrid_sens import fuse_qbg_direct_and_fisher
+
+    units = [
+        AllocUnit("L0.down", 0, "mlp", ("L0.down",), 1024, 1, 1.0, is_expert=True),
+        AllocUnit("L0.gate_up", 0, "mlp", ("L0.gate_up",), 2048, 1, 1.0, is_expert=True),
+    ]
+    fisher_doc = {
+        "units": {
+            "L0.down": {"fq3": 0.001},
+            "L0.gate_up": {"fq3": 0.002},
+        },
+        "shrink_diagnostics": {
+            "L0.down": {"alpha": 4.5, "kl_ref": 0.001, "shrink_kl": 0.17},
+            "L0.gate_up": {"alpha": 0.5, "kl_ref": 0.002, "shrink_kl": 0.03},
+        },
+    }
+    monkeypatch.setenv("FITQ_SHRINK_KL_PRICING", "0")
+    off = fuse_qbg_direct_and_fisher({0: 0.01}, {}, fisher_doc, units, n_layers=1)
+    monkeypatch.setenv("FITQ_SHRINK_KL_PRICING", "1")
+    on = fuse_qbg_direct_and_fisher({0: 0.01}, {}, fisher_doc, units, n_layers=1)
+
+    assert on["units"]["L0.down"]["fq0p5"] > 2.5 * off["units"]["L0.down"]["fq0p5"]
+    # alpha=0.5 < 1 clamps to exact linear
+    assert on["units"]["L0.gate_up"]["fq0p5"] == pytest.approx(off["units"]["L0.gate_up"]["fq0p5"], rel=1e-6)
+
+
+def test_energy_preserving_srow_restores_norm_and_block_shard_invariant():
+    """apply_energy_preserving_srow restores ||Q||_F == ||W||_F, clamps <=1.5, never shrinks, and is block-invariant."""
+    import torch
+    from fitq.convert.trellis import apply_energy_preserving_srow
+
+    torch.manual_seed(0)
+    W = torch.randn(128, 64, dtype=torch.float32)
+    s_old = torch.full((128, 1), 0.25, dtype=torch.float32)
+    # Simulate 0.72x least-squares shrinkage + orthogonal noise -> ||Q|| < ||W||
+    Q_shrunk = 0.72 * W + 0.20 * torch.randn_like(W)
+    Q_new, s_new = apply_energy_preserving_srow(W, Q_shrunk, s_old)
+
+    assert float(torch.linalg.vector_norm(Q_new.double())) == pytest.approx(
+        float(torch.linalg.vector_norm(W.double())), rel=1e-5
+    )
+    ratio = (s_new / s_old).squeeze()
+    assert float(ratio.min()) == pytest.approx(float(ratio.max()), rel=1e-6)
+    assert 1.15 < float(ratio[0]) < 1.50
+
+    # Already louder than W -> strict no-op (never shrinks below 1.0)
+    Q_loud = 1.25 * W
+    Q_noop, s_noop = apply_energy_preserving_srow(W, Q_loud, s_old)
+    assert torch.equal(Q_noop, Q_loud)
+    assert torch.equal(s_noop, s_old)
+
+    # 3D block-diagonal H_out (block_rows=64): full vs split slices are 0-bit identical
+    Q_blk_full, s_blk_full = apply_energy_preserving_srow(W, Q_shrunk, s_old, block_rows=64)
+    Q_b0, s_b0 = apply_energy_preserving_srow(W[:64], Q_shrunk[:64], s_old[:64], block_rows=64)
+    Q_b1, s_b1 = apply_energy_preserving_srow(W[64:], Q_shrunk[64:], s_old[64:], block_rows=64)
+    assert torch.equal(Q_blk_full, torch.cat([Q_b0, Q_b1], dim=0))
+    assert torch.equal(s_blk_full, torch.cat([s_b0, s_b1], dim=0))

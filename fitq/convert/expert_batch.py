@@ -489,6 +489,9 @@ def batch_refit_twosided_scales(
     del D_sum, dQH
 
     # ONE single GPU->CPU sync for all B experts
+    from fitq.convert.trellis import apply_energy_preserving_srow, energy_preserve_srow_enabled
+
+    do_ep = energy_preserve_srow_enabled()
     delta_l, abs_l = torch.stack([deltas, abss]).tolist()
     results: list[tuple[torch.Tensor, torch.Tensor]] = []
     for i in range(B):
@@ -505,9 +508,16 @@ def batch_refit_twosided_scales(
         else:
             keep_i = bool(d2 < 0.0 and d2 == d2)
         if keep_i:
-            results.append((Q_out[i].contiguous(), s_new[i].reshape(qs_res[i][2].shape).contiguous()))
+            q_i = Q_out[i].contiguous()
+            s_i = s_new[i].reshape(qs_res[i][2].shape).contiguous()
         else:
-            results.append((qs_res[i][0], qs_res[i][2]))
+            q_i = qs_res[i][0]
+            s_i = qs_res[i][2]
+        if do_ep:
+            q_i, s_i = apply_energy_preserving_srow(
+                items[i].W, q_i, s_i, f32_min=float(f32_min),
+            )
+        results.append((q_i, s_i))
     return results
 
 

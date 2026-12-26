@@ -34,6 +34,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from fitq.budget.fisher_math import shrink_kl_pricing_enabled
 from fitq.budget.fisher_sens import (
     DEFAULT_EB_K0,
     DEFAULT_MAX_TOKENS,
@@ -189,6 +190,13 @@ def fuse_qbg_direct_and_fisher(
     """
     pert_ref_w = ref_width_for_spec(pert_spec)
     pert_scale = paired_standin_mse_scale(pert_spec=pert_spec, bg_spec=bg_spec)
+    use_shrink = shrink_kl_pricing_enabled()
+    shrink_diag = (
+        fisher_doc.get("shrink_diagnostics")
+        if isinstance(fisher_doc.get("shrink_diagnostics"), dict)
+        else {}
+    )
+    m_pert = max(float(width_mse_map("2.0")[pert_ref_w]), 1e-18)
 
     fisher_units = fisher_doc.get("units") if isinstance(fisher_doc.get("units"), dict) else {}
     units_by_l: dict[int, list[AllocUnit]] = defaultdict(list)
@@ -230,7 +238,16 @@ def fuse_qbg_direct_and_fisher(
             shares = _within_group_fisher_shares(exp_units, fallback_by_numel=False)
             for u in exp_units:
                 u_pert = max(1e-12, l_exp * shares[u.uid]) * pert_scale
-                fused_units[u.uid] = project_single_width_curve(u_pert, ref_width=pert_ref_w, fmt="2.0")
+                sk_u: float | None = None
+                if use_shrink:
+                    sd_u = shrink_diag.get(u.uid)
+                    if isinstance(sd_u, dict) and sd_u.get("alpha") is not None:
+                        alpha_u = float(sd_u["alpha"])
+                        if math.isfinite(alpha_u) and alpha_u > 0.0:
+                            sk_u = (u_pert / m_pert) * alpha_u
+                fused_units[u.uid] = project_single_width_curve(
+                    u_pert, ref_width=pert_ref_w, fmt="2.0", shrink_kl=sk_u
+                )
 
         if dense_units:
             if l not in qbg_dense_dkl:
