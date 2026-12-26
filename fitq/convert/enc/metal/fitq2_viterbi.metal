@@ -514,128 +514,57 @@ kernel void fitq2_viterbi_pass_kernel(
             }
 
             const uint u_th = atomic_load_explicit(&s_meta[3], memory_order_relaxed);
-            if (tid == 0) {
-                atomic_store_explicit(&s_meta[6], 0u, memory_order_relaxed);
-                atomic_store_explicit(&s_meta[7], 0u, memory_order_relaxed);
-            }
+            if (tid == 0) atomic_store_explicit(&s_meta[8], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                const uint u = constant_cost ? u_th : step.cost(i);
-                if (u < u_th) {
-                    const uint pos = atomic_fetch_add_explicit(&s_meta[6], 1u, memory_order_relaxed);
-                    if (pos < uint(K_over)) {
-                        cand_u[pos] = u;
-                        cand_tag[pos] = step.tag(i);
+            // Count ties by parent. Each parent has a distinct group and
+            // its symbols increase in state order, including any forced bits.
+            for (int slot = tid; slot < Kcur; slot += int(FITQ2_NT)) {
+                uint ties = 0;
+                for (int si = 0; si < ns; ++si) {
+                    const int i = slot * ns + si;
+                    const uint u = constant_cost ? u_th : step.cost(i);
+                    if (u < u_th) {
+                        const uint pos = atomic_fetch_add_explicit(&s_meta[8], 1u, memory_order_relaxed);
+                        if (pos < uint(K_over)) {
+                            cand_u[pos] = u;
+                            cand_tag[pos] = step.tag(i);
+                        }
                     }
+                    ties += uint(u == u_th);
                 }
+                // High word orders groups. Low word holds up to 4096 ties
+                // and the parent slot, which is always below 2048.
+                keys[slot] = (ulong(bG[slot]) << 32) | (ulong(ties) << 12) | ulong(slot);
+                g_tag[slot] = uint(K_over);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            const uint n_lt = atomic_load_explicit(&s_meta[6], memory_order_relaxed);
-            if (n_lt < uint(K_over)) {
-                // Deterministic tie selection on u == u_th: pick exact rem_tie transitions
-                // with smallest next-state s (4-pass radix select on s, zero arrival-order dependence).
-                const uint rem_tie = uint(K_over) - n_lt;
-                uint s_lmin = 0xFFFFFFFFu;
-                uint s_lmax = 0u;
-                for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                    if (constant_cost || step.cost(i) == u_th) {
-                        const uint tag = step.tag(i);
-                        const uint sv = step.state(tag);
-                        if (sv < s_lmin) s_lmin = sv;
-                        if (sv > s_lmax) s_lmax = sv;
+            bitonic_sort_u64(keys, Kcur, tid, width);
+            // Only the first K_over transitions in (cost, state) order fit.
+            // Assign the remaining positions in order of ascending parent.
+            if (tid == 0) {
+                uint pos = atomic_load_explicit(&s_meta[8], memory_order_relaxed);
+                for (int j = 0; j < Kcur && pos < uint(K_over); ++j) {
+                    const uint key = uint(keys[j]);
+                    const uint count = key >> 12;
+                    if (count) {
+                        g_tag[key & 0xFFFu] = pos;
+                        pos += count;
                     }
                 }
-                s_red[tid] = s_lmin;
-                s_red2[tid] = s_lmax;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (int off = int(FITQ2_NT) >> 1; off > 0; off >>= 1) {
-                    if (tid < off) {
-                        if (s_red[tid + off] < s_red[tid]) s_red[tid] = s_red[tid + off];
-                        if (s_red2[tid + off] > s_red2[tid]) s_red2[tid] = s_red2[tid + off];
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-                if (tid == 0) {
-                    atomic_store_explicit(&s_meta[11], s_red[0], memory_order_relaxed);
-                    atomic_store_explicit(&s_meta[12], s_red2[0], memory_order_relaxed);
-                    atomic_store_explicit(&s_meta[13], rem_tie, memory_order_relaxed);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (int pass = 0; pass < 4; ++pass) {
-                    const uint lo = atomic_load_explicit(&s_meta[11], memory_order_relaxed);
-                    const uint hi = atomic_load_explicit(&s_meta[12], memory_order_relaxed);
-                    if (lo >= hi) break;
-                    const uint diff = hi - lo;
-                    const int hb = int(31u - clz(diff));
-                    const int sh = (hb > 7) ? (hb - 7) : 0;
-                    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                        if (constant_cost || step.cost(i) == u_th) {
-                            const uint tag = step.tag(i);
-                            const uint sv = step.state(tag);
-                            if (sv >= lo && sv <= hi) {
-                                atomic_fetch_add_explicit(&hist[(sv - lo) >> uint(sh)], 1u, memory_order_relaxed);
-                            }
-                        }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (tid == 0) {
-                        uint cum = 0u;
-                        const uint need = atomic_load_explicit(&s_meta[13], memory_order_relaxed);
-                        int bstar = 255;
-                        for (int bb = 0; bb < 256; ++bb) {
-                            const uint hv = atomic_load_explicit(&hist[bb], memory_order_relaxed);
-                            if (cum + hv >= need) { bstar = bb; break; }
-                            cum += hv;
-                        }
-                        const uint new_lo = lo + (uint(bstar) << uint(sh));
-                        const uint span_m = (sh == 0) ? 0u : ((1u << uint(sh)) - 1u);
-                        const ulong nh64 = ulong(new_lo) + ulong(span_m);
-                        const uint new_hi = (nh64 > ulong(hi)) ? hi : uint(nh64);
-                        atomic_store_explicit(&s_meta[11], new_lo, memory_order_relaxed);
-                        atomic_store_explicit(&s_meta[12], new_hi, memory_order_relaxed);
-                        atomic_store_explicit(&s_meta[13], need - cum, memory_order_relaxed);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-                const uint s_th = atomic_load_explicit(&s_meta[11], memory_order_relaxed);
-                for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                    if (constant_cost || step.cost(i) == u_th) {
-                        const uint tag = step.tag(i);
-                        const uint sv = step.state(tag);
-                        if (sv < s_th) {
-                            const uint pos = atomic_fetch_add_explicit(&s_meta[7], 1u, memory_order_relaxed);
-                            if (pos < rem_tie) {
-                                cand_u[n_lt + pos] = u_th;
-                                cand_tag[n_lt + pos] = tag;
-                            }
-                        }
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-                for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                    if (constant_cost || step.cost(i) == u_th) {
-                        const uint tag = step.tag(i);
-                        const uint sv = step.state(tag);
-                        if (sv == s_th) {
-                            const uint pos = atomic_fetch_add_explicit(&s_meta[7], 1u, memory_order_relaxed);
-                            if (pos < rem_tie) {
-                                cand_u[n_lt + pos] = u_th;
-                                cand_tag[n_lt + pos] = tag;
-                            }
-                        }
-                    }
-                }
+                atomic_store_explicit(&s_meta[8], min(pos, uint(K_over)), memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            if (tid == 0) {
-                uint tot = n_lt + atomic_load_explicit(&s_meta[7], memory_order_relaxed);
-                if (tot > uint(K_over)) tot = uint(K_over);
-                atomic_store_explicit(&s_meta[8], tot, memory_order_relaxed);
+            for (int slot = tid; slot < Kcur; slot += int(FITQ2_NT)) {
+                uint pos = g_tag[slot];
+                for (int si = 0; si < ns && pos < uint(K_over); ++si) {
+                    const int i = slot * ns + si;
+                    if (constant_cost || step.cost(i) == u_th) {
+                        cand_u[pos] = u_th;
+                        cand_tag[pos++] = step.tag(i);
+                    }
+                }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_device);
         }
 
         // Deterministic deduplication by g = s & maskG (tie-break: smallest s),
