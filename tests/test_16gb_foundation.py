@@ -254,6 +254,30 @@ def test_wide_fp64_to_host_policy(monkeypatch):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (10 * GIB, 64 * GIB))
     assert runner.wide_fp64_to_host(dev, 17408, fp64_matrices=4) is True
 
+    # 80 GiB GPU with 32K width: empty_cache() reclamation keeps FP64 on GPU when cache frees enough HBM
+    cache_state = {"cleared": False}
+
+    def _fake_empty_cache():
+        cache_state["cleared"] = True
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", _fake_empty_cache)
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda _d=None: ((44 * GIB, 80 * GIB) if cache_state["cleared"] else (20 * GIB, 80 * GIB)),
+    )
+    assert runner.wide_fp64_to_host(dev, 32768, fp64_matrices=3) is False
+    assert cache_state["cleared"] is True
+
+    # 80 GiB GPU + tight 22 GiB host RAM: do not punt 28 GiB FP64 Hessian to host when GPU still has >= 20 GiB free
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (26 * GIB, 80 * GIB))
+    monkeypatch.setattr(runner, "available_host_ram_bytes", lambda fallback=None: 22 * GIB)
+    assert runner.wide_fp64_to_host(dev, 32768, fp64_matrices=3) is False
+
+    # Planted-fault control: with ample 128 GiB host RAM and only 26 GiB free on 80 GiB GPU, still offloads to host
+    monkeypatch.setattr(runner, "available_host_ram_bytes", lambda fallback=None: 128 * GIB)
+    assert runner.wide_fp64_to_host(dev, 32768, fp64_matrices=3) is True
+
 
 def test_upstream_tap_host_offload_bit_exact(monkeypatch):
     """UpstreamTap host-RAM C/N accumulation is bit-identical to on-device accumulation."""
