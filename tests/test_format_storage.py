@@ -172,6 +172,48 @@ def test_table_stripe_resume(tmp_path):
         stripes.plan(*args, ranges)
 
 
+def test_checked_digest_reader_failure_with_full_queue_does_not_hang(tmp_path, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from fitq.convert.runtime import stripes
+
+    root = tmp_path / "layers" / "TABLE.parts" / "t.stripes"
+    root.mkdir(parents=True)
+    paths = (root / "s", root / "d")
+    for path in paths:
+        path.write_bytes(bytes(range(32)))
+    ranges = [(0, 8), (8, 16)]
+    key = stripes.plan(root, "t", (16, 2), "int8row", paths, ranges)
+    for i, bounds in enumerate(ranges):
+        stripes.receipt(root, i, bounds, key,
+                        [hashlib.sha256(p.read_bytes()[i*16:i*16+16]).hexdigest() for p in paths])
+    # Planted fault: the last stripe is one byte short, so the reader fails right after queueing its fifth item.
+    paths[1].write_bytes(bytes(range(31)))
+
+    errors = []
+
+    def run():
+        try:
+            stripes.checked_digest(root, key, ranges, paths, (2, 2), 16)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    caller = threading.Thread(target=run, daemon=True)
+
+    def slow_verifier_sha256(*args):
+        # Hold only the verifier thread, so the queue is full when the reader fails.
+        if threading.current_thread() is not caller:
+            time.sleep(0.2)
+        return hashlib.sha256(*args)
+
+    monkeypatch.setattr(stripes, "hashlib", SimpleNamespace(sha256=slow_verifier_sha256))
+    caller.start()
+    caller.join(timeout=10)
+    assert not caller.is_alive(), "checked_digest hung after a reader failure"
+    assert errors == ["truncated table stripe"]
+
+
 def test_full_verification_receipt(tmp_path, monkeypatch):
     import os
     from fitq.format import hash_scan

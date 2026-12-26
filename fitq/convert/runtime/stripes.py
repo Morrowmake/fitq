@@ -82,7 +82,8 @@ def checked_digest(directory, identity, ranges, paths, widths, rows):
                 expected_hex = None
                 while True:
                     item = _q.get()
-                    if item is None:
+                    # A failing reader cannot enqueue None when the queue is full, so check _stop too.
+                    if item is None or _stop.is_set():
                         break
                     kind, payload = item
                     if kind == 0:
