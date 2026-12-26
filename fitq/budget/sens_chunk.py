@@ -73,6 +73,12 @@ class DiskActSpill:
                         raw = chunk.reshape(-1).view(torch.uint8).numpy()
                         fh.write(memoryview(raw))
                         del sl, chunk, raw
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    try:
+                        fh.flush()
+                        os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
         except Exception:
             try:
                 p.unlink(missing_ok=True)
