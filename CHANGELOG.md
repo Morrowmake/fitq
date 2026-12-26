@@ -2,6 +2,27 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.0.1] — 2026-12-26
+
+> **Binary format unchanged:** Every checkpoint created by `2.0.1` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
+
+### Converter Quality Improvements (`+0 B`, Default-ON)
+- **Activation-weighted output-energy row scales (`fitq/convert/trellis.py`, `expert_batch.py`, `rounding_fast.py`):**
+  - After FP32 `s_row` refit, scales each matrix's row scales by `gamma_H = clamp(sqrt(tr(W H W^T) / tr(Q H Q^T)), 1.0, 1.50)` to undo least-squares amplitude shrinkage in calibration activation space `H` while avoiding overshoot on anisotropic high-bit/dense projections. Preserves exact `0`-bit parity across serial, batched two-sided, batched one-sided, and 3D block-diagonal row-sharded dense paths (`FITQ_ENERGY_PRESERVE_SROW=0` opt-out).
+- **Shrink-direction KL pricing in sensitivity (`fitq/budget/fisher_math.py`, `fisher_sens.py`, `looped_hybrid_sens.py`):**
+  - Captures coherent layer-output scale sensitivity `K_l = 0.5 * E[<g, y_layer>^2]` for free inside the existing 1-Backward-Pass Fisher pass (zero extra passes) and projects code curves via the exact combined orthogonal curve `D_l(w) = F_noise * m + K_l * (1 - sqrt(1 - m))^2` when energy-preserving row scales are active (or `F_noise * m(1 - m) + max(K_l, F_noise) * m^2` when `FITQ_ENERGY_PRESERVE_SROW=0`), propagated through both standard and looped-hybrid sensitivity (`FITQ_SHRINK_KL_PRICING=0` opt-out).
+
+### New Models & CLI / Unified-Memory Reliability
+- **`Ling-3.3-flash` (`bailing_moe_v3_vl`) support (PR `#64`, thanks [`@tpurtell`](https://github.com/tpurtell)):** Adds `BailingCSAIndexer` sparse indexer, absorbed `w_kc`/`w_vc` MLA weights, list `layer_group_size`, optional MTP, and declarative `kv_bytes_per_token` while preserving full `Ling-3.2-flash` compatibility.
+- **Pre-download CLI sizing target validation (PR `#57`, thanks [`@linson007`](https://github.com/linson007)):** Validates `--bpw` / `--target-gb` sizing flags before downloading remote Hugging Face checkpoints.
+- **Unified-memory (`128 GiB` GB10 / DGX Spark) huge-layer auto-sizing & sensitivity ergonomics (Issues `#58`–`#63`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser)):**
+  - `#63`: Accounts for shared unified-memory pool (`2×` huge-layer expert footprint), defaults PLE hoist `off`, read-cache drop `on`, stand-in cache `0`, `chunk_rows <= 16`, `bwd_bs = 2`, and `offload_expert_chunk = 24` on `<= 140 GiB` unified-memory huge-layer runs (honoring explicit overrides).
+  - `#60`: Adds `--scratch-dir` (plus `--act-spill-dir` / `FITQ_ACT_SPILL_DIR` and `--hout-carry-dir` / `FITQ_HOUT_CARRY_DIR`) so ephemeral `.act_spill` and `.fisher_hout_carry` scratch can reside on local NVMe separately from `--out`.
+  - `#61`: Aligns single-node `fisher_sens` / `fisher_hout` checkpoint resume signatures to content hashes (`model_sha256`, `text_sha256`, `rows_sha256`) so multi-day runs can migrate cleanly across storage tiers.
+  - `#58`, `#59`, `#62`: Reports global total chunk counts (`5/16`) on resumed runs, includes triggering linear module names in `fisher_hout` spike-clamp warnings, and emits a startup warning on Linux when huge-layer paths sit on FUSE/SSHFS.
+- **Multi-GPU striped base-Gram reduction determinism (`fitq/convert/runtime/capshard.py`):** Persists the requested stripe target (`req_stripes`) in `meta.json` alongside `n_stripes` so all workers always compute identical stripe boundaries even when `_triu_stripe_plan` produces fewer stripes than requested.
+- **CPU-only CI reliability:** Fixes `11` pre-existing `torch+cpu` unit test failures so GitHub Actions `FITQ CPU Checks` passes cleanly on CPU-only runners.
+
 ## [2.0.0] — 2026-12-24
 
 ### FITQ 2.0 Format & Conformance (`FORMAT.md`, `check_spec_20.py`, `reader2/`, `vectors_v2/`)

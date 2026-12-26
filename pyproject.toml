@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fitq"
-version = "2.0.0"
+version = "2.0.1"
 description = "FITQ 2.0 open trellis weight-compression format and CUDA/ROCm/Metal converter with sensitivity allocation, personalization, and +0 B healing"
 readme = "README.md"
 license = {text = "Apache-2.0"}

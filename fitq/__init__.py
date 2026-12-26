@@ -20,7 +20,7 @@ os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
 # in 1-backward-pass Fisher sensitivity produces bit-exact results across 1/2/4/8 GPUs.
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 
 def load(*args, **kwargs):
