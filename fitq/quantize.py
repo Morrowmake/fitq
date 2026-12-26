@@ -728,6 +728,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         except ValueError as e:
             raise QuantizeError(f"--max-host-ram: {e}") from None
     offload_argv: list[str] = []
+    if getattr(a, "scratch_dir", None):
+        opts["scratch_dir"] = str(a.scratch_dir)
     if offload_mode != "auto":
         offload_argv += ["--offload-experts", offload_mode]
     if offload_chunk is not None:
@@ -1501,6 +1503,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--width-map", default=None, help=H("Explicit mixed-width map JSON (from 'fitq plan --write-map')"))
     g_adv.add_argument("--hout", default=None, help=H("Precomputed H_out statistics dir (skips hout stage)"))
     g_adv.add_argument("--work", default=None, help=H("Work directory (default: <out>.work)"))
+    g_adv.add_argument("--scratch-dir", default=None, metavar="DIR", help=H("Local scratch directory for ephemeral sensitivity/H_out spill & carry files"))
     g_adv.add_argument("--keep-work", action="store_true", help=H("Keep work directory after verified completion"))
     g_adv.add_argument("--low-disk-noresume", dest="low_disk", action="store_true",
                        help=H("Save disk by deleting copied layer checkpoints. An interrupted final assembly may require a restart."))

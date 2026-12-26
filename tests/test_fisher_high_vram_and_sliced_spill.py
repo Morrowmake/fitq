@@ -300,15 +300,15 @@ def test_high_vram_96gb_and_80gb_glm53_flash_and_huge_moe_defaults(tmp_path: Pat
         huge_layer_vram=True, vram_total_bytes=96 * gib, avail_host_ram_bytes=256 * gib, unified_override=False,
     ) is True
 
-    # 128 GiB unified-memory GB10 remains 100% unchanged.
+    # 128 GiB unified-memory GB10 caps huge-layer chunk_rows to 16 (OOM-safe shared pool).
     use_gb, cr_gb = choose_spill_chunk_rows(
         B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148,
         compact_history=False, huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=1,
-        ram_chunk_rows=4, bwd_bs=4, spill_parent=tmp_path,
+        ram_chunk_rows=4, bwd_bs=2, spill_parent=tmp_path,
         vram_total_bytes=128 * gib, disk_free_override=1500 * gib,
         avail_host_ram_bytes=128 * gib, unified_override=True, max_layer_bytes=26 * gib,
     )
-    assert (use_gb, cr_gb) == (True, 64)
+    assert (use_gb, cr_gb) == (True, 16)
     assert should_stage_g_cur_on_cpu(
         dev=dev_cuda, chunk_rows=cr_gb, S=2048, n_probes=4, carry_w=22148, elem_b=2,
         huge_layer_vram=True, vram_total_bytes=128 * gib, avail_host_ram_bytes=128 * gib, unified_override=True,

@@ -837,6 +837,8 @@ def build_personal_calibration_stages(
             cmd.append("--single-node")
         if opts.get("model_settings"):
             cmd += ["--model-settings", str(opts["model_settings"])]
+        if (not uses_looped_hybrid) and opts.get("scratch_dir"):
+            cmd += ["--scratch-dir", str(opts["scratch_dir"])]
         if extra:
             cmd += list(extra)
         return cmd + list(offload_argv)

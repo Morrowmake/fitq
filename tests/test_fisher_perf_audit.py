@@ -1545,11 +1545,12 @@ def test_choose_fisher_bwd_bs_all_hardware_tiers_and_gb10_unified(monkeypatch):
     assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=80 << 30, unified_override=False) == 4
     assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=96 << 30, unified_override=False) == 8
 
-    # Unified-memory workstation (e.g. 128 GB GB10): never double-counts host+GPU, deducts 1 layer footprint
+    # Unified-memory workstation (e.g. 128 GB GB10): never double-counts host+GPU, deducts 2x huge-layer footprint
+    # (clean + stand-in experts resident simultaneously) and reserves shared-pool headroom for G_cur/autograd.
     assert choose_fisher_bwd_bs(
         dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, max_layer_bytes=ds_layer_b,
         vram_total_bytes=128 << 30, avail_host_ram_bytes=100 << 30, unified_override=True,
-    ) == 4
+    ) == 2
     assert choose_fisher_bwd_bs(
         dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, max_layer_bytes=ds_layer_b,
         vram_total_bytes=64 << 30, avail_host_ram_bytes=50 << 30, unified_override=True,
@@ -1557,6 +1558,14 @@ def test_choose_fisher_bwd_bs_all_hardware_tiers_and_gb10_unified(monkeypatch):
     assert choose_fisher_bwd_bs(
         dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, max_layer_bytes=ds_layer_b,
         vram_total_bytes=128 << 30, avail_host_ram_bytes=124 << 30, unified_override=True,
+    ) == 2
+    assert choose_fisher_bwd_bs(
+        dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, max_layer_bytes=ds_layer_b,
+        vram_total_bytes=192 << 30, avail_host_ram_bytes=180 << 30, unified_override=True,
+    ) == 4
+    assert choose_fisher_bwd_bs(
+        dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, max_layer_bytes=ds_layer_b,
+        vram_total_bytes=256 << 30, avail_host_ram_bytes=240 << 30, unified_override=True,
     ) == 8
 
     # Explicit env override wins cleanly
@@ -1785,14 +1794,14 @@ def test_gcur_cpu_policy_and_dynamic_spill_chunk_sizing_all_tiers(tmp_path: Path
     )
     assert use_sp_tr is True and cr_tr == 8
 
-    # Unified-memory workstation (128 GiB GB10, 1 shard, 26 GiB layer deducted -> 25% of 102 GiB = 25.5 GiB -> 64 rows!)
+    # Unified-memory workstation (128 GiB GB10, 1 shard, 2x 26 GiB layer deducted + <=140 GiB cap -> 16 rows OOM-safe!)
     use_sp_gb, cr_gb = choose_spill_chunk_rows(
         B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
-        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=1, ram_chunk_rows=4, bwd_bs=4,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=1, ram_chunk_rows=4, bwd_bs=2,
         spill_parent=tmp_path, vram_total_bytes=128 << 30, disk_free_override=1400 << 30,
         avail_host_ram_bytes=128 << 30, unified_override=True, max_layer_bytes=26 << 30,
     )
-    assert (use_sp_gb, cr_gb) == (True, 64)
+    assert (use_sp_gb, cr_gb) == (True, 16)
 
     # Explicit FITQ_FISHER_GCUR_CPU=0 reverts to 15%/8 GiB VRAM G_cur cap (<= 16 rows)
     monkeypatch.setenv("FITQ_FISHER_GCUR_CPU", "0")

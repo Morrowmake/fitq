@@ -9,6 +9,62 @@ import types
 
 import torch
 
+_UNIFIED_TIGHT_RAM_BYTES = 140 << 30
+
+
+def _resolve_unified_pool_bytes(
+    dev: torch.device | None,
+    *,
+    vram_total_bytes: int | None = None,
+    avail_host_ram_bytes: int | None = None,
+    max_host_ram_bytes: int | None = None,
+    sh_num: int = 1,
+    unified_override: bool | None = None,
+    use_sysconf_fallback: bool = False,
+) -> tuple[bool, int | None, int | None]:
+    """Return ``(is_unified, vram_total_bytes, unified_pool_bytes_per_shard)``."""
+    vram_tot = vram_total_bytes
+    if vram_tot is None and dev is not None and dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+        except Exception:
+            vram_tot = None
+    is_uni = unified_override
+    if is_uni is None:
+        if dev is not None and dev.type == "cuda":
+            try:
+                from fitq.convert.runtime.compat import is_unified_memory_device
+
+                is_uni = bool(is_unified_memory_device(dev))
+            except Exception:
+                is_uni = False
+        else:
+            is_uni = False
+    if not is_uni:
+        return False, vram_tot, None
+    host_avail = avail_host_ram_bytes
+    if host_avail is None:
+        from fitq.convert.runtime.compat import unified_available_bytes
+
+        host_avail = unified_available_bytes()
+    if host_avail is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        host_avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=use_sysconf_fallback)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        cap_b = int(max_host_ram_bytes)
+        host_avail = cap_b if host_avail is None else min(int(host_avail), cap_b)
+    per_sh_host = (int(host_avail) // max(1, int(sh_num))) if (host_avail is not None and int(host_avail) > 0) else None
+    if vram_tot is not None and vram_tot > 0 and per_sh_host is not None:
+        pool_b: int | None = min(int(vram_tot), per_sh_host)
+    elif per_sh_host is not None:
+        pool_b = per_sh_host
+    elif vram_tot is not None and vram_tot > 0:
+        pool_b = int(vram_tot)
+    else:
+        pool_b = None
+    return True, vram_tot, pool_b
+
 
 def release_layer_mod(arch, layer_mod) -> None:
     """Break bound-method reference cycles and drop shared-expert mmap storage so OS/VRAM reclaim immediately."""
@@ -121,38 +177,32 @@ def choose_fisher_bwd_bs(
             pass
     if dev.type != "cuda":
         return 2
-    vram_tot = vram_total_bytes
-    if vram_tot is None and torch.cuda.is_available():
-        try:
-            vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
-        except Exception:
-            vram_tot = None
-    is_uni = unified_override
-    if is_uni is None:
-        try:
-            from fitq.convert.runtime.compat import is_unified_memory_device
-
-            is_uni = bool(is_unified_memory_device(dev))
-        except Exception:
-            is_uni = False
+    is_uni, vram_tot, uni_pool_b = _resolve_unified_pool_bytes(
+        dev,
+        vram_total_bytes=vram_total_bytes,
+        avail_host_ram_bytes=avail_host_ram_bytes,
+        sh_num=sh_num,
+        unified_override=unified_override,
+    )
     eff_mem_b = vram_tot
-    if is_uni:
-        host_avail = avail_host_ram_bytes
-        if host_avail is None:   # the batch lives on the GPU, which a container's memory limit does not bound
-            from fitq.convert.runtime.compat import unified_available_bytes
-
-            host_avail = unified_available_bytes()
-        if host_avail is None:
-            from fitq.convert.runner import available_host_ram_bytes
-
-            host_avail = available_host_ram_bytes(fallback=None)
-        if host_avail is not None and host_avail > 0:
-            per_sh_host = int(host_avail) // max(1, int(sh_num))
-            eff_mem_b = min(int(vram_tot), per_sh_host) if (vram_tot and vram_tot > 0) else per_sh_host
-            eff_mem_b = max(0, eff_mem_b - int(max_layer_bytes))
+    if is_uni and uni_pool_b is not None:
+        # Huge layers hold clean offloaded experts and quantized stand-ins simultaneously (2x max_layer_bytes).
+        layer_mult = 2 if huge_layer_vram else 1
+        eff_mem_b = max(0, int(uni_pool_b) - layer_mult * int(max_layer_bytes))
     wide_or_huge = bool(huge_layer_vram or int(carry_w) > 16384)
-    if eff_mem_b is None or eff_mem_b <= 0:
+    if eff_mem_b is None:
         return 2 if wide_or_huge else (4 if int(S) >= 1024 else 2)
+    if eff_mem_b <= 0:
+        return 1
+    if is_uni and huge_layer_vram and int(max_layer_bytes) > (16 << 30):
+        # Shared unified pool must also hold GPU G_cur, expert captures, hout_acc, and allocator headroom.
+        if eff_mem_b >= (140 << 30):
+            return 8
+        if eff_mem_b >= (80 << 30):
+            return 4
+        if eff_mem_b >= (30 << 30):
+            return 2
+        return 1
     if wide_or_huge:
         if eff_mem_b >= (92 << 30):
             return 8
@@ -166,6 +216,52 @@ def choose_fisher_bwd_bs(
     if eff_mem_b >= (22 << 30):
         return 4 if (int(S) >= 1024 and not is_uni) else 2
     return 1 if int(S) >= 2048 else 2
+
+
+def choose_offload_expert_chunk(
+    *,
+    explicit_chunk: int | None = None,
+    dev: torch.device,
+    huge_layer_vram: bool,
+    n_experts: int,
+    max_layer_bytes: int = 0,
+    sh_num: int = 1,
+    vram_total_bytes: int | None = None,
+    avail_host_ram_bytes: int | None = None,
+    unified_override: bool | None = None,
+) -> int | None:
+    """Choose a unified-memory-safe expert streaming chunk size for huge-layer MoE sensitivity.
+
+    Returns ``explicit_chunk`` unchanged when provided, and ``None`` (preserving adapter/default 48-expert
+    streaming) on discrete GPUs, non-huge models, or roomy (> 140 GiB) unified-memory hosts. On <= 140 GiB
+    unified-memory devices (e.g. 128 GiB GB10) with huge layers, accounts for clean + stand-in expert
+    residency in the shared pool and caps streamed chunks (e.g. 24 experts on 384-expert 25 GiB layers).
+    """
+    if explicit_chunk is not None:
+        return max(1, int(explicit_chunk))
+    if not huge_layer_vram or dev.type != "cuda" or int(n_experts) <= 0:
+        return None
+    is_uni, _vram_tot, uni_pool_b = _resolve_unified_pool_bytes(
+        dev,
+        vram_total_bytes=vram_total_bytes,
+        avail_host_ram_bytes=avail_host_ram_bytes,
+        sh_num=sh_num,
+        unified_override=unified_override,
+    )
+    if not is_uni:
+        return None
+    if uni_pool_b is not None and int(uni_pool_b) > _UNIFIED_TIGHT_RAM_BYTES:
+        return None
+    E = int(n_experts)
+    if uni_pool_b is None or int(max_layer_bytes) <= 0:
+        return min(E, 24)
+    usable_uni = max(0, int(uni_pool_b) - 2 * int(max_layer_bytes))
+    per_exp_b = max(1, int(max_layer_bytes) // E)
+    chunk_budget_b = min(2 << 30, int(usable_uni * 0.03))
+    raw = max(1, min(E, 24, int(chunk_budget_b // per_exp_b)))
+    if raw >= 8 and raw < E:
+        raw = (raw // 8) * 8
+    return max(1, raw)
 
 
 @contextlib.contextmanager
@@ -279,6 +375,8 @@ def choose_fisher_ple_hoist(
     max_host_ram_bytes: int | None = None,
     avail_host_ram_bytes: int | None = None,
     unified_override: bool | None = None,
+    huge_layer_vram: bool = False,
+    vram_total_bytes: int | None = None,
 ) -> tuple[str, int | None]:
     """Choose host-table PLE/Engram preload scope for ``fisher_sens`` (``'none'|'shard'|'chunk'|'off'``).
 
@@ -343,6 +441,20 @@ def choose_fisher_ple_hoist(
         return "shard", budget_b
     if raw_env == "chunk":
         return "chunk", budget_b
+    if is_uni and huge_layer_vram:
+        vram_tot = vram_total_bytes
+        if vram_tot is None and dev.type == "cuda" and torch.cuda.is_available():
+            try:
+                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+            except Exception:
+                vram_tot = None
+        uni_ram_b = (
+            min(int(vram_tot), int(cap_b))
+            if (vram_tot is not None and vram_tot > 0 and cap_b is not None and cap_b > 0)
+            else (int(cap_b) if (cap_b is not None and cap_b > 0) else (int(vram_tot) if (vram_tot is not None and vram_tot > 0) else None))
+        )
+        if uni_ram_b is None or uni_ram_b <= _UNIFIED_TIGHT_RAM_BYTES:
+            return "off", max_host_ram_bytes
     if est_bytes_per_row is not None and (est_bytes_per_row * int(n_rem_rows)) <= int(budget_b):
         return "shard", budget_b
     return "chunk", budget_b
@@ -454,12 +566,18 @@ def should_drop_fisher_read_cache(
     *,
     max_host_ram_bytes: int | None = None,
     avail_host_ram_bytes: int | None = None,
+    dev: torch.device | None = None,
+    huge_layer_vram: bool = False,
+    vram_total_bytes: int | None = None,
+    unified_override: bool | None = None,
 ) -> bool:
     """Decide whether ``fisher_sens`` should issue ``POSIX_FADV_DONTNEED`` after safetensors reads.
 
     Evicting whole safetensors shards from the OS page cache is counterproductive whenever:
       - ``--expert-source mmap`` shares routed experts through the OS page cache across GPUs/chunks;
-      - host-side memmapped tables (PLE / Engram) reside inside the same checkpoint shards; or
+      - host-side memmapped tables (PLE / Engram) reside inside the same checkpoint shards (except on
+        tight ``<= 140 GiB`` unified-memory GPUs with ``huge_layer_vram=True``, where keeping multi-100 GiB
+        decoder shards cached starves shared CUDA unified memory while mmapped shards remain exempt); or
       - the checkpoint fits comfortably inside available host RAM (``<= 50%``), since multi-chunk
         forward+backward sweeps re-read every layer ``2 * n_chunks`` times across all shards.
     Tight-RAM runs on massive non-mmap checkpoints (``> 50%`` of available RAM) keep eviction enabled.
@@ -471,6 +589,17 @@ def should_drop_fisher_read_cache(
         return True
     if getattr(arch, "expert_source", "copy") == "mmap":
         return False
+    if huge_layer_vram and (dev is not None or unified_override is not None):
+        is_uni, _vt, uni_pool_b = _resolve_unified_pool_bytes(
+            dev,
+            vram_total_bytes=vram_total_bytes,
+            avail_host_ram_bytes=avail_host_ram_bytes,
+            max_host_ram_bytes=max_host_ram_bytes,
+            unified_override=unified_override,
+            use_sysconf_fallback=True,
+        )
+        if is_uni and (uni_pool_b is None or int(uni_pool_b) <= _UNIFIED_TIGHT_RAM_BYTES):
+            return True
     if getattr(arch, "ple_layers", None) or getattr(arch, "engram_layout", None) is not None:
         return False
     ck = getattr(arch, "ck", None)

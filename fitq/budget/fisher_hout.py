@@ -281,13 +281,14 @@ class FisherHoutAccumulator:
         max_host_ram_bytes: int | None = None,
         persist_carry: bool | None = None,
         huge_layer_vram: bool = False,
+        carry_dir: Path | str | None = None,
     ) -> None:
         if sums not in SUM_MODES:
             raise FisherSensitivityError(f"--hout-sums must be one of {SUM_MODES}, got {sums!r}")
         if int(n_probes) < 1:
             raise FisherSensitivityError(f"fused hout requires probes >= 1, got {n_probes!r}")
         self.out_dir = Path(out_dir)
-        self.carry_dir = self.out_dir / ".fisher_hout_carry"
+        self.carry_dir = Path(carry_dir) if carry_dir is not None else (self.out_dir / ".fisher_hout_carry")
         self.arch = arch
         self.model_identity = arch.identity()
         self.n_layers = int(arch.n_layers)
@@ -333,7 +334,9 @@ class FisherHoutAccumulator:
         self._cur_ran_nograd: set[str] = set()
         self._mb_energies: dict[int, dict[str, list[float]]] = {}
         self._layer_spikes: dict[int, dict[str, Any]] = {}
-        self._cur_chunk_spikes: dict[str, Any] = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set()}
+        self._cur_chunk_spikes: dict[str, Any] = {
+            "clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set(), "linear_counts": {},
+        }
         self._cur_pending_e: dict[str, list[torch.Tensor]] = {}
         self._mem_carry_budget: int = _resolve_carry_ram_budget_bytes(
             self.sh_num, max_host_ram_bytes=max_host_ram_bytes,
@@ -354,13 +357,13 @@ class FisherHoutAccumulator:
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
     def ckpt_signature(self) -> dict[str, Any]:
-        """Immutable signature embedded inside ``fisher_sens`` chunk checkpoints."""
+        """Immutable content-based signature embedded inside ``fisher_sens`` chunk checkpoints."""
         return {
-            "out_dir": str(self.out_dir.resolve()),
             "sums": self.sums,
             "width_map_sha256": self.wm_sha,
             "n_probes": self.n_probes,
             "spike_cap": self.spike_cap,
+            "rows_sha256": self.shard_rows_sha,
         }
 
     def restore_from_ckpt(self, done_rows: int, ckpt_extra: dict[str, Any] | None) -> None:
@@ -417,6 +420,11 @@ class FisherHoutAccumulator:
                     "clamped": int(v.get("clamped", 0)),
                     "total": int(v.get("total", 0)),
                     "max_ratio": float(v.get("max_ratio", 0.0)),
+                    "linears": {
+                        str(ln): int(cnt)
+                        for ln, cnt in (v.get("linears") or {}).items()
+                        if isinstance(v.get("linears"), dict)
+                    },
                 }
                 for li_s, v in raw_sp.items() if isinstance(v, dict)
             }
@@ -439,7 +447,7 @@ class FisherHoutAccumulator:
         ]
         self._cur_layer, self._cur_linears, self._cur_names = li, lin, [n for n, _ in lin]
         self._cur_dense, self._cur_ran_grad, self._cur_ran_nograd = {}, set(), set()
-        self._cur_chunk_spikes = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set()}
+        self._cur_chunk_spikes = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set(), "linear_counts": {}}
         self._cur_pending_e = {}
 
     def _flush_pending_energies(self, li: int, names: list[str] | None = None) -> None:
@@ -543,6 +551,8 @@ class FisherHoutAccumulator:
                                             sp_rec["clamped"] += 1
                                             sp_rec["max_ratio"] = max(sp_rec["max_ratio"], e_tok / med)
                                             sp_rec["linears"].add(loc_name)
+                                            lc = sp_rec["linear_counts"]
+                                            lc[loc_name] = int(lc.get(loc_name, 0)) + 1
                                     hist.append(e_tok)
                         syrk_add_inplace(acc, g2, sums)
 
@@ -622,17 +632,27 @@ class FisherHoutAccumulator:
         sp_chunk = self._cur_chunk_spikes
         self._cur_layer, self._cur_linears, self._cur_names, self._cur_dense = None, [], [], {}
         self._cur_ran_grad, self._cur_ran_nograd = set(), set()
-        self._cur_chunk_spikes = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set()}
+        self._cur_chunk_spikes = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set(), "linear_counts": {}}
         if sp_chunk["total"] > 0:
-            ls_rec = self._layer_spikes.setdefault(li, {"clamped": 0, "total": 0, "max_ratio": 0.0})
+            ls_rec = self._layer_spikes.setdefault(li, {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": {}})
             ls_rec["clamped"] += int(sp_chunk["clamped"])
             ls_rec["total"] += int(sp_chunk["total"])
             ls_rec["max_ratio"] = max(float(ls_rec["max_ratio"]), float(sp_chunk["max_ratio"]))
+            lin_counts_acc = ls_rec.setdefault("linears", {})
+            for ln, cnt in (sp_chunk.get("linear_counts") or {}).items():
+                lin_counts_acc[ln] = int(lin_counts_acc.get(ln, 0)) + int(cnt)
             if sp_chunk["clamped"] > 0:
+                lin_names = sorted(sp_chunk["linears"])
+                max_show = 6
+                if len(lin_names) > max_show:
+                    lin_desc = ", ".join(lin_names[:max_show]) + f", ... (+{len(lin_names) - max_show} more)"
+                else:
+                    lin_desc = ", ".join(lin_names)
+                lin_sfx = f": {lin_desc}" if lin_desc else ""
                 print(
                     f"[fitq fisher_hout] WARNING: L{li:02d} clamped {sp_chunk['clamped']}/{sp_chunk['total']} "
                     f"catastrophic microbatch spike(s) > {self.spike_cap:.1f}x median "
-                    f"(max {sp_chunk['max_ratio']:.1f}x across {len(sp_chunk['linears'])} linear(s))",
+                    f"(max {sp_chunk['max_ratio']:.1f}x across {len(lin_names)} linear(s){lin_sfx})",
                     flush=True,
                 )
 
@@ -679,7 +699,10 @@ class FisherHoutAccumulator:
             "hout_mb_energies": {
                 str(li): {k: list(vs) for k, vs in d.items()} for li, d in sorted(self._mb_energies.items())
             },
-            "hout_layer_spikes": {str(li): dict(v) for li, v in sorted(self._layer_spikes.items())},
+            "hout_layer_spikes": {
+                str(li): {**v, "linears": dict(v.get("linears") or {})}
+                for li, v in sorted(self._layer_spikes.items())
+            },
         }
 
     def commit_chunk_after_ckpt(self) -> None:
@@ -740,12 +763,19 @@ class FisherHoutAccumulator:
         tot_clamped = sum(int(v["clamped"]) for v in self._layer_spikes.values())
         tot_checked = sum(int(v["total"]) for v in self._layer_spikes.values())
         max_sp_ratio = max((float(v["max_ratio"]) for v in self._layer_spikes.values()), default=0.0)
-        spike_guard_meta = {
+        clamped_linears = {
+            f"L{li:02d}": dict(sorted((v.get("linears") or {}).items()))
+            for li, v in sorted(self._layer_spikes.items())
+            if int(v.get("clamped", 0)) > 0 and v.get("linears")
+        }
+        spike_guard_meta: dict[str, Any] = {
             "cap_mult": self.spike_cap,
             "clamped_microbatches": tot_clamped,
             "total_microbatches": tot_checked,
             "max_ratio": round(max_sp_ratio, 2),
         }
+        if clamped_linears:
+            spike_guard_meta["clamped_linears"] = clamped_linears
         if tot_clamped > 0:
             n_sp_layers = sum(1 for v in self._layer_spikes.values() if int(v["clamped"]) > 0)
             print(
@@ -1076,12 +1106,24 @@ def merge_fisher_hout_shards(
     }
     sg_list = [m.get("spike_guard") for _, m in pairs if isinstance(m.get("spike_guard"), dict)]
     if sg_list:
-        man_out["spike_guard"] = {
+        merged_lin: dict[str, dict[str, int]] = {}
+        for s in sg_list:
+            cl = s.get("clamped_linears")
+            if isinstance(cl, dict):
+                for l_k, l_map in cl.items():
+                    if isinstance(l_map, dict):
+                        dst = merged_lin.setdefault(str(l_k), {})
+                        for ln, cnt in l_map.items():
+                            dst[str(ln)] = int(dst.get(str(ln), 0)) + int(cnt)
+        sg_merged: dict[str, Any] = {
             "cap_mult": float(sg_list[0].get("cap_mult", DEFAULT_HOUT_SPIKE_CAP)),
             "clamped_microbatches": sum(int(s.get("clamped_microbatches", 0)) for s in sg_list),
             "total_microbatches": sum(int(s.get("total_microbatches", 0)) for s in sg_list),
             "max_ratio": round(max((float(s.get("max_ratio", 0.0)) for s in sg_list), default=0.0), 2),
         }
+        if merged_lin:
+            sg_merged["clamped_linears"] = {k: dict(sorted(v.items())) for k, v in sorted(merged_lin.items())}
+        man_out["spike_guard"] = sg_merged
     for opt in ("kl_mask_sha256", "valid_mask_sha256", "width_map_sha256"):
         if ref.get(opt) is not None:
             sig[opt] = man_out[opt] = ref[opt]
@@ -1153,11 +1195,14 @@ def resolve_multigpu_hout_staging_root(
 
 
 def add_fisher_hout_cli_args(parser: argparse.ArgumentParser) -> None:
-    """Register ``--emit-hout`` / ``--hout-sums`` / ``--hout-width-map`` / ``--prune-hout-shards`` on ``fisher_sens`` CLI."""
+    """Register fused ``H_out`` and local scratch override flags on the ``fisher_sens`` CLI."""
     parser.add_argument("--emit-hout", default=None, metavar="DIR", help="Emit fused H_out matrices into DIR during backward")
     parser.add_argument("--hout-sums", default=DEFAULT_HOUT_SUMS, choices=list(SUM_MODES), help="Fused H_out Gram arithmetic")
     parser.add_argument("--hout-width-map", default=None, metavar="FILE", help="Optional width-map JSON to skip exact/plain8 H_out")
     parser.add_argument("--prune-hout-shards", action="store_true", help="Unlink per-shard H_out layer files after atomic fsynced merge")
+    parser.add_argument("--scratch-dir", default=None, metavar="DIR", help="Local scratch dir for ephemeral .act_spill and .fisher_hout_carry")
+    parser.add_argument("--act-spill-dir", default=None, metavar="DIR", help="Override dir for .act_spill_* (overrides FITQ_ACT_SPILL_DIR and --scratch-dir)")
+    parser.add_argument("--hout-carry-dir", default=None, metavar="DIR", help="Override dir for .fisher_hout_carry (overrides FITQ_HOUT_CARRY_DIR and --scratch-dir)")
 
 
 def configure_multigpu_hout(a: argparse.Namespace, shards: list[dict], merge_argv: list[str]) -> None:

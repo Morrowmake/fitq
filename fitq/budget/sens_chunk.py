@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sys
 from typing import Any
 
 import numpy as np
@@ -18,6 +19,7 @@ CHUNK_CKPT_SCHEMA = "fitq-fisher-chunk-ckpt/1"
 _HIGH_VRAM_DISCRETE_BYTES = 80 << 30
 _HIGH_VRAM_GCUR_GPU_CAP_BYTES = 12 << 30
 _DEFAULT_ACT_SPILL_SLICE_BYTES = 256 << 20
+_UNIFIED_TIGHT_RAM_BYTES = 140 << 30
 
 
 def _readinto_full(fh, mv: memoryview) -> int:
@@ -322,6 +324,13 @@ def choose_spill_chunk_rows(
     h_cur_per_row_b = max(1, int(S) * max(1, int(carry_w)) * max(1, int(elem_b)))
     sh_n = max(1, int(sh_num))
 
+    raw_avail_ram = (
+        _resolve_avail_host_ram(
+            avail_host_ram_bytes=avail_host_ram_bytes,
+            max_host_ram_bytes=None,
+        )
+        if is_cuda else None
+    )
     avail_ram = (
         _resolve_avail_host_ram(
             avail_host_ram_bytes=avail_host_ram_bytes,
@@ -359,8 +368,20 @@ def choose_spill_chunk_rows(
     if is_cuda and target > 1 and not prefer_gpu_gcur:
         if avail_ram is not None and avail_ram > 0:
             if is_uni:
-                usable_uni = max(0, min(int(avail_ram), int(vram_tot or avail_ram)) - int(max_layer_bytes))
-                g_ram_budget = int(usable_uni * 0.25)
+                if huge_layer_vram:
+                    base_uni = int(raw_avail_ram) if (raw_avail_ram is not None and raw_avail_ram > 0) else int(avail_ram)
+                    phys_uni = min(base_uni, int(vram_tot)) if (vram_tot is not None and vram_tot > 0) else base_uni
+                    # Unified pool holds both clean offloaded experts and stand-in experts simultaneously (2x layer).
+                    usable_uni = max(0, phys_uni - 2 * int(max_layer_bytes))
+                    g_ram_budget = int(usable_uni * 0.10)
+                    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+                        cap_budget = int(max(0, int(max_host_ram_bytes) - int(max_layer_bytes)) * 0.25)
+                        g_ram_budget = min(g_ram_budget, cap_budget)
+                    if phys_uni <= _UNIFIED_TIGHT_RAM_BYTES:
+                        target = min(target, 16)
+                else:
+                    usable_uni = max(0, min(int(avail_ram), int(vram_tot or avail_ram)) - int(max_layer_bytes))
+                    g_ram_budget = int(usable_uni * 0.25)
             else:
                 # Reserve >= 70% of available RAM for shared experts, dense stand-in cache, and OS cache.
                 g_ram_budget = int(avail_ram * 0.30)
@@ -446,11 +467,15 @@ def build_chunk_ckpt_signature(
     has_head: bool,
     emit_hout_sig: dict[str, Any] | None = None,
     split_meta: dict[str, Any] | None = None,
+    content_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Immutable run signature verified strictly before resuming any per-chunk checkpoint.
 
-    ``split_meta`` (runs on several machines): model and text are identified by content instead of by path, so that
-    another machine can resume, and the batch sizes must be those of the finished chunks.
+    When ``content_meta`` (``model_sha256`` / ``text_sha256``) or ``split_meta`` is supplied, model,
+    text, and fused ``H_out`` outputs are identified by content hash rather than resolved paths so
+    in-progress runs can resume cleanly after migrating across storage tiers (e.g. SSHFS -> NVMe)
+    while still strictly refusing any changed model, tokens, masks, or options. ``split_meta``
+    (multi-machine runs) additionally pins per-shard batch sizes.
     """
     sig: dict[str, Any] = {
         "schema": CHUNK_CKPT_SCHEMA,
@@ -480,6 +505,13 @@ def build_chunk_ckpt_signature(
     if split_meta is not None:
         del sig["model"], sig["text_path"]
         sig.update({k: v for k, v in split_meta.items() if k != "shards_here"})
+        if emit_hout_sig is not None:
+            sig["emit_hout"] = {k: v for k, v in emit_hout_sig.items() if k != "out_dir"}
+    elif content_meta is not None:
+        del sig["model"], sig["text_path"]
+        for k in ("model_sha256", "text_sha256"):
+            if k in content_meta:
+                sig[k] = content_meta[k]
         if emit_hout_sig is not None:
             sig["emit_hout"] = {k: v for k, v in emit_hout_sig.items() if k != "out_dir"}
     return sig
@@ -618,12 +650,16 @@ def fisher_standin_cache_budget_bytes(
     is_looped: bool = False,
     huge_layer_vram: bool = False,
     avail_host_ram_bytes: int | None = None,
+    dev: torch.device | None = None,
+    vram_total_bytes: int | None = None,
+    unified_override: bool | None = None,
 ) -> int:
     """Compute safe per-shard CPU cache budget for reusable Fisher stand-in weights (bytes).
 
     Deducts active host-RAM commitments (CPU-staged ``G_cur`` + shared-expert ``/dev/shm`` blobs) before
-    sizing, and skips caching non-expert stand-ins on non-looped huge-MoE runs with ``<= 2`` chunks
-    (where duplicating 40 layers of dense stand-ins across N shards burns ~40-47 GiB RAM to save < 10s).
+    sizing, skips caching non-expert stand-ins on non-looped huge-MoE runs with ``<= 2`` chunks
+    (where duplicating 40 layers of dense stand-ins across N shards burns ~40-47 GiB RAM to save < 10s),
+    and disables caching on tight ``<= 140 GiB`` unified-memory GPUs with ``huge_layer_vram=True``.
     """
     env_raw = os.environ.get("FITQ_FISHER_STANDIN_CACHE_GIB")
     if env_raw is not None and env_raw.strip() != "":
@@ -641,6 +677,23 @@ def fisher_standin_cache_budget_bytes(
     if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
         cap_b = int(max_host_ram_bytes)
         headroom = cap_b if headroom is None else min(int(headroom), cap_b)
+    if huge_layer_vram and (dev is not None or unified_override is not None):
+        vram_tot, is_uni = _resolve_vram_and_unified(
+            dev if dev is not None else torch.device("cpu"),
+            vram_total_bytes=vram_total_bytes,
+            unified_override=unified_override,
+        )
+        if is_uni:
+            if vram_tot is not None and vram_tot > 0 and headroom is not None and headroom > 0:
+                uni_ram_b: int | None = min(int(vram_tot), int(headroom))
+            elif headroom is not None and headroom > 0:
+                uni_ram_b = int(headroom)
+            elif vram_tot is not None and vram_tot > 0:
+                uni_ram_b = int(vram_tot)
+            else:
+                uni_ram_b = None
+            if uni_ram_b is None or uni_ram_b <= _UNIFIED_TIGHT_RAM_BYTES:
+                return 0
     if headroom is None:
         return 4 << 30
     headroom = max(0, int(headroom) - max(0, int(reserved_host_bytes)))
@@ -648,3 +701,251 @@ def fisher_standin_cache_budget_bytes(
         return 0
     per_shard = int((headroom * 0.20) // max(1, int(num_shards)))
     return min(per_shard, 12 << 30)
+
+
+def choose_fisher_chunk_and_batch(
+    *,
+    B: int,
+    S: int,
+    A: int,
+    n_probes: int,
+    carry_w: int,
+    saved_w: int,
+    compact_history: bool,
+    huge_layer_vram: bool,
+    elem_b: int,
+    dev: torch.device,
+    sh_num: int,
+    max_host_ram_bytes: int | None = None,
+    vram_total_bytes: int | None = None,
+    target_bwd_bs: int | None = None,
+) -> tuple[int, int]:
+    """Choose ``(chunk_rows, bwd_bs)`` balancing host RAM, ``G_cur`` VRAM, and layer-rebuild amortization."""
+    is_cuda = dev.type == "cuda"
+    chunk_rows = max(1, min(int(B), 16 if (is_cuda and S >= 1024) else 8))
+    if target_bwd_bs is not None and int(target_bwd_bs) > 0:
+        bwd_bs = max(1, min(chunk_rows, int(target_bwd_bs)))
+    else:
+        bwd_bs = max(1, min(chunk_rows, 4 if (is_cuda and S >= 1024) else 2))
+        if huge_layer_vram or (saved_w > 16384):
+            bwd_bs = max(1, min(bwd_bs, 2))
+        elif carry_w > 16384:
+            bwd_bs = max(1, min(bwd_bs, 2))
+
+    if huge_layer_vram or (saved_w > 16384):
+        chunk_rows = max(1, min(chunk_rows, max(4, bwd_bs)))
+
+    if is_cuda and carry_w > 0 and n_probes > 0 and S > 0:
+        vram_tot = vram_total_bytes
+        if vram_tot is None and torch.cuda.is_available():
+            try:
+                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+            except Exception:
+                vram_tot = None
+        if vram_tot is not None and vram_tot > 0:
+            g_cur_budget_b = min(8 << 30, int(vram_tot * 0.15))
+            g_cur_per_row_b = max(1, int(n_probes) * int(S) * int(carry_w) * int(elem_b))
+            max_rows_vram = max(1, int(g_cur_budget_b // g_cur_per_row_b))
+            chunk_rows = max(1, min(chunk_rows, max_rows_vram))
+            bwd_bs = max(1, min(bwd_bs, chunk_rows))
+
+    host_cap_b = max_host_ram_bytes
+    ram_frac = 0.35 if (host_cap_b is None or (not huge_layer_vram and int(host_cap_b) >= (128 << 30))) else 0.25
+    if host_cap_b is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        host_cap_b = available_host_ram_bytes(fallback=None)
+    if host_cap_b is not None and int(host_cap_b) > 0:
+        n_saved = (int(A) + 1) if compact_history else max(1, int(A))
+        per_row_act_b = max(1, n_saved * int(S) * max(1, int(saved_w)) * int(elem_b))
+        shard_ram_b = max(1, int(host_cap_b) // max(1, int(sh_num)))
+        max_rows_ram = max(1, int((shard_ram_b * ram_frac) // per_row_act_b))
+        chunk_rows = max(1, min(chunk_rows, max_rows_ram))
+        bwd_bs = max(1, min(bwd_bs, chunk_rows))
+
+    if chunk_rows > bwd_bs:
+        chunk_rows = (chunk_rows // bwd_bs) * bwd_bs
+    return int(chunk_rows), int(bwd_bs)
+
+
+def choose_fisher_fwd_bs(
+    *,
+    chunk_rows: int,
+    bwd_bs: int,
+    huge_layer_vram: bool,
+    is_offloaded: bool,
+    dev: torch.device,
+    vram_total_bytes: int | None = None,
+) -> int:
+    """Choose larger ``torch.no_grad()`` forward micro-batch for CPU-offloaded MoEs to cut PCIe expert sweeps."""
+    env_raw = os.environ.get("FITQ_FISHER_FWD_BS")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            return max(1, min(int(chunk_rows), int(env_raw.strip())))
+        except ValueError:
+            pass
+    if not (is_offloaded or huge_layer_vram) or dev.type != "cuda" or int(chunk_rows) <= int(bwd_bs):
+        return int(bwd_bs)
+    vram_tot = vram_total_bytes
+    if vram_tot is None and torch.cuda.is_available():
+        try:
+            vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+        except Exception:
+            vram_tot = None
+    if vram_tot is None:
+        return int(bwd_bs)
+    if vram_tot >= (48 << 30):
+        target = max(int(bwd_bs), 8)
+    elif vram_tot >= (24 << 30):
+        target = max(int(bwd_bs), 4)
+    else:
+        return int(bwd_bs)
+    fwd_bs = min(int(chunk_rows), target)
+    if fwd_bs > int(bwd_bs):
+        fwd_bs = (fwd_bs // int(bwd_bs)) * int(bwd_bs)
+    return max(int(bwd_bs), fwd_bs)
+
+
+def chunk_progress_counts(B: int, done_rows: int, chunk_rows: int, n_rem_chunks: int) -> tuple[int, int]:
+    """Return ``(done_chunks, total_chunks)`` for resumed-chunk progress banners and logs.
+
+    When ``done_rows`` is a multiple of ``chunk_rows`` (including ``done_rows == 0``), ``total_chunks``
+    equals ``math.ceil(B / chunk_rows)`` and 1-based global index ``done_chunks + chunk_idx + 1``
+    equals ``(c0 // chunk_rows) + 1``.
+    """
+    cr = max(1, int(chunk_rows))
+    dr = max(0, int(done_rows))
+    done_chunks = int(math.ceil(dr / cr)) if dr > 0 else 0
+    total_chunks = max(1, done_chunks + max(0, int(n_rem_chunks)))
+    return done_chunks, total_chunks
+
+
+def resolve_fisher_scratch_dirs(
+    out_path: Path,
+    emit_hout: Path | str | None,
+    *,
+    scratch_dir: Path | str | None = None,
+    act_spill_dir: Path | str | None = None,
+    hout_carry_dir: Path | str | None = None,
+    sh_idx: int = 0,
+    sh_num: int = 1,
+) -> tuple[Path, Path | None]:
+    """Resolve ``(act_spill_parent, hout_carry_dir)`` for ``fisher_sens`` and fused ``fisher_hout``.
+
+    Precedence (highest to lowest):
+      1. Explicit per-target flag (``--act-spill-dir`` / ``--hout-carry-dir``)
+      2. Environment variable (``FITQ_ACT_SPILL_DIR`` / ``FITQ_HOUT_CARRY_DIR``)
+      3. Unified ``--scratch-dir``
+      4. Default inside ``out_path`` / ``emit_hout`` (returns ``None`` for ``hout_carry_dir``).
+
+    When an override is active for ``hout_carry_dir``, always places carries in a dedicated hidden
+    subdirectory (per-shard when ``sh_num > 1``) so cleanup never touches sibling files in the parent.
+    """
+    env_spill = (os.environ.get("FITQ_ACT_SPILL_DIR") or "").strip() or None
+    env_carry = (os.environ.get("FITQ_HOUT_CARRY_DIR") or "").strip() or None
+    spill_raw = act_spill_dir or env_spill or scratch_dir
+    act_spill_root = Path(spill_raw) if spill_raw else Path(out_path)
+    if emit_hout is None:
+        return act_spill_root, None
+    carry_raw = hout_carry_dir or env_carry or scratch_dir
+    if not carry_raw:
+        return act_spill_root, None
+    carry_leaf = ".fisher_hout_carry" if int(sh_num) <= 1 else f".fisher_hout_carry_s{int(sh_idx)}_of_{int(sh_num)}"
+    return act_spill_root, Path(carry_raw) / carry_leaf
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return raw.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+
+
+def detect_fuse_mounts(
+    paths: dict[str, Path | str | None],
+    *,
+    mounts_path: Path | str | None = "/proc/mounts",
+    mounts_text: str | None = None,
+) -> list[tuple[str, Path, str, str]]:
+    """Inspect Linux mount table and return ``[(label, resolved_path, mountpoint, fstype)]`` on FUSE mounts.
+
+    Matches each resolved path against the longest matching mountpoint prefix in ``/proc/mounts``
+    (or injectable ``mounts_text`` / ``mounts_path`` for unit tests).
+    """
+    text = mounts_text
+    if text is None:
+        if mounts_path is None:
+            return []
+        mp_file = Path(mounts_path)
+        if str(mounts_path) == "/proc/mounts" and not sys.platform.startswith("linux"):
+            return []
+        try:
+            text = mp_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+
+    mounts: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = _unescape_mount_path(parts[1])
+        fstype = parts[2]
+        if mp != "/":
+            mp = mp.rstrip("/")
+        mounts.append((mp, fstype))
+    if not mounts:
+        return []
+
+    hits: list[tuple[str, Path, str, str]] = []
+    for label, raw_p in paths.items():
+        if raw_p is None:
+            continue
+        try:
+            res = Path(raw_p).resolve()
+        except OSError:
+            res = Path(raw_p)
+        res_s = str(res)
+        best_mp: str | None = None
+        best_fs: str | None = None
+        best_len = -1
+        for mp, fstype in mounts:
+            matched = (res_s == mp) or (mp == "/") or res_s.startswith(mp + "/")
+            if matched and len(mp) >= best_len:
+                best_len = len(mp)
+                best_mp = mp
+                best_fs = fstype
+        if best_mp is not None and best_fs is not None:
+            if best_fs == "fuse.sshfs" or best_fs == "fuse" or best_fs.startswith("fuse."):
+                hits.append((str(label), res, best_mp, best_fs))
+    return hits
+
+
+def warn_if_huge_layer_on_fuse(
+    paths: dict[str, Path | str | None],
+    *,
+    max_layer_bytes: int,
+    n_layers: int,
+    ckpt_bytes: int = 0,
+    chunk_rows: int = 0,
+    S: int = 0,
+    saved_w: int = 0,
+    elem_b: int = 2,
+    mounts_path: Path | str | None = "/proc/mounts",
+    mounts_text: str | None = None,
+) -> str | None:
+    """Emit a one-line startup warning if any huge-layer model/output/scratch path resides on FUSE/SSHFS."""
+    hits = detect_fuse_mounts(paths, mounts_path=mounts_path, mounts_text=mounts_text)
+    if not hits:
+        return None
+    wt_chunk_b = (2 * int(ckpt_bytes)) if int(ckpt_bytes) > 0 else (2 * max(1, int(n_layers)) * max(0, int(max_layer_bytes)))
+    spill_chunk_b = (
+        2 * max(1, int(n_layers)) * max(0, int(chunk_rows)) * max(0, int(S)) * max(0, int(saved_w)) * max(1, int(elem_b))
+        if int(chunk_rows) > 0 else 0
+    )
+    est_gib = (wt_chunk_b + spill_chunk_b) / float(1 << 30)
+    desc = ", ".join(f"{lbl}={p} ({fs})" for lbl, p, _mp, fs in hits)
+    msg = (
+        f"[fitq fisher_sens] WARNING: huge-layer path(s) on FUSE ({desc}); "
+        f"est. ~{est_gib:.0f} GiB/chunk sequential I/O may run 2.5-3x slower — "
+        f"prefer local NVMe (or --scratch-dir) or kernel NFSv4 (nconnect=8)"
+    )
+    print(msg, flush=True)
+    return msg
