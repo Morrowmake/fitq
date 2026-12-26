@@ -1769,10 +1769,19 @@ class WorkerCoordinator:
             store = self.shared_store_cls(f"L{l:03d}", lead=False, part_saver=self._part_saver)
             if gate is not None:
                 store.gate = gate
+            _small_gpu_worker = False
+            if who == "worker":
+                try:
+                    _dev_t = torch.device(self.dev)
+                    if _dev_t.type == "cuda" and torch.cuda.is_available():
+                        _small_gpu_worker = int(torch.cuda.get_device_properties(_dev_t).total_memory) < (70 << 30)
+                except Exception:
+                    pass
             open_tasks = [
                 mt for mt in man.get("tasks", [])
                 if not _part_saver_is_inflight(self._part_saver, store.dir, mt["tag"])
                 and is_claimable(store.dir / f"{mt['tag']}.claim", store.dir / f"{mt['tag']}.pt")
+                and not (_small_gpu_worker and mt.get("two") and any("wq_b" in str(n) for n in (mt.get("names") or ())))
             ]
             if not open_tasks:
                 continue

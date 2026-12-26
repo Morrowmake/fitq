@@ -414,7 +414,22 @@ def wide_fp64_to_host(
     w = int(width)
     need_b = int(fp64_matrices) * w * w * 8 + w * w * 4
     headroom_b = min(4 << 30, max(2 << 30, int(total_b * 0.15)))
-    return (int(free_b) + cached_free) < (need_b + headroom_b)
+    if (int(free_b) + cached_free) >= (need_b + headroom_b):
+        return False
+    # Reclaim cached CUDA blocks before deciding to punt a multi-GiB FP64 Hessian to host RAM.
+    try:
+        torch.cuda.empty_cache()
+        free_b, total_b = _cap_mem_get_info(dev_obj)
+        cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
+    except Exception:
+        pass
+    if (int(free_b) + cached_free) >= (need_b + headroom_b):
+        return False
+    # Never punt a huge FP64 Hessian onto a host with less free RAM than the GPU has free VRAM (prevents Linux OOM).
+    host_avail = available_host_ram_bytes(fallback=None)
+    if host_avail is not None and int(host_avail) < need_b + (4 << 30) and (int(free_b) + cached_free) >= int(w * w * 16 + (4 << 30)):
+        return False
+    return True
 
 
 def same_device(a: torch.device, b: torch.device) -> bool:
