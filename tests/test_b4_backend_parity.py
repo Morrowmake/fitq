@@ -227,6 +227,44 @@ def test_metal_fitq2_shader_packaging_syntax_and_15_code_constants():
     assert "0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u" in msrc
 
 
+@pytest.mark.parametrize("sdkroot", [None, "/custom/MacOSX.sdk"])
+def test_metal_build_sdk_selection(monkeypatch, tmp_path, sdkroot):
+    """Use the active toolchain's macOS SDK unless the caller supplied SDKROOT."""
+    from torch.utils import cpp_extension
+
+    if sdkroot is None:
+        monkeypatch.delenv("SDKROOT", raising=False)
+    else:
+        monkeypatch.setenv("SDKROOT", sdkroot)
+    monkeypatch.setattr(metal, "is_apple_silicon", lambda: True)
+    monkeypatch.setattr(cpp_extension, "include_paths", lambda: [])
+
+    def compile_stub(cmd, **kwargs):
+        expected = ["xcrun", "--sdk", "macosx"] if sdkroot is None else ["xcrun"]
+        assert cmd[:cmd.index("clang++")] == expected
+        Path(cmd[cmd.index("-o") + 1]).touch()
+
+    monkeypatch.setattr(metal.subprocess, "run", compile_stub)
+    metal._compile_extension("fitq2_enc", tmp_path / "encoder.so")
+
+
+@pytest.mark.skipif(not metal.is_mps_available(), reason="Apple Silicon MPS required")
+@pytest.mark.parametrize("code_name", ALL_FQ_CODES)
+def test_metal_workspace_growth_and_reuse(code_name):
+    """Exercise the native ARC bridge across allocation, growth, reuse and release."""
+    cc = CodeChoice(code_name, effort="fast", snapshot="2.0")
+    x = torch.randn(2, 256 // cc.V, cc.V, generator=torch.Generator().manual_seed(42)).to("mps")
+    metal.clear_workspaces()
+    first = cc.pm.encode(x[:1]).cpu()
+    for batch in (x, x[:1]):
+        states = cc.pm.encode(batch)
+        assert torch.equal(states[:1].cpu(), first)
+        assert cc.pm.check_tailbiting(states.cpu())
+        assert torch.equal(cc.pm.qbytes(states).cpu(), cc.qbytes_cpu(states.cpu()))
+    assert metal.clear_workspaces() > 0
+    assert torch.equal(cc.pm.encode(x[:1]).cpu(), first)
+
+
 def test_metal_fitq2_dispatch_routing_all_15_codes(monkeypatch):
     """MPS tensors route all 15 fq codes cleanly to metal.load_metal('fitq2_enc') for encode and decode."""
     calls: list[tuple[str, str, int, int]] = []
