@@ -700,6 +700,31 @@ def test_driver_layer_prefetcher_blockfp_and_smart_moe_dense_sharding(monkeypatc
     monkeypatch.setenv("FITQ_MOE_DENSE_SHARDS", "0")
     assert should_shard_moe_dense(ds41_heavy_multicode, n_gpus=4) is False
 
+    # Context-based distinct-code lookup (exercises fitq.convert.layer.role_of fallback when plan omits 'code')
+    monkeypatch.delenv("FITQ_MOE_DENSE_SHARDS", raising=False)
+    import types
+    settings = types.SimpleNamespace(
+        checkpoint_local=lambda n: n,
+        linear_role=lambda local, layer=None: f"role:{local}:{layer}",
+    )
+    code_by_unit = {
+        "layers.0.attn.wq_b": "fq4",
+        "layers.0.attn.wo_b": "fq5",
+        "layers.0.ffn.shared_experts.w1": "fq6",
+    }
+    ctx_multi = types.SimpleNamespace(settings=settings, choice_of=lambda r, u: code_by_unit[u])
+    plan_no_code = {
+        "tasks": [
+            {"numel": 30_000_000, "two": True, "names": ["attn.wq_b"]},
+            {"numel": 30_000_000, "two": True, "names": ["attn.wo_b"]},
+            {"numel": 30_000_000, "two": True, "names": ["ffn.shared_experts.w1"]},
+        ]
+    }
+    assert should_shard_moe_dense(plan_no_code, n_gpus=4, ctx=ctx_multi, l=0, pfx="layers.0.") is True
+    # Planted-fault control: homogeneous single code (< 3 distinct codes, < 128M params) must stay unsharded
+    ctx_single = types.SimpleNamespace(settings=settings, choice_of=lambda r, u: "fq4")
+    assert should_shard_moe_dense(plan_no_code, n_gpus=4, ctx=ctx_single, l=0, pfx="layers.0.") is False
+
 
 # ----------------------------------------------------------------------------------------------------------------------
 # 9. Wave 2 Elastic Capture/Round Role Partitioning + deterministic mock-worker simulation
