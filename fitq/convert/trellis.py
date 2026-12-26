@@ -662,7 +662,7 @@ class _TileTrellisQuantizer(Quantizer):
         return type(self).quantize_many([self], [Wb], [b0])[0]
 
     @classmethod
-    def quantize_many(cls, qs, Wbs, b0s):
+    def quantize_many(cls, qs, Wbs, b0s, *, loss_factors=None):
         """quantize() of blocks of several matrices (quantisers of this class = one code) in one encoder call over
         all their tiles: each tile is its own sequence, so every block gets the tiles quantize() alone gives it
         (lockstep one-sided LDLQ). Sets every quantiser's last_states (and last_diff when requested)."""
@@ -683,7 +683,8 @@ class _TileTrellisQuantizer(Quantizer):
             )
         )
         can_fused = (
-            tr == 16
+            loss_factors is None
+            and tr == 16
             and tc == 16
             and n in (16, 32, 64)
             and hasattr(code, "ldlq_fused_ok")
@@ -785,7 +786,16 @@ class _TileTrellisQuantizer(Quantizer):
             else:
                 bs = max(1, (2 << 30) // code.bp_bytes_per_seq(n))
             use_enc_dec = hasattr(code, "encode_and_decode")
-            if X.shape[0] <= bs:
+            if loss_factors is not None:
+                with packing_timer(X.device):
+                    batches = []
+                    for i in range(0, len(X), bs):
+                        tiles = X[i:i + bs]
+                        factors = tuple(f[i:i + bs] for f in loss_factors)
+                        batches.append(code.encode_adaptive(tiles, retry_tiles=len(tiles) // 4, loss_factors=factors))
+                    sts = torch.cat(batches).long()
+                    out = code.decode(sts).to(X.dtype)
+            elif X.shape[0] <= bs:
                 with packing_timer(X.device):   # the conversion clock's 'packing' phase
                     if use_enc_dec:
                         sts, out = code.encode_and_decode(X, True)
