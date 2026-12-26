@@ -618,6 +618,50 @@ def should_stage_g_cur_on_cpu(
     return g_cur_b > (4 << 30)
 
 
+def parse_chunk_rows_opt(
+    cli_val: int | str | None = None,
+    *,
+    env_var: str = "FITQ_FISHER_CHUNK_ROWS",
+    error_cls: type[Exception] = ValueError,
+) -> int | None:
+    """Parse ``--chunk-rows N|auto`` (or ``FITQ_FISHER_CHUNK_ROWS``) into a positive int or ``None``."""
+    raw = cli_val
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() in ("", "auto")):
+        raw = os.environ.get(env_var)
+        if raw is None or raw.strip().lower() in ("", "auto"):
+            return None
+    if isinstance(raw, bool):
+        raise error_cls(f"--chunk-rows must be a positive integer or 'auto', got {raw!r}")
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        raise error_cls(f"--chunk-rows must be a positive integer or 'auto', got {raw!r}") from None
+    if val <= 0:
+        raise error_cls(f"--chunk-rows must be >= 1, got {raw!r}")
+    return val
+
+
+def parse_act_spill_opt(
+    cli_val: bool | str | None = None,
+    *,
+    env_var: str = "FITQ_FISHER_ACT_SPILL",
+    error_cls: type[Exception] = ValueError,
+) -> bool | None:
+    """Parse ``--act-spill auto|on|off`` (or ``FITQ_FISHER_ACT_SPILL``) into ``True|False|None``."""
+    if isinstance(cli_val, bool):
+        return cli_val
+    raw = None if cli_val is None else str(cli_val).strip().lower()
+    if raw in (None, "", "auto"):
+        raw = (os.environ.get(env_var) or "").strip().lower() or None
+    if raw in (None, "", "auto"):
+        return None
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    if raw in ("0", "off", "false", "no"):
+        return False
+    raise error_cls(f"--act-spill must be one of ('auto', 'on', 'off'), got {cli_val or raw!r}")
+
+
 def choose_spill_chunk_rows(
     *,
     B: int,
@@ -640,6 +684,7 @@ def choose_spill_chunk_rows(
     avail_host_ram_bytes: int | None = None,
     unified_override: bool | None = None,
     max_layer_bytes: int = 0,
+    explicit_act_spill: bool | None = None,
 ) -> tuple[bool, int]:
     """Decide whether spilling ``app_in_cpu`` to NVMe unlocks larger ``chunk_rows`` (up to ``min(B, 64)``).
 
@@ -651,10 +696,12 @@ def choose_spill_chunk_rows(
     sizes ``chunk_rows`` to keep ``G_cur`` GPU-resident within ``min(12 GiB, 15% VRAM)`` instead of staging a
     16+ GiB ``G_cur`` onto constrained host RAM.
     """
-    env_raw = os.environ.get("FITQ_FISHER_ACT_SPILL", "auto").strip().lower()
-    if env_raw in ("0", "off", "false", "no"):
+    if explicit_act_spill is False:
         return False, int(ram_chunk_rows)
-    forced = env_raw in ("1", "on", "true", "yes")
+    env_raw = os.environ.get("FITQ_FISHER_ACT_SPILL", "auto").strip().lower()
+    if explicit_act_spill is None and env_raw in ("0", "off", "false", "no"):
+        return False, int(ram_chunk_rows)
+    forced = bool(explicit_act_spill is True) or (explicit_act_spill is None and env_raw in ("1", "on", "true", "yes"))
     if B <= 0:
         return False, int(ram_chunk_rows)
     if compact_history and not forced and not huge_layer_vram:

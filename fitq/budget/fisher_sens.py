@@ -570,6 +570,7 @@ from fitq.budget.sens_chunk import (
     chunk_progress_counts as _chunk_progress_counts,
     fisher_standin_cache_budget_bytes as _fisher_standin_cache_budget_bytes,
     load_chunk_ckpt as _load_chunk_ckpt,
+    parse_act_spill_opt as _parse_act_spill_opt, parse_chunk_rows_opt as _parse_chunk_rows_opt,
     remove_chunk_ckpt as _remove_chunk_ckpt,
     remove_stale_act_spills as _remove_stale_act_spills,
     resolve_fisher_scratch_dirs as _resolve_fisher_scratch_dirs,
@@ -928,7 +929,7 @@ def run_fisher_sensitivity(
     shared_expert_root: Path | str | None = None,
     scratch_dir: Path | str | None = None,
     act_spill_dir: Path | str | None = None,
-    hout_carry_dir: Path | str | None = None,
+    hout_carry_dir: Path | str | None = None, chunk_rows: int | str | None = None, act_spill: bool | str | None = None,
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
@@ -951,6 +952,7 @@ def run_fisher_sensitivity(
         )
     if int(n_probes) < 1:
         raise FisherSensitivityError(f"--probes must be >= 1, got {n_probes!r}")
+    explicit_cr, explicit_sp = _parse_chunk_rows_opt(chunk_rows, error_cls=FisherSensitivityError), _parse_act_spill_opt(act_spill, error_cls=FisherSensitivityError)
     specs = list(dict.fromkeys(multi_specs)) if multi_specs else [ref_spec]
     if ref_spec not in specs:
         specs.insert(0, ref_spec)
@@ -1193,28 +1195,26 @@ def run_fisher_sensitivity(
                     compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
                     dev=dev, sh_num=sh_here, max_host_ram_bytes=eff_max_host_ram,
                 )
-                chunk_rows, bwd_bs = _choose_fisher_chunk_and_batch(**dims, target_bwd_bs=hw_bwd_bs)
-                use_act_spill, spill_chunk_rows = _should_spill_fisher_acts(
-                    **dims, ram_chunk_rows=chunk_rows, bwd_bs=bwd_bs,
-                    spill_parent=spill_parent, max_layer_bytes=max_layer_bf16_b,
+                cr, bwd_bs = _choose_fisher_chunk_and_batch(**dims, target_bwd_bs=hw_bwd_bs)
+                use_act_spill, spill_cr = _should_spill_fisher_acts(
+                    **dims, ram_chunk_rows=cr, bwd_bs=bwd_bs, spill_parent=spill_parent, max_layer_bytes=max_layer_bf16_b,
+                    **({"explicit_act_spill": explicit_sp} if explicit_sp is not None else {}),
                 )
-                if use_act_spill:
-                    chunk_rows = spill_chunk_rows
-                    bwd_bs = max(1, min(chunk_rows, hw_bwd_bs))
-                    if chunk_rows > bwd_bs:
-                        chunk_rows = max(bwd_bs, (chunk_rows // bwd_bs) * bwd_bs)
+                if explicit_cr is not None:
+                    cr, bwd_bs = max(1, min(int(n_rows), explicit_cr)), max(1, min(int(n_rows), explicit_cr, hw_bwd_bs))
+                elif use_act_spill:
+                    cr, bwd_bs = spill_cr, max(1, min(spill_cr, hw_bwd_bs))
+                    cr = max(bwd_bs, (cr // bwd_bs) * bwd_bs) if cr > bwd_bs else cr
                 g_cur_cpu = _should_stage_g_cur_on_cpu(
-                    dev=dev, chunk_rows=chunk_rows, S=S, n_probes=n_probes, carry_w=carry_w,
-                    elem_b=elem_b, huge_layer_vram=huge_layer_vram,
-                    max_host_ram_bytes=eff_max_host_ram, sh_num=sh_here,
+                    dev=dev, chunk_rows=cr, S=S, n_probes=n_probes, carry_w=carry_w, elem_b=elem_b,
+                    huge_layer_vram=huge_layer_vram, max_host_ram_bytes=eff_max_host_ram, sh_num=sh_here,
                 )
                 fwd_bs = _choose_fisher_fwd_bs(
-                    chunk_rows=chunk_rows, bwd_bs=bwd_bs, huge_layer_vram=huge_layer_vram,
-                    is_offloaded=bool(shared_expert_store is not None or str(eff_offload_experts) == "always"),
-                    dev=dev,
+                    chunk_rows=cr, bwd_bs=bwd_bs, huge_layer_vram=huge_layer_vram,
+                    is_offloaded=bool(shared_expert_store is not None or str(eff_offload_experts) == "always"), dev=dev,
                 )
-                chunk_rows, fwd_bs = align_chunk_and_fwd_bs(chunk_rows, bwd_bs, fwd_bs, shard_block)
-                return chunk_rows, fwd_bs, bwd_bs, use_act_spill, g_cur_cpu
+                cr, fwd_bs = align_chunk_and_fwd_bs(cr, bwd_bs, fwd_bs, shard_block)
+                return cr, fwd_bs, bwd_bs, use_act_spill, g_cur_cpu
 
             chunk_rows, fwd_bs, bwd_bs, use_act_spill, g_cur_cpu = _sizes(B)
             if sh_num > 1:
@@ -1927,6 +1927,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"])
     p.add_argument("--max-host-ram", default=None)
     p.add_argument("--single-node", action="store_true")
+    p.add_argument("--chunk-rows", default="auto", help="Override Fisher chunk rows (positive int or 'auto')")
+    p.add_argument("--act-spill", default="auto", choices=["auto", "on", "off"], help="Activation disk spill policy")
     add_fisher_hout_cli_args(p)
     return p
 
@@ -1948,6 +1950,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
     from fitq.convert.runtime.subprocess_orch import parse_gpus, run_parallel_shard_merge
 
     max_host_ram_b = _parse_max_host_ram_arg(a.max_host_ram)
+    explicit_cr, explicit_sp = _parse_chunk_rows_opt(a.chunk_rows, error_cls=FisherSensitivityError), _parse_act_spill_opt(a.act_spill, error_cls=FisherSensitivityError)
     gpus = parse_gpus(a.gpus, error_cls=FisherSensitivityError)
     if len(gpus) <= 1:
         dev = "cuda:0" if gpus else a.device
@@ -1958,7 +1961,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
-            scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir,
+            scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir, chunk_rows=a.chunk_rows, act_spill=a.act_spill,
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
@@ -1974,6 +1977,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         ("--model-settings", a.model_settings), ("--offload-expert-chunk", a.offload_expert_chunk),
         ("--max-host-ram", max_host_ram_b), ("--scratch-dir", a.scratch_dir),
         ("--act-spill-dir", a.act_spill_dir), ("--hout-carry-dir", a.hout_carry_dir),
+        ("--chunk-rows", explicit_cr), ("--act-spill", None if explicit_sp is None else ("on" if explicit_sp else "off")),
     ):
         if val is not None:
             base_av += [flag, str(val)]
@@ -2029,7 +2033,7 @@ def main(argv: list[str] | None = None) -> int:
             shard=a.shard, shards_here=a.shards_here, offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
-            scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir,
+            scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir, chunk_rows=a.chunk_rows, act_spill=a.act_spill,
         )
         doc = res["document"]
         print(f"[fitq fisher_sens] saved {res['path']} ({doc['rows']} rows, P={doc['probes']}, ref={doc['ref_spec']})", flush=True)
