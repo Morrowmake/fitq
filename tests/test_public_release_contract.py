@@ -40,6 +40,8 @@ def test_public_scope_excludes_bench_preflight_and_pmprune():
 
 
 def test_cli_help_and_version():
+    import fitq
+
     r_help = subprocess.run([sys.executable, "-m", "fitq", "--help"], capture_output=True, text=True)
     assert r_help.returncode == 0
     assert "fitq plan" in r_help.stdout
@@ -49,7 +51,7 @@ def test_cli_help_and_version():
 
     r_ver = subprocess.run([sys.executable, "-m", "fitq", "--version"], capture_output=True, text=True)
     assert r_ver.returncode == 0
-    assert "fitq 2.0.0" in r_ver.stdout
+    assert f"fitq {fitq.__version__}" in r_ver.stdout
 
 
 @pytest.mark.parametrize(

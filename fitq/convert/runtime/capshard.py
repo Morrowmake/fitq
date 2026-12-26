@@ -954,8 +954,13 @@ def reduce_online_base_gram(
                     or int(meta.get("I", -1)) != I
                 ):
                     raise AccumCorruptError(f"{bdir}: shared base_gram accumulator plan/shape mismatch")
-                n_st = int(meta["n_stripes"])
-                stripe_plan = _triu_stripe_plan(E, D, I, n_st)
+                req_st = int(meta.get("req_stripes", meta["n_stripes"]))
+                stripe_plan = _triu_stripe_plan(E, D, I, req_st)
+                n_st = len(stripe_plan)
+                if n_st != int(meta["n_stripes"]):
+                    raise AccumCorruptError(
+                        f"{bdir}: shared base_gram stripe count mismatch ({n_st} != {meta['n_stripes']})"
+                    )
                 already_done = int(j) in meta["slices"]
             else:
                 meta = {
@@ -965,6 +970,7 @@ def reduce_online_base_gram(
                     "D": D,
                     "I": I,
                     "dtype": "float64",
+                    "req_stripes": int(eff_stripes),
                     "n_stripes": n_st,
                     "slices": [],
                 }

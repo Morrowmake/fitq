@@ -452,6 +452,8 @@ def prebuild_missing(
         cmd = [sys.executable, "-m", "fitq.convert.runtime.build", "--arch", arch_arg, "--only", kname]
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = ""
+        if is_hip():
+            env["FITQ_ROCM_ARCH"] = rocm_arch()
         res = subprocess.run(cmd, env=env, capture_output=True, text=True)
         if res.returncode != 0:
             err = (res.stderr or res.stdout or "").strip()[-400:]

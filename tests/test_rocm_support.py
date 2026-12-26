@@ -145,9 +145,16 @@ def test_build_rocm_builds_all_fitq2_hip_clean_kernels(monkeypatch):
     assert rk == expected
     assert cuda_build.CUDA_ONLY_KERNELS == frozenset({"fitq2_fast_cuda"})
 
+    prebuilt: list[str] = []
+    monkeypatch.setattr(
+        cuda_build,
+        "prebuild_missing",
+        lambda names, _arch=None, **_kw: prebuilt.extend(names) or list(names),
+    )
     built: list[str] = []
     monkeypatch.setattr(cuda_build, "load", lambda n, _arch=None: built.append(n))
     cuda_build.main([])
+    assert prebuilt == expected
     assert built == expected
 
 

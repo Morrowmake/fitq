@@ -68,3 +68,18 @@ def test_rocm_counts_other_programs(card):
 def test_card_free_is_none_off_rocm(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None)
     assert compat._amdgpu_card_free(torch.device("cuda", 0)) is None
+
+
+def test_cpu_only_torch_assertion_error_falls_back_cleanly(monkeypatch):
+    """CPU-only PyTorch wheels raise AssertionError from CUDA _lazy_init(); compat.mem_get_info handles it."""
+    def _not_compiled(_d=None):
+        raise AssertionError("Torch not compiled with CUDA enabled")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (15 * GIB, 16 * GIB))
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", _not_compiled)
+    monkeypatch.setattr(compat, "_amdgpu_card_free", lambda d, hip_total=None: None)
+    assert compat.mem_get_info("cuda:0") == (15 * GIB, 16 * GIB)
+
+    monkeypatch.setattr(torch.version, "hip", "7.1.0", raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _not_compiled)
+    assert compat._amdgpu_card_free(torch.device("cuda", 0)) is None

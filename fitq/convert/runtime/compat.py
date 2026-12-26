@@ -258,7 +258,7 @@ def _amdgpu_card_free(d, hip_total: int | None = None) -> int | None:
         with open(base + "/mem_info_vram_used") as f:
             used = int(f.read())
         return max(0, tot - used)
-    except (AttributeError, OSError, ValueError, RuntimeError):
+    except (AttributeError, AssertionError, OSError, ValueError, RuntimeError):
         return None
 
 
@@ -333,7 +333,7 @@ def mem_get_info(dev=None) -> tuple[int, int]:
             free = min(free, card_free)
     try:
         frac = float(torch.cuda.get_per_process_memory_fraction(d))
-    except (AttributeError, RuntimeError, TypeError):
+    except (AttributeError, AssertionError, RuntimeError, TypeError):
         frac = 1.0
     if not (0.0 < frac < 1.0):
         return int(free), int(total)
