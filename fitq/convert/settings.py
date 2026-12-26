@@ -447,21 +447,29 @@ class ModelSettings:
 # ----------------------------------------------------------------------------------------------------------------------
 _OPS = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b,
         ast.Div: lambda a, b: a / b, ast.FloorDiv: lambda a, b: a // b}
+_CMPS = {ast.Eq: lambda a, b: a == b, ast.NotEq: lambda a, b: a != b,
+         ast.Lt: lambda a, b: a < b, ast.LtE: lambda a, b: a <= b,
+         ast.Gt: lambda a, b: a > b, ast.GtE: lambda a, b: a >= b}
 
 
 def evaluate(expr: str, tc: dict, types_key: str = "layer_types"):
     """Evaluate a declarative memory expression over a text config dict."""
-    lt = tc.get(types_key) or []
+    lt = tc.get(types_key)
+    lt_seq = lt if isinstance(lt, (list, tuple)) else ()
 
     def ev(n):
         if isinstance(n, ast.Expression):
             return ev(n.body)
-        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
             return n.value
         if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
             return _OPS[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and len(n.comparators) == 1 and type(n.ops[0]) in _CMPS:
+            return _CMPS[type(n.ops[0])](ev(n.left), ev(n.comparators[0]))
+        if isinstance(n, ast.IfExp):
+            return ev(n.body) if ev(n.test) else ev(n.orelse)
         if isinstance(n, ast.Name):
-            if n.id not in tc or not isinstance(tc[n.id], (int, float)):
+            if n.id not in tc or not isinstance(tc[n.id], (int, float)) or isinstance(tc[n.id], bool):
                 raise SettingsError(f"expression {expr!r}: config has no number {n.id!r}")
             return tc[n.id]
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and not n.keywords:
@@ -481,7 +489,7 @@ def evaluate(expr: str, tc: dict, types_key: str = "layer_types"):
             if len(args) != len(n.args):
                 raise SettingsError(f"expression {expr!r}: function arguments must be constants")
             if n.func.id == "count" and len(args) == 1:
-                return sum(1 for t in lt if t == args[0])
+                return sum(1 for t in lt_seq if t == args[0])
             if n.func.id == "get" and len(args) == 2:
                 v = tc.get(args[0])
                 return args[1] if v is None else v
