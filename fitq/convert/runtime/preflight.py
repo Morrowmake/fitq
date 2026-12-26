@@ -81,6 +81,8 @@ def _is_post_convert_resume(plan: dict, *, plan_signature_fn: Callable[[dict], s
     phase = cst.get("phase")
     if phase == "done" and has_manifest:
         return True
+    if plan.get("also_out") and phase in ("tables", "write") and (cst.get("outputs_done") or []):
+        return True
     if plan.get("low_disk") and phase in ("tables", "write"):
         from fitq.convert.runtime.low_disk import publishing
         if publishing(work_p, out_dir):
@@ -91,14 +93,37 @@ def _is_post_convert_resume(plan: dict, *, plan_signature_fn: Callable[[dict], s
 
 
 def check_out_overwrite_preflight(plan: dict, *, plan_signature_fn: Callable[[dict], str]) -> None:
-    """Refuse overwriting an existing checkpoint under ``plan['out']`` before running any pipeline stage."""
+    """Refuse overwriting an existing checkpoint under ``plan['out']`` (or ``plan['also_out']``) before running."""
     out_raw = plan.get("out")
     if not out_raw:
         return
     out_path = Path(out_raw)
     clashes = find_existing_checkpoint_files(out_path)
-    if clashes and not _is_post_convert_resume(plan, plan_signature_fn=plan_signature_fn):
+    is_resume = _is_post_convert_resume(plan, plan_signature_fn=plan_signature_fn)
+    if clashes and not is_resume:
         raise RuntimeError(format_checkpoint_overwrite_error(out_path, clashes))
+    also_list = plan.get("also_out") or ()
+    if also_list:
+        from fitq.convert.multi_output import already_done_outputs
+
+        work_raw = plan.get("work")
+        st_p = Path(work_raw) / "state.json" if work_raw else None
+        done_set = already_done_outputs(Path(work_raw)) if (is_resume and work_raw) else set()
+        conv_phase_done = False
+        if is_resume and st_p is not None and st_p.is_file():
+            try:
+                conv_phase_done = json.loads(st_p.read_text(encoding="utf-8")).get("phase") == "done"
+            except (OSError, json.JSONDecodeError):
+                conv_phase_done = False
+        elif is_resume:
+            conv_phase_done = True
+        for idx, entry in enumerate(also_list):
+            if (idx + 1) in done_set or conv_phase_done:
+                continue
+            a_path = Path(entry["out"])
+            a_clashes = find_existing_checkpoint_files(a_path)
+            if a_clashes and (not is_resume or (a_path / "fitq_manifest.json").is_file()):
+                raise RuntimeError(format_checkpoint_overwrite_error(a_path, a_clashes))
 
 
 def _resolve_compiler_path(is_hip: bool, cuda_home_path: str | None) -> str | None:

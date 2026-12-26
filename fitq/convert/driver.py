@@ -248,8 +248,8 @@ def main(argv=None):
     if a.tap_chunk < 1 or a.tap_chunk % a.expert_chunk:   # part keys (finish_layer, workers): whole parts per tap
         raise SystemExit(f"--tap-chunk {a.tap_chunk}: a positive multiple of the {a.expert_chunk} experts of a part")
 
-    from fitq.format.container import FILE_EXT, HxFormatError, MANIFEST_NAME, SAFETENSORS_EXT
-    from fitq.format.writer import check_no_checkpoint_overwrite
+    from fitq.convert import multi_output as _mo
+    from fitq.format.container import FILE_EXT, MANIFEST_NAME, SAFETENSORS_EXT
     folder = Path(a.out)
     if folder.suffix in (FILE_EXT, SAFETENSORS_EXT) or (folder.exists() and not folder.is_dir()):
         raise SystemExit(f"--out is the model folder (it gets {MANIFEST_NAME} and the tokenizer / config files), "
@@ -257,12 +257,7 @@ def main(argv=None):
     out = folder / MANIFEST_NAME
     from fitq.convert.runtime import low_disk
     work = Path(a.work) if a.work else folder.with_name(folder.name + ".work")
-    if not a.worker and not getattr(a, "fingerprint", False):
-        try:
-            if not (getattr(a, "low_disk", False) and low_disk.publishing(work, folder)):
-                check_no_checkpoint_overwrite(out)
-        except HxFormatError as e:
-            raise SystemExit(str(e)) from None
+    also_specs = _mo.init_multi_output_startup(a, folder, out, work)
     work.mkdir(parents=True, exist_ok=True)
     a.work_dir = str(work)
     # a card worker registers at once (<work>/workers), before its minutes of loading: the pipelined lead leaves open
@@ -529,6 +524,10 @@ def main(argv=None):
             raise SystemExit(f"--round-from {capd}: recorded from other inputs than this run's: {diff}")
         sig_inputs["recording"] = dict(inputs_sha256=hashlib.sha256(json.dumps(
             man["inputs"], sort_keys=True).encode()).hexdigest(), converter=man["converter"])
+    multi_plan = _mo.resolve_multi_output_plan(
+        also_specs, a=a, arch=arch, st=st, work=work, primary_choice=choice, primary_role_choice=role_choice,
+        primary_sig_inputs=sig_inputs, mtp_choice=mtp_choice, head_choice=head_choice, up_on=up_on, log=log)
+    _layer_done = (lambda j: _mo.all_layer_files_exist(work, multi_plan, j)) if multi_plan else (lambda j: (work / "layers" / f"L{j:03d}.pt").exists())
     sig = hashlib.sha256(json.dumps(sig_inputs, sort_keys=True, default=str).encode()).hexdigest()
     role = resolve_run_role(a)
     state_p = work / "state.json"
@@ -657,7 +656,7 @@ def main(argv=None):
     ends_too = not partial or a.with_ends
     need_mtp_hout = bool(ends_too and arch.has_mtp and mtp_choice is not None
                          and not a.dense_only and role != RunRole.LEAD_RECORD)
-    assembled_layers = {l for l in todo if (work / "layers" / f"L{l:03d}.pt").exists()}
+    assembled_layers = {l for l in todo if _layer_done(l)}
     mtp_assembled = (work / "layers" / "MTP.pt").exists()
     all_hout_assembled = (len(assembled_layers) == len(todo)) and (not need_mtp_hout or mtp_assembled)
     rows_text = {"text_id": text.get("text_id"), "ids_sha256": text["ids_sha256"], "rows": calib_n,
@@ -712,7 +711,7 @@ def main(argv=None):
                        ["--text-dir", str(a.text)] if a.text else []) + (
                        ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
                        ["--model-settings", a.model_settings] if a.model_settings else []) + (
-                       ["--width-map", str(a.width_map)] if a.width_map else []) + (
+                       ["--width-map", str(a.width_map)] if (a.width_map and not multi_plan) else []) + (
                        ["--no-mtp"] if not need_mtp_hout else [])
                 if a.budget_min is not None:
                     hout_argv += ["--budget-min", f"{a.budget_min - (time.time() - T0) / 60:.2f}"]
@@ -906,6 +905,7 @@ def main(argv=None):
     if not (up_on or layer_diag_on):
         ctx.expert_names = file_names_hdr
         ctx.map_expert_parts = bool(reuse_chunks)
+    _mo.bind_primary_ctx(multi_plan, ctx)
     _load_layer_recs = lambda j: torch.load(work / "layers" / f"L{j:03d}.pt", weights_only=False)["records"]   # noqa: E731
 
     # ---- --upstream-lambda / --upstream-rho (study option): the compressed model's stream of the base rows
@@ -1100,6 +1100,11 @@ def main(argv=None):
         """Rounds and saves layer l; returns the number of packed / plain weights it stored (0 when done in an earlier job),
         or None when defer and expert chunks are still with card workers (finish_layer assembles it later). layer None:
         the dense part and every expert part are saved already (ex: an object with the experts' shape only)."""
+        if multi_plan is not None:
+            return _mo.quantise_layer_multi(
+                l=l, layer=layer, hres=hres, calls=calls, ex=ex, plan=multi_plan, primary_ctx=ctx, arch=arch, st=st, a=a, work=work, capd=capd,
+                state=state, sig=sig, hsrc=hsrc, hout_internal=bool(hout_internal), file_names_hdr=file_names_hdr, up_on=up_on,
+                commit_primary_fn=_commit_layer, log=log, prior_etap=prior_etap, prior_etap_apps=prior_etap_apps)
         if (work / "layers" / f"L{l:03d}.pt").exists():
             if shared_expert_store is not None:
                 shared_expert_store.unlink_layer(f"L{l:03d}")
@@ -1178,8 +1183,12 @@ def main(argv=None):
     def finish_layer(l: int, block: bool) -> None:
         """A layer whose parts were left to card workers (deferred): assembled when every part exists (block:
         waits, takes over chunks of stopped workers, rounds them itself)."""
-        if (work / "layers" / f"L{l:03d}.pt").exists():
+        if _layer_done(l):
             pending.remove(l)
+            return
+        if multi_plan is not None:
+            _mo.finish_layer_multi(l, block=block, capd=capd, arch=arch, clock=clock, quantise_layer_fn=quantise_layer,
+                                   load_dense_task_fn=load_dense_task, load_calls_fn=load_calls, pending=pending, layers_done_fn=layers_done)
             return
         parts = work / "layers" / f"L{l:03d}.parts"
         if block:
@@ -1265,7 +1274,7 @@ def main(argv=None):
             **json.loads(task.read_text())) if task.exists() else ""))
 
     def layers_done():
-        return sum((work / "layers" / f"L{j:03d}.pt").exists() for j in todo)
+        return sum(_layer_done(j) for j in todo)
 
     def loop_kw(l: int) -> dict:
         return dict(work=work, capd=capd, sched=sched, tap_chunk=a.tap_chunk, expert_chunk=a.expert_chunk, ctx=ctx,
@@ -1291,6 +1300,7 @@ def main(argv=None):
         if got:
             log(f"layers {got}: stats restored from their layer files (assembled after the last state save)")
             save_state()
+        _mo.restore_secondary_layer_stats(state, multi_plan, todo, st.prefix + "layers.")
     if role == RunRole.LEAD_ROUND_FROM:   # nothing to forward: every --layers layer is open, rounded from the recording
         missing = [l for l in todo if f"L{l:03d}" not in man["layers"]]
         if missing:
@@ -1299,7 +1309,7 @@ def main(argv=None):
         for l in todo:   # the coverage record of each layer, as its forward left it
             if man["layers"][f"L{l:03d}"].get("coverage") is not None:
                 state["coverage"][str(l)] = man["layers"][f"L{l:03d}"]["coverage"]
-        pending = [l for l in todo if not (work / "layers" / f"L{l:03d}.pt").exists()]
+        pending = [l for l in todo if not _layer_done(l)]
         state["next"] = last_app + 1
         state["phase"] = RunPhase.DRAIN_PENDING.value
         save_state()
@@ -1571,7 +1581,7 @@ def main(argv=None):
                 else None
             )
             worker_coord.prepare_for_layer(l)
-            _hin_hit = bool(_hin_reader is not None and not (work / "layers" / f"L{l:03d}.pt").exists())
+            _hin_hit = bool(_hin_reader is not None and not _layer_done(l))
             _need_lead_layer = (not _hin_hit) or (l in todo and not (a.pipeline or dense_cross_pipe))
             layer = ((_prefetcher.build(l, nxt_l) if _prefetcher is not None else arch.build_layer(l))
                      if _need_lead_layer else None)
@@ -1599,7 +1609,7 @@ def main(argv=None):
             # the correction's 'x' pass is the base forward itself (UpstreamTap.first/second): per base batch the layer
             # runs on x (statistics, recorder, tap) and then on x~ (tap only), one forward of the original layer less
             # per batch.
-            fuse_up = bool(up_on and hooks is not None and not (work / "layers" / f"L{l:03d}.pt").exists())
+            fuse_up = bool(up_on and hooks is not None and not _layer_done(l))
             utap = {}
 
             serial_receipts: dict[str, tuple[int, str]] = {}
@@ -1778,7 +1788,7 @@ def main(argv=None):
                                 {"etap_dir": str(prior_etap), "sig": sig, "apps": prior_etap_apps},
                             )
                         calls_max[0] = max(calls_max[0], _save_calls_file(calls, capd / f"L{l:03d}.calls.pt", a.capture_spill))
-                use_async_l = bool(not up_on and not layer_diag_on and not a.record_to)
+                use_async_l = bool(not up_on and not layer_diag_on and not a.record_to and not multi_plan)
                 def _on_layer_committed(_nw, _l=l, _last=last_of_l, _par=par, _ai=ai):
                     state["hout"] = hout_state()
                     save_state()
@@ -2020,25 +2030,16 @@ def main(argv=None):
     if ends_too and tables:
         set_phase(RunPhase.WRITE)
 
-    def _on_done() -> None:
-        set_phase(RunPhase.DONE)
-
-    assemble_and_write(
-        a=a, arch=arch, st=st, tables=tables, tbl_unique_leaf=tbl_unique_leaf,
-        work=work, tdir=tdir, capd=capd, folder=folder, out=out, todo=todo, partial=partial,
-        ends_too=ends_too, par=par, streams=streams, ctx=ctx, choice=choice, rec=rec,
-        role_choice=role_choice, width_choice=width_choice, mtp_choice=mtp_choice,
-        head_choice=head_choice, prot=prot, state=state, sig=sig, model_id=model_id,
-        text=text, cov=cov, model_sums=model_sums, trim=trim, precision=precision,
-        hsrc=hsrc, clock=clock, dev=dev, t0=T0,
-        chunk_store_cls=ChunkStore, shared_chunk_store_cls=SharedChunkStore,
-        embedding_record=embedding_record, atomic_write_json=atomic_write_json, log=log,
-        verify_prepacked=resumed,
-        hout_dir=hdir,
-        hout_internal=hout_internal,
-        ends=ends,
-        on_done=_on_done,
-    )
+    _mo.dispatch_assemble(
+        multi_plan, assemble_fn=assemble_and_write, cleanup_fn=_cleanup_work_after_verify, save_state_fn=save_state,
+        a=a, arch=arch, st=st, tables=tables, tbl_unique_leaf=tbl_unique_leaf, work=work, tdir=tdir, capd=capd,
+        folder=folder, out=out, todo=todo, partial=partial, ends_too=ends_too, par=par, streams=streams, ctx=ctx,
+        choice=choice, rec=rec, role_choice=role_choice, width_choice=width_choice, mtp_choice=mtp_choice,
+        head_choice=head_choice, prot=prot, state=state, sig=sig, model_id=model_id, text=text, cov=cov,
+        model_sums=model_sums, trim=trim, precision=precision, hsrc=hsrc, clock=clock, dev=dev, t0=T0,
+        chunk_store_cls=ChunkStore, shared_chunk_store_cls=SharedChunkStore, embedding_record=embedding_record,
+        atomic_write_json=atomic_write_json, log=log, verify_prepacked=resumed, hout_dir=hdir,
+        hout_internal=hout_internal, ends=ends, on_done=lambda: set_phase(RunPhase.DONE))
 
 
 if __name__ == "__main__":
