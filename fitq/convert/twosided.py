@@ -789,13 +789,24 @@ _ENABLE_BATCHED_2S = True
 PIPE_GROUPS = 1
 
 
-def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
+def _wavefront_loss_factors(active, scales):
+    """Match _Job's feedback transform, in concatenated wavefront tile order."""
+    outputs, inputs = [], []
+    for job in active:
+        *_, rows, reversed_cols = job.cur
+        outputs.append(job.Uobinv_T[rows])
+        inputs.append(job.Uibinv_rev[reversed_cols])
+    # Restore physical row units before applying the output factor.
+    return torch.cat(outputs) * scales.reshape(-1, 1, 16), torch.cat(inputs)
+
+
+def _lockstep(jobs, tr: int, *, in_pipelined: bool = False, adaptive_trellis=False):
     """wavefronts of `jobs` in lockstep: wavefront s of every matrix quantised in one call of jobs[0]'s quantiser"""
     from fitq.convert.enc import pmvit
     from fitq.convert.trellis import AsyncAmpGuard, _TileTrellisQuantizer
     from fitq.convert.twosided_batched import can_batch_twosided_jobs, run_batched_lockstep
 
-    if _ENABLE_BATCHED_2S and can_batch_twosided_jobs(jobs):
+    if not adaptive_trellis and _ENABLE_BATCHED_2S and can_batch_twosided_jobs(jobs):
         run_batched_lockstep(jobs, tr, in_pipelined=in_pipelined)
         return
     for j in jobs:
@@ -807,6 +818,8 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
     q0 = jobs[0].q
     d = jobs[0].d
     is_tile = type(q0).fit_group is _TileTrellisQuantizer.fit_group
+    if adaptive_trellis and (not is_tile or tr != 16 or d != 16):
+        raise ValueError("adaptive_trellis requires a 16x16 trellis quantizer")
     can_batch_fit = (
         len(jobs) > 1
         and is_tile
@@ -898,7 +911,14 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
                 )
                 if use_fused_diff:
                     q0._ldlq_want_diff = True
-                Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
+                if adaptive_trellis:
+                    factors = _wavefront_loss_factors(act, q0.s)
+                    Qt = q0.quantize_many(
+                        [q0], [X.reshape(T * tr, d)], [0], loss_factors=factors
+                    )[0].view(T, tr, d)
+                    del factors
+                else:
+                    Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
                 diff_all = getattr(q0, "last_diff", None) if use_fused_diff else None
                 if use_fused_diff:
                     q0.last_diff = None
@@ -1161,11 +1181,15 @@ def _downcast_or_drop_hop_for_refit(items: list) -> None:
             it.Hop = None
 
 
-def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = False, _release_hop_items=None):
+def ldlq2_multi(specs, damp: float, tr: int = 16, *, adaptive_trellis: bool = False,
+                _in_multistream: bool = False, _release_hop_items=None):
     """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
     one quantiser (same code; per-row scale state passed along). specs: list of (W, H_in, H_out prepared
     (fp64, see prepare_hout / prepare_hout_blocks), q, what[, precomputed_in[, precomputed_out]]). Returns per matrix
-    (Q fp32, states [R, C, nsteps] int64, row scales [m] fp32)."""
+    (Q fp32, states [R, C, nsteps] int64, row scales [m] fp32).
+    Experimental adaptive_trellis retries the highest weighted seam errors
+    (one quarter of each encoder batch) using single-start 16x16 tiles.
+    This bypasses fused encoding and batched wavefront kernels."""
     specs_list = list(specs)
     batched_in, batched_out = _batch_precompute_ldlq2_multi(specs_list, damp)
 
@@ -1195,7 +1219,7 @@ def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = Fal
     k0 = _quantizer_group_key(jobs[0].q)
     for j in jobs[1:]:
         assert _quantizer_group_key(j.q) == k0 and j.d == jobs[0].d
-    _lockstep(jobs, tr, in_pipelined=_in_multistream)
+    _lockstep(jobs, tr, in_pipelined=_in_multistream, adaptive_trellis=adaptive_trellis)
     return [(j.Q, j.states, j.state["s"][:, 0].clone()) for j in jobs]
 
 

@@ -340,6 +340,11 @@ def _check_status(status: torch.Tensor, what: str):
     )
 
 
+def _tile_loss(residual, left, right):
+    weighted = torch.bmm(torch.bmm(left, residual.reshape(-1, 16, 16)), right)
+    return weighted.square().sum(dim=(1, 2))
+
+
 class PMCode:
     """FITQ 2.0 unified tail-biting hash trellis encoder (mode 9, V in {4, 8, 16}, starts in {1, 2, 4})."""
 
@@ -648,7 +653,7 @@ class PMCode:
         st, _ = self._finish_encode_spot_check(X, st, keep, info)
         return st
 
-    def encode_adaptive(self, X, *, retry_tiles: int, keep=None):
+    def encode_adaptive(self, X, *, retry_tiles: int, keep=None, loss_factors=None):
         """Experimental selective second start for a batch of normalized 256-weight tiles.
 
         Rank tiles by squared error around the cyclic seam. Re-encode only the
@@ -659,8 +664,13 @@ class PMCode:
 
             states = choice.pm.encode_adaptive(X, retry_tiles=len(X) // 4)
 
-        This minimizes normalized tile error between the available candidates.
-        It does not estimate downstream layer or model error.
+        Optional loss_factors=(left, right) are finite float32 [B, 16, 16]
+        tensors on X.device in the same tile order. Score a normalized residual
+        R by ||left @ R @ right||_F^2, including for seam ranking (zero the
+        interior first). For two-sided rounding use U_o[r,r]^-T @ diag(scales)
+        and U_i[c,c]^-1 from the current wavefront. This measures the local
+        feedback error, not the effect on later targets or model predictions.
+        Omitting the factors preserves normalized squared error.
         """
         if self.starts != 1:
             raise ValueError("adaptive search requires starts=1")
@@ -668,15 +678,30 @@ class PMCode:
             raise ValueError(f"expected [batch, {256 // self.V}, {self.V}] full tiles")
         if type(retry_tiles) is not int or not 0 <= retry_tiles <= X.shape[0]:
             raise ValueError("retry_tiles must be an integer between zero and the batch size")
+        if loss_factors is not None:
+            if not isinstance(loss_factors, tuple) or len(loss_factors) != 2 or any(
+                not isinstance(f, torch.Tensor) or f.shape != (len(X), 16, 16)
+                or f.device != X.device or f.dtype != torch.float32 for f in loss_factors
+            ):
+                raise ValueError("loss_factors must be two float32 [batch, 16, 16] tensors on X.device")
+            left, right = loss_factors
         states = self.encode(X, keep=keep)
         if not retry_tiles:
             return states
 
         # The cyclic constraint joins the last and first steps. Score one
         # complete phase period on either side, breaking ties by input order.
-        error = (X.float() - self.decode(states)).square().sum(dim=2)
+        residual = X.float() - self.decode(states)
         edge = self.phases
-        score = error[:, :edge].sum(1) + error[:, -edge:].sum(1)
+        if loss_factors is None:
+            error = residual.square().sum(dim=2)
+            del residual
+            score = error[:, :edge].sum(1) + error[:, -edge:].sum(1)
+        else:
+            seam = residual.clone()
+            seam[:, edge:-edge] = 0
+            score = _tile_loss(seam, left, right)
+            del seam
         indices = torch.argsort(score, descending=True, stable=True)[:retry_tiles]
         tiles = X.index_select(0, indices)
 
@@ -684,8 +709,16 @@ class PMCode:
         # decoder phases and visits only the second start of starts=2.
         shift = X.shape[1] // 2
         other = self.encode(tiles.roll(-shift, dims=1), keep=keep).roll(shift, dims=1)
-        other_loss = (tiles.float() - self.decode(other)).square().sum(dim=2).sum(dim=1)
-        improved = other_loss < error.index_select(0, indices).sum(dim=1)
+        alternate = tiles.float() - self.decode(other)
+        if loss_factors is None:
+            first_loss = error.index_select(0, indices).sum(dim=1)
+            other_loss = alternate.square().sum(dim=2).sum(dim=1)
+        else:
+            l_sel = left.index_select(0, indices)
+            r_sel = right.index_select(0, indices)
+            first_loss = _tile_loss(residual.index_select(0, indices), l_sel, r_sel)
+            other_loss = _tile_loss(alternate, l_sel, r_sel)
+        improved = other_loss < first_loss
         chosen = torch.where(improved[:, None], other, states.index_select(0, indices))
         return states.index_copy(0, indices, chosen)
 
