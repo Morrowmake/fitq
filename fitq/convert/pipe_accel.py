@@ -298,7 +298,7 @@ def _count_plan_distinct_codes(plan: dict, heavy_tasks: list[dict], *, ctx=None,
     if codes:
         return len(codes)
     if ctx is not None and pfx is not None and l is not None and getattr(ctx, "settings", None) is not None:
-        from fitq.convert.roles import role_of
+        from fitq.convert.layer import role_of
         ck = ctx.settings.checkpoint_local
         for t in heavy_tasks:
             for name in t.get("names") or ():
