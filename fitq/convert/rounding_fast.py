@@ -652,13 +652,22 @@ def ldlq_multi_batched(
                 float(lo), float(hi), float(f32_min), False,
             )
             if not amb.item():
+                from fitq.convert.trellis import apply_energy_preserving_srow, energy_preserve_srow_enabled
+
+                do_ep = energy_preserve_srow_enabled()
                 s_new_b = s_flat.view(B, m)
                 Q_out_b = q_flat.view(B, m, n)
                 out_fast: list[torch.Tensor] = []
                 for i in range(B):
                     qi = jobs[i][2]
-                    qi.s = s_new_b[i].reshape(qi.s.shape).contiguous()
-                    out_fast.append(Q_out_b[i].contiguous())
+                    q_i = Q_out_b[i].contiguous()
+                    s_i = s_new_b[i].reshape(qi.s.shape).contiguous()
+                    if do_ep:
+                        q_i, s_i = apply_energy_preserving_srow(
+                            W_refs[i], q_i, s_i, H=jobs[i][1], h_is_sym=False, f32_min=float(f32_min),
+                        )
+                    qi.s = s_i
+                    out_fast.append(q_i)
                 return out_fast
         del W_ref_b, s_old_b, QH_b
 

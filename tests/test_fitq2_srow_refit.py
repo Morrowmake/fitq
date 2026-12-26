@@ -63,7 +63,10 @@ def test_fp16_scales_never_enables_srow_refit_and_is_bit_identical() -> None:
 
 @needs_trellis_encoder
 @pytest.mark.parametrize("code_name", ["fq0p75", "fq1p5", "fq2"])
-def test_one_sided_ldlq_srow_refit_improves_error_and_preserves_states(code_name: str) -> None:
+def test_one_sided_ldlq_srow_refit_improves_error_and_preserves_states(
+    code_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FITQ_ENERGY_PRESERVE_SROW", "0")
     dev = _dev()
     g = torch.Generator(device="cpu").manual_seed(101)
     W = torch.randn(64, 64, generator=g, dtype=torch.float32).to(dev)
@@ -96,7 +99,8 @@ def test_one_sided_ldlq_srow_refit_improves_error_and_preserves_states(code_name
 
 
 @needs_trellis_encoder
-def test_round_items_ldlq_multi_and_mixed_refit_isolation() -> None:
+def test_round_items_ldlq_multi_and_mixed_refit_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FITQ_ENERGY_PRESERVE_SROW", "0")
     dev = _dev()
     g = torch.Generator(device="cpu").manual_seed(201)
     W0 = torch.randn(64, 64, generator=g, dtype=torch.float32).to(dev)
@@ -138,7 +142,8 @@ def test_round_items_ldlq_multi_and_mixed_refit_isolation() -> None:
 
 @needs_trellis_encoder
 @pytest.mark.parametrize("block_hout", [False, True])
-def test_twosided_ldlq2_multi_srow_refit(block_hout: bool) -> None:
+def test_twosided_ldlq2_multi_srow_refit(block_hout: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FITQ_ENERGY_PRESERVE_SROW", "0")
     dev = _dev()
     g = torch.Generator(device="cpu").manual_seed(301)
     W0 = torch.randn(64, 64, generator=g, dtype=torch.float32).to(dev)
@@ -192,7 +197,8 @@ def test_twosided_ldlq2_multi_srow_refit(block_hout: bool) -> None:
         assert torch.allclose(rr.Q, Q_recon, rtol=1e-6, atol=1e-6)
 
 
-def test_refit_clamp_and_edge_cases_zero_dead_nonfinite_and_large_m() -> None:
+def test_refit_clamp_and_edge_cases_zero_dead_nonfinite_and_large_m(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FITQ_ENERGY_PRESERVE_SROW", "0")
     dev = _dev()
     c = CodeChoice("fq2", "1x", snapshot="2.0-dev", starts=1)
     q = c.quantizer("edge", fp32_scales=True, srow_refit=True)

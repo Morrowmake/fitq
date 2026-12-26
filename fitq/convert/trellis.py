@@ -13,6 +13,8 @@ n/2 fixes the overlap group, pass 2 constrains start = end to it.
 from __future__ import annotations
 
 from collections import deque
+import math
+import os
 
 import torch
 
@@ -41,6 +43,151 @@ def _row_rms_fp64(Wg: torch.Tensor, *, max_temp_bytes: int = 16 << 20) -> torch.
         out[r0:r1] = w64.pow_(2).mean(1, keepdim=True).sqrt().float()
         del w64
     return out
+
+
+def energy_preserve_srow_mode() -> str:
+    """Default-ON energy-preserving row-scale mode: ``'h'`` (activation-weighted, default), ``'frob'``, or ``'off'``."""
+    v = os.environ.get("FITQ_ENERGY_PRESERVE_SROW", "h").strip().lower()
+    if v in ("0", "false", "no", "off"):
+        return "off"
+    if v in ("frob", "frobenius", "plain"):
+        return "frob"
+    if v in ("", "1", "true", "yes", "on", "h", "hessian"):
+        return "h"
+    return "off"
+
+
+def energy_preserve_srow_enabled() -> bool:
+    """True when ``FITQ_ENERGY_PRESERVE_SROW`` enables activation-weighted (``1``/``h``) or plain (``frob``) rescaling."""
+    return energy_preserve_srow_mode() != "off"
+
+
+def _row_sq_sum_fp64(X: torch.Tensor, *, max_temp_bytes: int = 16 << 20) -> torch.Tensor:
+    """Per-row FP64 squared L2 norm ``[M]`` on CPU in bounded temporary VRAM (0-bit batch/chunk invariant)."""
+    m, n = int(X.shape[0]), int(X.shape[1])
+    if m == 0:
+        return torch.empty((0,), dtype=torch.float64)
+    chunk = max(1, min(m, int(max_temp_bytes) // max(1, n * 8)))
+    if chunk >= m:
+        return X.double().pow_(2).sum(dim=1).cpu()
+    out = torch.empty((m,), dtype=torch.float64)
+    for r0 in range(0, m, chunk):
+        r1 = min(m, r0 + chunk)
+        out[r0:r1] = X[r0:r1].double().pow_(2).sum(dim=1).cpu()
+    return out
+
+
+def _row_h_energy_fp64(
+    X: torch.Tensor,
+    H32: torch.Tensor,
+    *,
+    max_temp_bytes: int = 16 << 20,
+) -> torch.Tensor:
+    """Per-row FP64 activation-weighted output energy ``<(X H)_i, X_i>`` on CPU (0-bit row-shard invariant)."""
+    from fitq.convert.dense_row_shard import ROW_GEMM_CHUNK, mm_row_invariant
+
+    m, n = int(X.shape[0]), int(X.shape[1])
+    if m == 0:
+        return torch.empty((0,), dtype=torch.float64)
+    raw_chunk = max(1, int(max_temp_bytes) // max(1, n * 16))
+    chunk = max(ROW_GEMM_CHUNK, (raw_chunk // ROW_GEMM_CHUNK) * ROW_GEMM_CHUNK)
+    out = torch.empty((m,), dtype=torch.float64)
+    for r0 in range(0, m, chunk):
+        r1 = min(m, r0 + chunk)
+        x32 = X[r0:r1].to(device=H32.device, dtype=torch.float32)
+        xh32 = mm_row_invariant(x32, H32)
+        out[r0:r1] = (xh32.double() * x32.double()).sum(dim=1).cpu()
+    return out
+
+
+@torch.no_grad()
+def apply_energy_preserving_srow(
+    W: torch.Tensor,
+    Q: torch.Tensor,
+    s: torch.Tensor,
+    *,
+    H: torch.Tensor | None = None,
+    h_is_sym: bool = False,
+    mode: str | None = None,
+    block_rows: int | None = None,
+    max_gamma: float = 1.50,
+    f32_min: float = 1.1754944e-38,
+    max_temp_bytes: int = 16 << 20,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scale FP32 row scales by ``gamma = clamp(sqrt(E_W / E_Q), 1.0, max_gamma)`` to undo least-squares shrink.
+
+    In default activation-weighted mode (``mode='h'`` with ``H`` supplied), uses exact input-Hessian output
+    energy ``E_M = tr(M H M^T)`` so anisotropic dense/attention and high-bit matrices never overshoot active
+    directions while low-bit matrices restore ``E[||Q x||^2] == E[||W x||^2]``. When ``block_rows`` is set
+    (3D block-diagonal ``H_out``), computes ``gamma`` per ``block_rows`` block for 0-bit row-shard invariance.
+    """
+    m = int(W.shape[0])
+    n = int(W.shape[1]) if W.ndim >= 2 else 0
+    if m == 0 or n == 0:
+        return Q, s
+    eff_mode = energy_preserve_srow_mode() if mode is None else str(mode).strip().lower()
+    if eff_mode == "h" and H is not None:
+        H32 = H.to(device=Q.device, dtype=torch.float32)
+        if not h_is_sym:
+            H32 = (H32 + H32.T).mul_(0.5)
+        w_rsq = _row_h_energy_fp64(W, H32, max_temp_bytes=max_temp_bytes)
+        q_rsq = _row_h_energy_fp64(Q, H32, max_temp_bytes=max_temp_bytes)
+    else:
+        w_rsq = _row_sq_sum_fp64(W, max_temp_bytes=max_temp_bytes)
+        q_rsq = _row_sq_sum_fp64(Q, max_temp_bytes=max_temp_bytes)
+    if block_rows is not None and int(block_rows) > 0 and m % int(block_rows) == 0:
+        bs = int(block_rows)
+        nb = m // bs
+        w_blk = w_rsq.reshape(nb, bs).sum(dim=1)
+        q_blk = q_rsq.reshape(nb, bs).sum(dim=1)
+        gammas = torch.ones((nb,), dtype=torch.float64)
+        for bi in range(nb):
+            ws, qs = float(w_blk[bi].item()), float(q_blk[bi].item())
+            if math.isfinite(ws) and math.isfinite(qs) and ws > 0.0 and qs > 0.0:
+                g = math.sqrt(ws / qs)
+                if math.isfinite(g) and g > 1.0:
+                    gammas[bi] = min(float(max_gamma), g)
+        if not bool((gammas > 1.0).any()):
+            return Q, s
+        gamma_row = gammas.repeat_interleave(bs).to(device=Q.device, dtype=torch.float64)
+    else:
+        ws = float(w_rsq.sum().item())
+        qs = float(q_rsq.sum().item())
+        if not (math.isfinite(ws) and math.isfinite(qs) and ws > 0.0 and qs > 0.0):
+            return Q, s
+        g = math.sqrt(ws / qs)
+        if not math.isfinite(g) or g <= 1.0:
+            return Q, s
+        gamma_row = torch.full((m,), min(float(max_gamma), g), device=Q.device, dtype=torch.float64)
+
+    s_flat = s.reshape(m).to(device=Q.device, dtype=torch.float32)
+    s_old64 = s_flat.double()
+    s_cand32 = (s_old64 * gamma_row).float()
+    valid = (
+        (gamma_row > 1.0)
+        & (s_old64 > 0.0)
+        & torch.isfinite(s_cand32)
+        & (s_cand32 >= float(f32_min))
+    )
+    if not bool(valid.any()):
+        return Q, s
+    s_new = torch.where(valid, s_cand32, s_flat)
+    gamma_eff = torch.where(
+        valid,
+        s_new.double() / s_old64.clamp_min(1e-30),
+        torch.ones_like(s_old64),
+    )
+    chunk = max(1, min(m, int(max_temp_bytes) // max(1, n * 8)))
+    if chunk >= m:
+        Q_out = torch.where(valid[:, None], (Q.double() * gamma_eff[:, None]).float(), Q.float()).contiguous()
+    else:
+        Q_out = torch.empty((m, n), dtype=torch.float32, device=Q.device)
+        for r0 in range(0, m, chunk):
+            r1 = min(m, r0 + chunk)
+            q_sl = Q[r0:r1]
+            q_sc = (q_sl.double() * gamma_eff[r0:r1, None]).float()
+            Q_out[r0:r1] = torch.where(valid[r0:r1, None], q_sc, q_sl.float())
+    return Q_out, s_new.reshape(s.shape).contiguous()
 
 
 def _compute_amp_fp64(Wb: torch.Tensor, q_out: torch.Tensor, fnz: torch.Tensor) -> torch.Tensor:
@@ -433,6 +580,12 @@ class _TileTrellisQuantizer(Quantizer):
                     keep_rows = keep_b.repeat_interleave(bs_o)
                     s_new = torch.where(keep_rows, s_new, s_old)
                     Q_out = torch.where(keep_rows[:, None], Q_out, Q_in32)
+
+        if energy_preserve_srow_enabled():
+            blk_r = int(H_out.shape[1]) if (need_ho and H_out is not None and H_out.ndim == 3) else None
+            Q_out, s_new = apply_energy_preserving_srow(
+                W, Q_out, s_new, H=H32, h_is_sym=True, block_rows=blk_r, f32_min=float(f32_min),
+            )
 
         s_shaped = s_new.reshape(s_src.shape)
         if s_init is None:
