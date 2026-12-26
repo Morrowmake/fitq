@@ -739,9 +739,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
     parsed_text, text_is_prebuilt, used_default_text, used_bundled_default = _validate_text_inputs(a.text, a.domain_weights)
 
-    # Hub resolution downloads the full checkpoint, even for --dry-run.
     try:
-        model_dir = resolve_model_dir(a.model)
+        model_dir = resolve_model_dir(a.model, headers_only=a.dry_run)
     except PlanError as e:
         raise QuantizeError(str(e)) from None
     if not model_dir.is_dir() or not (model_dir / "config.json").is_file():
@@ -1421,7 +1420,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
 
 def build_plan(a: argparse.Namespace) -> dict:
-    """Validate inputs and construct the execution plan, downloading Hub models if needed."""
+    """Build the execution plan using only Hub metadata for dry runs."""
     plan, _ = _build_plan_with_automap(a)
     return plan
 
@@ -1524,7 +1523,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
                        help=H("Routed-expert Ad cap-once-warm threshold in routed tokens per expert (0 = off / unlimited)"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     g_adv.add_argument("--dry-run", action="store_true",
-                       help=H("Print the stage plan JSON without converting. Hub models may download in full."))
+                       help=H("Print the stage plan JSON without converting or downloading Hub weights."))
 
     # Quietly accepted internal / auto-tuned flags (kept working, omitted from --help)
     p.add_argument("--calib-bs", type=int, default=None, help=argparse.SUPPRESS)

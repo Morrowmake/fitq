@@ -54,7 +54,8 @@ def test_missing_local_input_before_download(flag, tmp_path, monkeypatch, capsys
     (plan, [], True),  # No target requests the bitrate menu.
     (plan, ["--bpw", "0.5"], True),
     (plan, ["--bpw", "8", "--time-probe"], False),
-    (quantize, ["out", "--device", "cpu", "--dry-run", "--role-widths", "core=4"], False),
+    (quantize, ["out", "--device", "cpu", "--dry-run", "--role-widths", "core=4"], True),
+    (quantize, ["out", "--device", "cpu", "--bpw", "4"], False),
 ])
 def test_valid_target_reaches_model_lookup(command, extra, headers_only, monkeypatch):
     lookup = Mock(side_effect=plan.PlanError("offline"))
