@@ -71,20 +71,30 @@ def dp(units: list, D: dict, cost, allowed: dict, budget: int, fixed: int, quant
     f[0] = 0.0
     choice = np.zeros((len(ids), M + 1), dtype=np.int8)
     opts = []
+    g = np.empty_like(f)
+    cand = np.empty_like(f)
+    better = np.empty(M + 1, dtype=bool)
+    # Exclusive upper bound on reachable costs. Only cost zero starts finite.
+    stop = 1
     for k, i in enumerate(ids):
         ws = _ladder(allowed[i])
         opts.append(ws)
-        g = np.full(M + 1, INF)
+        g.fill(INF)
+        next_stop = stop
         for j, w in enumerate(ws):
             q = -(-(cost(i, w) - base[i]) // quantum)
-            if q > M:
+            n = min(stop, M + 1 - q)
+            if n <= 0:
                 continue
-            cand = np.full(M + 1, INF)
-            cand[q:] = f[:M + 1 - q] + D[i][w]
-            better = cand < g
-            g[better] = cand[better]
-            choice[k][better] = j
-        f = g
+            next_stop = max(next_stop, q + n)
+            view = g[q:q + n]
+            np.add(f[:n], D[i][w], out=cand[:n])
+            # Strict comparison preserves the first width in ladder order on ties.
+            np.less(cand[:n], view, out=better[:n])
+            np.copyto(view, cand[:n], where=better[:n])
+            np.copyto(choice[k, q:q + n], j, where=better[:n])
+        stop = next_stop
+        f, g = g, f
     jbest = int(np.argmin(f))
     if not np.isfinite(f[jbest]):
         raise ValueError("no feasible assignment")
