@@ -414,3 +414,64 @@ def test_deepseek_v41_arch_forward_shared_kv_and_engram(tmp_path):
     with arch.ple_cache([1], ids_alt):
         out1_alt = arch.run_layer(layers[1], 1, states[0], ids_alt)
     assert (states[1][:, :, arch._s_h] - out1_alt[:, :, arch._s_h]).abs().max() > 1e-5
+
+
+def test_deepseek_v41_ple_cache_budget_env_and_chunked_fetch(monkeypatch):
+    """ple_cache honors max_bytes / PLE_CACHE_BYTES with 0-bit miss fallback, preserves exact KeyError, and chunks reads."""
+    import types
+    import numpy as np
+    from fitq.convert.families.deepseek_v41 import DeepSeekV41Arch
+
+    class _FakeHasher:
+        def hash_layer(self, ids, lhi):
+            arr = np.asarray(ids, dtype=np.int64)
+            return np.stack([arr % 1000, (arr * 3 + 7 + lhi) % 1000], axis=-1)
+
+    arch = object.__new__(DeepSeekV41Arch)
+    arch.dtype = torch.bfloat16
+    arch.engram_layout = types.SimpleNamespace(layer_ids=(1, 14), head_dim=16)
+    arch.engram_hasher = _FakeHasher()
+    arch._engram_row_cache = {}
+    table = np.arange(1000 * 16, dtype=np.float32).reshape(1000, 16) / 100.0
+    fetch_calls = []
+
+    def _fake_fetch_np(layer_id, uniq):
+        fetch_calls.append((layer_id, len(uniq)))
+        return table[uniq]
+
+    arch._fetch_engram_rows_np = _fake_fetch_np
+    ids = torch.arange(200, dtype=torch.long).reshape(4, 50)
+    h_ids = arch.engram_hasher.hash_layer(ids, 0)
+    ref = arch._gather_engram_rows(1, h_ids).to(torch.bfloat16)
+
+    # 1. Exact mode (max_bytes=None, env unset): exact=True, 0-bit parity, and planted KeyError on unseen id
+    monkeypatch.delenv("PLE_CACHE_BYTES", raising=False)
+    with arch.ple_cache([1], ids):
+        c = arch._engram_row_cache[1]
+        assert c.exact is True
+        assert torch.equal(arch._gather_engram_rows(1, h_ids), ref)
+        with pytest.raises(KeyError, match="missing from preloaded ple_cache"):
+            arch._gather_engram_rows(1, np.array([[[999, 998]]], dtype=np.int64))
+    assert 1 not in arch._engram_row_cache
+
+    # 2. Explicit max_bytes caps cache rows (10 rows = 10 * 16 * 2 B = 320 B) and stays 0-bit exact via fetch_miss
+    with arch.ple_cache([1], ids, max_bytes=320):
+        c = arch._engram_row_cache[1]
+        assert c.exact is False and c.values.shape[0] == 10
+        assert torch.equal(arch._gather_engram_rows(1, h_ids), ref)
+    assert 1 not in arch._engram_row_cache
+
+    # 3. PLE_CACHE_BYTES env var applies when max_bytes is omitted and splits budget across multiple Engram layers
+    monkeypatch.setenv("PLE_CACHE_BYTES", "640")
+    with arch.ple_cache([1, 14], ids):
+        assert arch._engram_row_cache[1].exact is False and arch._engram_row_cache[1].values.shape[0] == 10
+        assert arch._engram_row_cache[14].exact is False and arch._engram_row_cache[14].values.shape[0] == 10
+        assert torch.equal(arch._gather_engram_rows(1, h_ids), ref)
+
+    # 4. Chunked fetch (> 262,144 rows) splits FP32 reads while preserving exact BF16 values
+    big_u = np.arange(300_000, dtype=np.int64) % 1000
+    fetch_calls.clear()
+    big_out = arch._fetch_engram_rows(1, big_u)
+    assert big_out.shape == (300_000, 16) and big_out.dtype == torch.bfloat16
+    assert [n for _, n in fetch_calls] == [262_144, 37_856]
+    assert torch.equal(big_out[262_144], torch.from_numpy(table[big_u[262_144]]).to(torch.bfloat16))
