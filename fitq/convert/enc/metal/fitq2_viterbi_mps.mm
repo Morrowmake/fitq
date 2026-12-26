@@ -126,7 +126,8 @@ static std::string readFile(const std::string& path) {
     return ss.str();
 }
 
-static void ensureBuf(id<MTLDevice> dev, id<MTLBuffer>& buf, size_t& cap, size_t need) {
+// Match the strong workspace fields. ARC otherwise infers an autoreleasing parameter.
+static void ensureBuf(id<MTLDevice> dev, id<MTLBuffer> __strong& buf, size_t& cap, size_t need) {
     if (need < 16u) need = 16u;
     if (!buf || cap < need) {
         buf = [dev newBufferWithLength:need options:MTLResourceStorageModePrivate];

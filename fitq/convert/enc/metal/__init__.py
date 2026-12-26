@@ -145,6 +145,8 @@ def _compile_extension(name: str, output_path: Path) -> None:
     tmp_out = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
     cmd = [
         "xcrun",
+        # Keep the SDK paired with the active toolchain unless explicitly configured.
+        *([] if os.environ.get("SDKROOT") else ["--sdk", "macosx"]),
         "clang++",
         "-std=c++20",
         "-O3",
