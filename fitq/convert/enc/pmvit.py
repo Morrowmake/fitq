@@ -648,6 +648,47 @@ class PMCode:
         st, _ = self._finish_encode_spot_check(X, st, keep, info)
         return st
 
+    def encode_adaptive(self, X, *, retry_tiles: int, keep=None):
+        """Experimental selective second start for a batch of normalized 256-weight tiles.
+
+        Rank tiles by squared error around the cyclic seam. Re-encode only the
+        requested number from the opposite phase-aligned start, retaining the
+        original states on ties. The budget and ranking are local to this batch,
+        so changing batch boundaries can change which tiles receive a retry.
+        For example, with a single-start CodeChoice and [B, 256 // V, V] input:
+
+            states = choice.pm.encode_adaptive(X, retry_tiles=len(X) // 4)
+
+        This minimizes normalized tile error between the available candidates.
+        It does not estimate downstream layer or model error.
+        """
+        if self.starts != 1:
+            raise ValueError("adaptive search requires starts=1")
+        if X.ndim != 3 or X.shape[1:] != (256 // self.V, self.V):
+            raise ValueError(f"expected [batch, {256 // self.V}, {self.V}] full tiles")
+        if type(retry_tiles) is not int or not 0 <= retry_tiles <= X.shape[0]:
+            raise ValueError("retry_tiles must be an integer between zero and the batch size")
+        states = self.encode(X, keep=keep)
+        if not retry_tiles:
+            return states
+
+        # The cyclic constraint joins the last and first steps. Score one
+        # complete phase period on either side, breaking ties by input order.
+        error = (X.float() - self.decode(states)).square().sum(dim=2)
+        edge = self.phases
+        score = error[:, :edge].sum(1) + error[:, -edge:].sum(1)
+        indices = torch.argsort(score, descending=True, stable=True)[:retry_tiles]
+        tiles = X.index_select(0, indices)
+
+        # Full rings have 16, 32 or 64 steps. A half turn preserves all four
+        # decoder phases and visits only the second start of starts=2.
+        shift = X.shape[1] // 2
+        other = self.encode(tiles.roll(-shift, dims=1), keep=keep).roll(shift, dims=1)
+        other_loss = (tiles.float() - self.decode(other)).square().sum(dim=2).sum(dim=1)
+        improved = other_loss < error.index_select(0, indices).sum(dim=1)
+        chosen = torch.where(improved[:, None], other, states.index_select(0, indices))
+        return states.index_copy(0, indices, chosen)
+
     def encode_and_decode(self, X, tailbite=True, keep=None, info=None):
         """Tail-biting encode returning ``(states, decoded)``."""
         if not tailbite:
