@@ -51,7 +51,6 @@ struct Fitq2PassParams {
     int nsteps;
     int K;
     int roll_steps;
-    int scratch_stride;
     int has_start;
     int has_end;
     int has_states_out;
@@ -308,17 +307,15 @@ kernel void fitq2_viterbi_pass_kernel(
     device const float* X          [[buffer(0)]],
     device const uint* start_g     [[buffer(1)]],
     device const uint* end_g       [[buffer(2)]],
-    device uint* g_cost_all        [[buffer(3)]],
-    device uint* g_tag_all         [[buffer(4)]],
-    device uint* gl_all            [[buffer(5)]],
-    device ushort* gp_all          [[buffer(6)]],
-    device ulong* cand_scratch_all [[buffer(7)]],
-    device uint* states_out        [[buffer(8)]],
-    device uint* fine_out          [[buffer(9)]],
-    device uint* overlap_out       [[buffer(10)]],
-    device float* mse_out          [[buffer(11)]],
-    device int* status_out         [[buffer(12)]],
-    constant Fitq2PassParams& P    [[buffer(13)]],
+    device uint* gl_all            [[buffer(3)]],
+    device ushort* gp_all          [[buffer(4)]],
+    device ulong* cand_scratch_all [[buffer(5)]],
+    device uint* states_out        [[buffer(6)]],
+    device uint* fine_out          [[buffer(7)]],
+    device uint* overlap_out       [[buffer(8)]],
+    device float* mse_out          [[buffer(9)]],
+    device int* status_out         [[buffer(10)]],
+    constant Fitq2PassParams& P    [[buffer(11)]],
     uint b_u                       [[threadgroup_position_in_grid]],
     uint width                     [[threads_per_simdgroup]],
     uint lane                      [[thread_index_in_simdgroup]],
@@ -336,7 +333,6 @@ kernel void fitq2_viterbi_pass_kernel(
     const int nsteps = P.nsteps;
     const int K = P.K;
     const int roll_steps = P.roll_steps;
-    const int scratch_stride = P.scratch_stride;
     // Max coarse values are 60 (V4), 30 (V8), and 3 (V16).
     const int tab_stride = 256 / cfg.V;
     const int n_vals = nsteps * cfg.V;
@@ -356,8 +352,6 @@ kernel void fitq2_viterbi_pass_kernel(
     device uint*  cand_u    = reinterpret_cast<device uint*>(keys + FITQ2_MAX_CAND);
     device uint*  cand_tag  = cand_u + FITQ2_MAX_CAND;
 
-    device uint*   g_cost = g_cost_all + ulong(b) * ulong(scratch_stride);
-    device uint*   g_tag  = g_tag_all  + ulong(b) * ulong(scratch_stride);
     // A state already contains floor(L/kS_c) consecutive symbols. Keep
     // just the last state of each such block, including a partial final block.
     const int span = cfg.L / cfg.kS_c;
@@ -540,7 +534,6 @@ kernel void fitq2_viterbi_pass_kernel(
                 // High word orders groups. Low word holds up to 4096 ties
                 // and the parent slot, which is always below 2048.
                 keys[slot] = (ulong(bG[slot]) << 32) | (ulong(ties) << 12) | ulong(slot);
-                g_tag[slot] = uint(K_over);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             bitonic_sort_u64(keys, Kcur, tid, width);
@@ -548,19 +541,23 @@ kernel void fitq2_viterbi_pass_kernel(
             // Assign the remaining positions in order of ascending parent.
             if (tid == 0) {
                 uint pos = atomic_load_explicit(&s_meta[8], memory_order_relaxed);
+                uint parents = 0;
                 for (int j = 0; j < Kcur && pos < uint(K_over); ++j) {
                     const uint key = uint(keys[j]);
                     const uint count = key >> 12;
                     if (count) {
-                        g_tag[key & 0xFFFu] = pos;
+                        keys[parents++] = (ulong(pos) << 32) | (key & 0xFFFu);
                         pos += count;
                     }
                 }
                 atomic_store_explicit(&s_meta[8], min(pos, uint(K_over)), memory_order_relaxed);
+                atomic_store_explicit(&s_meta[1], parents, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            for (int slot = tid; slot < Kcur; slot += int(FITQ2_NT)) {
-                uint pos = g_tag[slot];
+            const int parents = int(atomic_load_explicit(&s_meta[1], memory_order_relaxed));
+            for (int j = tid; j < parents; j += int(FITQ2_NT)) {
+                const int slot = int(uint(keys[j]));
+                uint pos = uint(keys[j] >> 32);
                 for (int si = 0; si < ns && pos < uint(K_over); ++si) {
                     const int i = slot * ns + si;
                     if (constant_cost || step.cost(i) == u_th) {
@@ -576,78 +573,60 @@ kernel void fitq2_viterbi_pass_kernel(
         // then deterministic top-K selection by (cost_u32, g).
         const int m = int(atomic_load_explicit(&s_meta[8], memory_order_relaxed));
         for (int i = tid; i < m; i += int(FITQ2_NT)) {
-            const uint tag = cand_tag[i];
-            const int slot = int(tag >> 12);
-            const uint sym = tag & 0xFFFu;
-            const uint g = (((bG[slot] << uint(cfg.kS_c)) | sym) & maskL) & maskG;
+            const uint g = step.state(cand_tag[i]) & maskG;
             keys[i] = (ulong(g) << 13) | ulong(i);
         }
         threadgroup_barrier(mem_flags::mem_device);
         bitonic_sort_u64(keys, m, tid, width);
 
-        for (int i = tid; i < m; i += int(FITQ2_NT)) {
-            g_cost[i] = 0xFFFFFFFFu;
-            g_tag[i] = 0u;
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-
+        // Sorted keys are a permutation of the candidate slots. Each
+        // group head owns a disjoint set of slots, so it can move the
+        // winning tag to the first slot and invalidate all others in place.
         for (int i = tid; i < m; i += int(FITQ2_NT)) {
             const uint gi = uint(keys[i] >> 13);
-            const bool is_head = (i == 0) || (uint(keys[i - 1] >> 13) != gi);
-            if (is_head) {
-                int best_pos = i;
-                const uint idx0 = uint(keys[i] & 0x1FFFu);
-                uint best_u = cand_u[idx0];
-                const uint tag0 = cand_tag[idx0];
-                uint best_s = ((bG[tag0 >> 12] << uint(cfg.kS_c)) | (tag0 & 0xFFFu)) & maskL;
-                int j = i + 1;
-                while (j < m && uint(keys[j] >> 13) == gi) {
-                    const uint idxj = uint(keys[j] & 0x1FFFu);
-                    const uint uj = cand_u[idxj];
-                    if (uj <= best_u) {
-                        const uint tagj = cand_tag[idxj];
-                        const uint sj = ((bG[tagj >> 12] << uint(cfg.kS_c)) | (tagj & 0xFFFu)) & maskL;
-                        if (uj < best_u || sj < best_s) {
-                            best_u = uj;
-                            best_s = sj;
-                            best_pos = j;
-                        }
+            if (i && uint(keys[i - 1] >> 13) == gi) continue;
+            if (i + 1 == m || uint(keys[i + 1] >> 13) != gi) continue;  // Singleton.
+            const uint dst = uint(keys[i] & 0x1FFFu);
+            uint best_u = cand_u[dst];
+            uint best_tag = cand_tag[dst];
+            uint best_s = step.state(best_tag);
+            for (int j = i + 1; j < m && uint(keys[j] >> 13) == gi; ++j) {
+                const uint src = uint(keys[j] & 0x1FFFu);
+                const uint u = cand_u[src];
+                if (u <= best_u) {
+                    const uint tag = cand_tag[src];
+                    const uint s = step.state(tag);
+                    if (u < best_u || s < best_s) {
+                        best_u = u;
+                        best_tag = tag;
+                        best_s = s;
                     }
-                    ++j;
                 }
-                const uint best_idx = uint(keys[best_pos] & 0x1FFFu);
-                g_cost[i] = best_u;
-                g_tag[i] = best_idx;
+                cand_u[src] = 0xFFFFFFFFu;
             }
+            cand_u[dst] = best_u;
+            cand_tag[dst] = best_tag;
         }
         threadgroup_barrier(mem_flags::mem_device);
 
         for (int i = tid; i < m; i += int(FITQ2_NT)) {
-            const uint u_i = g_cost[i];
-            if (u_i == 0xFFFFFFFFu) {
-                keys[i] = ~0ul;
-            } else {
-                keys[i] = (ulong(u_i) << 26) | (ulong(i) << 13) | ulong(g_tag[i]);
-            }
+            const ulong idx = keys[i] & 0x1FFFul;
+            const uint u = cand_u[idx];
+            keys[i] = (u == 0xFFFFFFFFu) ? ~0ul : (ulong(u) << 26) | (ulong(i) << 13) | idx;
         }
         threadgroup_barrier(mem_flags::mem_device);
         bitonic_sort_u64(keys, m, tid, width);
 
-        const int Knext = (m < K) ? m : K;
+        const int Knext = min(m, K);
         for (int k = tid; k < Knext; k += int(FITQ2_NT)) {
             const ulong kv = keys[k];
             const uint u = uint(kv >> 26);
             const uint idx = uint(kv & 0x1FFFu);
-            if (kv == ~0ul || u == 0xFFFFFFFFu) {
-                g_cost[k] = 0xFFFFFFFFu;
-                g_tag[k] = 0u;
-            } else {
+            if (kv != ~0ul) {
                 const uint tag = cand_tag[idx];
                 const int slot = int(tag >> 12);
-                const uint sym = tag & 0xFFFu;
-                const uint s = ((bG[slot] << uint(cfg.kS_c)) | sym) & maskL;
-                g_cost[k] = u;
-                g_tag[k] = s;
+                const uint s = step.state(tag);
+                keys[k] = (ulong(u) << 32) | s;
                 // Relay the previous checkpoint slot through each block. Alternate
                 // rows so all reads come from the preceding step, and arrange
                 // that the final link lands in row block, leaving block+1 free.
@@ -669,23 +648,21 @@ kernel void fitq2_viterbi_pass_kernel(
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-        if (tid == 0) {
-            atomic_store_explicit(&s_meta[9], 0u, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Sentinels sort last, so only the last live lane publishes the
+        // new beam size. Read all old groups above before replacing any.
         for (int k = tid; k < Knext; k += int(FITQ2_NT)) {
-            const uint u = g_cost[k];
-            if (u != 0xFFFFFFFFu) {
-                bG[k] = g_tag[k] & maskG;
-                bM[k] = as_type<float>(u);
-                atomic_fetch_max_explicit(&s_meta[9], uint(k + 1), memory_order_relaxed);
+            const ulong kv = keys[k];
+            if (kv != ~0ul) {
+                bG[k] = uint(kv) & maskG;
+                bM[k] = as_type<float>(uint(kv >> 32));
+                if (k + 1 == Knext || keys[k + 1] == ~0ul) {
+                    atomic_store_explicit(&s_meta[0], uint(k + 1), memory_order_relaxed);
+                }
+            } else if (k == 0) {
+                atomic_store_explicit(&s_meta[0], 0u, memory_order_relaxed);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            atomic_store_explicit(&s_meta[0], atomic_load_explicit(&s_meta[9], memory_order_relaxed), memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
 
     if (tid == 0) {
@@ -694,11 +671,11 @@ kernel void fitq2_viterbi_pass_kernel(
             if (P.has_mse_out != 0) mse_out[b] = FITQ2_INF;
             return;
         }
-        int cur = 0;
         if (P.has_overlap_out != 0) {
             overlap_out[b] = gl[gp[0]] & maskG;
             return;
         }
+        int cur = 0;
         uint st_rev[FITQ2_MAX_NSTEPS];
         uint packed = 0u;
         const uint symbol_mask = (1u << uint(cfg.kS_c)) - 1u;

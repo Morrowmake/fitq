@@ -60,7 +60,6 @@ struct Fitq2PassParams {
     int32_t nsteps;
     int32_t K;
     int32_t roll_steps;
-    int32_t scratch_stride;
     int32_t has_start;
     int32_t has_end;
     int32_t has_states_out;
@@ -71,7 +70,7 @@ struct Fitq2PassParams {
     int32_t check_prev_status;
     Fitq2Cfg cfg;
 };
-static_assert(sizeof(Fitq2PassParams) == 92, "Fitq2PassParams size mismatch");
+static_assert(sizeof(Fitq2PassParams) == 88, "Fitq2PassParams size mismatch");
 
 struct Fitq2MergeParams {
     int32_t B;
@@ -91,8 +90,6 @@ struct Fitq2DecodeParams {
 static_assert(sizeof(Fitq2DecodeParams) == 64, "Fitq2DecodeParams size mismatch");
 
 struct MetalWorkspace {
-    id<MTLBuffer> g_cost = nil;   size_t g_cost_cap = 0;
-    id<MTLBuffer> g_tag = nil;    size_t g_tag_cap = 0;
     id<MTLBuffer> gl = nil;       size_t gl_cap = 0;
     id<MTLBuffer> gp = nil;       size_t gp_cap = 0;
     id<MTLBuffer> cand = nil;     size_t cand_cap = 0;
@@ -253,12 +250,12 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     }
     if (n_starts == 0) { rolls[0] = 0; n_starts = 1; }
 
-    const int64_t max_trans = K * (1LL << kS_c);
-    // Keep the dispatch work limit even when the transition space is large.
-    // Scratch now scales with retained candidates, not all K * 2^k symbols.
-    const int64_t scratch_stride = std::min<int64_t>(max_trans, FITQ2_MAX_CAND);
+    // The shader stores a state and an ancestor per block, with an extra
+    // row for alternating the ancestor links during the forward pass.
     const int64_t span = L / kS_c;
     const int64_t checkpoints = (nsteps + span - 1) / span;
+    // Preserve the old chunk limit to bound GPU work per dispatch.
+    const int64_t max_trans = K * (1LL << kS_c);
     const int64_t dispatch_cost =
         max_trans * 8 + nsteps * K * 6 + (int64_t)CAND_BYTES_PER_TILE + nsteps * 8 + 32;
     int64_t chunk = (512LL << 20) / std::max<int64_t>(1, dispatch_cost);
@@ -272,12 +269,10 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
         id<MTLDevice> dev = stream->device();
         ensurePipelines(dev);
 
-        id<MTLBuffer> b_gcost = nil, b_gtag = nil, b_gl = nil, b_gp = nil, b_cand = nil;
+        id<MTLBuffer> b_gl = nil, b_gp = nil, b_cand = nil;
         id<MTLBuffer> b_st = nil, b_fi = nil, b_ov = nil, b_mse = nil, b_stat = nil, b_bmse = nil;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            ensureBuf(dev, g_ws.g_cost,   g_ws.g_cost_cap,   (size_t)chunk * (size_t)scratch_stride * sizeof(uint32_t));
-            ensureBuf(dev, g_ws.g_tag,    g_ws.g_tag_cap,    (size_t)chunk * (size_t)scratch_stride * sizeof(uint32_t));
             ensureBuf(dev, g_ws.gl,       g_ws.gl_cap,       (size_t)chunk * (size_t)checkpoints * (size_t)K * sizeof(uint32_t));
             ensureBuf(dev, g_ws.gp,       g_ws.gp_cap,       (size_t)chunk * (size_t)(checkpoints + 1) * (size_t)K * sizeof(uint16_t));
             ensureBuf(dev, g_ws.cand,     g_ws.cand_cap,     (size_t)chunk * CAND_BYTES_PER_TILE);
@@ -287,7 +282,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
             ensureBuf(dev, g_ws.mse_tmp,  g_ws.mse_tmp_cap,  (size_t)chunk * sizeof(float));
             ensureBuf(dev, g_ws.stat_tmp, g_ws.stat_tmp_cap, (size_t)chunk * sizeof(int32_t));
             ensureBuf(dev, g_ws.best_mse, g_ws.best_mse_cap, (size_t)chunk * sizeof(float));
-            b_gcost = g_ws.g_cost; b_gtag = g_ws.g_tag; b_gl = g_ws.gl; b_gp = g_ws.gp; b_cand = g_ws.cand;
+            b_gl = g_ws.gl; b_gp = g_ws.gp; b_cand = g_ws.cand;
             b_st = g_ws.st_tmp; b_fi = g_ws.fi_tmp; b_ov = g_ws.ov_tmp;
             b_mse = g_ws.mse_tmp; b_stat = g_ws.stat_tmp; b_bmse = g_ws.best_mse;
         }
@@ -313,7 +308,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
                 // Pass 1: rolled by roll0 + nsteps/2, unconstrained; extract midpoint overlap group.
                 Fitq2PassParams p1{};
                 p1.B = bc; p1.nsteps = (int32_t)nsteps; p1.K = (int32_t)K;
-                p1.roll_steps = roll1; p1.scratch_stride = (int32_t)scratch_stride;
+                p1.roll_steps = roll1;
                 p1.has_start = 0; p1.has_end = 0;
                 p1.has_states_out = 0; p1.has_fine_out = 0;
                 p1.has_overlap_out = 1; p1.has_mse_out = 0; p1.unroll_output = 0;
@@ -324,17 +319,15 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
                 [enc setBuffer:x_buf   offset:x_off atIndex:0];
                 [enc setBuffer:b_ov    offset:0     atIndex:1];
                 [enc setBuffer:b_ov    offset:0     atIndex:2];
-                [enc setBuffer:b_gcost offset:0     atIndex:3];
-                [enc setBuffer:b_gtag  offset:0     atIndex:4];
-                [enc setBuffer:b_gl    offset:0     atIndex:5];
-                [enc setBuffer:b_gp    offset:0     atIndex:6];
-                [enc setBuffer:b_cand  offset:0     atIndex:7];
-                [enc setBuffer:b_st    offset:0     atIndex:8];
-                [enc setBuffer:b_fi    offset:0     atIndex:9];
-                [enc setBuffer:b_ov    offset:0     atIndex:10];
-                [enc setBuffer:b_mse   offset:0     atIndex:11];
-                [enc setBuffer:b_stat  offset:0     atIndex:12];
-                [enc setBytes:&p1 length:sizeof(p1) atIndex:13];
+                [enc setBuffer:b_gl    offset:0     atIndex:3];
+                [enc setBuffer:b_gp    offset:0     atIndex:4];
+                [enc setBuffer:b_cand  offset:0     atIndex:5];
+                [enc setBuffer:b_st    offset:0     atIndex:6];
+                [enc setBuffer:b_fi    offset:0     atIndex:7];
+                [enc setBuffer:b_ov    offset:0     atIndex:8];
+                [enc setBuffer:b_mse   offset:0     atIndex:9];
+                [enc setBuffer:b_stat  offset:0     atIndex:10];
+                [enc setBytes:&p1 length:sizeof(p1) atIndex:11];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bc, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -342,7 +335,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
                 // Pass 2: rolled by roll0, constrained start = end = overlap, unrolled to canonical order.
                 Fitq2PassParams p2{};
                 p2.B = bc; p2.nsteps = (int32_t)nsteps; p2.K = (int32_t)K;
-                p2.roll_steps = roll0; p2.scratch_stride = (int32_t)scratch_stride;
+                p2.roll_steps = roll0;
                 p2.has_start = 1; p2.has_end = 1;
                 p2.has_states_out = 1; p2.has_fine_out = has_fine;
                 p2.has_overlap_out = 0; p2.has_mse_out = 1; p2.unroll_output = 1;
@@ -353,17 +346,15 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
                 [enc setBuffer:x_buf   offset:x_off atIndex:0];
                 [enc setBuffer:b_ov    offset:0     atIndex:1];
                 [enc setBuffer:b_ov    offset:0     atIndex:2];
-                [enc setBuffer:b_gcost offset:0     atIndex:3];
-                [enc setBuffer:b_gtag  offset:0     atIndex:4];
-                [enc setBuffer:b_gl    offset:0     atIndex:5];
-                [enc setBuffer:b_gp    offset:0     atIndex:6];
-                [enc setBuffer:b_cand  offset:0     atIndex:7];
-                [enc setBuffer:b_st    offset:0     atIndex:8];
-                [enc setBuffer:b_fi    offset:0     atIndex:9];
-                [enc setBuffer:b_ov    offset:0     atIndex:10];
-                [enc setBuffer:b_mse   offset:0     atIndex:11];
-                [enc setBuffer:b_stat  offset:0     atIndex:12];
-                [enc setBytes:&p2 length:sizeof(p2) atIndex:13];
+                [enc setBuffer:b_gl    offset:0     atIndex:3];
+                [enc setBuffer:b_gp    offset:0     atIndex:4];
+                [enc setBuffer:b_cand  offset:0     atIndex:5];
+                [enc setBuffer:b_st    offset:0     atIndex:6];
+                [enc setBuffer:b_fi    offset:0     atIndex:7];
+                [enc setBuffer:b_ov    offset:0     atIndex:8];
+                [enc setBuffer:b_mse   offset:0     atIndex:9];
+                [enc setBuffer:b_stat  offset:0     atIndex:10];
+                [enc setBytes:&p2 length:sizeof(p2) atIndex:11];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)bc, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
