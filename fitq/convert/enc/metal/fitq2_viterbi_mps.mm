@@ -21,8 +21,9 @@
 namespace {
 
 constexpr int32_t FITQ2_MAX_K = 2048;
+constexpr int32_t FITQ2_MAX_CAND = 4096;
 constexpr int32_t FITQ2_MAX_NSTEPS = 64;
-constexpr size_t CAND_BYTES_PER_TILE = 8192u * sizeof(uint64_t); // 65,536 B
+constexpr size_t CAND_BYTES_PER_TILE = FITQ2_MAX_CAND * (sizeof(uint64_t) + 2 * sizeof(uint32_t)); // 65,536 B
 
 enum Fitq2CoarseMode : int32_t {
     MODE_Q2       = 1,
@@ -59,7 +60,7 @@ struct Fitq2PassParams {
     int32_t nsteps;
     int32_t K;
     int32_t roll_steps;
-    int32_t max_trans;
+    int32_t scratch_stride;
     int32_t has_start;
     int32_t has_end;
     int32_t has_states_out;
@@ -253,9 +254,12 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     if (n_starts == 0) { rolls[0] = 0; n_starts = 1; }
 
     const int64_t max_trans = K * (1LL << kS_c);
-    const int64_t bytes_per_tile =
+    // Keep the dispatch work limit even when the transition space is large.
+    // Scratch now scales with retained candidates, not all K * 2^k symbols.
+    const int64_t scratch_stride = std::min<int64_t>(max_trans, FITQ2_MAX_CAND);
+    const int64_t dispatch_cost =
         max_trans * 8 + nsteps * K * 6 + (int64_t)CAND_BYTES_PER_TILE + nsteps * 8 + 32;
-    int64_t chunk = (512LL << 20) / std::max<int64_t>(1, bytes_per_tile);
+    int64_t chunk = (512LL << 20) / std::max<int64_t>(1, dispatch_cost);
     if (chunk < 1) chunk = 1;
     if (chunk > B) chunk = B;
 
@@ -270,8 +274,8 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
         id<MTLBuffer> b_st = nil, b_fi = nil, b_ov = nil, b_mse = nil, b_stat = nil, b_bmse = nil;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            ensureBuf(dev, g_ws.g_cost,   g_ws.g_cost_cap,   (size_t)chunk * (size_t)max_trans * sizeof(uint32_t));
-            ensureBuf(dev, g_ws.g_tag,    g_ws.g_tag_cap,    (size_t)chunk * (size_t)max_trans * sizeof(uint32_t));
+            ensureBuf(dev, g_ws.g_cost,   g_ws.g_cost_cap,   (size_t)chunk * (size_t)scratch_stride * sizeof(uint32_t));
+            ensureBuf(dev, g_ws.g_tag,    g_ws.g_tag_cap,    (size_t)chunk * (size_t)scratch_stride * sizeof(uint32_t));
             ensureBuf(dev, g_ws.gl,       g_ws.gl_cap,       (size_t)chunk * (size_t)nsteps * (size_t)K * sizeof(uint32_t));
             ensureBuf(dev, g_ws.gp,       g_ws.gp_cap,       (size_t)chunk * (size_t)nsteps * (size_t)K * sizeof(uint16_t));
             ensureBuf(dev, g_ws.cand,     g_ws.cand_cap,     (size_t)chunk * CAND_BYTES_PER_TILE);
@@ -307,7 +311,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
                 // Pass 1: rolled by roll0 + nsteps/2, unconstrained; extract midpoint overlap group.
                 Fitq2PassParams p1{};
                 p1.B = bc; p1.nsteps = (int32_t)nsteps; p1.K = (int32_t)K;
-                p1.roll_steps = roll1; p1.max_trans = (int32_t)max_trans;
+                p1.roll_steps = roll1; p1.scratch_stride = (int32_t)scratch_stride;
                 p1.has_start = 0; p1.has_end = 0;
                 p1.has_states_out = 0; p1.has_fine_out = 0;
                 p1.has_overlap_out = 1; p1.has_mse_out = 0; p1.unroll_output = 0;
@@ -336,7 +340,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
                 // Pass 2: rolled by roll0, constrained start = end = overlap, unrolled to canonical order.
                 Fitq2PassParams p2{};
                 p2.B = bc; p2.nsteps = (int32_t)nsteps; p2.K = (int32_t)K;
-                p2.roll_steps = roll0; p2.max_trans = (int32_t)max_trans;
+                p2.roll_steps = roll0; p2.scratch_stride = (int32_t)scratch_stride;
                 p2.has_start = 1; p2.has_end = 1;
                 p2.has_states_out = 1; p2.has_fine_out = has_fine;
                 p2.has_overlap_out = 0; p2.has_mse_out = 1; p2.unroll_output = 1;

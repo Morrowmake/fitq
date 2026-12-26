@@ -9,7 +9,7 @@
 //                           MODE_Q4 (6.00)
 //   - Cyclic multi-start tail-biting (starts in {1, 2, 4}), short rings (nsteps in 4..64, multiple of 4),
 //     in-kernel NaN/Inf refusal (status = -999999), deterministic tie-breaking matching fitq2_viterbi.cu.
-//   - Compact threadgroup footprint: 27,712 B (<= 32 KiB Apple Silicon threadgroup limit).
+//   - Compact threadgroup footprint: 20,544 B (<= 32 KiB Apple Silicon threadgroup limit).
 
 #include <metal_stdlib>
 using namespace metal;
@@ -51,7 +51,7 @@ struct Fitq2PassParams {
     int nsteps;
     int K;
     int roll_steps;
-    int max_trans;
+    int scratch_stride;
     int has_start;
     int has_end;
     int has_states_out;
@@ -106,29 +106,197 @@ inline uint coarse_eval_q(uint x, int ph, int mode, int q) {
     }
 }
 
-inline void bitonic_sort_u64(device ulong* keys, int m, int tid) {
+// Finish strides below 32 in registers on 32-wide SIMD groups. At larger
+// strides (or other widths) each pair has a single owner in device memory.
+inline ulong compare_lane(ulong value, int i, int k, int j) {
+    const ulong other = as_type<ulong>(simd_shuffle_xor(as_type<uint2>(value), ushort(j)));
+    const bool take_min = ((i & k) == 0) == ((i & j) == 0);
+    return take_min ? min(value, other) : max(value, other);
+}
+
+inline void bitonic_sort_u64(device ulong* keys, int m, int tid, int width) {
     int P2 = 1;
     while (P2 < m) P2 <<= 1;
-    for (int i = m + tid; i < P2; i += int(FITQ2_NT)) {
-        keys[i] = ~0ul;
+    const int lanes = (width == 32 && P2 >= 32) ? 32 : 1;
+    for (int i = tid; i < P2; i += int(FITQ2_NT)) {
+        ulong key = i < m ? keys[i] : ~0ul;
+        if (lanes == 32) {
+            for (int k = 2; k <= 32; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    key = compare_lane(key, i, k, j);
+                }
+            }
+        }
+        keys[i] = key;
     }
     threadgroup_barrier(mem_flags::mem_device);
-    for (int k2 = 2; k2 <= P2; k2 <<= 1) {
-        for (int j2 = k2 >> 1; j2 > 0; j2 >>= 1) {
+    for (int k = lanes * 2; k <= P2; k <<= 1) {
+        for (int j = k >> 1; j >= lanes; j >>= 1) {
+            for (int pair = tid; pair < P2 / 2; pair += int(FITQ2_NT)) {
+                // Insert a zero bit at stride j to enumerate the lower partners.
+                const int i = pair + (pair & -j);
+                const ulong a = keys[i];
+                const ulong b = keys[i + j];
+                keys[i] = (i & k) ? max(a, b) : min(a, b);
+                keys[i + j] = (i & k) ? min(a, b) : max(a, b);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+        }
+        if (lanes == 32) {
             for (int i = tid; i < P2; i += int(FITQ2_NT)) {
-                const int ix = i ^ j2;
-                if (ix > i) {
-                    const ulong a = keys[i];
-                    const ulong b = keys[ix];
-                    if ((a > b) == ((i & k2) == 0)) {
-                        keys[i] = b;
-                        keys[ix] = a;
-                    }
-                }
+                ulong key = keys[i];
+                for (int j = 16; j > 0; j >>= 1) key = compare_lane(key, i, k, j);
+                keys[i] = key;
             }
             threadgroup_barrier(mem_flags::mem_device);
         }
     }
+}
+
+// All data needed to reconstruct any transition from its linear index.
+// Preserve the original FP32 addition order, including the parent cost last.
+struct Transitions {
+    Fitq2Cfg cfg;
+    int ph, ns_bits, c_bits, tab_stride;
+    uint forced_low, maskL;
+    threadgroup const uint* bG;
+    threadgroup const float* bM;
+    threadgroup const float* tab_err;
+
+    uint tag(int i) const thread {
+        const uint slot = uint(i) >> uint(ns_bits);
+        const uint si = uint(i) & ((1u << uint(ns_bits)) - 1u);
+        return (slot << 12) | (si << uint(c_bits)) | forced_low;
+    }
+
+    uint state(uint tag) const thread {
+        return ((bG[tag >> 12] << uint(cfg.kS_c)) | (tag & 0xFFFu)) & maskL;
+    }
+
+    uint cost(int i) const thread {
+        const uint s = state(tag(i));
+        const uint cw0 = coarse_eval_q(s, ph, cfg.mode, 0);
+        float step_e = tab_err[0 * tab_stride + int(cw0 & 0xFFu)];
+        step_e = step_e + tab_err[1 * tab_stride + int((cw0 >> 8) & 0xFFu)];
+        step_e = step_e + tab_err[2 * tab_stride + int((cw0 >> 16) & 0xFFu)];
+        step_e = step_e + tab_err[3 * tab_stride + int((cw0 >> 24) & 0xFFu)];
+        if (cfg.V >= 8) {
+            const uint cw1 = coarse_eval_q(s, ph, cfg.mode, 1);
+            step_e = step_e + tab_err[4 * tab_stride + int(cw1 & 0xFFu)];
+            step_e = step_e + tab_err[5 * tab_stride + int((cw1 >> 8) & 0xFFu)];
+            step_e = step_e + tab_err[6 * tab_stride + int((cw1 >> 16) & 0xFFu)];
+            step_e = step_e + tab_err[7 * tab_stride + int((cw1 >> 24) & 0xFFu)];
+        }
+        if (cfg.V == 16) {
+            const uint cw2 = coarse_eval_q(s, ph, cfg.mode, 2);
+            const uint cw3 = coarse_eval_q(s, ph, cfg.mode, 3);
+            step_e = step_e + tab_err[8  * tab_stride + int(cw2 & 0xFFu)];
+            step_e = step_e + tab_err[9  * tab_stride + int((cw2 >> 8) & 0xFFu)];
+            step_e = step_e + tab_err[10 * tab_stride + int((cw2 >> 16) & 0xFFu)];
+            step_e = step_e + tab_err[11 * tab_stride + int((cw2 >> 24) & 0xFFu)];
+            step_e = step_e + tab_err[12 * tab_stride + int(cw3 & 0xFFu)];
+            step_e = step_e + tab_err[13 * tab_stride + int((cw3 >> 8) & 0xFFu)];
+            step_e = step_e + tab_err[14 * tab_stride + int((cw3 >> 16) & 0xFFu)];
+            step_e = step_e + tab_err[15 * tab_stride + int((cw3 >> 24) & 0xFFu)];
+        }
+        return as_type<uint>(bM[i >> ns_bits] + step_e);
+    }
+};
+
+// Collect a complete cost prefix and prove that it contains the winning
+// beam. All threads agree on success or fall back to exact radix selection.
+inline bool try_cost_prefix(
+    thread const Transitions& step, int N_trans, int K, uint maskG, int tid, int width,
+    device ulong* keys, device uint* cand_u, device uint* cand_tag,
+    threadgroup atomic_uint* hist, threadgroup uint* bounds, threadgroup uint* offsets,
+    threadgroup atomic_uint& lane_count, threadgroup atomic_uint& candidate_count
+) {
+    // Estimate a cutoff from sampled minima. Only the amount of
+    // work depends on the estimate. Every cutoff is checked below.
+    const int samples = N_trans / FITQ2_MAX_CAND;
+    uint lowest = ~0u;
+    for (int r = 0; r < samples; ++r) {
+        const uint z = (uint(tid) * 0x9e3779b9u) + (uint(r) * 0x6a09e667u);
+        const int i = int((ulong(z) * ulong(N_trans)) >> 32);
+        const uint u = step.cost(i);
+        lowest = min(lowest, u);
+    }
+    keys[tid] = ulong(lowest);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    bitonic_sort_u64(keys, int(FITQ2_NT), tid, width);
+    // For kS_c >= 8, transitions i, i+256, ... have the same low
+    // state byte. It determines the first byte of every coarse word.
+    // The remaining squared errors are nonnegative and parent costs
+    // are sorted, so this is a monotone lower bound along that lane.
+    float e0 = 0.0f;
+    if (step.cfg.kS_c >= 8) {
+        const uint low = (uint(tid) << uint(step.c_bits)) | step.forced_low;
+        for (int v = 0; v < step.cfg.V; v += 4) {
+            const uint q = coarse_eval_q(low, step.ph, step.cfg.mode, v >> 2) & 255u;
+            e0 += step.tab_err[v * step.tab_stride + q];
+        }
+    }
+
+    // With N/4096 independent samples per lane, quantile p of the minima
+    // would target about -4096 log(1-p) candidates. Aim for roughly 1600
+    // for K=1024 and 3300 for K=2048, with headroom for duplicate groups.
+    int rank = K > 1024 ? 142 : min(84, 12 + K / 7);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint cut = uint(keys[rank]);
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        if (tid == 0) {
+            atomic_store_explicit(&candidate_count, 0u, memory_order_relaxed);
+            atomic_store_explicit(&lane_count, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (as_type<uint>(step.bM[0] + e0) <= cut) {
+            const uint pos = atomic_fetch_add_explicit(&lane_count, 1u, memory_order_relaxed);
+            bounds[pos] = as_type<uint>(e0);
+            offsets[pos] = uint(tid);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Redistribute the surviving lanes across the threadgroup.
+        const int live = int(atomic_load_explicit(&lane_count, memory_order_relaxed));
+        if (live == 0) return false;
+        const int col = tid % live;
+        const int workers = int(FITQ2_NT) / live;
+        const float err0 = as_type<float>(bounds[col]);
+        const int worker = tid / live;
+        const int first = worker < workers ? int(offsets[col]) + worker * int(FITQ2_NT) : N_trans;
+        for (int i = first; i < N_trans; i += workers * int(FITQ2_NT)) {
+            if (as_type<uint>(step.bM[i >> step.ns_bits] + err0) > cut) break;
+            const uint u = step.cost(i);
+            if (u <= cut) {
+                const uint pos = atomic_fetch_add_explicit(&candidate_count, 1u, memory_order_relaxed);
+                if (pos >= uint(FITQ2_MAX_CAND)) break;
+                const uint tag = step.tag(i);
+                const uint g = step.state(tag) & maskG;
+                // Reuse the 8192 histogram bits. Collisions can only
+                // underestimate how many distinct groups survived.
+                const uint bin = (g * 0x9e3779b9u) >> 19;
+                atomic_fetch_or_explicit(&hist[bin >> 5], 1u << (bin & 31u), memory_order_relaxed);
+                cand_u[pos] = u;
+                cand_tag[pos] = tag;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        // Lane offsets are dead after the barrier. Reuse them for the reduction.
+        offsets[tid] = popcount(atomic_load_explicit(&hist[tid], memory_order_relaxed));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = int(FITQ2_NT) >> 1; j > 0; j >>= 1) {
+            if (tid < j) offsets[tid] += offsets[tid + j];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        // If the complete prefix (including all ties) fits and has
+        // K groups, every omitted cost is strictly worse than the
+        // Kth winner. Keep the usual dedup and tie-breaks below.
+        const uint count = atomic_load_explicit(&candidate_count, memory_order_relaxed);
+        const bool certified = count <= uint(FITQ2_MAX_CAND) && offsets[0] >= uint(K);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (certified || count > uint(FITQ2_MAX_CAND)) return certified;
+        rank = 150;  // Try a wider prefix before the exact radix fallback.
+    }
+    return false;
 }
 
 // Per-tile device candidate scratch layout (65,536 B / tile):
@@ -152,11 +320,14 @@ kernel void fitq2_viterbi_pass_kernel(
     device int* status_out         [[buffer(12)]],
     constant Fitq2PassParams& P    [[buffer(13)]],
     uint b_u                       [[threadgroup_position_in_grid]],
+    uint width                     [[threads_per_simdgroup]],
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint subgroup                  [[simdgroup_index_in_threadgroup]],
     uint tid_u                     [[thread_position_in_threadgroup]]
 ) {
     const int b = int(b_u);
     if (b >= P.B) return;
-    const int tid = int(tid_u);
+    const int tid = (width == 32) ? int(subgroup * width + lane) : int(tid_u);
     if (P.check_prev_status != 0 && status_out[b] != 0) {
         if (tid == 0 && P.has_mse_out != 0) mse_out[b] = FITQ2_INF;
         return;
@@ -165,14 +336,15 @@ kernel void fitq2_viterbi_pass_kernel(
     const int nsteps = P.nsteps;
     const int K = P.K;
     const int roll_steps = P.roll_steps;
-    const int max_trans = P.max_trans;
-    const int tab_stride = (cfg.V == 16) ? 16 : 256;
+    const int scratch_stride = P.scratch_stride;
+    // Max coarse values are 60 (V4), 30 (V8), and 3 (V16).
+    const int tab_stride = 256 / cfg.V;
     const int n_vals = nsteps * cfg.V;
 
-    // Compact threadgroup memory: 27,712 B (<= 32,768 B Apple Silicon threadgroup limit).
+    // Compact threadgroup memory: 20,544 B (<= 32,768 B Apple Silicon threadgroup limit).
     threadgroup uint bG[FITQ2_MAX_K];
     threadgroup float bM[FITQ2_MAX_K];
-    threadgroup float tab_err[8 * 256];
+    threadgroup float tab_err[256];
     threadgroup atomic_uint hist[256];
     threadgroup uint s_red[FITQ2_NT];
     threadgroup uint s_red2[FITQ2_NT];
@@ -184,8 +356,8 @@ kernel void fitq2_viterbi_pass_kernel(
     device uint*  cand_u    = reinterpret_cast<device uint*>(keys + FITQ2_MAX_CAND);
     device uint*  cand_tag  = cand_u + FITQ2_MAX_CAND;
 
-    device uint*   g_cost = g_cost_all + ulong(b) * ulong(max_trans);
-    device uint*   g_tag  = g_tag_all  + ulong(b) * ulong(max_trans);
+    device uint*   g_cost = g_cost_all + ulong(b) * ulong(scratch_stride);
+    device uint*   g_tag  = g_tag_all  + ulong(b) * ulong(scratch_stride);
     device uint*   gl     = gl_all     + ulong(b) * ulong(nsteps) * ulong(K);
     device ushort* gp     = gp_all     + ulong(b) * ulong(nsteps) * ulong(K);
     device const float* xb = X         + ulong(b) * ulong(n_vals);
@@ -229,7 +401,7 @@ kernel void fitq2_viterbi_pass_kernel(
         const int tx = (t + roll_steps) % nsteps;
         const int ph = tx & 3;
 
-        if (tid <= cfg.max_c) {
+        if (tid <= cfg.max_c && tid < tab_stride) {
             const int base_q = cfg.sc * tid;
             for (int v = 0; v < cfg.V; ++v) {
                 const float xv = xb[cfg.V * tx + v];
@@ -261,68 +433,42 @@ kernel void fitq2_viterbi_pass_kernel(
         const int ns = 1 << ns_bits;
         const int N_trans = Kcur * ns;
 
-        uint local_min = 0xFFFFFFFFu;
-        uint local_max = 0u;
-        for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-            const int slot = i >> ns_bits;
-            const uint si = uint(i & (ns - 1));
-            const uint sym = (si << uint(c_bits)) | forced_low;
-            const uint s = ((bG[slot] << uint(cfg.kS_c)) | sym) & maskL;
-            const uint cw0 = coarse_eval_q(s, ph, cfg.mode, 0);
-            float step_e = tab_err[0 * tab_stride + int(cw0 & 0xFFu)];
-            step_e = step_e + tab_err[1 * tab_stride + int((cw0 >> 8) & 0xFFu)];
-            step_e = step_e + tab_err[2 * tab_stride + int((cw0 >> 16) & 0xFFu)];
-            step_e = step_e + tab_err[3 * tab_stride + int((cw0 >> 24) & 0xFFu)];
-            if (cfg.V >= 8) {
-                const uint cw1 = coarse_eval_q(s, ph, cfg.mode, 1);
-                step_e = step_e + tab_err[4 * tab_stride + int(cw1 & 0xFFu)];
-                step_e = step_e + tab_err[5 * tab_stride + int((cw1 >> 8) & 0xFFu)];
-                step_e = step_e + tab_err[6 * tab_stride + int((cw1 >> 16) & 0xFFu)];
-                step_e = step_e + tab_err[7 * tab_stride + int((cw1 >> 24) & 0xFFu)];
-            }
-            if (cfg.V == 16) {
-                const uint cw2 = coarse_eval_q(s, ph, cfg.mode, 2);
-                const uint cw3 = coarse_eval_q(s, ph, cfg.mode, 3);
-                step_e = step_e + tab_err[8  * tab_stride + int(cw2 & 0xFFu)];
-                step_e = step_e + tab_err[9  * tab_stride + int((cw2 >> 8) & 0xFFu)];
-                step_e = step_e + tab_err[10 * tab_stride + int((cw2 >> 16) & 0xFFu)];
-                step_e = step_e + tab_err[11 * tab_stride + int((cw2 >> 24) & 0xFFu)];
-                step_e = step_e + tab_err[12 * tab_stride + int(cw3 & 0xFFu)];
-                step_e = step_e + tab_err[13 * tab_stride + int((cw3 >> 8) & 0xFFu)];
-                step_e = step_e + tab_err[14 * tab_stride + int((cw3 >> 16) & 0xFFu)];
-                step_e = step_e + tab_err[15 * tab_stride + int((cw3 >> 24) & 0xFFu)];
-            }
-            const float cost = bM[slot] + step_e;
-            const uint u = as_type<uint>(cost);
-            g_cost[i] = u;
-            g_tag[i] = (uint(slot) << 12) | sym;
-            if (u < local_min) local_min = u;
-            if (u > local_max) local_max = u;
-        }
-        s_red[tid] = local_min;
-        s_red2[tid] = local_max;
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        for (int off = int(FITQ2_NT) >> 1; off > 0; off >>= 1) {
-            if (tid < off) {
-                if (s_red[tid + off] < s_red[tid]) s_red[tid] = s_red[tid + off];
-                if (s_red2[tid + off] > s_red2[tid]) s_red2[tid] = s_red2[tid + off];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
         const int K_cap = FITQ2_MAX_CAND;
-        const int K_over = (N_trans < K_cap) ? N_trans : K_cap;
+        const int K_over = min(N_trans, K_cap);
 
-        if (N_trans <= K_over) {
+        const Transitions step{cfg, ph, ns_bits, c_bits, tab_stride, forced_low, maskL, bG, bM, tab_err};
+        if (N_trans <= K_cap) {
             for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                cand_u[i] = g_cost[i];
-                cand_tag[i] = g_tag[i];
+                cand_u[i] = step.cost(i);
+                cand_tag[i] = step.tag(i);
             }
             if (tid == 0) {
                 atomic_store_explicit(&s_meta[8], uint(N_trans), memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        } else {
+        } else if (!try_cost_prefix(step, N_trans, K, maskG, tid, width, keys, cand_u, cand_tag,
+                                    hist, s_red, s_red2, s_meta[1], s_meta[8])) {
+            // Fall back to the exact 4096-way radix selection. Recompute
+            // costs here so scratch need only hold the final candidates.
+            uint local_min = 0xFFFFFFFFu;
+            uint local_max = 0u;
+            for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
+                const uint u = step.cost(i);
+                if (u < local_min) local_min = u;
+                if (u > local_max) local_max = u;
+            }
+            s_red[tid] = local_min;
+            s_red2[tid] = local_max;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int off = int(FITQ2_NT) >> 1; off > 0; off >>= 1) {
+                if (tid < off) {
+                    if (s_red[tid + off] < s_red[tid]) s_red[tid] = s_red[tid + off];
+                    if (s_red2[tid + off] > s_red2[tid]) s_red2[tid] = s_red2[tid + off];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            const bool constant_cost = s_red[0] == s_red2[0];
             if (tid == 0) {
                 atomic_store_explicit(&s_meta[3], s_red[0], memory_order_relaxed);
                 atomic_store_explicit(&s_meta[4], s_red2[0], memory_order_relaxed);
@@ -340,7 +486,7 @@ kernel void fitq2_viterbi_pass_kernel(
                 atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                    const uint u = g_cost[i];
+                    const uint u = step.cost(i);
                     if (u >= lo && u <= hi) {
                         const uint bin = (u - lo) >> uint(sh);
                         atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
@@ -375,12 +521,12 @@ kernel void fitq2_viterbi_pass_kernel(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                const uint u = g_cost[i];
+                const uint u = constant_cost ? u_th : step.cost(i);
                 if (u < u_th) {
                     const uint pos = atomic_fetch_add_explicit(&s_meta[6], 1u, memory_order_relaxed);
                     if (pos < uint(K_over)) {
                         cand_u[pos] = u;
-                        cand_tag[pos] = g_tag[i];
+                        cand_tag[pos] = step.tag(i);
                     }
                 }
             }
@@ -393,9 +539,9 @@ kernel void fitq2_viterbi_pass_kernel(
                 uint s_lmin = 0xFFFFFFFFu;
                 uint s_lmax = 0u;
                 for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                    if (g_cost[i] == u_th) {
-                        const uint tag = g_tag[i];
-                        const uint sv = ((bG[tag >> 12] << uint(cfg.kS_c)) | (tag & 0xFFFu)) & maskL;
+                    if (constant_cost || step.cost(i) == u_th) {
+                        const uint tag = step.tag(i);
+                        const uint sv = step.state(tag);
                         if (sv < s_lmin) s_lmin = sv;
                         if (sv > s_lmax) s_lmax = sv;
                     }
@@ -426,9 +572,9 @@ kernel void fitq2_viterbi_pass_kernel(
                     atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                        if (g_cost[i] == u_th) {
-                            const uint tag = g_tag[i];
-                            const uint sv = ((bG[tag >> 12] << uint(cfg.kS_c)) | (tag & 0xFFFu)) & maskL;
+                        if (constant_cost || step.cost(i) == u_th) {
+                            const uint tag = step.tag(i);
+                            const uint sv = step.state(tag);
                             if (sv >= lo && sv <= hi) {
                                 atomic_fetch_add_explicit(&hist[(sv - lo) >> uint(sh)], 1u, memory_order_relaxed);
                             }
@@ -456,9 +602,9 @@ kernel void fitq2_viterbi_pass_kernel(
                 }
                 const uint s_th = atomic_load_explicit(&s_meta[11], memory_order_relaxed);
                 for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                    if (g_cost[i] == u_th) {
-                        const uint tag = g_tag[i];
-                        const uint sv = ((bG[tag >> 12] << uint(cfg.kS_c)) | (tag & 0xFFFu)) & maskL;
+                    if (constant_cost || step.cost(i) == u_th) {
+                        const uint tag = step.tag(i);
+                        const uint sv = step.state(tag);
                         if (sv < s_th) {
                             const uint pos = atomic_fetch_add_explicit(&s_meta[7], 1u, memory_order_relaxed);
                             if (pos < rem_tie) {
@@ -470,9 +616,9 @@ kernel void fitq2_viterbi_pass_kernel(
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
                 for (int i = tid; i < N_trans; i += int(FITQ2_NT)) {
-                    if (g_cost[i] == u_th) {
-                        const uint tag = g_tag[i];
-                        const uint sv = ((bG[tag >> 12] << uint(cfg.kS_c)) | (tag & 0xFFFu)) & maskL;
+                    if (constant_cost || step.cost(i) == u_th) {
+                        const uint tag = step.tag(i);
+                        const uint sv = step.state(tag);
                         if (sv == s_th) {
                             const uint pos = atomic_fetch_add_explicit(&s_meta[7], 1u, memory_order_relaxed);
                             if (pos < rem_tie) {
@@ -503,7 +649,7 @@ kernel void fitq2_viterbi_pass_kernel(
             keys[i] = (ulong(g) << 13) | ulong(i);
         }
         threadgroup_barrier(mem_flags::mem_device);
-        bitonic_sort_u64(keys, m, tid);
+        bitonic_sort_u64(keys, m, tid, width);
 
         for (int i = tid; i < m; i += int(FITQ2_NT)) {
             g_cost[i] = 0xFFFFFFFFu;
@@ -551,7 +697,7 @@ kernel void fitq2_viterbi_pass_kernel(
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
-        bitonic_sort_u64(keys, m, tid);
+        bitonic_sort_u64(keys, m, tid, width);
 
         const int Knext = (m < K) ? m : K;
         for (int k = tid; k < Knext; k += int(FITQ2_NT)) {
