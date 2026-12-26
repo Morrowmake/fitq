@@ -7,7 +7,9 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import sys
 from typing import Any
 
@@ -149,15 +151,357 @@ class DiskActSpill:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def remove_stale_act_spills(out_path: Path) -> None:
-    """Delete activation spills in ``out_path`` whose process is gone."""
+def _fadvise_dontneed_fd(fd: int) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+def _pread_full(fd: int, mv: memoryview, offset: int, path: Path) -> None:
+    total, n, has_preadv = 0, len(mv), hasattr(os, "preadv")
+    while total < n:
+        if has_preadv:
+            got = os.preadv(fd, [mv[total:]], offset + total)
+        else:
+            chunk = os.pread(fd, n - total, offset + total)
+            got = len(chunk)
+            if got > 0:
+                mv[total : total + got] = chunk
+        if got <= 0:
+            raise EOFError(f"truncated history spill {path}: expected {n} bytes at {offset}, got {total}")
+        total += got
+
+
+def _pwrite_full(fd: int, mv: memoryview, offset: int) -> None:
+    total, n, has_pwritev = 0, len(mv), hasattr(os, "pwritev")
+    while total < n:
+        wrote = os.pwritev(fd, [mv[total:]], offset + total) if has_pwritev else os.pwrite(fd, mv[total:], offset + total)
+        if wrote <= 0:
+            raise OSError(f"short pwrite to history spill fd at {offset + total}")
+        total += wrote
+
+
+def _discover_history_entry_refs(arch: Any, n_apps: int) -> tuple[dict[int, int], dict[int, int]]:
+    """Return ``(entry_min_app, entry_ref_count)`` across applications ``0..n_apps-1``."""
+    min_app: dict[int, int] = {}
+    ref_cnt: dict[int, int] = {}
+    for a in range(int(n_apps)):
+        seen: set[int] = set()
+        for js in arch.history_refs(a).values():
+            for entry in js:
+                ei = int(entry)
+                if ei not in min_app or a < min_app[ei]:
+                    min_app[ei] = a
+                seen.add(ei)
+        for ei in seen:
+            ref_cnt[ei] = ref_cnt.get(ei, 0) + 1
+    return min_app, ref_cnt
+
+
+class DiskHistorySpill:
+    """Whole-entry disk spill for compact-history / looped activations (0-bit exact, ~0 host RAM).
+
+    Writes each referenced history entry ``(Bc, Sc, saved_w)`` sequentially, defers
+    ``POSIX_FADV_DONTNEED`` eviction by 1 entry (keeping the previous entry, small ``< 512 MiB``
+    entries, and multi-consumer cycle-start entries warm in OS page cache), and unlinks each
+    entry immediately after its last backward consumer finishes.
+    """
+
+    def __init__(
+        self,
+        spill_dir: Path,
+        arch: Any,
+        n_apps: int,
+        saved_w: int,
+        *,
+        slice_bytes: int = _DEFAULT_ACT_SPILL_SLICE_BYTES,
+        evict_threshold_bytes: int = 512 << 20,
+    ) -> None:
+        self.dir = Path(spill_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._saved_w = int(saved_w)
+        self._slice_bytes = max(1, int(slice_bytes))
+        self._evict_threshold_bytes = max(1, int(evict_threshold_bytes))
+        self._entry_min_app, self._entry_ref_count = _discover_history_entry_refs(arch, n_apps)
+        self._meta: dict[int, tuple[Path, int, int, torch.dtype, int]] = {}
+        self._write_fds: dict[int, int] = {}
+        self._pending_evict_paths: list[Path] = []
+
+    def _close_write_fds(self) -> None:
+        for fd in list(self._write_fds.values()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._write_fds.clear()
+
+    def _evict_pending(self) -> None:
+        for p in self._pending_evict_paths:
+            try:
+                fd = os.open(p, os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                _fadvise_dontneed_fd(fd)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._pending_evict_paths.clear()
+
+    def reset_chunk(self) -> None:
+        self._close_write_fds()
+        self._pending_evict_paths.clear()
+        for p, *_ in list(self._meta.values()):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._meta.clear()
+
+    def begin_entry(self, entry_idx: int, Bc: int, Sc: int, dtype: torch.dtype) -> None:
+        ei = int(entry_idx)
+        if ei not in self._entry_min_app:
+            return
+        elem_size = int(torch.empty((), dtype=dtype).element_size())
+        p = self.dir / f"hist_{ei:04d}.bin"
+        total_b = int(Bc) * int(Sc) * self._saved_w * elem_size
+        fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            if total_b > 0:
+                os.ftruncate(fd, total_b)
+        except Exception:
+            os.close(fd)
+            p.unlink(missing_ok=True)
+            raise
+        self._write_fds[ei] = fd
+        self._meta[ei] = (p, int(Bc), int(Sc), dtype, elem_size)
+
+    def write_rows(self, entry_idx: int, r0: int, r1: int, t: torch.Tensor) -> None:
+        ei = int(entry_idx)
+        fd = self._write_fds.get(ei)
+        if fd is None:
+            return
+        n_rows = int(r1) - int(r0)
+        if n_rows <= 0:
+            return
+        _p, _Bc, Sc, saved_dt, elem_size = self._meta[ei]
+        row_bytes = Sc * self._saved_w * elem_size
+        slice_rows = max(1, self._slice_bytes // max(1, row_bytes))
+        for s0 in range(0, n_rows, slice_rows):
+            s1 = min(n_rows, s0 + slice_rows)
+            sl = t[s0:s1].detach()
+            chunk = sl if (sl.device.type == "cpu" and sl.dtype == saved_dt and sl.is_contiguous()) else sl.to("cpu", dtype=saved_dt).contiguous()
+            _pwrite_full(fd, memoryview(chunk.reshape(-1).view(torch.uint8).numpy()), (int(r0) + s0) * row_bytes)
+            del sl, chunk
+
+    def finish_entry(self, entry_idx: int) -> None:
+        ei = int(entry_idx)
+        self._evict_pending()
+        fd = self._write_fds.pop(ei, None)
+        if fd is None:
+            return
+        meta = self._meta.get(ei)
+        if meta is not None:
+            p, Bc, Sc, _dt, elem_size = meta
+            if (Bc * Sc * self._saved_w * elem_size) >= self._evict_threshold_bytes and self._entry_ref_count.get(ei, 1) <= 1:
+                self._pending_evict_paths.append(p)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def read_rows(self, entry_idx: int, r0: int, r1: int, s_end: int, dtype: torch.dtype) -> torch.Tensor:
+        ei, rc = int(entry_idx), int(r1) - int(r0)
+        p, _Bc, Sc, saved_dt, elem_size = self._meta[ei]
+        row_stride_b = Sc * self._saved_w * elem_size
+        out = torch.empty((rc, int(s_end), self._saved_w), dtype=saved_dt, device="cpu")
+        out_u8 = out.reshape(-1).view(torch.uint8).numpy()
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            if int(s_end) == Sc:
+                _pread_full(fd, memoryview(out_u8), int(r0) * row_stride_b, p)
+            else:
+                seq_b = int(s_end) * self._saved_w * elem_size
+                for k in range(rc):
+                    _pread_full(fd, memoryview(out_u8[k * seq_b : (k + 1) * seq_b]), (int(r0) + k) * row_stride_b, p)
+        finally:
+            os.close(fd)
+        return out if out.dtype == dtype else out.to(dtype)
+
+    def release_unused_after_bwd(self, app_idx: int) -> None:
+        """Unlink any entry whose minimum referencing application is >= ``app_idx`` (backward walks A-1..0)."""
+        ai = int(app_idx)
+        for ei in list(self._meta.keys()):
+            min_a = self._entry_min_app.get(ei)
+            if min_a is not None and min_a >= ai:
+                p, *_ = self._meta.pop(ei)
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def cleanup(self) -> None:
+        self.reset_chunk()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class HistoryStore:
+    """Unified in-RAM or disk-spilled compact-history store supporting per-microbatch ``history_pack``."""
+
+    def __init__(self, arch: Any, n_apps: int, saved_w: int, spill_dir: Path | None = None) -> None:
+        self._spill = DiskHistorySpill(spill_dir, arch, n_apps, saved_w) if spill_dir is not None else None
+        self._entry_min_app, _ = _discover_history_entry_refs(arch, n_apps)
+        self._ram: dict[int, torch.Tensor] = {}
+        self._parts: dict[int, list[torch.Tensor]] = {}
+
+    def reset_chunk(self) -> None:
+        self._ram.clear()
+        self._parts.clear()
+        if self._spill is not None:
+            self._spill.reset_chunk()
+
+    def write_embed(self, arch: Any, c_ids: torch.Tensor, fwd_bs: int, dev: torch.device, dtype: torch.dtype) -> None:
+        Bc, Sc = int(c_ids.shape[0]), int(c_ids.shape[1])
+        self.reset_chunk()
+        self.begin_entry(0, Bc, Sc, dtype)
+        for i in range(0, Bc, fwd_bs):
+            j = min(Bc, i + fwd_bs)
+            h_emb = arch.embed(c_ids[i:j]).to(dev, dtype=dtype)
+            self.write_rows(0, i, j, arch.history_out(h_emb))
+            del h_emb
+        self.finish_entry(0)
+
+    def begin_entry(self, entry_idx: int, Bc: int, Sc: int, dtype: torch.dtype) -> None:
+        ei = int(entry_idx)
+        if self._spill is not None:
+            self._spill.begin_entry(ei, Bc, Sc, dtype)
+        elif ei in self._entry_min_app:
+            self._parts[ei] = []
+
+    def write_rows(self, entry_idx: int, r0: int, r1: int, t: torch.Tensor) -> None:
+        ei = int(entry_idx)
+        if self._spill is not None:
+            self._spill.write_rows(ei, r0, r1, t)
+        elif ei in self._parts:
+            self._parts[ei].append(t.detach().cpu())
+
+    def finish_entry(self, entry_idx: int) -> None:
+        ei = int(entry_idx)
+        if self._spill is not None:
+            self._spill.finish_entry(ei)
+        elif ei in self._parts:
+            parts = self._parts.pop(ei)
+            if parts:
+                self._ram[ei] = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+    def pack_mb(self, arch: Any, app_idx: int, need: list[int], r0: int, r1: int, s_end: int, dtype: torch.dtype) -> torch.Tensor:
+        if self._spill is not None:
+            return arch.history_pack(app_idx, {k: self._spill.read_rows(k, r0, r1, s_end, dtype) for k in need})
+        return arch.history_pack(app_idx, {k: self._ram[k][r0:r1, :s_end] for k in need})
+
+    def release_after_bwd(self, app_idx: int) -> None:
+        if self._spill is not None:
+            self._spill.release_unused_after_bwd(app_idx)
+            return
+        ai = int(app_idx)
+        for ei in list(self._ram.keys()):
+            min_a = self._entry_min_app.get(ei)
+            if min_a is not None and min_a >= ai:
+                self._ram.pop(ei, None)
+
+    def run_app_forward(
+        self,
+        arch: Any,
+        lmod: Any,
+        l_i: int,
+        app_idx: int,
+        c_ids: torch.Tensor,
+        row_lens: list[int],
+        c0: int,
+        Bc: int,
+        Sc: int,
+        fwd_bs: int,
+        dtype: torch.dtype,
+        is_looped: bool,
+        is_last_app: bool,
+        run_app_fn: Any,
+    ) -> torch.Tensor | None:
+        """Run one compact-history forward application per micro-batch, writing ``app_idx + 1`` (or returning final ``h_cur``)."""
+        need = sorted({j for js in arch.history_refs(app_idx).values() for j in js})
+        if not is_last_app:
+            self.begin_entry(app_idx + 1, Bc, Sc, dtype)
+        out_parts: list[torch.Tensor] = []
+        for i in range(0, Bc, fwd_bs):
+            j = min(Bc, i + fwd_bs)
+            Si = max(row_lens[c0 + i : c0 + j])
+            xb_mb = self.pack_mb(arch, app_idx, need, i, j, Si, dtype)
+            yi = run_app_fn(arch, lmod, l_i, xb_mb, c_ids[i:j, :Si], app_idx, is_looped)
+            del xb_mb
+            if Si < Sc:
+                pad_y = torch.zeros((j - i, Sc, *yi.shape[2:]), dtype=yi.dtype, device=yi.device)
+                pad_y[:, :Si] = yi
+                yi = pad_y
+                del pad_y
+            if not is_last_app:
+                self.write_rows(app_idx + 1, i, j, arch.history_out(yi))
+            else:
+                out_parts.append(yi)
+            del yi
+        if not is_last_app:
+            self.finish_entry(app_idx + 1)
+            return None
+        return out_parts[0] if len(out_parts) == 1 else torch.cat(out_parts, dim=0)
+
+    def cleanup(self) -> None:
+        self._ram.clear()
+        self._parts.clear()
+        if self._spill is not None:
+            self._spill.cleanup()
+
+
+def _spill_owner_scope() -> tuple[str, str]:
+    """Return ``(host_tag, pidns_tag)`` scoping local PID liveness checks safely across hosts and containers."""
+    host_raw = socket.gethostname() or "host"
+    host_tag = re.sub(r"[^A-Za-z0-9.-]", "_", host_raw)[:48] or "host"
+    try:
+        ns_link = os.readlink("/proc/self/ns/pid")
+        m = re.search(r"(\d+)", ns_link)
+        pidns_tag = m.group(1) if m else (re.sub(r"[^A-Za-z0-9]", "", ns_link)[:24] or "ns0")
+    except OSError:
+        pidns_tag = "ns0"
+    return host_tag, pidns_tag
+
+
+def act_spill_dir_name(
+    *, pid: int | None = None, host_tag: str | None = None, pidns_tag: str | None = None,
+) -> str:
+    """Return host- and PID-namespace-scoped spill directory name (``.act_spill_<host>_<pidns>_<pid>``)."""
+    cur_host, cur_ns = _spill_owner_scope()
+    h = cur_host if host_tag is None else str(host_tag)
+    ns = cur_ns if pidns_tag is None else str(pidns_tag)
+    p = os.getpid() if pid is None else int(pid)
+    return f".act_spill_{h}_{ns}_{p}"
+
+
+def remove_stale_act_spills(
+    out_path: Path, *, host_tag: str | None = None, pidns_tag: str | None = None,
+) -> None:
+    """Delete activation spills directly inside ``out_path`` owned by a dead process on THIS host and PID namespace."""
+    if not out_path.is_dir():
+        return
     from fitq.convert.runtime.ux import _is_pid_live_owner
 
+    cur_host, cur_ns = _spill_owner_scope()
+    pfx = f".act_spill_{cur_host if host_tag is None else host_tag}_{cur_ns if pidns_tag is None else pidns_tag}_"
     for stale_sp in out_path.glob(".act_spill_*"):
-        if not stale_sp.is_dir():
+        if not stale_sp.is_dir() or not stale_sp.name.startswith(pfx):
             continue
-        tail = stale_sp.name[len(".act_spill_"):]
-        if tail.isdigit() and not _is_pid_live_owner(int(tail)):
+        pid_tok = stale_sp.name[len(pfx):].split("_", 1)[0]
+        if pid_tok.isdigit() and not _is_pid_live_owner(int(pid_tok)):
             shutil.rmtree(stale_sp, ignore_errors=True)
 
 
@@ -274,6 +618,50 @@ def should_stage_g_cur_on_cpu(
     return g_cur_b > (4 << 30)
 
 
+def parse_chunk_rows_opt(
+    cli_val: int | str | None = None,
+    *,
+    env_var: str = "FITQ_FISHER_CHUNK_ROWS",
+    error_cls: type[Exception] = ValueError,
+) -> int | None:
+    """Parse ``--chunk-rows N|auto`` (or ``FITQ_FISHER_CHUNK_ROWS``) into a positive int or ``None``."""
+    raw = cli_val
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() in ("", "auto")):
+        raw = os.environ.get(env_var)
+        if raw is None or raw.strip().lower() in ("", "auto"):
+            return None
+    if isinstance(raw, bool):
+        raise error_cls(f"--chunk-rows must be a positive integer or 'auto', got {raw!r}")
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        raise error_cls(f"--chunk-rows must be a positive integer or 'auto', got {raw!r}") from None
+    if val <= 0:
+        raise error_cls(f"--chunk-rows must be >= 1, got {raw!r}")
+    return val
+
+
+def parse_act_spill_opt(
+    cli_val: bool | str | None = None,
+    *,
+    env_var: str = "FITQ_FISHER_ACT_SPILL",
+    error_cls: type[Exception] = ValueError,
+) -> bool | None:
+    """Parse ``--act-spill auto|on|off`` (or ``FITQ_FISHER_ACT_SPILL``) into ``True|False|None``."""
+    if isinstance(cli_val, bool):
+        return cli_val
+    raw = None if cli_val is None else str(cli_val).strip().lower()
+    if raw in (None, "", "auto"):
+        raw = (os.environ.get(env_var) or "").strip().lower() or None
+    if raw in (None, "", "auto"):
+        return None
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    if raw in ("0", "off", "false", "no"):
+        return False
+    raise error_cls(f"--act-spill must be one of ('auto', 'on', 'off'), got {cli_val or raw!r}")
+
+
 def choose_spill_chunk_rows(
     *,
     B: int,
@@ -296,6 +684,7 @@ def choose_spill_chunk_rows(
     avail_host_ram_bytes: int | None = None,
     unified_override: bool | None = None,
     max_layer_bytes: int = 0,
+    explicit_act_spill: bool | None = None,
 ) -> tuple[bool, int]:
     """Decide whether spilling ``app_in_cpu`` to NVMe unlocks larger ``chunk_rows`` (up to ``min(B, 64)``).
 
@@ -307,11 +696,15 @@ def choose_spill_chunk_rows(
     sizes ``chunk_rows`` to keep ``G_cur`` GPU-resident within ``min(12 GiB, 15% VRAM)`` instead of staging a
     16+ GiB ``G_cur`` onto constrained host RAM.
     """
-    env_raw = os.environ.get("FITQ_FISHER_ACT_SPILL", "auto").strip().lower()
-    if env_raw in ("0", "off", "false", "no"):
+    if explicit_act_spill is False:
         return False, int(ram_chunk_rows)
-    forced = env_raw in ("1", "on", "true", "yes")
-    if compact_history or B <= 0:
+    env_raw = os.environ.get("FITQ_FISHER_ACT_SPILL", "auto").strip().lower()
+    if explicit_act_spill is None and env_raw in ("0", "off", "false", "no"):
+        return False, int(ram_chunk_rows)
+    forced = bool(explicit_act_spill is True) or (explicit_act_spill is None and env_raw in ("1", "on", "true", "yes"))
+    if B <= 0:
+        return False, int(ram_chunk_rows)
+    if compact_history and not forced and not huge_layer_vram:
         return False, int(ram_chunk_rows)
 
     is_cuda = dev.type == "cuda"
@@ -364,8 +757,8 @@ def choose_spill_chunk_rows(
                 target = max(1, min(target, int(gpu_gcur_budget_b // g_cur_per_row_b)))
 
     # Bound total G_cur across all shards inside available host RAM (single-pool aware on unified memory).
-    # When prefer_gpu_gcur keeps G_cur GPU-resident on >= 80 GiB discrete GPUs, G_cur uses 0 host RAM.
-    if is_cuda and target > 1 and not prefer_gpu_gcur:
+    # When G_cur stays GPU-resident on discrete VRAM (prefer_gpu_gcur or FITQ_FISHER_GCUR_CPU=0), G_cur uses 0 host RAM.
+    if is_cuda and target > 1 and (cpu_gcur_allowed or is_uni) and not prefer_gpu_gcur:
         if avail_ram is not None and avail_ram > 0:
             if is_uni:
                 if huge_layer_vram:
@@ -399,7 +792,8 @@ def choose_spill_chunk_rows(
     except OSError:
         disk_free = 0
 
-    per_row_spill_all = max(1, int(A)) * max(1, int(S)) * max(1, int(saved_w)) * max(1, int(elem_b)) * sh_n
+    n_saved_entries = (int(A) + 1) if compact_history else max(1, int(A))
+    per_row_spill_all = max(1, n_saved_entries) * max(1, int(S)) * max(1, int(saved_w)) * max(1, int(elem_b)) * sh_n
     if not forced:
         if disk_free <= (64 << 30):
             return False, int(ram_chunk_rows)
@@ -427,7 +821,7 @@ def choose_spill_chunk_rows(
             target = balanced
 
     if not forced:
-        if not (huge_layer_vram and saved_w > 16384 and target > int(ram_chunk_rows)):
+        if not (huge_layer_vram and (compact_history or saved_w > 16384) and target > int(ram_chunk_rows)):
             return False, int(ram_chunk_rows)
 
     return True, int(target if target >= int(ram_chunk_rows) else ram_chunk_rows)

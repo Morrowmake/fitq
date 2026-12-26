@@ -309,6 +309,11 @@ python -m fitq.budget.fisher_sens --merge s0 s1 --out WORK/sensitivity
 - Looped models use `fitq.budget.looped_hybrid_sens` with the same options. If the merging machine keeps the model at another path than shard 0 did, add `--model MODEL` to `--merge`.
 - Tested with tiny models on CPU only, not yet with a full-size model.
 
+### Tuning Fisher chunk size and activation spill (`--chunk-rows`, `--act-spill`)
+`fitq.budget.fisher_sens` accepts `--chunk-rows N|auto` (env `FITQ_FISHER_CHUNK_ROWS`) and `--act-spill auto|on|off` (env `FITQ_FISHER_ACT_SPILL`). Each chunk reads the model weights twice (forward and backward), so pick the pair based on your storage and memory balance:
+- **Slow model storage + fast local scratch** (e.g., network/remote checkpoint with local NVMe scratch): pass `--act-spill on` and a larger `--chunk-rows` (such as `64` or `128`) so fewer chunks re-read the checkpoint, keeping peak spill size (`chunk_rows * per_row_spill`) well below free scratch space while leaving host RAM for active layer weights, stand-in cache, and `G_cur`.
+- **Fast local model storage + slow or tight scratch** (e.g., local NVMe model with HDD scratch or limited free disk): pass `--act-spill off` and choose `--chunk-rows` to keep per-chunk activations inside available host RAM (on multi-machine shards, pass identical `--chunk-rows` and `--act-spill` on every host).
+
 ---
 
 ## 5. Calibration Text — Formats & Best Practices
