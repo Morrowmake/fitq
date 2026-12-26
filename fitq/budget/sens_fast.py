@@ -127,6 +127,8 @@ def pack_buffered_expert_captures(
     dom_of_row: torch.Tensor,
     n_experts: int,
     dev: torch.device,
+    *,
+    materialize_x_sorted: bool = True,
 ):
     """Concatenate micro-batch expert captures across a full chunk so ``_score_fused_experts_chunked`` sweeps experts ONCE."""
     x_flat = torch.cat([b[0] for b in bufs], dim=0).to(dev)
@@ -144,11 +146,55 @@ def pack_buffered_expert_captures(
     tok_sorted = order // K_top
     wts_sorted = wts_flat.reshape(-1).index_select(0, order)
     exp_sorted = flat_e.index_select(0, order)
-    x_sorted = x_flat.index_select(0, tok_sorted)
+    x_out = x_flat.index_select(0, tok_sorted) if materialize_x_sorted else x_flat
     row_sorted = row_of_tok.index_select(0, tok_sorted)
     vm_sorted = vm_flat.index_select(0, tok_sorted)
     dom_sorted = dom_of_row.index_select(0, row_sorted)
-    return x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted, dom_sorted, vm_sorted, counts, offs, g_flat
+    return x_out, wts_sorted, tok_sorted, exp_sorted, row_sorted, dom_sorted, vm_sorted, counts, offs, g_flat
+
+
+def fused_experts_module(arch, lmod, is_moe: bool) -> tuple[object | None, bool]:
+    """Return ``(ex_mod, has_fused_3d_experts)`` for ``lmod``."""
+    ex_mod = arch.experts(lmod) if (is_moe and hasattr(arch, "experts")) else None
+    has_fused = (
+        ex_mod is not None
+        and isinstance(getattr(ex_mod, "gate_up_proj", None), torch.Tensor)
+        and ex_mod.gate_up_proj.ndim == 3
+        and isinstance(getattr(ex_mod, "down_proj", None), torch.Tensor)
+        and ex_mod.down_proj.ndim == 3
+    )
+    return ex_mod, has_fused
+
+
+def iter_expert_chunk_standins(
+    w_clean_c: torch.Tensor | None,
+    wq_by_sp: dict[str, torch.Tensor] | None,
+    specs: list[str],
+    e0: int,
+    e1: int,
+    dev: torch.device,
+    dtype: torch.dtype,
+    *,
+    stream_seed: int | None = None,
+    rot_in_max: int | None = 128,
+):
+    """Yield ``(spec, w_q_chunk_on_dev)`` by slicing ``wq_by_sp`` or streaming quantization on ``dev``."""
+    if wq_by_sp:
+        for sp in specs:
+            wq = wq_by_sp[sp]
+            yield sp, (wq[e0:e1] if (wq.device == dev and wq.dtype == dtype) else wq[e0:e1].to(dev, dtype))
+        return
+    assert w_clean_c is not None and stream_seed is not None
+    from fitq.budget.probe_math import PROBE_SPECS_20, _expert_weights
+
+    pair_specs = [PROBE_SPECS_20[sp] for sp in specs]
+    q_list = _expert_weights(
+        w_clean_c, pair_specs, seed=int(stream_seed) + int(e0) * 31,
+        rot_out=True, rot_in_max=rot_in_max, expert_batch=32, compute_dev=dev,
+    )
+    del w_clean_c
+    for sp, q in zip(specs, q_list):
+        yield sp, (q if (q.device == dev and q.dtype == dtype) else q.to(dev, dtype))
 
 
 def choose_fisher_bwd_bs(
