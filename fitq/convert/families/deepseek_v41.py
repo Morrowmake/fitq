@@ -84,6 +84,39 @@ def _bmm_f32_chunked(a: torch.Tensor, b: torch.Tensor, *, max_batch: int = 65535
     return out
 
 
+class _RowGatherFn(torch.autograd.Function):
+    """Row-wise gather ``kv[b, flat_idx[b, m], :]`` avoiding head_dim-expanded deterministic gather_backward."""
+
+    @staticmethod
+    def forward(ctx, kv: torch.Tensor, flat_idx: torch.Tensor) -> torch.Tensor:
+        bsz, kv_len, head_dim = kv.shape
+        m_len = flat_idx.shape[1]
+        ctx.kv_shape = (bsz, kv_len, head_dim)
+        if bsz == 0 or m_len == 0:
+            ctx.empty = True
+            return kv.new_empty((bsz, m_len, head_dim))
+        ctx.empty = False
+        off = (torch.arange(bsz, device=kv.device, dtype=torch.long) * kv_len).unsqueeze(1)
+        gidx = (flat_idx.to(dtype=torch.long) + off).reshape(-1)
+        ctx.save_for_backward(gidx)
+        return kv.reshape(bsz * kv_len, head_dim).index_select(0, gidx).view(bsz, m_len, head_dim)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        bsz, kv_len, head_dim = ctx.kv_shape
+        if ctx.empty:
+            return grad_out.new_zeros((bsz, kv_len, head_dim)), None
+        (gidx,) = ctx.saved_tensors
+        g_flat = grad_out.reshape(-1, head_dim)
+        if g_flat.is_floating_point() and g_flat.dtype != torch.float32:
+            out = torch.zeros((bsz * kv_len, head_dim), dtype=torch.float32, device=grad_out.device)
+            out.index_add_(0, gidx, g_flat.float())
+            return out.to(grad_out.dtype).view(bsz, kv_len, head_dim), None
+        out = torch.zeros((bsz * kv_len, head_dim), dtype=grad_out.dtype, device=grad_out.device)
+        out.index_add_(0, gidx, g_flat)
+        return out.view(bsz, kv_len, head_dim), None
+
+
 def _sparse_attn_chunk(
     q_c: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, idx_c: torch.Tensor, softmax_scale: float,
 ) -> torch.Tensor:
@@ -91,7 +124,7 @@ def _sparse_attn_chunk(
     k_sel = idx_c.shape[-1]
     valid = idx_c >= 0
     flat_idx = idx_c.clamp_min(0).long().reshape(bsz, q_len * k_sel)
-    kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, q_len, k_sel, head_dim)
+    kv_sel = _RowGatherFn.apply(kv, flat_idx).view(bsz, q_len, k_sel, head_dim)
     nb = bsz * q_len
     q_3d = q_c.reshape(nb, n_heads, head_dim)
     kv_3d = kv_sel.reshape(nb, k_sel, head_dim)
