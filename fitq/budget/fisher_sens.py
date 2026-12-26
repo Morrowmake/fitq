@@ -177,6 +177,8 @@ def score_module_fisher_1bwd(
                         dy = _apply_linear_delta(_m, x_in.float(), dW_t.to(device=dev_x, dtype=torch.float32))
                         if dy.ndim == 3 and dy.shape[0] == B and dy.shape[1] == S:
                             dy = dy * vf.unsqueeze(-1)
+                        elif dy.ndim == 4 and dy.shape[0] == B and dy.shape[1] == S:
+                            dy = dy * vf.unsqueeze(-1).unsqueeze(-1)
                         dy_list.append((uid_k, dy))
 
                 if out.requires_grad:
@@ -539,6 +541,8 @@ def _eval_fused_experts_sorted(
 
 from fitq.budget.sens_chunk import (
     DiskActSpill as _DiskActSpill,
+    HistoryStore as _HistoryStore,
+    act_spill_dir_name as _act_spill_dir_name,
     build_chunk_ckpt_signature as _build_chunk_ckpt_signature,
     choose_fisher_chunk_and_batch as _choose_fisher_chunk_and_batch,
     choose_fisher_fwd_bs as _choose_fisher_fwd_bs,
@@ -1064,7 +1068,7 @@ def run_fisher_sensitivity(
 
     hout_manifest_path: Path | None = None
     if B > 0:
-        arch = prefetcher = own_pool = shared_expert_store = shx_prepop = act_spill = hout_acc = None
+        arch = prefetcher = own_pool = shared_expert_store = shx_prepop = act_spill = hist_store = hout_acc = None
         shard_ple_stack, chunk_ple_stack = contextlib.ExitStack(), contextlib.ExitStack()
         saved_fp32 = save_fp32_state()
         set_ieee_fp32(set_=True)
@@ -1201,10 +1205,13 @@ def run_fisher_sensitivity(
                     "offload_expert_chunk": eff_offload_expert_chunk,
                     "chunk_fwd_bwd_by_rows": {**by_rows, str(B): [chunk_rows, fwd_bs, bwd_bs]},
                 }
+            if act_spill_root.is_dir():
+                _remove_stale_act_spills(act_spill_root)
             if use_act_spill:
                 act_spill_root.mkdir(parents=True, exist_ok=True)
-                _remove_stale_act_spills(act_spill_root)
-            act_spill = _DiskActSpill(act_spill_root / f".act_spill_{os.getpid()}") if use_act_spill else None
+            _sp_dir = act_spill_root / _act_spill_dir_name()
+            hist_store = _HistoryStore(arch, A, saved_w, _sp_dir if use_act_spill else None) if compact_history else None
+            act_spill = _DiskActSpill(_sp_dir) if (use_act_spill and not compact_history) else None
 
             ckpt_on = _chunk_ckpt_enabled() and (hout_acc is None or hout_acc.persist_carry)
             ckpt_sig = _build_chunk_ckpt_signature(
@@ -1310,19 +1317,19 @@ def run_fisher_sensitivity(
                 if ple_mode == "chunk":
                     chunk_ple_stack.enter_context(ple_ctx(arch, sched_layers, c_ids, max_bytes=ple_budget_b))
 
-                # 1. Forward pass: store exact ragged CPU states per application
+                # 1. Forward pass: store exact ragged CPU/disk states per application
                 with torch.no_grad():
-                    h_emb = arch.embed(c_ids).to(dev, dtype=dtype)
-                    if compact_history:
-                        hist_cpu: dict[int, torch.Tensor] = {0: arch.history_out(h_emb).detach().cpu()}
+                    if hist_store is not None:
+                        hist_store.write_embed(arch, c_ids, fwd_bs, dev, dtype)
+                        h_cur: torch.Tensor | None = None
                     else:
+                        h_cur = arch.embed(c_ids).to(dev, dtype=dtype)
                         app_in_cpu: list[torch.Tensor | None] = [None] * A
-                    h_cur = h_emb
-                    del h_emb
 
                     for app_idx, (l_i, _pass_i) in enumerate(sched):
                         nxt_l = (sched[app_idx + 1][0] if app_idx + 1 < A else None) if allow_next_pf else None
-                        if not compact_history:
+                        if hist_store is None:
+                            assert h_cur is not None
                             if act_spill is not None:
                                 act_spill.put(app_idx, h_cur)
                             else:
@@ -1335,31 +1342,29 @@ def run_fisher_sensitivity(
                                     shx_prepop.submit(nxt_shx_l, min_fs_total_slots=2)
                             if is_moe:
                                 _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
-                            if compact_history:
-                                need = sorted({j for js in arch.history_refs(app_idx).values() for j in js})
-                                xb_f = arch.history_pack(app_idx, {j: hist_cpu[j].to(dev, dtype) for j in need})
+                            if hist_store is not None:
+                                h_cur = hist_store.run_app_forward(
+                                    arch, lmod, l_i, app_idx, c_ids, row_lens, c0, Bc, Sc,
+                                    fwd_bs, dtype, is_looped, (app_idx == A - 1), run_app,
+                                )
                             else:
-                                xb_f = h_cur
-                            out_parts: list[torch.Tensor] = []
-                            for i in range(0, Bc, fwd_bs):
-                                j = min(Bc, i + fwd_bs)
-                                Si = max(row_lens[c0 + i : c0 + j])
-                                yi = run_app(arch, lmod, l_i, xb_f[i:j, :Si], c_ids[i:j, :Si], app_idx, is_looped)
-                                if Si < Sc:
-                                    pad_y = torch.zeros(
-                                        (j - i, Sc, *yi.shape[2:]), dtype=yi.dtype, device=yi.device
-                                    )
-                                    pad_y[:, :Si] = yi
-                                    yi = pad_y
-                                    del pad_y
-                                out_parts.append(yi)
-                                del yi
-                            yb_f = out_parts[0] if len(out_parts) == 1 else torch.cat(out_parts, dim=0)
-                            if compact_history:
-                                hist_cpu[app_idx + 1] = arch.history_out(yb_f).detach().cpu()
-                            h_cur = yb_f
+                                assert h_cur is not None
+                                out_parts: list[torch.Tensor] = []
+                                for i in range(0, Bc, fwd_bs):
+                                    j = min(Bc, i + fwd_bs)
+                                    Si = max(row_lens[c0 + i : c0 + j])
+                                    yi = run_app(arch, lmod, l_i, h_cur[i:j, :Si], c_ids[i:j, :Si], app_idx, is_looped)
+                                    if Si < Sc:
+                                        pad_y = torch.zeros((j - i, Sc, *yi.shape[2:]), dtype=yi.dtype, device=yi.device)
+                                        pad_y[:, :Si], yi = yi, pad_y
+                                        del pad_y
+                                    out_parts.append(yi)
+                                    del yi
+                                h_cur = out_parts[0] if len(out_parts) == 1 else torch.cat(out_parts, dim=0)
+                                del out_parts
                             release_layer_mod(arch, lmod)
-                            del lmod, xb_f, out_parts, yb_f
+                            del lmod
+                    assert h_cur is not None
                     h_last = h_cur.detach()
                     del h_cur
                 t_fwd_end = time.monotonic()
@@ -1458,16 +1463,14 @@ def run_fisher_sensitivity(
                         elif is_moe and ex_mod is not None:
                             rtap = RoutingTap(arch, lmod)
 
-                        if compact_history:
-                            need = sorted({j for js in arch.history_refs(app_idx).values() for j in js})
-                            x_app_all = arch.history_pack(app_idx, {j: hist_cpu[j].to(dev, dtype) for j in need})
+                        if hist_store is not None:
+                            bwd_need, x_app_all = sorted({j for js in arch.history_refs(app_idx).values() for j in js}), None
                         elif act_spill is not None:
-                            x_app_all = act_spill.pop(app_idx, dev, dtype)
+                            bwd_need, x_app_all = [], act_spill.pop(app_idx, dev, dtype)
                         else:
                             x_app_cpu = app_in_cpu[app_idx]
                             assert x_app_cpu is not None
-                            x_app_all = x_app_cpu.to(dev, dtype)
-                            app_in_cpu[app_idx] = None
+                            bwd_need, x_app_all, app_in_cpu[app_idx] = [], x_app_cpu.to(dev, dtype), None
 
                         gu_uid = next((u_k for u_k, (_m, _pid, ek) in expert_units.items() if ek == "gate_up"), None)
                         dn_uid = next((u_k for u_k, (_m, _pid, ek) in expert_units.items() if ek == "down"), None)
@@ -1486,7 +1489,10 @@ def run_fisher_sensitivity(
                                 j = min(Bc, i + bwd_bs)
                                 bs_cur = j - i
                                 Si = max(row_lens[c0 + i : c0 + j])
-                                xb = x_app_all[i:j, :Si].detach().requires_grad_(True)
+                                xb = (
+                                    hist_store.pack_mb(arch, app_idx, bwd_need, i, j, Si, dtype)
+                                    if hist_store is not None else x_app_all[i:j, :Si]
+                                ).detach().requires_grad_(True)
                                 vm_mb = c_vm_f[i:j, :Si]
 
                                 cur_p_box = [0]
@@ -1508,6 +1514,8 @@ def run_fisher_sensitivity(
                                                         dy = _apply_linear_delta(_m, x_in, dW).float()
                                                         if dy.ndim == 3 and dy.shape[0] == bs_cur and dy.shape[1] == Si:
                                                             dy = dy * vm_mb.unsqueeze(-1)
+                                                        elif dy.ndim == 4 and dy.shape[0] == bs_cur and dy.shape[1] == Si:
+                                                            dy = dy * vm_mb.unsqueeze(-1).unsqueeze(-1)
                                                         dy_by_sp.append((sp, uid_k, dy))
                                             if out.requires_grad:
                                                 def _bh(grad: torch.Tensor) -> None:
@@ -1616,6 +1624,8 @@ def run_fisher_sensitivity(
 
                             del x_app_all
                             x_app_all = None
+                            if hist_store is not None:
+                                hist_store.release_after_bwd(app_idx)
                             if hout_acc is not None:
                                 hout_acc.end_layer(l_i)
                             if has_fused_ex and ex_mod is not None and ex_score_bufs:
@@ -1747,6 +1757,8 @@ def run_fisher_sensitivity(
                 shx_prepop.close()
             if act_spill is not None:
                 act_spill.cleanup()
+            if hist_store is not None:
+                hist_store.cleanup()
             if prefetcher is not None:
                 prefetcher.close()
             if own_pool is not None:
