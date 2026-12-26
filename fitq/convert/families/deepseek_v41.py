@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import types
 from dataclasses import dataclass
@@ -843,13 +844,29 @@ class DeepSeekV41Arch(FamilyAdapter):
         name = f"{self.layer_prefix(layer_id)}engram.embed.weight"
         return read_ckpt_rows_f32(self.ck, name, uniq)
 
+    def _fetch_engram_rows(self, layer_id: int, uniq: np.ndarray) -> torch.Tensor:
+        n = int(uniq.size)
+        hd = int(self.engram_layout.head_dim)
+        if n == 0:
+            return torch.empty((0, hd), dtype=self.dtype)
+        # Chunk reads to cap transient FP32 dequant peak (~256 MiB instead of full-cache 2x spike).
+        chunk = 262_144
+        if n <= chunk:
+            return torch.from_numpy(self._fetch_engram_rows_np(layer_id, uniq)).to(self.dtype)
+        out = torch.empty((n, hd), dtype=self.dtype)
+        for s in range(0, n, chunk):
+            e = min(n, s + chunk)
+            out[s:e] = torch.from_numpy(self._fetch_engram_rows_np(layer_id, uniq[s:e])).to(self.dtype)
+        return out
+
     eval_engram_lookup = True
 
     def _gather_engram_rows(self, layer_id: int, hash_ids: np.ndarray) -> torch.Tensor:
         bsz, seqlen, n_cols = hash_ids.shape
         cached = self._engram_row_cache.get(layer_id)
         if cached is not None:
-            vals = cached.lookup(hash_ids, fetch_miss=None)
+            fetch_miss = None if cached.exact else (lambda miss: self._fetch_engram_rows(layer_id, miss))
+            vals = cached.lookup(hash_ids, fetch_miss=fetch_miss)
             return vals.reshape(bsz, seqlen, n_cols * self.engram_layout.head_dim)
         uniq, inv = np.unique(hash_ids.reshape(-1), return_inverse=True)
         vals = self._fetch_engram_rows_np(layer_id, uniq)[inv]
@@ -864,18 +881,32 @@ class DeepSeekV41Arch(FamilyAdapter):
         if not engram_layers:
             yield
             return
+        if max_bytes is None:
+            raw_env = os.environ.get("PLE_CACHE_BYTES", "").strip()
+            if raw_env:
+                max_bytes = int(raw_env)
+        per_layer_budget = (
+            max(1, int(max_bytes) // len(engram_layers))
+            if (max_bytes is not None and int(max_bytes) > 0)
+            else None
+        )
+        row_bytes = int(self.engram_layout.head_dim) * int(torch.empty((), dtype=self.dtype).element_size())
         added = []
         try:
             for l in engram_layers:
                 if l in self._engram_row_cache:
                     continue
                 lhi = self.engram_layout.layer_ids.index(l)
-                uniq_parts = [np.unique(self.engram_hasher.hash_layer(ids, lhi)) for ids in ids_list if ids is not None]
-                if not uniq_parts:
+                parts = [self.engram_hasher.hash_layer(ids, lhi).reshape(-1) for ids in ids_list if ids is not None]
+                if not parts:
                     continue
-                uniq = np.unique(np.concatenate(uniq_parts))
-                vals = torch.from_numpy(self._fetch_engram_rows_np(l, uniq)).to(self.dtype)
-                self._engram_row_cache[l] = HostTableCache(uniq, vals, exact=True)
+                all_ids = np.concatenate(parts)
+                self._engram_row_cache[l] = HostTableCache.build(
+                    all_ids,
+                    lambda u, _l=l: self._fetch_engram_rows(_l, u),
+                    max_bytes=per_layer_budget,
+                    row_bytes=row_bytes,
+                )
                 added.append(l)
             yield
         finally:
