@@ -842,6 +842,58 @@ def test_shared_expert_store_max_blobs_eviction_and_cleanup(tmp_path: Path):
     assert list(store.root.glob("*.bin")) == []
 
 
+def test_shared_expert_open_readonly_eviction_toctou_and_retry(tmp_path: Path, monkeypatch):
+    """Single-fd open_readonly survives post-open unlink, get_or_create retries on pre-open eviction, and corrupt headers fail."""
+    import fitq.convert.shared_experts as shx
+    from fitq.convert.shared_experts import SharedExpertCorruptError, SharedExpertStore, SharedTensorSpec
+
+    store = SharedExpertStore(tmp_path / "shx", sig="toctou_sig", is_shm=False, is_lead=True, max_blobs=2)
+    specs = [SharedTensorSpec("w", (8, 8), torch.float32)]
+    w0 = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+    _, created = store.get_or_create("L000", specs, lambda d: d["w"].copy_(w0))
+    assert created is True
+
+    # 1. Simulate peer evicting L000.bin *after* open() and *before* np.memmap(): single-fd open_readonly still succeeds!
+    bp = store.blob_path("L000")
+    orig_validate = shx._validate_and_read_header
+
+    def _unlink_mid_open(*args, **kwargs):
+        res = orig_validate(*args, **kwargs)
+        if bp.exists():
+            bp.unlink()
+        return res
+
+    monkeypatch.setattr(shx, "_validate_and_read_header", _unlink_mid_open)
+    mapped = store.open_readonly("L000")
+    assert not bp.exists()
+    assert torch.equal(mapped["w"], w0)
+    del mapped
+    monkeypatch.setattr(shx, "_validate_and_read_header", orig_validate)
+
+    # 2. Simulate peer evicting blob *between* _create_locked and post-create open_readonly: get_or_create retries and recovers.
+    orig_open = store.open_readonly
+    injected = {"done": False}
+
+    def _evict_once_after_create(tag, **kw):
+        if not injected["done"] and store.blob_path(tag).exists():
+            injected["done"] = True
+            store.blob_path(tag).unlink()
+        return orig_open(tag, **kw)
+
+    monkeypatch.setattr(store, "open_readonly", _evict_once_after_create)
+    m_retry, _ = store.get_or_create("L001", specs, lambda d: d["w"].copy_(w0 + 1.0))
+    assert injected["done"] is True
+    assert torch.equal(m_retry["w"], w0 + 1.0)
+    del m_retry
+    monkeypatch.setattr(store, "open_readonly", orig_open)
+
+    # 3. Planted-fault control: truncated blob still raises SharedExpertCorruptError via the single-fd path.
+    bad = store.blob_path("L002")
+    bad.write_bytes(b"SHORT")
+    with pytest.raises(SharedExpertCorruptError, match="truncated"):
+        store.open_readonly("L002")
+
+
 def test_plan_layer_offload_reclaims_gc_before_triggering(monkeypatch):
     """_plan_layer_offload reclaims GC/CUDA cache once before committing to auto CPU expert offload."""
     import gc

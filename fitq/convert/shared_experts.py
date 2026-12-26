@@ -198,37 +198,43 @@ def _validate_and_read_header(
     expected_sig: str | None = None,
     expected_layer: str | None = None,
     expected_specs: dict[str, tuple[tuple[int, ...], torch.dtype]] | None = None,
+    fh=None,
 ) -> dict[str, Any]:
     """Read and strictly validate a shared expert blob header; raises ``SharedExpertCorruptError`` on any flaw."""
+    def _read_from(f):
+        file_size = os.fstat(f.fileno()).st_size
+        if file_size < PREFIX_SIZE:
+            raise SharedExpertCorruptError(
+                f"{blob_path}: truncated shared expert blob ({file_size} < {PREFIX_SIZE} bytes)"
+            )
+        f.seek(0)
+        prefix = f.read(PREFIX_SIZE)
+        if len(prefix) != PREFIX_SIZE:
+            raise SharedExpertCorruptError(f"{blob_path}: short read on header prefix")
+        magic, ver, hdr_len, hdr_crc = struct.unpack(PREFIX_FMT, prefix)
+        if magic != MAGIC:
+            raise SharedExpertCorruptError(f"{blob_path}: bad magic {magic!r}, expected {MAGIC!r}")
+        if ver != VERSION:
+            raise SharedExpertCorruptError(f"{blob_path}: unsupported format version {ver}, expected {VERSION}")
+        if hdr_len == 0 or hdr_len > MAX_HEADER_BYTES:
+            raise SharedExpertCorruptError(
+                f"{blob_path}: invalid header length {hdr_len} (limit {MAX_HEADER_BYTES})"
+            )
+        if PREFIX_SIZE + hdr_len > file_size:
+            raise SharedExpertCorruptError(
+                f"{blob_path}: truncated header ({PREFIX_SIZE + hdr_len} > file size {file_size})"
+            )
+        raw_hdr = f.read(hdr_len)
+        if len(raw_hdr) != hdr_len:
+            raise SharedExpertCorruptError(f"{blob_path}: short read on header JSON")
+        return file_size, hdr_len, hdr_crc, raw_hdr
+
     try:
-        file_size = blob_path.stat().st_size
-    except OSError as e:
-        raise SharedExpertCorruptError(f"{blob_path}: cannot stat shared expert blob: {e}") from e
-    if file_size < PREFIX_SIZE:
-        raise SharedExpertCorruptError(
-            f"{blob_path}: truncated shared expert blob ({file_size} < {PREFIX_SIZE} bytes)"
-        )
-    try:
-        with open(blob_path, "rb") as fh:
-            prefix = fh.read(PREFIX_SIZE)
-            if len(prefix) != PREFIX_SIZE:
-                raise SharedExpertCorruptError(f"{blob_path}: short read on header prefix")
-            magic, ver, hdr_len, hdr_crc = struct.unpack(PREFIX_FMT, prefix)
-            if magic != MAGIC:
-                raise SharedExpertCorruptError(f"{blob_path}: bad magic {magic!r}, expected {MAGIC!r}")
-            if ver != VERSION:
-                raise SharedExpertCorruptError(f"{blob_path}: unsupported format version {ver}, expected {VERSION}")
-            if hdr_len == 0 or hdr_len > MAX_HEADER_BYTES:
-                raise SharedExpertCorruptError(
-                    f"{blob_path}: invalid header length {hdr_len} (limit {MAX_HEADER_BYTES})"
-                )
-            if PREFIX_SIZE + hdr_len > file_size:
-                raise SharedExpertCorruptError(
-                    f"{blob_path}: truncated header ({PREFIX_SIZE + hdr_len} > file size {file_size})"
-                )
-            raw_hdr = fh.read(hdr_len)
-            if len(raw_hdr) != hdr_len:
-                raise SharedExpertCorruptError(f"{blob_path}: short read on header JSON")
+        if fh is not None:
+            file_size, hdr_len, hdr_crc, raw_hdr = _read_from(fh)
+        else:
+            with open(blob_path, "rb") as _f:
+                file_size, hdr_len, hdr_crc, raw_hdr = _read_from(_f)
     except SharedExpertCorruptError:
         raise
     except OSError as e:
@@ -401,24 +407,24 @@ class SharedExpertStore:
         """Validate and map ``<tag>.bin`` read-only (``PROT_READ``), returning zero-copy CPU tensors."""
         tag = normalize_layer_tag(layer)
         bp = self.blob_path(tag)
-        if not bp.is_file():
-            raise FileNotFoundError(f"{bp}: shared expert blob not found")
-        info = _validate_and_read_header(
-            bp,
-            expected_sig=(self.sig if self.sig else None),
-            expected_layer=tag,
-            expected_specs=expected_specs,
-        )
-        out: dict[str, torch.Tensor] = {}
-        for name, (shape, dt, off, nb) in info["parsed"].items():
-            if nb == 0:
-                t = torch.empty(shape, dtype=dt, device="cpu")
-                t._fitq_ro_mmap = True
-                t._fitq_shared_expert = True
-                out[name] = t
-                continue
-            mm = np.memmap(bp, dtype=_TORCH_TO_NP[dt], mode="r", offset=off, shape=shape)
-            out[name] = _wrap_memmap_tensor(mm, dt, readonly=True)
+        with open(bp, "rb") as fh:
+            info = _validate_and_read_header(
+                bp,
+                expected_sig=(self.sig if self.sig else None),
+                expected_layer=tag,
+                expected_specs=expected_specs,
+                fh=fh,
+            )
+            out: dict[str, torch.Tensor] = {}
+            for name, (shape, dt, off, nb) in info["parsed"].items():
+                if nb == 0:
+                    t = torch.empty(shape, dtype=dt, device="cpu")
+                    t._fitq_ro_mmap = True
+                    t._fitq_shared_expert = True
+                    out[name] = t
+                    continue
+                mm = np.memmap(fh, dtype=_TORCH_TO_NP[dt], mode="r", offset=off, shape=shape)
+                out[name] = _wrap_memmap_tensor(mm, dt, readonly=True)
         self.opened_count += 1
         return out
 
@@ -510,44 +516,52 @@ class SharedExpertStore:
         tag = normalize_layer_tag(layer)
         exp_map = {s.name: (tuple(s.shape), s.dtype) for s in specs}
         bp = self.blob_path(tag)
-        if bp.is_file():
-            return self.open_readonly(tag, expected_specs=exp_map), False
-
-        self.root.mkdir(parents=True, exist_ok=True)
-        lp = self.lock_path(tag)
-        created = False
-        fallback_private = False
-        with self._tlock:
-            lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+        for _attempt in range(8):
             try:
-                _flock_ex(lfd)
+                return self.open_readonly(tag, expected_specs=exp_map), False
+            except FileNotFoundError:
+                pass
+
+            self.root.mkdir(parents=True, exist_ok=True)
+            lp = self.lock_path(tag)
+            created = False
+            fallback_private = False
+            with self._tlock:
+                lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
                 try:
-                    if not bp.is_file():
-                        self._evict_old_blobs(tag)
-                        try:
-                            self._create_locked(tag, bp, specs, populate_fn)
-                            created = True
-                            self.created_count += 1
-                        except OSError as exc:
-                            if self.is_shm and exc.errno in (errno.EDQUOT, errno.ENOSPC):
-                                warnings.warn(
-                                    f"SharedExpertStore: /dev/shm quota/space exhausted on {tag} "
-                                    f"(errno={exc.errno}); falling back to private CPU buffer.",
-                                    RuntimeWarning,
-                                    stacklevel=2,
-                                )
-                                fallback_private = True
-                            else:
-                                raise
+                    _flock_ex(lfd)
+                    try:
+                        if not bp.is_file():
+                            self._evict_old_blobs(tag)
+                            try:
+                                self._create_locked(tag, bp, specs, populate_fn)
+                                created = True
+                                self.created_count += 1
+                            except OSError as exc:
+                                if self.is_shm and exc.errno in (errno.EDQUOT, errno.ENOSPC):
+                                    warnings.warn(
+                                        f"SharedExpertStore: /dev/shm quota/space exhausted on {tag} "
+                                        f"(errno={exc.errno}); falling back to private CPU buffer.",
+                                        RuntimeWarning,
+                                        stacklevel=2,
+                                    )
+                                    fallback_private = True
+                                else:
+                                    raise
+                    finally:
+                        _flock_un(lfd)
                 finally:
-                    _flock_un(lfd)
-            finally:
-                os.close(lfd)
-        if fallback_private:
-            priv = self._allocate_private_cpu(specs)
-            populate_fn(priv)
-            return priv, False
-        return self.open_readonly(tag, expected_specs=exp_map), created
+                    os.close(lfd)
+            if fallback_private:
+                priv = self._allocate_private_cpu(specs)
+                populate_fn(priv)
+                return priv, False
+            try:
+                return self.open_readonly(tag, expected_specs=exp_map), created
+            except FileNotFoundError:
+                if _attempt + 1 >= 8:
+                    raise
+                continue
 
     def _build_blob_layout(self, tag: str, specs: list[SharedTensorSpec]) -> tuple[bytes, bytes, list[dict[str, Any]], int]:
         entries_base = [
@@ -697,8 +711,25 @@ class SharedExpertStore:
         tag = normalize_layer_tag(layer)
         expected = {s.name: (tuple(s.shape), s.dtype) for s in specs}
         bp = self.blob_path(tag)
-        if bp.is_file():
+        for _attempt in range(8):
+            try:
+                return self._get_or_create_striped_once(
+                    tag, bp, specs, expected, populate_slice_fn,
+                    sh_idx=sh_idx, sh_num=sh_num, ranges=ranges, fcntl=fcntl,
+                    atomic_write_json=atomic_write_json,
+                )
+            except FileNotFoundError:
+                if _attempt + 1 >= 8:
+                    raise
+                continue
+
+    def _get_or_create_striped_once(
+        self, tag, bp, specs, expected, populate_slice_fn, *, sh_idx, sh_num, ranges, fcntl, atomic_write_json
+    ) -> tuple[dict[str, torch.Tensor], bool]:
+        try:
             return self.open_readonly(tag, expected_specs=expected), False
+        except FileNotFoundError:
+            pass
         self.root.mkdir(parents=True, exist_ok=True)
         stage = self.root / f"{tag}.striped.tmp"
         directory = self.root / f"{tag}.stripes"
@@ -721,8 +752,10 @@ class SharedExpertStore:
         fallback_private = False
         with self.lock_path(tag).open("a+b") as lock, (self.root / f"{tag}.stripe.lock").open("a+b") as lease:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if bp.is_file():
+            try:
                 return self.open_readonly(tag, expected_specs=expected), False
+            except FileNotFoundError:
+                pass
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -984,6 +1017,13 @@ def attach_peer_shared_experts(
                 max_blobs=eff_blobs,
                 log=log,
             )
+            if max_blobs is None and store is not None and not store.is_shm and store.max_blobs is not None:
+                try:
+                    dfree = int(shutil.disk_usage(store.root if store.root.exists() else root).free)
+                    if dfree >= 4 * est_b + (64 << 30):
+                        store.max_blobs = max(int(store.max_blobs), 4)
+                except OSError:
+                    pass
         finally:
             _flock_un(lfd)
     finally:
