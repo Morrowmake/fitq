@@ -16,7 +16,7 @@ import torch
 
 CHUNK_CKPT_SCHEMA = "fitq-fisher-chunk-ckpt/1"
 
-_HIGH_VRAM_DISCRETE_BYTES = 80 << 30
+_HIGH_VRAM_DISCRETE_BYTES = 76 << 30  # 80 GB discrete GPUs with ECC report ~79.3 GiB
 _HIGH_VRAM_GCUR_GPU_CAP_BYTES = 12 << 30
 _DEFAULT_ACT_SPILL_SLICE_BYTES = 256 << 20
 _UNIFIED_TIGHT_RAM_BYTES = 140 << 30
@@ -364,8 +364,8 @@ def choose_spill_chunk_rows(
                 target = max(1, min(target, int(gpu_gcur_budget_b // g_cur_per_row_b)))
 
     # Bound total G_cur across all shards inside available host RAM (single-pool aware on unified memory).
-    # When prefer_gpu_gcur keeps G_cur GPU-resident on >= 80 GiB discrete GPUs, G_cur uses 0 host RAM.
-    if is_cuda and target > 1 and not prefer_gpu_gcur:
+    # When G_cur stays GPU-resident on discrete VRAM (prefer_gpu_gcur or FITQ_FISHER_GCUR_CPU=0), G_cur uses 0 host RAM.
+    if is_cuda and target > 1 and (cpu_gcur_allowed or is_uni) and not prefer_gpu_gcur:
         if avail_ram is not None and avail_ram > 0:
             if is_uni:
                 if huge_layer_vram:

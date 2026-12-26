@@ -314,6 +314,49 @@ def test_high_vram_96gb_and_80gb_glm53_flash_and_huge_moe_defaults(tmp_path: Pat
         huge_layer_vram=True, vram_total_bytes=128 * gib, avail_host_ram_bytes=128 * gib, unified_override=True,
     ) is False
 
+    # 4. 80 GB ECC discrete GPU (~79.3 GiB reported) on 4-GPU tight-RAM host keeps G_cur on GPU (not clamped by RAM).
+    ecc_80g = int(79.3 * gib)
+    use_ecc, cr_ecc = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148,
+        compact_history=False, huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4,
+        ram_chunk_rows=4, bwd_bs=4, spill_parent=tmp_path,
+        vram_total_bytes=ecc_80g, disk_free_override=1500 * gib,
+        avail_host_ram_bytes=48 * gib, unified_override=False,
+    )
+    assert (use_ecc, cr_ecc) == (True, 32)
+    assert should_stage_g_cur_on_cpu(
+        dev=dev_cuda, chunk_rows=cr_ecc, S=2048, n_probes=4, carry_w=22148, elem_b=2,
+        huge_layer_vram=True, vram_total_bytes=ecc_80g, avail_host_ram_bytes=48 * gib,
+        unified_override=False, sh_num=4,
+    ) is False
+
+    # 5. Explicit FITQ_FISHER_GCUR_CPU=0 skips host-RAM G_cur cap even on a 64 GiB card in a 4-GPU tight-RAM host.
+    monkeypatch.setenv("FITQ_FISHER_GCUR_CPU", "0")
+    use_gpu0, cr_gpu0 = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148,
+        compact_history=False, huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4,
+        ram_chunk_rows=4, bwd_bs=4, spill_parent=tmp_path,
+        vram_total_bytes=64 * gib, disk_free_override=1500 * gib,
+        avail_host_ram_bytes=48 * gib, unified_override=False,
+    )
+    assert (use_gpu0, cr_gpu0) == (True, 16)
+
+    # Planted-fault control: with default env on a 64 GiB discrete GPU (< 76 GiB), G_cur still stages on CPU and obeys RAM cap.
+    monkeypatch.delenv("FITQ_FISHER_GCUR_CPU", raising=False)
+    use_64, cr_64 = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148,
+        compact_history=False, huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4,
+        ram_chunk_rows=4, bwd_bs=4, spill_parent=tmp_path,
+        vram_total_bytes=64 * gib, disk_free_override=1500 * gib,
+        avail_host_ram_bytes=48 * gib, unified_override=False,
+    )
+    assert use_64 is True and cr_64 < 16
+    assert should_stage_g_cur_on_cpu(
+        dev=dev_cuda, chunk_rows=cr_64, S=2048, n_probes=4, carry_w=22148, elem_b=2,
+        huge_layer_vram=True, vram_total_bytes=64 * gib, avail_host_ram_bytes=48 * gib,
+        unified_override=False, sh_num=4,
+    ) is True
+
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
