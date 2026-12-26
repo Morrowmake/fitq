@@ -605,6 +605,7 @@ def _build_layer_standin_deltas(
     max_cache_bytes: int | None = None,
     sh_idx: int = 0,
     sh_num: int = 1,
+    defer_unshared_experts: bool = False,
 ) -> tuple[dict[int, dict[str, torch.Tensor]], dict[str, list[nn.Parameter]], dict[str, AllocUnit]]:
     """Build rotated stand-in quantized weights (or ``dW = W_q - W``) for all units on ``layer_mod``.
 
@@ -699,6 +700,8 @@ def _build_layer_standin_deltas(
     for u, p_ord, pid, p, p_seed in other_items:
         W = p.data
         entry = spec_w_by_pid[pid]
+        if defer_unshared_experts and u.is_expert and W.ndim == 3:
+            continue
         if cached_entry is not None and all((u.uid, p_ord, sp) in cached_entry for sp in specs):
             for sp in specs:
                 entry[sp] = cached_entry[(u.uid, p_ord, sp)].to(W.device, dtype=W.dtype)
@@ -1415,6 +1418,7 @@ def run_fisher_sensitivity(
                         lmod = prefetcher.build(l_i, prev_l)
                         if is_moe:
                             _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
+                        defer_ex_std = bool(shared_expert_store is None and huge_layer_vram)
                         spec_w_by_pid, params_by_uid, unit_by_uid = _build_layer_standin_deltas(
                             lmod, l_i, arch.layer_prefix(l_i), l_units, st, specs,
                             dev=dev, base_seed=seed, rot_in_max=rot_in_max,
@@ -1424,6 +1428,7 @@ def run_fisher_sensitivity(
                             max_cache_bytes=max_standin_cache_bytes,
                             sh_idx=here_idx,
                             sh_num=sh_here,
+                            defer_unshared_experts=defer_ex_std,
                         )
                         dense_mod_map, expert_units = _map_linear_modules_to_units(lmod, params_by_uid, unit_by_uid)
                         if hout_acc is not None:
@@ -1619,7 +1624,7 @@ def run_fisher_sensitivity(
                             if hout_acc is not None:
                                 hout_acc.end_layer(l_i)
                             if has_fused_ex and ex_mod is not None and ex_score_bufs:
-                                from fitq.budget.sens_fast import pack_buffered_expert_captures
+                                from fitq.budget.sens_fast import pack_buffered_expert_captures, populate_deferred_expert_standins
 
                                 with torch.no_grad():
                                     (
@@ -1637,6 +1642,11 @@ def run_fisher_sensitivity(
                                             exp_hits_dom_acc[dom][ls] += dh_cnt[di]
                                     W_gu_clean = ex_mod.gate_up_proj.data
                                     W_dn_clean = ex_mod.down_proj.data
+                                    if defer_ex_std:
+                                        populate_deferred_expert_standins(
+                                            spec_w_by_pid, expert_units, params_by_uid, (gu_uid, dn_uid), specs,
+                                            seed=seed, rot_in_max=rot_in_max, dev=dev,
+                                        )
                                     gu_wq = spec_w_by_pid[expert_units[gu_uid][1]] if gu_uid is not None else None
                                     dn_wq = spec_w_by_pid[expert_units[dn_uid][1]] if dn_uid is not None else None
                                     _score_fused_experts_chunked(
@@ -1702,6 +1712,8 @@ def run_fisher_sensitivity(
                         W_gu_clean = W_dn_clean = gu_wq = dn_wq = None
                         release_layer_mod(arch, lmod)
                         del lmod, ex_mod, x_app_all, spec_w_by_pid, params_by_uid, unit_by_uid, dense_mod_map, expert_units
+                        if huge_layer_vram and dev.type == "cuda" and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                 chunk_ple_stack.close()
                 del G_cur
                 if shared_expert_store is not None:

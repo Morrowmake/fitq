@@ -595,6 +595,7 @@ class FisherHoutAccumulator:
         elif self.committed_tag is not None and li in self.committed_shas:
             prev_fp = self.carry_dir / f"{self.committed_tag}_layer{li:03d}.pt"
             rec = _add_packed_records_inplace(_load_verified_torch(prev_fp, self.committed_shas[li]), rec)
+            _fadvise_dontneed_path(prev_fp)
         if not is_last:
             rec_b = _record_nbytes(rec)
             kept_in_ram = False
@@ -606,9 +607,8 @@ class FisherHoutAccumulator:
                 self.carry_dir.mkdir(parents=True, exist_ok=True)
                 cp = self.carry_dir / f"r{c1}_layer{li:03d}.pt"
                 self._pending_carry_shas[li] = atomic_hash_torch_save(rec, cp, fsync=False)
-                if kept_in_ram:
-                    # Write-once crash-resume carry is already cached in RAM; avoid polluting OS page cache.
-                    _fadvise_dontneed_path(cp)
+                # Evict written carry from OS page cache to protect unified RAM from page-cache bloat.
+                _fadvise_dontneed_path(cp)
         else:
             if self.sh_num == 1:
                 _scale_packed_record_inplace(rec, float(self.n_probes))

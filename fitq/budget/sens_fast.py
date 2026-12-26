@@ -659,3 +659,40 @@ def flush_dense_dot_gpu(
         for idx, (sp, uid_k) in enumerate(keys):
             a_unit_by_spec[sp][uid_k][:, col0:col1] += stacked[idx]
     dense_dot_gpu.clear()
+
+
+@torch.no_grad()
+def populate_deferred_expert_standins(
+    spec_w_by_pid: dict[int, dict[str, torch.Tensor]],
+    expert_units: dict[str, tuple[object, int, str]],
+    params_by_uid: dict[str, list[torch.nn.Parameter]],
+    uids: tuple[str | None, ...],
+    specs: list[str],
+    *,
+    seed: int,
+    rot_in_max: int | None,
+    dev: torch.device,
+) -> None:
+    """Build deferred 3D expert stand-ins after backward frees ``x_app_all`` and dense ``H_out`` accumulators."""
+    from fitq.budget.probe_math import PROBE_SPECS_20, _expert_weights
+    from fitq.budget.sens_clean import _unit_seed
+
+    pair_specs = [PROBE_SPECS_20[sp] for sp in specs]
+    for ex_uid in uids:
+        if ex_uid is None or ex_uid not in expert_units:
+            continue
+        ex_pid = expert_units[ex_uid][1]
+        if spec_w_by_pid.get(ex_pid):
+            continue
+        ex_W = params_by_uid[ex_uid][0].data
+        ex_seed = _unit_seed(ex_uid, seed)
+        if dev.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        ex_qs = _expert_weights(
+            ex_W, pair_specs, seed=ex_seed, rot_out=True,
+            rot_in_max=rot_in_max, expert_batch=32, compute_dev=dev,
+        )
+        entry = spec_w_by_pid.setdefault(ex_pid, {})
+        for sp_k, q_t in zip(specs, ex_qs):
+            entry[sp_k] = q_t if q_t.dtype == ex_W.dtype else q_t.to(dtype=ex_W.dtype)
+        del ex_qs
