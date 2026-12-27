@@ -269,3 +269,83 @@ def test_batched_moe_trellis_refit_matches_reference(monkeypatch):
     for i in range(B):
         assert torch.equal(out_fast[i][1].view(torch.int32), out_ref[i][1].view(torch.int32))
         assert torch.equal(out_fast[i][0].view(torch.int32), out_ref[i][0].view(torch.int32))
+
+
+@requires_nvidia_sm80
+@pytest.mark.parametrize("code_name", list(CODES_20))
+@pytest.mark.parametrize("input_major", [True, False])
+def test_decode_tiles_u8_bit_exact_all_codes_and_planted_fault(code_name, input_major):
+    """Fused decode_tiles_u8 matches reference unpack+qbytes+untile 0-bit exact across all 15 CODES_20."""
+    import numpy as np
+    from fitq.format.header import split_streams_to_states, streams_to_states, untile
+    from fitq.heal.kernels import can_fast_decode_tiles
+
+    cc = CodeChoice(code_name, snapshot="2.0")
+    N, K = 64, 48
+    assert can_fast_decode_tiles(cc, N, K)
+    pm = cc.pm
+    f2 = pm.fitq2
+    V, L, kS, kS_c, f_bits = int(cc.V), int(cc.L), int(cc.kS), int(pm.kS_c), int(pm.f_bits)
+    W = (256 * kS) // (V * 32)
+    W_c = ((256 // V) * kS_c) // 32
+    N16, K16 = N // 16, K // 16
+    M_sub = 3
+
+    rng = np.random.default_rng(1000 + len(code_name) + (1 if input_major else 0))
+    raw_u32 = rng.integers(0, 1 << 32, size=(M_sub, K16 if input_major else N16, N16 if input_major else K16, W), dtype=np.uint32)
+
+    # Reference path: convert to row-major tile order, unpack states, qbytes_cpu, untile
+    if input_major:
+        rm = raw_u32.transpose(0, 2, 1, 3).copy()
+    else:
+        rm = raw_u32.copy()
+    raw_flat = rm.reshape(-1)
+    if pm.is_split:
+        st = split_streams_to_states(raw_flat, cc, M_sub * N, K, "test", device=torch.device("cpu"))
+    else:
+        st = streams_to_states(raw_flat, L, kS, V, M_sub * N, K, device=torch.device("cpu"))
+    ref_u8 = untile(cc.qbytes_cpu(st)).reshape(M_sub, N, K).to(torch.uint8)
+
+    ext = build.load("fitq2_fast_cuda")
+    dev = torch.device("cuda")
+    # Test non-trivial scatter order via dst_idx into M_out = 5 buffer
+    dst_idx = torch.tensor([3, 0, 4], dtype=torch.int64, device=dev)
+    q_out = torch.full((5, N, K), 255, dtype=torch.uint8, device=dev)
+    raw_gpu = torch.from_numpy(raw_u32.reshape(-1).view(np.int32).copy()).to(dev)
+    ext.decode_tiles_u8(
+        raw_gpu, dst_idx, q_out,
+        M_sub, W, W_c, L, kS_c, f_bits, V, input_major,
+        int(f2["mode_id"]), int(f2["sc"]), int(f2["delta"]),
+        [int(v) for v in f2["K0"]], [int(v) for v in f2["K1"]],
+    )
+    q_cpu = q_out.cpu()
+    for m, dst in enumerate([3, 0, 4]):
+        assert torch.equal(q_cpu[dst], ref_u8[m]), f"{code_name} input_major={input_major} m={m} mismatch"
+    # Untouched slots stay 255
+    assert bool((q_cpu[1] == 255).all().item()) and bool((q_cpu[2] == 255).all().item())
+
+    # Planted fault: flipping one coarse stream word MUST break parity loudly
+    bad_gpu = raw_gpu.clone()
+    bad_gpu[0] = bad_gpu[0] ^ 0x5A5A5A5A
+    q_bad = torch.empty((M_sub, N, K), dtype=torch.uint8, device=dev)
+    ext.decode_tiles_u8(
+        bad_gpu, None, q_bad,
+        M_sub, W, W_c, L, kS_c, f_bits, V, input_major,
+        int(f2["mode_id"]), int(f2["sc"]), int(f2["delta"]),
+        [int(v) for v in f2["K0"]], [int(v) for v in f2["K1"]],
+    )
+    assert not torch.equal(q_bad.cpu(), ref_u8)
+
+
+def test_can_fast_decode_tiles_guards():
+    """CPU unit check for can_fast_decode_tiles geometry & code eligibility guards."""
+    from types import SimpleNamespace
+    from fitq.heal.kernels import can_fast_decode_tiles
+
+    for nm in CODES_20:
+        cc = CodeChoice(nm, snapshot="2.0")
+        assert can_fast_decode_tiles(cc, 64, 64)
+        assert not can_fast_decode_tiles(cc, 60, 64)  # non-multiple of 16 rejected
+        assert not can_fast_decode_tiles(cc, 64, 60)
+    bad = SimpleNamespace(L=32, V=8, kS=12, pm=SimpleNamespace(mode=9, f_bits=1, fitq2={"mode_id": 1}))
+    assert not can_fast_decode_tiles(bad, 64, 64)  # V != 4 with f_bits > 0 rejected

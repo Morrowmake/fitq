@@ -16,6 +16,7 @@ Key speedups over eager PyTorch:
 from __future__ import annotations
 
 import math
+import os
 import threading
 import weakref
 from typing import Any
@@ -443,11 +444,149 @@ def quantize_per_expert_a8_ste(
 # =============================================================================
 # 4. Zero-Weight-Save Packed Linear & MoE Matmul Autograd Functions
 # =============================================================================
+_FAST_TILE_OPS_LOCK = threading.Lock()
+_FAST_TILE_OPS_CACHE: dict[int, Any] = {}
+_FAST_TILE_PIN_TLS = threading.local()
+_FAST_TILE_PIN_WORDS: int = (64 << 20) // 4  # 64 MiB reusable per-thread pinned staging buffer
+
+
+def _get_fast_tile_decoder(device: torch.device) -> Any:
+    """Return ``fitq2_fast_cuda`` module with ``decode_tiles_u8`` on sm_80+, or ``None``."""
+    if device.type != "cuda":
+        return None
+    dev_idx = 0 if device.index is None else int(device.index)
+    with _FAST_TILE_OPS_LOCK:
+        if dev_idx in _FAST_TILE_OPS_CACHE:
+            return _FAST_TILE_OPS_CACHE[dev_idx]
+    ext = None
+    try:
+        from fitq.convert.runtime import build as _cuda_build
+
+        cand = _cuda_build.cuda_fast_ops(device)
+        if cand is not None and hasattr(cand, "decode_tiles_u8"):
+            ext = cand
+    except Exception:
+        ext = None
+    with _FAST_TILE_OPS_LOCK:
+        _FAST_TILE_OPS_CACHE[dev_idx] = ext
+    return ext
+
+
+def _get_fast_tile_pin_buf(min_words: int) -> torch.Tensor | None:
+    if os.environ.get("FITQ_STREAM_PIN", "1").strip() == "0" or min_words > _FAST_TILE_PIN_WORDS:
+        return None
+    buf = getattr(_FAST_TILE_PIN_TLS, "buf", None)
+    if buf is None:
+        try:
+            buf = torch.empty(_FAST_TILE_PIN_WORDS, dtype=torch.int32, pin_memory=True)
+            _FAST_TILE_PIN_TLS.buf = buf
+        except Exception:
+            return None
+    return buf
+
+
+def can_fast_decode_tiles(cc: Any, N: int, K: int) -> bool:
+    """True when ``fitq2_fast_cuda.decode_tiles_u8`` supports ``(cc, N, K)`` bit-exact."""
+    pm = getattr(cc, "pm", None)
+    if pm is None or getattr(pm, "mode", None) != 9 or getattr(pm, "fitq2", None) is None:
+        return False
+    f2 = pm.fitq2
+    if int(f2.get("mode_id", -1)) not in (1, 2, 3, 16, 17, 19):
+        return False
+    L = int(cc.L)
+    V = int(cc.V)
+    f_bits = int(pm.f_bits)
+    if L < 1 or L > 32 or V not in (4, 8, 16) or f_bits not in (0, 1, 2, 3, 4):
+        return False
+    if f_bits > 0 and V != 4:
+        return False
+    if N <= 0 or K <= 0 or (N % 16) != 0 or (K % 16) != 0:
+        return False
+    W = (256 * int(cc.kS)) // (V * 32)
+    return 1 <= W <= 64
+
+
+def fast_decode_packed_u8_into(
+    hx: Any,
+    cc: Any,
+    items: list[tuple[int, str]],
+    N: int,
+    K: int,
+    q_out: torch.Tensor,
+    device: torch.device,
+) -> bool:
+    """Fused CUDA decode of packed tiles directly from mmap u32 streams into ``q_out[local_i]``."""
+    if device.type != "cuda" or not q_out.is_cuda or not q_out.is_contiguous():
+        return False
+    ext = _get_fast_tile_decoder(device)
+    if ext is None or not can_fast_decode_tiles(cc, N, K):
+        return False
+    tile_order = str(getattr(hx, "tile_order", "input_major"))
+    if tile_order not in ("input_major", "row_major"):
+        return False
+    input_major = tile_order == "input_major"
+    f2 = cc.pm.fitq2
+    V = int(cc.V)
+    kS = int(cc.kS)
+    kS_c = int(cc.pm.kS_c)
+    f_bits = int(cc.pm.f_bits)
+    L = int(cc.L)
+    W = (256 * kS) // (V * 32)
+    n_steps = 256 // V
+    W_c = (n_steps * kS_c) // 32
+    K0 = [int(v) for v in f2["K0"]]
+    K1 = [int(v) for v in f2["K1"]]
+    sc = int(f2["sc"])
+    delta = int(f2["delta"])
+    mode_id = int(f2["mode_id"])
+
+    bytes_per_mat = (N // 16) * (K // 16) * W * 4
+    words_per_mat = bytes_per_mat // 4
+    chunk_n = max(1, min(32, (64 << 20) // max(1, bytes_per_mat)))
+    cur_stream = torch.cuda.current_stream(device)
+
+    for s in range(0, len(items), chunk_n):
+        sub = items[s : s + chunk_n]
+        M_sub = len(sub)
+        tot_words = M_sub * words_per_mat
+        pin = _get_fast_tile_pin_buf(tot_words)
+        dst_list: list[int] = []
+        if pin is not None:
+            buf_t = pin[:tot_words]
+            buf_np = buf_t.numpy().reshape(M_sub, words_per_mat)
+            for bi, (li, tn) in enumerate(sub):
+                buf_np[bi] = hx._raw(tn, "streams").view("<i4")
+                dst_list.append(li)
+            raw_gpu = buf_t.to(device=device, non_blocking=True)
+        else:
+            buf_np = np.empty((M_sub, words_per_mat), dtype=np.int32)
+            for bi, (li, tn) in enumerate(sub):
+                buf_np[bi] = hx._raw(tn, "streams").view("<i4")
+                dst_list.append(li)
+            raw_gpu = torch.from_numpy(buf_np).to(device=device, non_blocking=False)
+        dst_gpu = torch.tensor(dst_list, dtype=torch.int64, device=device)
+        ext.decode_tiles_u8(
+            raw_gpu, dst_gpu, q_out,
+            M_sub, W, W_c, L, kS_c, f_bits, V, input_major, mode_id, sc, delta, K0, K1,
+        )
+        if pin is not None:
+            cur_stream.synchronize()  # safe before reusing pinned staging buffer
+        del raw_gpu, dst_gpu
+    return True
+
+
 def decode_packed_q_u8(hx: Any, tensor_name: str, device: torch.device) -> torch.Tensor:
     """Decode one ``packed`` or ``plain8`` matrix from an open mmap'd ``HxFile`` directly to ``uint8`` on ``device``."""
     ent = hx.entry(tensor_name)
     kind = ent["kind"]
     if kind == "packed":
+        N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
+        _, _, _, V_e, c_e = hx.code_params(ent)
+        cc = hx._cc(str(ent["code"]), V=V_e, centre=c_e)
+        if device.type == "cuda" and can_fast_decode_tiles(cc, N_e, K_e):
+            q_out = torch.empty((1, N_e, K_e), dtype=torch.uint8, device=device)
+            if fast_decode_packed_u8_into(hx, cc, [(0, tensor_name)], N_e, K_e, q_out, device):
+                return q_out[0]
         return hx.qvalues(tensor_name, device=device).to(torch.uint8).contiguous()
     if kind == "plain8":
         return hx.u8(tensor_name).to(device=device, dtype=torch.uint8, non_blocking=False).contiguous()
@@ -491,6 +630,8 @@ def decode_experts_q_u8_batch(
     for gkey, items in packed_groups.items():
         code_nm, N_e, K_e, V_e, c_e = gkey
         cc = hx._cc(code_nm, V=V_e, centre=c_e)
+        if fast_decode_packed_u8_into(hx, cc, items, N_e, K_e, q_out, device):
+            continue
         for start in range(0, len(items), decode_sub_batch):
             sub = items[start : start + decode_sub_batch]
             M_sub = len(sub)

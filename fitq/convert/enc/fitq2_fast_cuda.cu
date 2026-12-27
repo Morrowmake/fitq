@@ -1466,6 +1466,216 @@ at::Tensor fitq_fwht_fp64(at::Tensor x, at::Tensor signs, int64_t block, bool is
   return out;
 }
 
+// =============================================================================
+// Fused FITQ 2.0 packed-tile decoder: raw u32 streams -> row-major uint8 [M, N, K]
+// Supports all 15 FITQ 2.0 codes (mode_id in {1,2,3,16,17,19}, V in {4,8,16}, f_bits in {0..4}),
+// both input_major ([K/16, N/16, W]) and row_major ([N/16, K/16, W]) tile layouts, and optional
+// dst_idx scatter into q_out[dst_idx[m]].
+// =============================================================================
+__global__ void __launch_bounds__(256) fitq2_decode_tiles_u8_kernel(
+    const uint32_t* __restrict__ raw,     // [M_sub, tiles_per_mat, W]
+    const int64_t* __restrict__ dst_idx,  // [M_sub] -> index into q_out dim 0 (or nullptr -> 0..M_sub-1)
+    uint8_t* __restrict__ q_out,          // [M_out, N, K]
+    int M_sub, int M_out, int N16, int K16, int W, int W_c,
+    int L, int kS_c, int f_bits, int V, int input_major,
+    int mode_id, uint32_t sc, uint32_t delta,
+    uint32_t k0_0, uint32_t k0_1, uint32_t k0_2, uint32_t k0_3,
+    uint32_t k1_0, uint32_t k1_1, uint32_t k1_2, uint32_t k1_3) {
+  constexpr int TILES_PER_BLK = 4;
+  const int local_tile = threadIdx.x >> 6;  // 0..3
+  const int t = threadIdx.x & 63;           // 0..63
+  const int64_t tile_linear = (int64_t)blockIdx.x * TILES_PER_BLK + local_tile;
+  const int64_t tiles_per_mat = (int64_t)K16 * N16;
+  const int64_t total_tiles = (int64_t)M_sub * tiles_per_mat;
+  const bool valid_tile = (tile_linear < total_tiles);
+
+  __shared__ uint32_t smem[TILES_PER_BLK][64];
+  if (valid_tile && t < W) {
+    smem[local_tile][t] = __ldg(&raw[tile_linear * W + t]);
+  }
+  __syncthreads();
+
+  const int n_steps = 256 / V;
+  if (!valid_tile || t >= n_steps) return;
+
+  const uint32_t* wc = smem[local_tile];
+  const uint32_t* wf = wc + W_c;
+
+  // 1. Extract L-bit circular coarse state ending at bit (t + 1) * kS_c (MSB-first)
+  const int total_bits = W_c * 32;
+  const int end_bit = (t + 1) * kS_c;
+  int start_bit = end_bit - L;
+  if (start_bit < 0) start_bit += total_bits;
+  const int w0 = start_bit >> 5;
+  const int w1 = (w0 + 1 < W_c) ? (w0 + 1) : 0;
+  const int off = start_bit & 31;
+  const uint64_t pair = ((uint64_t)wc[w0] << 32) | (uint64_t)wc[w1];
+  uint32_t x = (uint32_t)(pair >> (64 - off - L));
+  if (L < 32) x &= ((1u << L) - 1u);
+
+  // 2. Unpack planar fine bits (4 lanes packed into 4 bytes of fw)
+  uint32_t fw = 0u;
+  if (f_bits == 1) {
+    fw = (wf[t >> 3] >> (t & 7)) & 0x01010101u;
+  } else if (f_bits == 2) {
+    fw = (wf[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
+  } else if (f_bits == 4) {
+    fw = (wf[t >> 1] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+  } else if (f_bits == 3) {
+    const int g = t >> 3;
+    const int r = t & 7;
+    const uint32_t u0 = wf[3 * g];
+    const uint32_t u1 = wf[3 * g + 1];
+    const uint32_t u2 = wf[3 * g + 2];
+    if (r == 0)      fw = u0 & 0x07070707u;
+    else if (r == 1) fw = (u0 >> 3) & 0x07070707u;
+    else if (r == 2) fw = u1 & 0x07070707u;
+    else if (r == 3) fw = (u1 >> 3) & 0x07070707u;
+    else if (r == 4) fw = u2 & 0x07070707u;
+    else if (r == 5) fw = (u2 >> 3) & 0x07070707u;
+    else if (r == 6) fw = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+    else             fw = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+  }
+
+  // 3. Phase constants
+  const int ph = t & 3;
+  const uint32_t k0 = (ph == 0) ? k0_0 : (ph == 1) ? k0_1 : (ph == 2) ? k0_2 : k0_3;
+  const uint32_t k1 = (ph == 0) ? k1_0 : (ph == 1) ? k1_1 : (ph == 2) ? k1_2 : k1_3;
+
+  // 4. Tile coordinates -> row-major output write
+  const int64_t m_sub_i = tile_linear / tiles_per_mat;
+  const int64_t rem = tile_linear - m_sub_i * tiles_per_mat;
+  const int tile_k = input_major ? (int)(rem / N16) : (int)(rem % K16);
+  const int tile_n = input_major ? (int)(rem - (int64_t)tile_k * N16) : (int)(rem / K16);
+  const int64_t dst_m = (dst_idx != nullptr) ? dst_idx[m_sub_i] : m_sub_i;
+  if (dst_m < 0 || dst_m >= (int64_t)M_out) return;
+  const int64_t N = (int64_t)N16 * 16;
+  const int64_t K = (int64_t)K16 * 16;
+
+  const int nq = V >> 2;
+  for (int q = 0; q < nq; ++q) {
+    uint32_t cw = 0u;
+    if (mode_id == 1) {
+      uint32_t A = x * ((q == 0) ? k0 : k1);
+      cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+    } else if (mode_id == 2) {
+      uint32_t A = x * k0;
+      uint32_t B = x * k1;
+      cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+    } else if (mode_id == 3) {
+      uint32_t A = x * k0;
+      uint32_t B = x * k1;
+      cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
+    } else if (mode_id == 16) {
+      uint32_t A = x * k0;
+      cw = (q == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
+    } else if (mode_id == 17) {
+      uint32_t A = x * k0;
+      uint32_t S = A - ((A >> 1) & 0x55555555u);
+      cw = (S >> (2 * q)) & 0x03030303u;
+    } else if (mode_id == 19) {
+      uint32_t A = x * k0;
+      cw = (A >> (2 * q)) & 0x03030303u;
+    }
+
+    uint32_t out4 = 0u;
+    if (f_bits > 0 && q == 0) {
+      for (int e = 0; e < 4; ++e) {
+        uint32_t cv = (cw >> (8 * e)) & 0xFFu;
+        uint32_t fv = (fw >> (8 * e)) & 0xFu;
+        uint32_t v = sc * cv + delta * fv;
+        out4 |= (v & 0xFFu) << (8 * e);
+      }
+    } else if (sc != 1u) {
+      for (int e = 0; e < 4; ++e) {
+        uint32_t cv = (cw >> (8 * e)) & 0xFFu;
+        out4 |= ((sc * cv) & 0xFFu) << (8 * e);
+      }
+    } else {
+      out4 = cw;
+    }
+
+    const int pos = t * V + 4 * q;
+    const int r_in = pos >> 4;
+    const int c_in = pos & 15;
+    const int64_t out_off = ((dst_m * N + ((int64_t)tile_n * 16 + r_in)) * K) + ((int64_t)tile_k * 16 + c_in);
+    *reinterpret_cast<uint32_t*>(q_out + out_off) = out4;
+  }
+}
+
+void fitq2_decode_tiles_u8(
+    at::Tensor raw_words,
+    c10::optional<at::Tensor> dst_idx,
+    at::Tensor q_out,
+    int64_t M_sub,
+    int64_t W,
+    int64_t W_c,
+    int64_t L,
+    int64_t kS_c,
+    int64_t f_bits,
+    int64_t V,
+    bool input_major,
+    int64_t mode_id,
+    int64_t sc,
+    int64_t delta,
+    std::vector<int64_t> K0,
+    std::vector<int64_t> K1) {
+  TORCH_CHECK(raw_words.is_cuda() && raw_words.is_contiguous()
+                  && (raw_words.scalar_type() == at::kInt || raw_words.scalar_type() == at::kUInt32),
+              "decode_tiles_u8: raw_words must be contiguous CUDA int32/uint32");
+  TORCH_CHECK(q_out.is_cuda() && q_out.is_contiguous() && q_out.scalar_type() == at::kByte && q_out.dim() == 3,
+              "decode_tiles_u8: q_out must be contiguous CUDA uint8 [M_out, N, K]");
+  TORCH_CHECK(q_out.device() == raw_words.device(), "decode_tiles_u8: device mismatch");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(q_out.data_ptr()) % 4 == 0, "decode_tiles_u8: q_out must be 4-byte aligned");
+  const int64_t M_out = q_out.size(0);
+  const int64_t N = q_out.size(1);
+  const int64_t K = q_out.size(2);
+  TORCH_CHECK(M_sub >= 0 && N > 0 && K > 0 && (N % 16) == 0 && (K % 16) == 0,
+              "decode_tiles_u8: N and K must be positive multiples of 16");
+  TORCH_CHECK(V == 4 || V == 8 || V == 16, "decode_tiles_u8: V must be 4, 8, or 16");
+  TORCH_CHECK(f_bits >= 0 && f_bits <= 4 && (f_bits == 0 || V == 4),
+              "decode_tiles_u8: f_bits must be in 0..4 and f_bits > 0 requires V == 4");
+  TORCH_CHECK(L >= 1 && L <= 32 && kS_c >= 1 && W >= 1 && W <= 64 && W_c >= 1 && W_c <= W,
+              "decode_tiles_u8: invalid stream geometry");
+  const int64_t n_steps = 256 / V;
+  TORCH_CHECK(W_c * 32 == n_steps * kS_c && L <= W_c * 32, "decode_tiles_u8: W_c mismatch");
+  TORCH_CHECK(mode_id == 1 || mode_id == 2 || mode_id == 3 || mode_id == 16 || mode_id == 17 || mode_id == 19,
+              "decode_tiles_u8: unsupported mode_id");
+  TORCH_CHECK(K0.size() == 4 && K1.size() == 4, "decode_tiles_u8: K0 and K1 must have length 4");
+
+  const int64_t N16 = N / 16;
+  const int64_t K16 = K / 16;
+  const int64_t total_tiles = M_sub * N16 * K16;
+  TORCH_CHECK(raw_words.numel() >= total_tiles * W, "decode_tiles_u8: raw_words shorter than M_sub * tiles * W");
+
+  const int64_t* dst_ptr = nullptr;
+  if (dst_idx.has_value()) {
+    const auto& di = dst_idx.value();
+    TORCH_CHECK(di.is_cuda() && di.is_contiguous() && di.scalar_type() == at::kLong && di.dim() == 1
+                    && di.size(0) == M_sub && di.device() == q_out.device(),
+                "decode_tiles_u8: dst_idx must be contiguous CUDA int64 [M_sub]");
+    dst_ptr = di.data_ptr<int64_t>();
+  } else {
+    TORCH_CHECK(M_sub <= M_out, "decode_tiles_u8: M_sub exceeds M_out without dst_idx");
+  }
+  if (total_tiles == 0) return;
+  const int64_t blocks = (total_tiles + 3) / 4;
+  TORCH_CHECK(blocks <= (int64_t)INT_MAX, "decode_tiles_u8: grid overflow");
+
+  const at::cuda::OptionalCUDAGuard guard(q_out.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  fitq2_decode_tiles_u8_kernel<<<(unsigned)blocks, 256, 0, stream>>>(
+      reinterpret_cast<const uint32_t*>(raw_words.data_ptr()),
+      dst_ptr,
+      q_out.data_ptr<uint8_t>(),
+      (int)M_sub, (int)M_out, (int)N16, (int)K16, (int)W, (int)W_c,
+      (int)L, (int)kS_c, (int)f_bits, (int)V, input_major ? 1 : 0,
+      (int)mode_id, (uint32_t)sc, (uint32_t)delta,
+      (uint32_t)K0[0], (uint32_t)K0[1], (uint32_t)K0[2], (uint32_t)K0[3],
+      (uint32_t)K1[0], (uint32_t)K1[1], (uint32_t)K1[2], (uint32_t)K1[3]);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1475,6 +1685,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("batch_dot_abs_fp64", &fitq_batch_dot_abs_fp64);
   m.def("decode_norm", &decode_norm);
   m.def("decode_v4", &decode_v4);
+  m.def("decode_tiles_u8", &fitq2_decode_tiles_u8);
   m.def("twosided_step1_fg", &fitq_twosided_step1_fg);
   m.def("twosided_step2_wavefront", &fitq_twosided_step2_wavefront);
   m.def("twosided_step5_compute_e", &fitq_twosided_step5_compute_e);
