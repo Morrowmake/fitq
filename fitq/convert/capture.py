@@ -353,34 +353,38 @@ def merge_results(parts: list) -> dict:
     that reached it. Linears keep a shared group (one leader, one Hessian) only where they shared their input in EVERY
     application and ran in the same applications (an application may group q/k/v that another feeds separately); the
     leader is the group's first linear in order of first appearance, which is also the result's linear order."""
-    lins, S, C = [], {}, {}
+    histories: dict[str, list[tuple[int, str]]] = {}
     n_tok = 0
-    for h in parts:
+    for app, h in enumerate(parts):
         n_tok += int(h.get("n_tok") or max(h.get("n", {}).values(), default=0))
         for name, ld in h["leader"].items():
-            if name not in S:
-                lins.append(name)
-                S[name], C[name] = torch.zeros_like(h["H"][ld], dtype=torch.float64), 0
-            S[name] += h["H"][ld].double() * h["n"][ld]
-            C[name] += h["n"][ld]
+            histories.setdefault(name, []).append((app, ld))
 
-    def together(m: str, n: str) -> bool:
-        return all((m in h["leader"]) == (n in h["leader"])
-                   and (n not in h["leader"] or h["leader"][m] == h["leader"][n]) for h in parts)
+    # The application indices distinguish linears that ran in different passes.
+    # Iterating in first-seen order preserves the canonical leader of each group.
+    group_leaders: dict[tuple, str] = {}
+    leader = {}
+    for name, history in histories.items():
+        leader[name] = group_leaders.setdefault(tuple(history), name)
 
-    leader: dict = {}
-    for n in lins:
-        leader[n] = next(m for m in lins if (m == n or (leader.get(m) == m and together(m, n))))
-    leads = list(dict.fromkeys(leader.values()))
     from fitq.convert.syrk import is_gram_psd
 
-    out_H = {}
-    for k in leads:
-        h64 = S[k] / C[k]
+    out_H, counts = {}, {}
+    for history, name in group_leaders.items():
+        first_app, first_lead = history[0]
+        total = torch.zeros_like(parts[first_app]["H"][first_lead], dtype=torch.float64)
+        count = 0
+        for app, ld in history:
+            h = parts[app]
+            total += h["H"][ld].double() * h["n"][ld]
+            count += h["n"][ld]
+        h64 = total / count
+        del total
         h32 = h64.float()
-        out_H[k] = h32 if is_gram_psd(h32, 1e-3) else h64
-    return {"H": out_H, "leader": leader, "n": {k: C[k] for k in leads},
-            "n_tok": n_tok}
+        out_H[name] = h32 if is_gram_psd(h32, 1e-3) else h64
+        del h64, h32
+        counts[name] = count
+    return {"H": out_H, "leader": leader, "n": counts, "n_tok": n_tok}
 
 
 class _StopForward(Exception):
