@@ -17,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fitq.convert.families._common import (
+    ThreadLocalSlot,
     dispatch_grouped_experts,
     fill_module,
 )
@@ -348,6 +349,7 @@ class Inkling2LoopArch(DecoderArch):
                 prev_blocks=(o + 1 + npre, nprev), prev_h=(o + 1 + npre + nprev, 1),
             )
         self.W = D * sum(n for _, n in self.slots.values())
+        self._sidecar = ThreadLocalSlot()
         self._init_conversion_mapping()
 
     def _init_conversion_mapping(self) -> None:
@@ -704,9 +706,117 @@ class Inkling2LoopArch(DecoderArch):
     def history_out(self, x: torch.Tensor) -> torch.Tensor:
         return self._get(x, "h", 1)[..., 0, :]
 
+    # -- write-once sidecar carry (fitq.convert.runtime.sidecar) -------------------------------------------------------
+    def sidecar_stream_width(self, seq_len: int) -> int:
+        """Narrow ping-pong stream width: only the current hidden tensor ``h`` (``1 * D``)."""
+        return self.D
+
+    def sidecar_embed(self, ids: torch.Tensor, seq_len: int) -> torch.Tensor:
+        return self.embed_norm(F.embedding(ids.to(self.dev), self.embed_w)).to(self.dtype)
+
+    def _sidecar_step_refs(self, a: int) -> tuple[int, list[int], list[int], int | None]:
+        """Exact history entry IDs ``(h_id, block_ids, prev_block_ids, prev_h_id)`` read at step ``a``."""
+        refs = self.history_refs(a)
+        if a == len(self.schedule):
+            return refs["h"][0], list(refs["blocks"]), [], None
+        l, p = self.schedule[a]
+        if getattr(self, "passes", 1) > 1 and l == self.loop[0] and p > 0:
+            npre = self.counts[a][1]
+            return (
+                refs["pre_h"][0],
+                list(refs["pre_blocks"]),
+                list(refs["blocks"][npre + 1 :]),
+                refs["h"][0],
+            )
+        if self.is_loop(l) and p > 0:
+            return refs["h"][0], list(refs["blocks"]), list(refs["prev_blocks"]), refs["prev_h"][0]
+        return refs["h"][0], list(refs["blocks"]), [], None
+
+    def sidecar_plan(self, seq_len: int) -> list:
+        """Write-once sidecar plan for all cross-step AttnRes blocks and loop-pass snapshots."""
+        from fitq.convert.runtime.sidecar import SidecarSlot
+
+        n_apps = len(self.schedule)
+        readers_by_j: dict[int, list[int]] = {}
+        for a in range(n_apps + 1):
+            h_id, b_ids, pb_ids, ph_id = self._sidecar_step_refs(a)
+            needed = [h_id, *b_ids, *pb_ids] + ([ph_id] if ph_id is not None else [])
+            for j in needed:
+                if j != a:
+                    readers_by_j.setdefault(j, []).append(a)
+        slots = []
+        for j in sorted(readers_by_j):
+            prod = 0 if j == 0 else j - 1
+            r_steps = tuple(sorted(set(readers_by_j[j])))
+            slots.append(
+                SidecarSlot(
+                    name=f"hist_{j:03d}",
+                    width=self.D,
+                    produced_at=prod,
+                    read_at=r_steps,
+                    last_read_at=max(r_steps),
+                    kind="hist",
+                    index=j,
+                )
+            )
+        return slots
+
+    def bind_sidecar(
+        self,
+        in_tensors: dict[str, torch.Tensor] | None,
+        out_box: dict[str, torch.Tensor] | None,
+        seq_len: int,
+        *,
+        valid_mask: torch.Tensor | None = None,
+    ):
+        slot = getattr(self, "_sidecar", None)
+        if slot is None:
+            slot = self._sidecar = ThreadLocalSlot()
+        return slot.bind({"in": in_tensors or {}, "out": out_box, "valid_mask": valid_mask})
+
+    def _run_layer_sidecar(self, layer, l: int, x: torch.Tensor, a: int, sc_ctx: dict) -> torch.Tensor:
+        B, S, width = x.shape
+        if width != self.D:
+            raise ValueError(f"{self.CODE_PATH} sidecar: expected narrow width {self.D}, got {width}")
+        x = x.to(self.dev)
+        sc_in, sc_out = sc_ctx["in"], sc_ctx["out"]
+        h_id, b_ids, pb_ids, ph_id = self._sidecar_step_refs(a)
+
+        def _fetch(j: int) -> torch.Tensor:
+            return x if j == a else sc_in[f"hist_{j:03d}"]
+
+        h = _fetch(h_id)
+        blocks = (
+            torch.stack([_fetch(j) for j in b_ids], dim=-2)
+            if b_ids
+            else x.new_zeros(B, S, 0, self.D)
+        )
+        kw = self.layer_kwargs_for(l, B, S)
+        p = self.schedule[a][1]
+        if self.is_loop(l) and p > 0:
+            prev_blocks = (
+                torch.stack([_fetch(j) for j in pb_ids], dim=-2)
+                if pb_ids
+                else x.new_zeros(B, S, 0, self.D)
+            )
+            msg = self.message_input(prev_blocks, _fetch(ph_id), l - self.loop[0])
+            y = layer(h, blocks, msg, **kw)
+        else:
+            y = layer(h, blocks, **kw)
+        y_out = y.to(self.dtype)
+        if sc_out is not None:
+            if a == 0:
+                sc_out["hist_000"] = x
+            sc_out[f"hist_{a + 1:03d}"] = y_out
+        return y_out
+
     def run_layer(self, layer, l: int, x: torch.Tensor, ids: torch.Tensor | None = None,
                   app: int | None = None) -> torch.Tensor:
         a = self.app_of(l, app)
+        sc_slot = getattr(self, "_sidecar", None)
+        sc_ctx = sc_slot.get() if sc_slot is not None else None
+        if sc_ctx is not None:
+            return self._run_layer_sidecar(layer, l, x, a, sc_ctx)
         p = self.schedule[a][1]
         nb, npre, nprev = self.counts[a]
         B, S, _ = x.shape
@@ -741,6 +851,19 @@ class Inkling2LoopArch(DecoderArch):
 
     def final(self, x: torch.Tensor) -> torch.Tensor:
         x = x.to(self.dev)
+        sc_slot = getattr(self, "_sidecar", None)
+        sc_ctx = sc_slot.get() if sc_slot is not None else None
+        if sc_ctx is not None:
+            if x.shape[-1] != self.D:
+                raise ValueError(f"{self.CODE_PATH} sidecar final: expected narrow width {self.D}, got {x.shape[-1]}")
+            sc_in = sc_ctx["in"]
+            _, b_ids, _, _ = self._sidecar_step_refs(len(self.schedule))
+            blocks = (
+                torch.stack([sc_in[f"hist_{j:03d}"] for j in b_ids], dim=-2)
+                if b_ids
+                else x.new_zeros(*x.shape[:-1], 0, self.D)
+            )
+            return self.norm(self.final_input(blocks, x)[0]).to(self.dtype)
         h, blocks = self._get(x, "h", 1)[..., 0, :], self._get(x, "blocks", self.final_blocks)
         return self.norm(self.final_input(blocks, h)[0]).to(self.dtype)
 
@@ -765,6 +888,7 @@ class Inkling2SmallArch(Inkling2LoopArch):
         self.final_blocks = (self.n_layers + self.block - 1) // self.block
         self.slots = {"h": (0, 1), "blocks": (1, self.final_blocks)}
         self.W = self.D * (1 + self.final_blocks)
+        self._sidecar = ThreadLocalSlot()
         self._init_conversion_mapping()
 
     def _final_input_cls(self):
@@ -799,7 +923,11 @@ class Inkling2SmallArch(Inkling2LoopArch):
 
     def run_layer(self, layer, l: int, x: torch.Tensor, ids: torch.Tensor | None = None,
                   app: int | None = None) -> torch.Tensor:
-        self.app_of(l, app)
+        a = self.app_of(l, app)
+        sc_slot = getattr(self, "_sidecar", None)
+        sc_ctx = sc_slot.get() if sc_slot is not None else None
+        if sc_ctx is not None:
+            return self._run_layer_sidecar(layer, l, x, a, sc_ctx)
         nb = (l + self.block - 1) // self.block
         B, S, _ = x.shape
         x = x.to(self.dev)

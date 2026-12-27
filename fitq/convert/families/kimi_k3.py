@@ -13,6 +13,7 @@ from fitq.convert.families import (
     FamilyAdapter, RMSNormFP32, _route_sigmoid_group, apply_checkpoint_transforms,
     dispatch_grouped_experts, register_family, topk_lowest,
 )
+from fitq.convert.families._common import ThreadLocalSlot
 
 
 def _situ(tc, gu):
@@ -301,6 +302,7 @@ class KimiArch(FamilyAdapter):
     def _init_carry(self):
         self.block = self.tc.attn_res_block_size
         self.W = (1 + len(range(0, self.n_layers, self.block))) * self.D
+        self._sidecar = ThreadLocalSlot()
 
     def _load_ends(self):
         super()._load_ends()
@@ -339,10 +341,68 @@ class KimiArch(FamilyAdapter):
     def history_out(self, x):
         return x[..., :self.D]
 
+    # -- write-once sidecar carry (fitq.convert.runtime.sidecar) -------------------------------------------------------
+    def sidecar_stream_width(self, seq_len: int) -> int:
+        """Narrow ping-pong stream width: only the active partial sum ``h`` (``1 * D``)."""
+        return self.D
+
+    def sidecar_embed(self, ids: torch.Tensor, seq_len: int) -> torch.Tensor:
+        return super().embed(ids)
+
+    def sidecar_plan(self, seq_len: int) -> list:
+        """Write-once sidecar plan for sealed AttnRes block summaries ``block_{b:03d}``."""
+        from fitq.convert.runtime.sidecar import SidecarSlot
+
+        slots = []
+        for b, l in enumerate(range(0, self.n_layers, self.block)):
+            readers = tuple(range(l + 1, self.n_layers + 1))
+            slots.append(
+                SidecarSlot(
+                    name=f"block_{b:03d}",
+                    width=self.D,
+                    produced_at=l,
+                    read_at=readers,
+                    last_read_at=self.n_layers,
+                    kind="block",
+                    index=b,
+                )
+            )
+        return slots
+
+    def bind_sidecar(
+        self,
+        in_tensors: dict[str, torch.Tensor] | None,
+        out_box: dict[str, torch.Tensor] | None,
+        seq_len: int,
+        *,
+        valid_mask: torch.Tensor | None = None,
+    ):
+        slot = getattr(self, "_sidecar", None)
+        if slot is None:
+            slot = self._sidecar = ThreadLocalSlot()
+        return slot.bind({"in": in_tensors or {}, "out": out_box, "valid_mask": valid_mask})
+
     def embed(self, ids):
         return F.pad(super().embed(ids), (0, self.W - self.D))
 
     def run_layer(self, layer, l, x, ids=None, app=None):
+        sc_slot = getattr(self, "_sidecar", None)
+        sc_ctx = sc_slot.get() if sc_slot is not None else None
+        if sc_ctx is not None:
+            h = x.to(self.dev)
+            if h.shape[-1] != self.D:
+                raise ValueError(f"kimi_k3 sidecar: expected narrow width {self.D}, got {h.shape[-1]}")
+            sc_in, sc_out = sc_ctx["in"], sc_ctx["out"]
+            count = len(range(0, l, self.block))
+            blocks = (
+                torch.stack([sc_in[f"block_{b:03d}"] for b in range(count)], dim=-2)
+                if count
+                else h.new_zeros(*h.shape[:-1], 0, self.D)
+            )
+            if sc_out is not None and l % self.block == 0:
+                sc_out[f"block_{l // self.block:03d}"] = h
+            y, _ = layer(h, blocks)
+            return y
         streams = x.to(self.dev).unflatten(-1, (-1, self.D))
         count = len(range(0, l, self.block))
         h, blocks = layer(streams[..., 0, :], streams[..., 1:count + 1, :])
@@ -350,6 +410,20 @@ class KimiArch(FamilyAdapter):
         return F.pad(used, (0, self.W - used.shape[-1]))
 
     def final(self, x):
+        sc_slot = getattr(self, "_sidecar", None)
+        sc_ctx = sc_slot.get() if sc_slot is not None else None
+        if sc_ctx is not None:
+            h = x.to(self.dev)
+            if h.shape[-1] != self.D:
+                raise ValueError(f"kimi_k3 sidecar final: expected narrow width {self.D}, got {h.shape[-1]}")
+            sc_in = sc_ctx["in"]
+            count = len(range(0, self.n_layers, self.block))
+            blocks = (
+                torch.stack([sc_in[f"block_{b:03d}"] for b in range(count)], dim=-2)
+                if count
+                else h.new_zeros(*h.shape[:-1], 0, self.D)
+            )
+            return self.norm(_mix(h, blocks, self.output_attn_res_norm, self.output_attn_res_proj))
         streams = x.to(self.dev).unflatten(-1, (-1, self.D))
         return self.norm(_mix(streams[..., 0, :], streams[..., 1:, :],
                               self.output_attn_res_norm, self.output_attn_res_proj))

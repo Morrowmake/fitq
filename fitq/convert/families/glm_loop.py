@@ -36,12 +36,20 @@ def pack_selection(indices: torch.Tensor, width: int, dtype: torch.dtype) -> tor
     return (bits.unflatten(-1, (width, 8)) * weight).sum(-1).to(dtype)
 
 
-def unpack_selection(packed: torch.Tensor, top_k: int) -> torch.Tensor:
+def unpack_selection(
+    packed: torch.Tensor, top_k: int, *, valid_mask: torch.Tensor | None = None
+) -> torch.Tensor:
     """Bit map -> positions [B, S, min(top_k, S)]. A token with fewer selected positions repeats one of them."""
     S = packed.shape[1]
     bits = (packed.to(torch.int32)[..., None] >> torch.arange(8, device=packed.device)) & 1
     chosen, indices = bits.flatten(-2)[..., :S].topk(min(top_k, S), dim=-1)
-    if not bool(chosen[..., 0].all()):
+    has_any = chosen[..., 0].bool()
+    if valid_mask is not None:
+        vm = valid_mask.to(device=has_any.device, dtype=torch.bool)
+        if not bool(has_any[vm].all()):
+            raise ValueError("a token without any selected position: the carried selection is missing or damaged")
+        return torch.where(chosen.bool(), indices, torch.where(has_any[..., None], indices[..., :1], 0))
+    if not bool(has_any.all()):
         raise ValueError("a token without any selected position: the carried selection is missing or damaged")
     return torch.where(chosen.bool(), indices, indices[..., :1])
 
@@ -82,6 +90,7 @@ class GlmLoopArch(Glm5Arch):
         self._group = [sum(s <= o for s in self._group_start) - 1 for o in range(count)]
         self._latent = tc.kv_lora_rank + tc.qk_rope_head_dim
         self._bank = ThreadLocalSlot()
+        self._sidecar = ThreadLocalSlot()
         self.configure_sequence_length(self._k)
 
     def configure_sequence_length(self, length: int) -> None:
@@ -186,6 +195,167 @@ class GlmLoopArch(Glm5Arch):
             x[..., start : start + width] = hist[entry][..., off : off + width].to(self.dev)
         return x
 
+    # -- write-once sidecar carry (fitq.convert.runtime.sidecar) -------------------------------------------------------
+    def sidecar_select_width(self, seq_len: int) -> int:
+        """Selection bit-map width needed for a stream of sequence length ``seq_len``."""
+        return max(1, -(-int(seq_len) // 8))
+
+    def sidecar_stream_width(self, seq_len: int) -> int:
+        """Narrow ping-pong stream width: ``hidden (D) | last_selection (select_s)``."""
+        return self.D + self.sidecar_select_width(seq_len)
+
+    def sidecar_embed(self, ids: torch.Tensor, seq_len: int) -> torch.Tensor:
+        h = F.embedding(ids.to(self.dev), self.embed_w)
+        return F.pad(h, (0, self.sidecar_stream_width(seq_len) - self.D))
+
+    def sidecar_plan(self, seq_len: int) -> list:
+        """Write-once sidecar slot plan for ``cycle_input``, ``loop_kv[offset]``, and ``loop_sel[group]``."""
+        from fitq.convert.runtime.sidecar import SidecarSlot
+
+        start, end = self.loop
+        count = len(self._group)
+        last = start + (self.cycles - 1) * count
+        D, K = self.D, self._latent
+        select_s = self.sidecar_select_width(seq_len)
+        lay_wide = self._layout(self._select)
+        slots: list[SidecarSlot] = []
+        if count >= 2:
+            for c in range(self.cycles):
+                prod = start + c * count
+                cons = prod + count - 1
+                slots.append(
+                    SidecarSlot(
+                        name=f"cycle_{c}",
+                        width=D,
+                        produced_at=prod,
+                        read_at=(cons,),
+                        last_read_at=cons,
+                        kind="cycle",
+                        index=c,
+                        wide_offset=lay_wide["cycle"],
+                        wide_width=D,
+                    )
+                )
+        for o in range(count):
+            readers = tuple(start + c * count + o for c in range(1, self.cycles))
+            slots.append(
+                SidecarSlot(
+                    name=f"kv_{o:03d}",
+                    width=K,
+                    produced_at=start + o,
+                    read_at=readers,
+                    last_read_at=last + o,
+                    kind="kv",
+                    index=o,
+                    wide_offset=lay_wide["kv"] + o * K,
+                    wide_width=K,
+                )
+            )
+        coda_shared = self.tc.indexer_types[end] == "shared"
+        for g, o in enumerate(self._group_start):
+            readers_l = [
+                start + c * count + i
+                for c in range(1, self.cycles)
+                for i in range(count)
+                if self._group[i] == g
+            ]
+            if g == len(self._group_start) - 1 and coda_shared:
+                readers_l.append(last + count)
+            readers_t = tuple(readers_l)
+            slots.append(
+                SidecarSlot(
+                    name=f"sel_{g:03d}",
+                    width=select_s,
+                    produced_at=start + o,
+                    read_at=readers_t,
+                    last_read_at=max(readers_t),
+                    kind="sel",
+                    index=g,
+                    wide_offset=lay_wide["sel"] + g * self._select,
+                    wide_width=self._select,
+                )
+            )
+        return slots
+
+    def bind_sidecar(
+        self,
+        in_tensors: dict[str, torch.Tensor] | None,
+        out_box: dict[str, torch.Tensor] | None,
+        seq_len: int,
+        *,
+        valid_mask: torch.Tensor | None = None,
+    ):
+        """Bind per-batch sidecar inputs/outputs for ``run_layer`` on the current thread."""
+        return self._sidecar.bind({
+            "in": in_tensors or {},
+            "out": out_box,
+            "select": self.sidecar_select_width(seq_len),
+            "valid_mask": valid_mask,
+        })
+
+    def _run_layer_sidecar(
+        self,
+        layer: nn.Module,
+        l: int,
+        x: torch.Tensor,
+        a: int,
+        sc_ctx: dict,
+    ) -> torch.Tensor:
+        cycle = self._schedule[a][1]
+        B, S, width = x.shape
+        x = x.to(self.dev)
+        D, K = self.D, self._latent
+        select = int(sc_ctx["select"])
+        if width != D + select:
+            raise ValueError(f"glm_loop sidecar: expected narrow width {D + select}, got {width}")
+        offset = l - self.loop[0] if self.loop[0] <= l < self.loop[1] else None
+        h = x[..., :D]
+        sc_in = sc_ctx["in"]
+        sc_out = sc_ctx["out"]
+        group = self._group[offset] if cycle else (len(self._group_start) - 1 if l == self.loop[1] else None)
+        shared = cycle > 0 or self.tc.indexer_types[l] == "shared"
+        if shared:
+            if group is not None:
+                selection = sc_in[f"sel_{group:03d}"].detach()
+            else:
+                selection = x[..., D : D + select].detach()
+        else:
+            selection = None
+        kwargs = dict(
+            self.layer_kwargs_for(l, B, S),
+            prev_topk_indices=(
+                unpack_selection(selection, self._k, valid_mask=sc_ctx.get("valid_mask"))
+                if shared
+                else None
+            ),
+        )
+        bank = None
+        if cycle:
+            kv_in = sc_in[f"kv_{offset:03d}"]
+            latents_in, rotated_in = kv_in.unsqueeze(1).split(
+                (K - self.tc.qk_rope_head_dim, self.tc.qk_rope_head_dim), dim=-1
+            )
+            bank = {"latents": latents_in}
+            kwargs.update(loop_prefix_key_values=(latents_in, rotated_in), loop_window_mask=self._kw[B, S]["window"])
+        with self._bank.bind(bank):
+            y, top, (k_pass, k_rot) = layer(h, **kwargs)
+        if not shared:
+            selection = pack_selection(top, select, y.dtype)
+        if offset is not None:
+            if sc_out is not None:
+                if offset == 0 and len(self._group) >= 2:
+                    sc_out[f"cycle_{cycle}"] = h
+                if cycle == 0:
+                    sc_out[f"kv_{offset:03d}"] = torch.cat((k_pass, k_rot), dim=-1).squeeze(1)
+                    if offset in self._group_start:
+                        sc_out[f"sel_{self._group[offset]:03d}"] = selection
+            if offset == len(self._group) - 1:
+                start_h = h if offset == 0 else sc_in[f"cycle_{cycle}"]
+                y = self._blend(cycle, start_h, y)
+        keep_sel = a + 1 < len(self._schedule) and self._reads_last_selection(a + 1)
+        tail = selection if keep_sel else y.new_zeros(B, S, select)
+        return torch.cat((y, tail), dim=-1)
+
     # -- layers --------------------------------------------------------------------------------------------------------
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
         h = F.embedding(ids.to(self.dev), self.embed_w)
@@ -235,6 +405,9 @@ class GlmLoopArch(Glm5Arch):
     def run_layer(self, layer: nn.Module, l: int, x: torch.Tensor,
                   ids: torch.Tensor | None = None, app: int | None = None) -> torch.Tensor:
         a = self.app_of(l, app)
+        sc_ctx = self._sidecar.get()
+        if sc_ctx is not None:
+            return self._run_layer_sidecar(layer, l, x, a, sc_ctx)
         cycle = self._schedule[a][1]
         B, S, width = x.shape
         x = x.to(self.dev)
