@@ -506,3 +506,33 @@ def test_deepseek_v41_ple_cache_budget_env_and_chunked_fetch(monkeypatch):
         assert len(seen_miss_arrays) == 1
         u_seen = seen_miss_arrays[0]
         assert u_seen.tolist() == sorted(set(miss_ids))
+
+
+def test_deepseek_v41_gather_engram_rows_supports_eval_batch_lookup():
+    """_hx_host_tables_ctx binds _BatchLookup (no .exact attr) to _engram_row_cache during heal/eval."""
+    import types
+    from fitq.convert.families.deepseek_v41 import DeepSeekV41Arch
+    from fitq.eval_weights import _BatchLookup
+
+    arch = object.__new__(DeepSeekV41Arch)
+    arch.dtype = torch.bfloat16
+    arch.engram_layout = types.SimpleNamespace(layer_ids=(1, 14), head_dim=16)
+    table = torch.arange(64 * 16, dtype=torch.bfloat16).reshape(64, 16) / 10.0
+
+    def _fetch(ids):
+        return table[torch.as_tensor(ids, dtype=torch.long)]
+
+    bl = _BatchLookup(_fetch, 16, torch.bfloat16)
+    assert not hasattr(bl, "exact")
+    arch._engram_row_cache = {1: bl}
+
+    hash_ids = np.array([[[3, 17], [0, 3]]], dtype=np.int64)
+    got = arch._gather_engram_rows(1, hash_ids)
+    want = table[torch.from_numpy(hash_ids)].reshape(1, 2, 32)
+    assert got.shape == (1, 2, 32) and got.dtype == torch.bfloat16
+    assert torch.equal(got, want)
+
+    # Planted fault: permuting one row index must measurably diverge
+    bad_ids = hash_ids.copy()
+    bad_ids[0, 1, 1] = 4
+    assert not torch.equal(arch._gather_engram_rows(1, bad_ids), want)

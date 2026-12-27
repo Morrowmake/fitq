@@ -902,7 +902,7 @@ class DeepSeekV41Arch(FamilyAdapter):
                 u, inv = np.unique(m_idx, return_inverse=True)
                 return self._fetch_engram_rows(layer_id, u).index_select(0, torch.from_numpy(np.asarray(inv, dtype=np.int64)))
 
-            vals = cached.lookup(hash_ids, fetch_miss=None if cached.exact else _fetch_miss)
+            vals = cached.lookup(hash_ids, fetch_miss=None if getattr(cached, "exact", True) else _fetch_miss)
             return vals.reshape(bsz, seqlen, n_cols * self.engram_layout.head_dim)
         uniq, inv = np.unique(hash_ids.reshape(-1), return_inverse=True)
         vals = self._fetch_engram_rows_np(layer_id, uniq)[inv]
