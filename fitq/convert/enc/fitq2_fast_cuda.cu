@@ -1638,9 +1638,12 @@ void fitq2_decode_tiles_u8(
   TORCH_CHECK(L >= 1 && L <= 32 && kS_c >= 1 && W >= 1 && W <= 64 && W_c >= 1 && W_c <= W,
               "decode_tiles_u8: invalid stream geometry");
   const int64_t n_steps = 256 / V;
+  const int64_t W_f = (f_bits == 0) ? 0 : (n_steps * 4 * f_bits) / 32;
   TORCH_CHECK(W_c * 32 == n_steps * kS_c && L <= W_c * 32, "decode_tiles_u8: W_c mismatch");
+  TORCH_CHECK(W_c + W_f == W, "decode_tiles_u8: W_c + W_f != W");
   TORCH_CHECK(mode_id == 1 || mode_id == 2 || mode_id == 3 || mode_id == 16 || mode_id == 17 || mode_id == 19,
               "decode_tiles_u8: unsupported mode_id");
+  TORCH_CHECK(fitq2_is_valid_mode_v(mode_id, V), "decode_tiles_u8: invalid (mode_id, V) combination");
   TORCH_CHECK(K0.size() == 4 && K1.size() == 4, "decode_tiles_u8: K0 and K1 must have length 4");
 
   const int64_t N16 = N / 16;

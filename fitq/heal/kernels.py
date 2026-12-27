@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+import warnings
 import weakref
 from typing import Any
 
@@ -446,6 +447,7 @@ def quantize_per_expert_a8_ste(
 # =============================================================================
 _FAST_TILE_OPS_LOCK = threading.Lock()
 _FAST_TILE_OPS_CACHE: dict[int, Any] = {}
+_FAST_TILE_WARNED: set[int] = set()
 _FAST_TILE_PIN_TLS = threading.local()
 _FAST_TILE_PIN_WORDS: int = (64 << 20) // 4  # 64 MiB reusable per-thread pinned staging buffer
 
@@ -459,16 +461,29 @@ def _get_fast_tile_decoder(device: torch.device) -> Any:
         if dev_idx in _FAST_TILE_OPS_CACHE:
             return _FAST_TILE_OPS_CACHE[dev_idx]
     ext = None
+    load_err: Exception | None = None
     try:
         from fitq.convert.runtime import build as _cuda_build
 
         cand = _cuda_build.cuda_fast_ops(device)
         if cand is not None and hasattr(cand, "decode_tiles_u8"):
             ext = cand
-    except Exception:
+    except Exception as exc:
+        load_err = exc
         ext = None
+    should_warn = False
     with _FAST_TILE_OPS_LOCK:
         _FAST_TILE_OPS_CACHE[dev_idx] = ext
+        if load_err is not None and dev_idx not in _FAST_TILE_WARNED:
+            _FAST_TILE_WARNED.add(dev_idx)
+            should_warn = True
+    if should_warn:
+        warnings.warn(
+            f"fitq2_fast_cuda decode_tiles_u8 failed to compile/load on cuda:{dev_idx} "
+            f"({load_err!r}); falling back to slower Python tile decode.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return ext
 
 
@@ -551,26 +566,30 @@ def fast_decode_packed_u8_into(
         tot_words = M_sub * words_per_mat
         pin = _get_fast_tile_pin_buf(tot_words)
         dst_list: list[int] = []
-        if pin is not None:
-            buf_t = pin[:tot_words]
-            buf_np = buf_t.numpy().reshape(M_sub, words_per_mat)
-            for bi, (li, tn) in enumerate(sub):
-                buf_np[bi] = hx._raw(tn, "streams").view("<i4")
-                dst_list.append(li)
-            raw_gpu = buf_t.to(device=device, non_blocking=True)
-        else:
-            buf_np = np.empty((M_sub, words_per_mat), dtype=np.int32)
-            for bi, (li, tn) in enumerate(sub):
-                buf_np[bi] = hx._raw(tn, "streams").view("<i4")
-                dst_list.append(li)
-            raw_gpu = torch.from_numpy(buf_np).to(device=device, non_blocking=False)
-        dst_gpu = torch.tensor(dst_list, dtype=torch.int64, device=device)
-        ext.decode_tiles_u8(
-            raw_gpu, dst_gpu, q_out,
-            M_sub, W, W_c, L, kS_c, f_bits, V, input_major, mode_id, sc, delta, K0, K1,
-        )
-        if pin is not None:
-            cur_stream.synchronize()  # safe before reusing pinned staging buffer
+        raw_gpu = None
+        dst_gpu = None
+        try:
+            if pin is not None:
+                buf_t = pin[:tot_words]
+                buf_np = buf_t.numpy().reshape(M_sub, words_per_mat)
+                for bi, (li, tn) in enumerate(sub):
+                    buf_np[bi] = hx._raw(tn, "streams").view("<i4")
+                    dst_list.append(li)
+                raw_gpu = buf_t.to(device=device, non_blocking=True)
+            else:
+                buf_np = np.empty((M_sub, words_per_mat), dtype=np.int32)
+                for bi, (li, tn) in enumerate(sub):
+                    buf_np[bi] = hx._raw(tn, "streams").view("<i4")
+                    dst_list.append(li)
+                raw_gpu = torch.from_numpy(buf_np).to(device=device, non_blocking=False)
+            dst_gpu = torch.tensor(dst_list, dtype=torch.int64, device=device)
+            ext.decode_tiles_u8(
+                raw_gpu, dst_gpu, q_out,
+                M_sub, W, W_c, L, kS_c, f_bits, V, input_major, mode_id, sc, delta, K0, K1,
+            )
+        finally:
+            if pin is not None:
+                cur_stream.synchronize()  # safe before reusing pinned staging buffer
         del raw_gpu, dst_gpu
     return True
 
