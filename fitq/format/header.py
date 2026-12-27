@@ -814,10 +814,46 @@ def unpack_fine_words(wf: np.ndarray, n_steps: int, f_bits: int, name: str) -> n
     return fp.astype(np.int64)
 
 
+_SPLIT_PACK_CHUNK_TILES = 4096
+
+
 def check_and_pack_split_rings(name: str, st: torch.Tensor, L: int, kS_c: int, f_bits: int, where) -> np.ndarray:
     """st int64 [B, n_steps] -> uint32 [B, W_c + W_f] (coarse words followed by planar fine words)."""
     if st.dtype != torch.int64:
         raise HxFormatError(f"{name}: split-trellis states must be int64, got {st.dtype}")
+    batch, steps = st.shape
+    if not (st.device.type == "cpu" and 0 < kS_c <= L <= 32 and steps * kS_c >= L
+            and steps % 4 == 0 and 1 <= f_bits <= 4):
+        return _pack_split_rings_reference(name, st, L, kS_c, f_bits, where)
+
+    wc, wf = split_ring_words(steps, kS_c, f_bits)
+    out = np.empty((batch, wc + wf), dtype=np.uint32)
+    values = st.numpy()
+    state_excess = np.uint32(0xFFFFFFFF ^ ((1 << L) - 1))
+    overlap_mask = np.uint32((1 << (L - kS_c)) - 1)
+    symbol_mask = np.uint32((1 << kS_c) - 1)
+    for start in range(0, batch, _SPLIT_PACK_CHUNK_TILES):
+        states = values[start:start + _SPLIT_PACK_CHUNK_TILES]
+        coarse = states.astype(np.uint32)
+        if (np.any(states >> 48)
+                or (state_excess and np.any(coarse & state_excess))
+                or np.any((coarse[:, 1:] >> kS_c) != (coarse[:, :-1] & overlap_mask))
+                or np.any((coarse[:, 0] >> kS_c) != (coarse[:, -1] & overlap_mask))):
+            # Preserve error ordering and the reported ring/step on malformed input.
+            return _pack_split_rings_reference(name, st, L, kS_c, f_bits, where)
+
+        part = out[start:start + len(states)]
+        coarse &= symbol_mask
+        part[:, :wc] = symbols_to_words(torch.from_numpy(coarse), kS_c)
+        fine = (states >> 32).astype(np.uint32)
+        try:
+            part[:, wc:] = pack_fine_words(fine, f_bits, name)
+        except HxFormatError:
+            return _pack_split_rings_reference(name, st, L, kS_c, f_bits, where)
+    return out
+
+
+def _pack_split_rings_reference(name: str, st: torch.Tensor, L: int, kS_c: int, f_bits: int, where) -> np.ndarray:
     if bool(((st < 0) | ((st >> 48) != 0)).any()):
         raise HxFormatError(f"{name}: split-trellis state has non-zero bits above bit 47")
     coarse = st & 0xFFFFFFFF
