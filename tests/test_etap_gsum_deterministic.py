@@ -98,6 +98,29 @@ def _expert_of_row(r: int) -> int:
     raise IndexError(r)
 
 
+def test_route_ids_expand_only_for_masked_dispatch_with_a_known_size(monkeypatch):
+    ex = _TinyExperts()
+    full = _batch(torch.ones((T, D)), COUNTS)
+    valid = torch.arange(T) % 3 != 0
+    num_slots = full[3].numel()
+    expected = torch.bincount(
+        torch.repeat_interleave(torch.arange(E), full[5])[valid[full[3]]], minlength=E,
+    )
+    repeat = torch.repeat_interleave
+    sizes = []
+
+    def track_repeat(x, counts, **kw):
+        sizes.append(kw["output_size"])
+        return repeat(x, counts, **kw)
+
+    monkeypatch.setattr(torch, "repeat_interleave", track_repeat)
+    tap = OnlineExpertTap(ex, device="cpu")
+    assert torch.equal(tap.feed_from_dispatch(*full), full[5])
+    assert sizes == []
+    assert torch.equal(tap.feed_from_dispatch(*full, valid_mask=valid), expected)
+    assert sizes == [num_slots]
+
+
 def test_gsum_bitwise_invariant_across_claim_partitions_and_call_splits():
     """gsum must be bitwise-equal between one call and any claim partition / call split
     that keeps each expert's rows contiguous (the flock claim re-roll class)."""

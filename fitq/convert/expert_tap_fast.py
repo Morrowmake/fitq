@@ -947,19 +947,19 @@ class OnlineExpertTap:
 
         n_prev = list(self._n_cpu) if (not is_topup and self.ad_cap > 0) else None
 
-        exp_ids_all = torch.repeat_interleave(
-            torch.arange(self.E, device=self.dev, dtype=torch.long), counts_t
-        )
         if valid_slot is not None:
+            # Dispatch already knows the slot count, so expanding the expert IDs
+            # does not need to read the sum of the device counts back to the host.
+            exp_ids = torch.repeat_interleave(
+                torch.arange(self.E, device=self.dev, dtype=torch.long), counts_t, output_size=tok.numel(),
+            )[valid_slot]
             x_routed = x_routed[valid_slot]
             h_routed = h_routed[valid_slot]
             wts = wts[valid_slot]
             if pw_full is not None:
                 tok = tok[valid_slot]
-            exp_ids = exp_ids_all[valid_slot]
             counts_valid_t = torch.bincount(exp_ids, minlength=self.E)[: self.E]
         else:
-            exp_ids = exp_ids_all
             counts_valid_t = counts_t
 
         w_all = wts.float()
