@@ -39,8 +39,13 @@ def _all_finite_u8(table: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------------------------- 1. Format Exactness + Controls
-def test_shared_mxfp4_bit_exact_and_controls():
-    dev = _dev()
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")),
+])
+def test_shared_mxfp4_bit_exact_and_controls(device):
+    dev = torch.device(device)
     rng = np.random.default_rng(101)
     E, N, K = 4, 32, 64
     # Include all 256 packed byte combinations (every nibble pair including -0.0) in expert 0
@@ -49,20 +54,23 @@ def test_shared_mxfp4_bit_exact_and_controls():
     scale = rng.integers(115, 138, size=(E, N, K // 32), dtype=np.uint8)
 
     ref_f32 = torch.stack([torch.from_numpy(blockfp.mxfp4_values(data[e], scale[e])) for e in range(E)])
-    for target_dev in ({dev, torch.device("cpu")}):
-        got_u8 = dequant_mxfp4(data, scale, device=target_dev)
-        got_i8 = dequant_mxfp4(data.view(np.int8), scale, device=target_dev)
-        got_alias = dequant_blockfp("fp4_e8m0", data, scale, device=target_dev)
-        got_batch = dequant_mxfp4_batch([data[e] for e in range(E)], [scale[e] for e in range(E)], device=target_dev)
-        assert torch.equal(got_u8.cpu(), ref_f32)
-        assert torch.equal(got_i8.cpu(), ref_f32)
-        assert torch.equal(got_alias.cpu(), ref_f32)
-        assert torch.equal(got_batch.cpu(), ref_f32)
-        # Signed -0.0 preserved bit-for-bit
-        assert torch.equal(got_u8.cpu().view(torch.int32), ref_f32.view(torch.int32))
-        # BF16 cast bit-exact
-        got_bf = dequant_mxfp4(data, scale, device=target_dev, dtype=torch.bfloat16)
-        assert torch.equal(got_bf.cpu(), ref_f32.to(torch.bfloat16))
+    got_u8 = dequant_mxfp4(data, scale, device=dev)
+    got_i8 = dequant_mxfp4(data.view(np.int8), scale, device=dev)
+    got_alias = dequant_blockfp("fp4_e8m0", data, scale, device=dev)
+    got_batch = dequant_mxfp4_batch([data[e] for e in range(E)], [scale[e] for e in range(E)], device=dev)
+    for got in (got_u8, got_i8, got_alias, got_batch):
+        # Compare the bit patterns, including signed zero.
+        assert torch.equal(got.cpu().view(torch.int32), ref_f32.view(torch.int32))
+    got_bf = dequant_mxfp4(data, scale, device=dev, dtype=torch.bfloat16)
+    assert torch.equal(got_bf.cpu().view(torch.int16), ref_f32.to(torch.bfloat16).view(torch.int16))
+
+    # Boundary scales may be finite, depending on the element values.
+    edge_data = np.repeat(np.array([[0x77], [0x11], [0x81]], dtype=np.uint8), 16, axis=1)
+    edge_scale = np.array([[252], [253], [254]], dtype=np.uint8)
+    expected = torch.from_numpy(blockfp.mxfp4_values(edge_data, edge_scale))
+    got_edge = dequant_mxfp4(edge_data, edge_scale, device=dev)
+    assert torch.equal(got_edge.cpu().view(torch.int32), expected.view(torch.int32))
+    assert dequant_mxfp4(data[:0], scale[:0], device=dev).shape == (0, N, K)
 
     # Planted-fault control: 1-bit flip MUST break torch.equal
     bad_data = data.copy()
