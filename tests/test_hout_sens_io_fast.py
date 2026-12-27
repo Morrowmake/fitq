@@ -448,10 +448,9 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
         mp.setattr(hx_writer, "load_source", _track_load)
         mp.setattr(hx, "check_and_pack_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_streams", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_input_major_streams", _forbid_pack)
         mp.setattr(hx, "check_and_pack_split_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_split_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_split_streams", _forbid_pack)
         w1 = hx.DirectWriter(p1_path)
         with hx.WritePool(w1, p_sources, procs=1, threads=1) as pool:
             pool.plan(lambda _names: pre_main)
@@ -495,10 +494,9 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
     with monkeypatch.context() as mp:
         mp.setattr(hx, "check_and_pack_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_streams", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_input_major_streams", _forbid_pack)
         mp.setattr(hx, "check_and_pack_split_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_split_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_split_streams", _forbid_pack)
         wns = hx.DirectWriter(ns_path)
         with hx.WritePool(wns, ns_sources, procs=1, threads=1) as pool:
             pool.plan(lambda _names: pre_main)

@@ -42,10 +42,9 @@ from fitq.format.header import (
     _pow2,
     _strip_v2_entry,
     _u32_bytes,
+    check_and_pack_input_major_streams,
     check_and_pack_rows,
     check_and_pack_split_rows,
-    check_and_pack_split_streams,
-    check_and_pack_streams,
     container_version_for_snapshot,
     header10_text,
     inject_quantization_config,
@@ -286,13 +285,8 @@ def encode_record(rec, names: Names = NAMES_01) -> tuple[str, dict, dict]:
         _check_matrix_rot(name, rec, N, K)
         _check_scale(name, "s_row", rec.s_row, N, require_fp32=True)
         e = dict(kind="packed", shape=[N, K], s_row_dtype="fp32", tile_order=TILE_ORDER_V2, **ce)
-        packed_w = (
-            check_and_pack_split_streams(name, rec.states, cc, N, K)
-            if cc.pm.is_split
-            else check_and_pack_streams(name, rec.states, cc.L, cc.kS, cc.V, N, K)
-        )
-        packed_w = transpose_tile_words_to_input_major(packed_w, N, K, words_per_stream(cc.V, cc.kS))
-        parts = {"streams": _u32_bytes(packed_w)}
+        packed_w = check_and_pack_input_major_streams(name, rec.states, cc, N, K)
+        parts = {"streams": packed_w.reshape(-1).view(np.uint8)}
     elif isinstance(rec, Plain8Tensor):
         name = rec.name
         N, K = _check_shape16(name, rec.shape)

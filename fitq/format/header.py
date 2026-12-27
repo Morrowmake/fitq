@@ -958,6 +958,45 @@ def split_rows_to_states(words: np.ndarray, cc, R: int, d: int, name: str) -> to
     return torch.cat(out, 1)
 
 
+def check_and_pack_input_major_streams(name: str, states: torch.Tensor, cc, N: int, K: int) -> np.ndarray:
+    """Validate tile states and pack little-endian words in FITQ 2.0 input-major order."""
+    nr, nc, ns = N // TILE, K // TILE, 256 // cc.V
+    want = (nr, nc, ns)
+    if tuple(states.shape) != want:
+        raise HxFormatError(f"{name}: states shape {tuple(states.shape)}, expected {want} (tiles row-major, steps)")
+    W = words_per_stream(cc.V, cc.kS)
+    pm = cc.pm
+    states = states.cpu()
+    step = max(1, _CHUNK_TILES // nc)
+    out = np.empty((nc, nr, W), dtype="<u4") if step < nr else None
+    try:
+        for first in range(0, nr, step):
+            end = min(first + step, nr)
+            strip = states[first:end].reshape(-1, ns)
+
+            def where(i):
+                return f"tile (row, col) {(first + i // nc, i % nc)}"
+
+            if pm.is_split:
+                words = check_and_pack_split_rings(name, strip, cc.L, pm.kS_c, pm.f_bits, where)
+            else:
+                words = check_and_pack_rings(name, _states_int64(strip, name), cc.L, cc.kS, where)
+            tiles = words.reshape(end - first, nc, W).transpose(1, 0, 2)
+            if out is None:
+                return np.ascontiguousarray(tiles, dtype="<u4")
+            out[:, first:end] = tiles
+    except HxFormatError:
+        # The whole-matrix path gives malformed input the same error precedence
+        # and tile/ring diagnostics as before, even across strip boundaries.
+        del out, strip
+        if pm.is_split:
+            check_and_pack_split_streams(name, states, cc, N, K)
+        else:
+            check_and_pack_streams(name, states, cc.L, cc.kS, cc.V, N, K)
+        raise
+    return out
+
+
 def transpose_tile_words_to_input_major(words: np.ndarray, N: int, K: int, W: int) -> np.ndarray:
     """Transpose packed 16x16 tile words from row-major ``[N/16, K/16, W]`` to FITQ 2.0 input-major ``[K/16, N/16, W]``."""
     return np.ascontiguousarray(np.asarray(words, dtype=np.uint32).reshape(N // TILE, K // TILE, W).transpose(1, 0, 2))

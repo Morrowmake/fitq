@@ -14,6 +14,7 @@ import pytest
 import torch
 from safetensors import safe_open
 
+from fitq.format import header as fq_header
 from fitq.format.codes import CodeChoice
 from fitq.format.container import (
     ALIGN_V2,
@@ -42,6 +43,7 @@ from fitq.format.container import (
 )
 from fitq.format.safetensors_v2 import read_safetensors_header
 from fitq.format.tables import int8_rows
+from fitq.format.writer import encode_record
 from fitq.heal.patcher import patch_fitq2_srow
 from fitq.verify import VerifyError, verify_target
 
@@ -330,6 +332,29 @@ def test_safetensors_safe_open_alignment_and_config_single_and_sharded(tmp_path:
             "manifest": "fitq_manifest.json",
         }
         verify_target(out_dir, require_folder_files=False)
+
+
+@pytest.mark.parametrize("code", ["fq1", "fq4", "fq5p5"])
+def test_writer_packs_multiple_strips_in_file_order(code, monkeypatch):
+    name = "model.language_model.layers.0.self_attn.q_proj.weight"
+    rec, row_words = _pack_matrix_from_states(name, code, 80, 48, 43, sign_in="L0.in.48")
+    cc = CodeChoice(code, snapshot="2.0-dev")
+    states = rec.states if cc.pm.is_split else rec.states.to(torch.int32)
+    rec.states = states.transpose(0, 1).contiguous().transpose(0, 1)
+    monkeypatch.setattr(fq_header, "_CHUNK_TILES", 6)
+    _, _, parts = encode_record(rec)
+    expected = np.ascontiguousarray(row_words.transpose(1, 0, 2)).astype("<u4").tobytes()
+    assert parts["streams"].tobytes() == expected
+
+
+def test_writer_preserves_split_error_precedence_between_strips(monkeypatch):
+    name = "model.language_model.layers.0.self_attn.q_proj.weight"
+    rec, _ = _pack_matrix_from_states(name, "fq4", 80, 48, 43, sign_in="L0.in.48")
+    rec.states[0, 0, 0] |= 8 << 32  # fine bits outside the code's range in the first strip
+    rec.states[-1, -1, -1] |= 1 << 48
+    monkeypatch.setattr(fq_header, "_CHUNK_TILES", 6)
+    with pytest.raises(HxFormatError, match="non-zero bits above bit 47"):
+        encode_record(rec)
 
 
 def test_input_major_tile_order_exact_bitstream_and_roundtrip(tmp_path: Path):
