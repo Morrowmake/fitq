@@ -449,10 +449,22 @@ class ChunkAheadPrefetcher:
 
     def __init__(self, dev, *, enabled: bool = True):
         self.dev = torch.device(dev)
-        self.enabled = bool(
-            enabled
-            and os.environ.get("FITQ_CHUNK_PREFETCH", "1").strip().lower() not in ("0", "off", "false")
-        )
+        raw_env = os.environ.get("FITQ_CHUNK_PREFETCH", "").strip().lower()
+        if raw_env in ("0", "off", "false", "no"):
+            env_allow = False
+        elif raw_env in ("1", "on", "true", "yes"):
+            env_allow = True
+        else:
+            # On unified-memory GPUs (e.g. GB10), avoid double-buffering unswappable CUDA allocations by default.
+            env_allow = True
+            if self.dev.type == "cuda":
+                try:
+                    from fitq.convert.runtime.compat import is_unified_memory_device
+                    if is_unified_memory_device(self.dev):
+                        env_allow = False
+                except Exception:
+                    pass
+        self.enabled = bool(enabled and env_allow)
         self._pool: ThreadPoolExecutor | None = None
         self._stream: torch.cuda.Stream | None = None
         self._slot: tuple[Any, Future] | None = None
@@ -621,6 +633,13 @@ def run_decoupled_expert_sweeps(
                 for (_ok, oe), ot in tmp_got["orig"].items():
                     orig_by_e[int(oe)] = ot
                 del k_prep, res_k, tmp_got
+                if torch.device(dev).type == "cuda" and torch.cuda.is_available():
+                    try:
+                        from fitq.convert.runtime.compat import is_unified_memory_device
+                        if is_unified_memory_device(torch.device(dev)):
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
 
         for fc0, e0, _fk, _pos_sub, es_sub in unsaved_tasks:
             gs = sub_got_map[(fc0, e0)]

@@ -1087,45 +1087,55 @@ def _cuda_avail_vram_bytes(dev_obj: torch.device) -> int:
     return free_b + cached_free
 
 
+def _unified_safe_vram_bytes(dev_obj: torch.device) -> int:
+    from fitq.convert.expert_batch import is_unified_cuda, unified_safe_avail_bytes
+    avail = _cuda_avail_vram_bytes(dev_obj)
+    if not is_unified_cuda(dev_obj):
+        return avail
+    try:
+        tot = int(_cap_mem_get_info(dev_obj)[1])
+    except Exception:
+        tot = avail
+    return unified_safe_avail_bytes(dev_obj, avail, tot)
+
+
 def _max_onesided_expert_batch(I: int, D: int, dev) -> int:
     """Compute the VRAM-safe maximum number of one-sided MoE experts to group into one round_items() call.
     Accounts for peak live per-expert fp32 tensors across prep_sub + ldlq_multi (Ws, Wr, W, Q, capture states, Hq,
     R, Hr, U): (14 * I * D + 4 * D * D + 4 * I * I) * 4 bytes. On CUDA uses 45% of available device memory; on
-    non-CUDA uses 1.5 GiB. Clamped to [1, 256]."""
+    non-CUDA uses 1.5 GiB. Clamped to [1, 256] (<= 24 on unified-memory GPUs unless FITQ_MAX_EXPERT_BATCH is set)."""
+    from fitq.convert.expert_batch import env_max_expert_batch, is_unified_cuda
     true_per_exp_b = (14 * I * D + 4 * D * D + 4 * I * I) * 4
     dev_obj = torch.device(dev)
-    if dev_obj.type == "cuda":
-        vram_budget = int(0.45 * _cuda_avail_vram_bytes(dev_obj))
-    else:
-        vram_budget = int(1.5 * (1 << 30))
-    return max(1, min(256, vram_budget // max(1, true_per_exp_b)))
+    vram_budget = int(0.45 * _unified_safe_vram_bytes(dev_obj)) if dev_obj.type == "cuda" else int(1.5 * (1 << 30))
+    cap = env_max_expert_batch() or (24 if is_unified_cuda(dev_obj) else 256)
+    return max(1, min(cap, vram_budget // max(1, true_per_exp_b)))
 
 
 def _max_twosided_expert_batch(I: int, D: int, dev, min_chunk: int) -> int:
     """Compute the VRAM-safe maximum number of two-sided MoE experts to group into one round_items() call.
     Accounts for peak live per-expert fp32 tensors + block-diagonal output factors across PIPE_GROUPS=2 streams.
-    Clamped to [min_chunk, 64]."""
+    Clamped to [min_chunk, 64] (<= 24 on unified-memory GPUs unless FITQ_MAX_EXPERT_BATCH is set)."""
+    from fitq.convert.expert_batch import env_max_expert_batch, is_unified_cuda
     per_exp_b = (24 * I * D + 6 * D * D + 6 * I * I + (2 * I + D) * BLK * 4) * 4
     dev_obj = torch.device(dev)
-    if dev_obj.type == "cuda":
-        vram_budget = int(0.35 * _cuda_avail_vram_bytes(dev_obj))
-    else:
-        vram_budget = int(1.0 * (1 << 30))
-    return max(int(min_chunk), min(64, vram_budget // max(1, per_exp_b)))
+    vram_budget = int(0.35 * _unified_safe_vram_bytes(dev_obj)) if dev_obj.type == "cuda" else int(1.0 * (1 << 30))
+    cap = env_max_expert_batch() or (24 if is_unified_cuda(dev_obj) else 64)
+    return max(min(int(min_chunk), cap), min(cap, vram_budget // max(1, per_exp_b)))
 
 
 def _max_shared_down_expert_batch(I: int, D: int, dev) -> int:
     """Compute the VRAM-safe maximum number of routed ``down_proj`` experts to round together when using a
-    full ``[D, D]`` shared-expert ``H_out`` factor (zero-copy ``SharedHoutPrep`` -> FP32 ``Uo`` + post-Cholesky
-    FP32 ``Hop`` refit buffer, without redundant ``[B, D, D]`` copies). Uncapped up to ``128`` based on live VRAM."""
+    full ``[D, D]`` shared-expert ``H_out`` factor. Uncapped up to ``128`` based on live VRAM
+    (<= 24 on unified-memory GPUs unless FITQ_MAX_EXPERT_BATCH is set)."""
+    from fitq.convert.expert_batch import env_max_expert_batch, is_unified_cuda
     per_exp_b = D * D * 8 + (8 * I * D + 3 * I * I) * 4
     peak_chol_b = 3 * D * D * 8
     dev_obj = torch.device(dev)
-    if dev_obj.type == "cuda":
-        vram_budget = max(0, int(0.45 * _cuda_avail_vram_bytes(dev_obj)) - peak_chol_b)
-    else:
-        vram_budget = max(0, int(1.0 * (1 << 30)) - peak_chol_b)
-    return max(1, min(128, vram_budget // max(1, per_exp_b)))
+    raw = int(0.45 * _unified_safe_vram_bytes(dev_obj)) if dev_obj.type == "cuda" else int(1.0 * (1 << 30))
+    vram_budget = max(0, raw - peak_chol_b)
+    cap = env_max_expert_batch() or (24 if is_unified_cuda(dev_obj) else 128)
+    return max(1, min(cap, vram_budget // max(1, per_exp_b)))
 
 
 # Measured per-code encoder cost table (tenths of ms per 512 tiles at starts=1) as ``(cost_k512, cost_k1024)``.
@@ -1616,13 +1626,17 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
             _claimed_done.add(c0)
             fuse_group: list[tuple[int, list[int], list[str], list[int], dict]] = [(c0, es_tap, keys, starts, saved)]
             if _can_super_tap and qi < len(queue) and not (can_yield and should_yield()):
+                from fitq.convert.expert_batch import env_max_expert_batch, is_unified_cuda
+                _dev_t = torch.device(dev)
+                _st_hard = len(es_tap) if (is_unified_cuda(_dev_t) or env_max_expert_batch() is not None) else 128
                 max_super_e = super_tap_limit(
                     E,
                     D,
                     I,
-                    _cuda_avail_vram_bytes(torch.device(dev)),
+                    _unified_safe_vram_bytes(_dev_t),
                     len(es_tap),
                     n_workers_hint=(1 if claim is None else n_workers_hint),
+                    hard_cap=_st_hard,
                 )
                 cur_e = len(es_tap)
                 # Scan forward so adjacent LPT same-code chunks merge into B=64..128 code-pure encoder batches
@@ -1888,14 +1902,16 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     use_shared_down
                     and sum(len(pos_sub) for pos_sub, _, _ in sub_entries) > max_dn_batch
                 )
+                from fitq.convert.expert_batch import is_unified_cuda
                 from fitq.convert.pipe_accel import multistream_pack_enabled
                 n_batch_e = sum(len(pos_sub) for pos_sub, _, _ in sub_entries)
-                avail_vram_b = _cuda_avail_vram_bytes(torch.device(dev)) if torch.device(dev).type == "cuda" else 0
+                avail_vram_b = _unified_safe_vram_bytes(torch.device(dev)) if torch.device(dev).type == "cuda" else 0
                 est_both_b = n_batch_e * ((2 * I * D * 8 + D * D * 4) + (D * I * 8 + D * D * 8 + I * I * 6)) + (512 << 20)
                 overlap_shared_down = bool(
                     ROUND_KINDS_TOGETHER
                     and use_shared_down
                     and not slim_shared_down
+                    and not is_unified_cuda(torch.device(dev))
                     and multistream_pack_enabled()
                     and torch.device(dev).type == "cuda"
                     and avail_vram_b >= (6 << 30)
@@ -1955,6 +1971,8 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                             post_sub(*k, res, pos_sub, got_sub)
                         del prepped, res, its
                         k = it = merged_aux = None   # as above: nothing of this kind's batch outlives it
+                        if is_unified_cuda(torch.device(dev)) and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                 prof.stop(_pc)
                 if yielded_mid_group:
                     break

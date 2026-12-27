@@ -8,6 +8,7 @@ Python loops and blocking GPU->CPU synchronization stalls.
 from __future__ import annotations
 
 import math
+import os
 from typing import Sequence
 
 import torch
@@ -519,6 +520,42 @@ def batch_refit_twosided_scales(
             )
         results.append((q_i, s_i))
     return results
+
+
+def env_max_expert_batch() -> int | None:
+    """Optional ``FITQ_MAX_EXPERT_BATCH`` positive integer override for MoE expert batch size."""
+    raw = os.environ.get("FITQ_MAX_EXPERT_BATCH", "").strip()
+    if not raw:
+        return None
+    try:
+        v = int(raw)
+        return max(1, v) if v > 0 else None
+    except ValueError:
+        return None
+
+
+def is_unified_cuda(dev_obj: torch.device) -> bool:
+    """True when ``dev_obj`` is a unified-memory CUDA device (e.g. GB10 / Grace-Blackwell)."""
+    if dev_obj.type != "cuda":
+        return False
+    try:
+        from fitq.convert.runtime.compat import is_unified_memory_device
+        return bool(is_unified_memory_device(dev_obj))
+    except Exception:
+        return False
+
+
+def unified_safe_avail_bytes(dev_obj: torch.device, avail_bytes: int, total_bytes: int | None = None) -> int:
+    """Reserve OS / layer-weight / CPU-Cholesky headroom on unified-memory CUDA GPUs.
+
+    On discrete GPUs returns ``avail_bytes`` unchanged. On unified-memory GPUs reserves
+    ``max(24 GiB, 20% total)`` so unswappable CUDA allocations cannot trigger kernel OOM.
+    """
+    if not is_unified_cuda(dev_obj):
+        return max(0, int(avail_bytes))
+    tot = int(avail_bytes) if total_bytes is None else int(total_bytes)
+    reserve = max(24 << 30, int(0.20 * tot))
+    return max(0, int(avail_bytes) - reserve)
 
 
 def super_tap_limit(
