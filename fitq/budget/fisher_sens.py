@@ -956,7 +956,7 @@ def run_fisher_sensitivity(
         if u.layer is not None and int(u.layer) >= 0:
             units_by_layer[int(u.layer)].append(u)
 
-    ids_all, domains_all, _ch, _ex_i, _ex_d, _ex_idx, km_all, km_src, vm_all, _ex_vm = _load_calib_tokens_stratified_plan(
+    ids_all, domains_all, selected, _ex_i, _ex_d, _ex_idx, km_all, km_src, vm_all, _ex_vm = _load_calib_tokens_stratified_plan(
         text_path, max_rows=int(max_rows), max_tokens=max_tokens,
         route_rows=None, model_dir=model_path, return_kl_mask=True, return_valid_mask=True,
     )
@@ -982,9 +982,10 @@ def run_fisher_sensitivity(
                     manifest_distinct_sessions = int(_sv)
                     break
             _rdoc = _m_doc.get("row_doc_ids")
-            if isinstance(_rdoc, list) and len(_rdoc) >= B_all:
+            if isinstance(_rdoc, list) and len(_rdoc) > max(selected, default=-1):
                 row_session_ids_all = [
-                    (str(_rdoc[i]).strip() or f"row_{i}") for i in range(B_all)
+                    (str(_rdoc[src]).strip() or f"row_{i}") if _rdoc[src] is not None else f"row_{i}"
+                    for i, src in enumerate(selected)
                 ]
         except (OSError, json.JSONDecodeError):
             pass
