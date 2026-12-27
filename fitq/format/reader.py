@@ -208,6 +208,20 @@ def _check_entry(
 
 from fitq.format.verified import FRESH_S, verified_dir, identity, receipt as scan_receipt
 
+_PACKED_TABLE_CHUNK_VALUES = 1 << 19
+
+
+def _decode_packed_table_rows(name, e, code_params, raw, scale):
+    cc, L, kS, V, centre = code_params
+    d = e["shape"][1]
+    rows = scale.shape[0]
+    raw_u32 = raw.view("<u4")
+    if cc.pm.is_split:
+        states = split_rows_to_states(raw_u32, cc, rows, d, name)
+    else:
+        states = rows_to_states(raw_u32, L, kS, V, rows, d)
+    return dequant_packed(packed_row_qvalues(cc, states, d), centre, e["unit"], scale)
+
 
 def hash_threads() -> int:
     """Threads for payload hashing: HXFILE_HASH_THREADS, else min(8, available CPU count)."""
@@ -584,12 +598,33 @@ class HxFile:
 
     def table_values(self, name: str) -> torch.Tensor:
         """fp32 [R, d] values of a table (CPU, pure torch)."""
-        t = self.table(name)
-        if t["kind"] == "int8row":
-            return dequant_u8(t["data"], t["scale"], 128)
-        cc, _, _, _, centre_e = self.code_params(t)
-        q = packed_row_qvalues(cc, t["data"], t["shape"][1])
-        return dequant_packed(q, centre_e, t["unit"], t["scale"])
+        e = self.entry(name)
+        if e["kind"] not in TABLE_KINDS:
+            raise KeyError(f"{name!r} is a {e['kind']} tensor, not a table")
+        scale = self._fp16(name, "scale")
+        if e["kind"] == "int8row":
+            return dequant_u8(self.u8(name), scale, 128)
+
+        R, d = e["shape"]
+        params = self.code_params(e)
+        _, _, kS, V, _ = params
+        rb = 4 * row_words(d, V, kS)
+        mm, base = self._part_buf(name)
+        off, _ = self._part_loc(name, "streams")
+
+        def decode(a, b):
+            raw = np.frombuffer(mm, np.uint8, (b - a) * rb, base + off + a * rb).copy()
+            return _decode_packed_table_rows(name, e, params, raw, scale[a:b])
+
+        # Keep the int64 trellis states and code values bounded by a strip of rows.
+        step = max(1, _PACKED_TABLE_CHUNK_VALUES // d)
+        if R <= step:
+            return decode(0, R)
+        out = scale.new_empty((R, d), dtype=torch.float32)
+        for a in range(0, R, step):
+            b = min(a + step, R)
+            out[a:b] = decode(a, b)
+        return out
 
     def table_rows(self, name: str, idx) -> torch.Tensor:
         """fp32 [len(idx), d] values of selected rows of a table (CPU, pure torch)."""
@@ -613,13 +648,11 @@ class HxFile:
             rows = gather_mmap_rows_raw(mm, buf_base + off, R, rb_ex, ix.cpu().numpy())
             return torch.from_numpy(rows).view(_dtypes()[e["dtype"]]).reshape(-1, d).float()
         if e["kind"] in PACKED_ROW_KINDS:
-            cc, L_e, kS_e, V_e, centre_e = self.code_params(e)
+            params = self.code_params(e)
+            _, _, kS_e, V_e, _ = params
             rb = 4 * row_words(d, V_e, kS_e)
             part = "streams"
         else:
-            cc = None
-            L_e = kS_e = V_e = 0
-            centre_e = 0.0
             rb = d
             part = "u8"
         mm, buf_base = self._part_buf(name)
@@ -633,13 +666,7 @@ class HxFile:
         del sc
         if e["kind"] == "int8row":
             return dequant_u8(torch.from_numpy(raw), scale, 128)
-        raw_u32 = raw.reshape(-1).view("<u4")
-        st = (
-            split_rows_to_states(raw_u32, cc, len(n), d, name)
-            if cc.pm.is_split
-            else rows_to_states(raw_u32, L_e, kS_e, V_e, len(n), d)
-        )
-        return dequant_packed(packed_row_qvalues(cc, st, d), centre_e, e["unit"], scale)
+        return _decode_packed_table_rows(name, e, params, raw, scale)
 
     def packed(self, name: str) -> dict:
         """Raw stored fields of a ``packed`` or ``plain8`` matrix."""

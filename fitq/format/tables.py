@@ -845,12 +845,7 @@ def piece_split(x: torch.Tensor, d: int, per_value: float):
 
 
 def packed_row_qvalues(cc, states: torch.Tensor, d: int) -> torch.Tensor:
-    """u8 values q [R, d] (int64) of packedrow states [R, d / V] (CodeChoice.qbytes_cpu per piece: phase
-    = step index within the piece)."""
-    import torch
-    R = states.shape[0]
-    full, tail = piece_split(states, d, 1 / cc.V)
-    out = [cc.qbytes_cpu(full).reshape(R, -1)] if full.shape[1] else []
-    if tail.shape[1]:
-        out.append(cc.qbytes_cpu(tail).reshape(R, -1))
-    return torch.cat(out, 1)
+    """u8 values q [R, d] (int64) of packedrow states [R, d / V]."""
+    # Each full piece has 256 / V steps, a multiple of the four-phase period.
+    # Its successor starts at phase zero even when decoding the row at once.
+    return cc.qbytes_cpu(states).reshape(states.shape[0], d)

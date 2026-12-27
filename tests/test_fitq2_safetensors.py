@@ -15,6 +15,7 @@ import torch
 from safetensors import safe_open
 
 from fitq.format import header as fq_header
+from fitq.format import reader as fq_reader
 from fitq.format.codes import CodeChoice
 from fitq.format.container import (
     ALIGN_V2,
@@ -41,6 +42,7 @@ from fitq.format.container import (
     split_ring_words,
     split_rings_to_states,
 )
+from fitq.format.header import dequant_packed
 from fitq.format.safetensors_v2 import read_safetensors_header
 from fitq.format.tables import int8_rows
 from fitq.format.writer import encode_record
@@ -268,6 +270,48 @@ def _check_shard_alignment_and_safe_open(folder: Path, shard_files: list[str]) -
                 assert not seen_tiny, f"{sf}: large/quant tensor {k} placed after tiny odd tensor"
             else:
                 seen_tiny = True
+
+
+@pytest.mark.parametrize("code,width", [("fq1", 512), ("fq5p5", 320)])
+def test_full_packed_table_decodes_in_bounded_chunks(tmp_path, monkeypatch, code, width):
+    rows = 7
+    cc = CodeChoice(code, snapshot="2.0-dev")
+    tail = width - 256
+    states = torch.cat([
+        torch.cat([_det_states(code, 256, tag=f"full-{i}"), _det_states(code, tail, tag=f"tail-{i}")], dim=1)
+        for i in range(rows)
+    ])
+    scale = torch.linspace(0.05, 0.2, rows, dtype=torch.float16)
+    name = "model.language_model.embed_tokens.weight"
+    rec = TableRowsTensor(name, "packedrow", (rows, width), scale, states, cc.describe(), role="embed")
+    out = tmp_path / "model"
+    out.mkdir()
+    (out / "config.json").write_text("{}\n", encoding="utf-8")
+    writer = Writer(out, tmp_path / "spool", names=NAMES_01)
+    writer.add(rec)
+    writer.close(_meta_v2())
+
+    q = torch.cat([
+        cc.qbytes_cpu(states[:, :cc.nsteps]).reshape(rows, 256),
+        cc.qbytes_cpu(states[:, cc.nsteps:]).reshape(rows, tail),
+    ], dim=1)
+    expected = dequant_packed(q, cc.centre, cc.unit, scale).view(torch.int32)
+    with fitq_read(out) as f:
+        assert torch.equal(f.table_values(name).view(torch.int32), expected)
+        chunk_sizes = []
+        decode = fq_reader._decode_packed_table_rows
+
+        def tracked_decode(name, e, code_params, raw, scale):
+            chunk_sizes.append(len(scale))
+            return decode(name, e, code_params, raw, scale)
+
+        monkeypatch.setattr(fq_reader, "_decode_packed_table_rows", tracked_decode)
+        monkeypatch.setattr(fq_reader, "_PACKED_TABLE_CHUNK_VALUES", 3 * width)
+        assert torch.equal(f.weight(name).view(torch.int32), expected)
+        assert chunk_sizes == [3, 3, 1]
+        idx = [6, 0, 3, 6]
+        assert torch.equal(f.table_rows(name, idx).view(torch.int32), expected[idx])
+        assert torch.equal(f.table(name)["data"], states)
 
 
 def test_safetensors_safe_open_alignment_and_config_single_and_sharded(tmp_path: Path):
