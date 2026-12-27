@@ -474,12 +474,20 @@ class ChunkAheadPrefetcher:
                 self._stream = torch.cuda.Stream(device=self.dev)
 
     def can_fit(self, est_bytes: int) -> bool:
-        """True when ``est_bytes`` fits comfortably inside ``45%`` of live available VRAM."""
+        """True when ``est_bytes`` fits comfortably inside ``45%`` of live available VRAM
+        (reserving >= 32 GiB free / 24 GiB OS headroom on unified-memory GPUs)."""
         if not self.enabled or self._pool is None:
             return False
         if self.dev.type != "cuda":
             return True
         avail_b = int(_cuda_avail_bytes(self.dev))
+        try:
+            from fitq.convert.runtime.compat import is_unified_memory_device
+            is_uni = bool(is_unified_memory_device(self.dev))
+        except Exception:
+            is_uni = False
+        if is_uni:
+            return avail_b >= (32 << 30) and int(est_bytes) <= int(0.45 * max(0, avail_b - (24 << 30)))
         return avail_b >= (4 << 30) and int(est_bytes) <= int(0.45 * avail_b)
 
     def submit(self, key: Any, fn: Callable[[], Any], *, est_bytes: int = 0) -> bool:

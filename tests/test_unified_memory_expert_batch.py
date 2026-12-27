@@ -78,3 +78,13 @@ def test_chunk_ahead_prefetcher_defaults_off_on_unified_memory(monkeypatch):
     pf_on = expert_post_fast.ChunkAheadPrefetcher("cpu", enabled=True)
     assert pf_on.enabled is True
     pf_on.close()
+
+    # On UMA CUDA, explicit FITQ_CHUNK_PREFETCH=1 still enforces a 32 GiB free floor and 24 GiB OS reserve
+    pf_uma = expert_post_fast.ChunkAheadPrefetcher("cuda:0", enabled=True)
+    assert pf_uma.enabled is True
+    monkeypatch.setattr(expert_post_fast, "_cuda_avail_bytes", lambda _d: 60 << 30)
+    assert pf_uma.can_fit(10 << 30) is True
+    assert pf_uma.can_fit(20 << 30) is False  # exceeds 0.45 * (60 - 24) = 16.2 GiB
+    monkeypatch.setattr(expert_post_fast, "_cuda_avail_bytes", lambda _d: 28 << 30)
+    assert pf_uma.can_fit(4 << 30) is False  # below 32 GiB free floor
+    pf_uma.close()
