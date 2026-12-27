@@ -1003,6 +1003,7 @@ def run_fisher_sensitivity(
 
     from fitq.budget.sens_fast import (
         align_chunk_and_fwd_bs,
+        fisher_forward, fisher_forward_groups,
         choose_fisher_bwd_bs,
         choose_fisher_shard_block,
         choose_offload_expert_chunk,
@@ -1038,7 +1039,8 @@ def run_fisher_sensitivity(
 
     scored_next, vm_full = compute_next_token_masks(B, S, kl_mask=km, valid_mask=vm)
     row_scored_tokens = scored_next.sum(dim=1).cpu().numpy().astype(np.float64)
-    row_lens = [max(1, int(vm_full[r].sum().item())) for r in range(B)]
+    from fitq.convert.runtime.streamio import compute_valid_seq_lens
+    row_lens = [max(1, n) for n in (compute_valid_seq_lens(vm_full, S) or [S] * B)]
 
     # Per-unit signed coherent accumulators [P, B] (summed across loop visits BEFORE squaring!)
     a_unit_by_spec: dict[str, dict[str, np.ndarray]] = {
@@ -1224,6 +1226,9 @@ def run_fisher_sensitivity(
                 split_meta=(shard_meta if sh_here < sh_num else None),
                 content_meta=run_id,
             )
+            from fitq.convert.length_batches import trim_enabled
+            if vm is not None and trim_enabled() and fwd_bs > 1:
+                ckpt_sig["length_grouped_forward"] = fwd_bs
             done_rows = 0
             if ckpt_on:
                 resumed_ckpt = _load_chunk_ckpt(
@@ -1309,6 +1314,7 @@ def run_fisher_sensitivity(
                     hout_acc.begin_chunk(c0, c1, B, sched)
                 Bc = c1 - c0
                 Sc = max(row_lens[c0:c1])
+                groups = fisher_forward_groups(row_lens[c0:c1], fwd_bs, dev)
                 c_ids = ids[c0:c1, :Sc].contiguous()
                 c_scored = scored_next[c0:c1, : max(1, Sc - 1)].contiguous()
                 c_vm = vm_full[c0:c1, :Sc].contiguous()
@@ -1347,26 +1353,15 @@ def run_fisher_sensitivity(
                                 xb_f = arch.history_pack(app_idx, {j: hist_cpu[j].to(dev, dtype) for j in need})
                             else:
                                 xb_f = h_cur
-                            out_parts: list[torch.Tensor] = []
-                            for i in range(0, Bc, fwd_bs):
-                                j = min(Bc, i + fwd_bs)
-                                Si = max(row_lens[c0 + i : c0 + j])
-                                yi = run_app(arch, lmod, l_i, xb_f[i:j, :Si], c_ids[i:j, :Si], app_idx, is_looped)
-                                if Si < Sc:
-                                    pad_y = torch.zeros(
-                                        (j - i, Sc, *yi.shape[2:]), dtype=yi.dtype, device=yi.device
-                                    )
-                                    pad_y[:, :Si] = yi
-                                    yi = pad_y
-                                    del pad_y
-                                out_parts.append(yi)
-                                del yi
-                            yb_f = out_parts[0] if len(out_parts) == 1 else torch.cat(out_parts, dim=0)
+                            yb_f = fisher_forward(
+                                xb_f, c_ids, groups,
+                                lambda x, tok: run_app(arch, lmod, l_i, x, tok, app_idx, is_looped),
+                            )
                             if compact_history:
                                 hist_cpu[app_idx + 1] = arch.history_out(yb_f).detach().cpu()
                             h_cur = yb_f
                             release_layer_mod(arch, lmod)
-                            del lmod, xb_f, out_parts, yb_f
+                            del lmod, xb_f, yb_f
                     h_last = h_cur.detach()
                     del h_cur
                 t_fwd_end = time.monotonic()

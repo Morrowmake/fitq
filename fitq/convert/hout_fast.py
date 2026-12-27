@@ -21,7 +21,48 @@ def hout_batch_rows() -> int:
         return 1
 
 
-def run_batched_hout_fwd(src_iter, ids: torch.Tensor, r0: int, batch_rows: int, run_fn, done_fn, guard_fn) -> None:
+def group_hout_rows(ids, mask, kl, scales, posw, *, batch_rows, chunk_rows, spans,
+                    eligible, state, resuming):
+    """Bind physical chunk layout before reusing any partial activations or gradients."""
+    from fitq.convert.hout_plan import HoutError
+    from fitq.convert.length_batches import length_order, trim_enabled
+
+    n = len(ids)
+    layout = {}
+    if eligible and mask is not None and trim_enabled():
+        if spans is None:
+            spans = [(i, min(i + chunk_rows, n)) for i in range(0, n, chunk_rows)]
+        order = length_order(mask, batch_rows, spans)
+        layout = dict(batch_rows=batch_rows, order=order)
+    if resuming and state.get("row_layout", {}) != layout:
+        hint = "restore FITQ_HOUT_BATCH_ROWS and FITQ_TRIM_PAD" if state.get("row_layout") else "set FITQ_TRIM_PAD=0"
+        raise HoutError(f"H_out row layout changed since checkpoint. Please {hint} or restart")
+    state["row_layout"] = layout
+    if not layout:
+        return ids, mask, kl, scales, posw, range(n), None
+    if order is None:
+        return ids, mask, kl, scales, posw, range(n), mask
+    if posw is not None:
+        posw = dict(posw, sqrt=posw["sqrt"][order])
+    if kl is not None:
+        kl = kl[order]
+    if scales is not None:
+        scales = scales[order]
+    vm = mask[order]
+    return ids[order], vm, kl, scales, posw, order, vm
+
+
+def _trimmed_layer(run, x, ids, vm):
+    if vm is None:
+        return run(x, ids)
+    from fitq.convert.capture_accel import compute_trimmed_seq_len, pad_trimmed_output
+
+    s = compute_trimmed_seq_len(vm, ids.shape[1])
+    y = run(x[:, :s].contiguous(), ids[:, :s].contiguous())
+    return pad_trimmed_output(y, ids.shape[1])
+
+
+def run_batched_hout_fwd(src_iter, ids: torch.Tensor, r0: int, batch_rows: int, run_fn, done_fn, guard_fn, *, mask=None) -> None:
     """Batch ``batch_rows`` consecutive H_out forward rows into one ``arch.run_layer`` call."""
     buf_i: list[int] = []
     buf_x: list[torch.Tensor] = []
@@ -33,7 +74,8 @@ def run_batched_hout_fwd(src_iter, ids: torch.Tensor, r0: int, batch_rows: int, 
         i0, i1 = buf_i[0], buf_i[-1] + 1
         x_b = buf_x[0] if len(buf_x) == 1 else torch.cat(buf_x, dim=0)
         with torch.no_grad():
-            y_b = run_fn(x_b, ids[r0 + i0 : r0 + i1])
+            rows = slice(r0 + i0, r0 + i1)
+            y_b = _trimmed_layer(run_fn, x_b, ids[rows], mask[rows] if mask is not None else None)
         for k, idx in enumerate(buf_i):
             done_fn(idx, y_b[k : k + 1])
         buf_i.clear()
@@ -49,12 +91,21 @@ def run_batched_hout_fwd(src_iter, ids: torch.Tensor, r0: int, batch_rows: int, 
 
 def run_batched_hout_bwd(
     pair_iter, ids: torch.Tensor, r0: int, batch_rows: int,
-    arch, layer, l0: int, app_kw: dict, cap, fins, write_gout, record_fins: bool, guard_fn,
+    arch, layer, l0: int, app_kw: dict, cap, fins, write_gout, record_fins: bool, guard_fn, *, mask=None,
 ) -> None:
     """Batch ``batch_rows`` consecutive H_out backward rows into one forward+backward pass (experts='off')."""
     buf_i: list[int] = []
     buf_x: list[torch.Tensor] = []
     buf_g: list[torch.Tensor] = []
+
+    def _replay(x, rows):
+        def run(x_b, ids_b):
+            # Hook masks are chunk-local. Index both axes when dropping a padded suffix.
+            cap.set_row(rows if ids_b.shape[1] == ids.shape[1] else (rows, slice(None, ids_b.shape[1])))
+            return arch.run_layer(layer, l0, x_b, ids_b, **app_kw)
+
+        with torch.enable_grad():
+            return _trimmed_layer(run, x, ids[r0:][rows], mask[r0:][rows] if mask is not None else None)
 
     def _flush():
         if not buf_i:
@@ -76,9 +127,7 @@ def run_batched_hout_bwd(
             i0, i1 = buf_i[0], buf_i[-1] + 1
             x_b = (buf_x[0] if len(buf_x) == 1 else torch.cat(buf_x, dim=0)).detach().requires_grad_(True)
             g_b = buf_g[0] if len(buf_g) == 1 else torch.cat(buf_g, dim=0)
-            cap.set_row(slice(i0, i1))
-            with torch.enable_grad():
-                y_b = arch.run_layer(layer, l0, x_b, ids[r0 + i0 : r0 + i1], **app_kw)
+            y_b = _replay(x_b, slice(i0, i1))
             y_b.backward(g_b)
             gx = x_b.grad
             for k, idx in enumerate(buf_i):
@@ -92,10 +141,7 @@ def run_batched_hout_bwd(
             x_b = (buf_x[act_pos[0]] if len(act_pos) == 1 else torch.cat([buf_x[k] for k in act_pos], dim=0)).detach().requires_grad_(True)
             g_b = buf_g[act_pos[0]] if len(act_pos) == 1 else torch.cat([buf_g[k] for k in act_pos], dim=0)
             act_rows = [buf_i[k] for k in act_pos]
-            ids_act = ids[[r0 + idx for idx in act_rows]]
-            cap.set_row(act_rows)
-            with torch.enable_grad():
-                y_b = arch.run_layer(layer, l0, x_b, ids_act, **app_kw)
+            y_b = _replay(x_b, act_rows)
             y_b.backward(g_b)
             gx = x_b.grad
             gx_map = {act_pos[j]: gx[j : j + 1] for j in range(len(act_pos))}

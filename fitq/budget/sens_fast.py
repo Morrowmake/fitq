@@ -699,3 +699,41 @@ def populate_deferred_expert_standins(
             dst_dev = target_dev if target_dev is not None else q_t.device
             entry[sp_k] = q_t if (q_t.dtype == ex_W.dtype and q_t.device == dst_dev) else q_t.to(device=dst_dev, dtype=ex_W.dtype)
         del ex_qs
+
+
+def fisher_forward_groups(lengths, batch_rows, dev):
+    """Split a skewed forward batch without changing shard membership or backward batches.
+
+    A second launch and gathers are worthwhile candidates only for substantial padding.
+    Choose the cut removing the most slots, requiring at least 25% and a 64-token gap.
+    """
+    from fitq.convert.length_batches import trim_enabled
+
+    groups = []
+    enabled = trim_enabled()
+    for i in range(0, len(lengths), batch_rows):
+        j = min(i + batch_rows, len(lengths))
+        width = max(lengths[i:j])
+        if enabled and width - min(lengths[i:j]) >= 64:
+            rows = sorted(range(i, j), key=lengths.__getitem__)
+            saved, cut = max((k * (width - lengths[rows[k - 1]]), k) for k in range(1, len(rows)))
+            if 4 * saved >= (j - i) * width:
+                for part in (rows[:cut], rows[cut:]):
+                    idx = torch.tensor(part, dtype=torch.long)
+                    groups.append((idx, idx.to(dev), lengths[part[-1]]))
+                continue
+        groups.append((slice(i, j), slice(i, j), width))
+    return groups
+
+
+def fisher_forward(x, ids, groups, run):
+    """Return chunk-width states in logical order for history, probes, spill and backward replay."""
+    if len(groups) == 1:
+        return run(x, ids)
+    out = None
+    for rows, device_rows, width in groups:
+        y = run(x[device_rows, :width], ids[rows, :width])
+        if out is None:
+            out = y.new_zeros((*ids.shape, *y.shape[2:]))
+        out[device_rows, :width] = y
+    return out

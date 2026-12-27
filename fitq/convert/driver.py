@@ -508,15 +508,15 @@ def main(argv=None):
                       **({"capture_shards": a.capture_shards}   # --capture-shards K > 1 only: fitq.convert.runtime.capshard
                          if a.capture_shards > 1 else {}),
                       torch=torch.__version__, transformers=__import__("transformers").__version__)
-    # --record-to / --round-from: the inputs that determine a layer's recording (the forward of the ORIGINAL model over
-    # the text and pool rows, the pool's top-up rule, the position weights); equal in the recording and every run that
-    # rounds from it. A run rounding from a recording carries its identity in the signature.
+    # --record-to / --round-from must agree on the capture inputs and row layout.
     rec_inputs = json.loads(json.dumps(dict(
         model=model_id, model_files=model_files, text=pathfree(text), coverage=pathfree(cov), calib_n=calib_n,
         precision=precision, dtype=str(arch.dtype), torch=torch.__version__,
         transformers=__import__("transformers").__version__,
         recipe={k: rec.get(k) for k in ("calib_bs", "moe_cover_cap", "moe_cover_n")},
         position_weights=rec.get("deviations", {}).get("position_weights")), default=str))
+    from fitq.convert.length_batches import capture_base
+    capture_ids, capture_vm = capture_base(base, base_vm, a, sig_inputs, rec_inputs)
     if (a.record_to or a.round_from) and up_on:
         raise SystemExit("--record-to / --round-from: the correction (--upstream-lambda / --upstream-rho) needs each "
                          "layer's rounded dense part during the forward; record with it off")
@@ -819,13 +819,13 @@ def main(argv=None):
             if not a.worker:
                 save_state()
         check_placement(tdir, roots)
-        streams = {"base": Stream(roots, "base", base, arch.W, arch.dtype, valid_mask=base_vm)}
+        streams = {"base": Stream(roots, "base", capture_ids, arch.W, arch.dtype, valid_mask=capture_vm)}
         if long_ids is not None:
             streams["long"] = Stream(roots, "long", long_ids, arch.W, arch.dtype, valid_mask=long_vm)
         if pool.shape[0]:
             streams["pool"] = Stream(roots, "pool", pool, arch.W, arch.dtype, valid_mask=pool_vm)
         if up_on:   # the compressed model's hidden states of the base rows (fitq.convert.capture.UpstreamTap)
-            streams["comp"] = Stream(roots, "comp", base, arch.W, arch.dtype, valid_mask=base_vm)
+            streams["comp"] = Stream(roots, "comp", capture_ids, arch.W, arch.dtype, valid_mask=capture_vm)
         if state.get("carry_storage"):
             for stream in streams.values():
                 carry.configure(stream, arch, sig)
@@ -1308,7 +1308,8 @@ def main(argv=None):
     def coverage_file(l: int, per_call: list, ai: int | None = None) -> None:
         per = torch.stack(per_call)
         (work / "coverage").mkdir(exist_ok=True)
-        atomic_torch_save({"rows_per_call": a.calib_bs, "tokens_per_row": S, "counts": per},
+        atomic_torch_save({"rows_per_call": a.calib_bs, "tokens_per_row": S, "counts": per,
+                           **({"base_row_order": sig_inputs["base_row_order"]} if "base_row_order" in sig_inputs else {})},
                           work / "coverage" / (f"L{l:03d}.a{ai:03d}.pt" if ai is not None else f"L{l:03d}.pt"))
         n = per.sum(0)
         log(f"  layer {l}: base rows route {int(n.sum())} expert-tokens; per expert min {int(n.min())} "

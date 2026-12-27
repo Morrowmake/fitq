@@ -32,6 +32,7 @@ import torch.nn.functional as F
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.hout_fast import (
     ScatterSeqSum as _ScatterSeqSum,
+    group_hout_rows, hout_batch_rows, run_batched_hout_fwd, run_batched_hout_bwd,
     gather_seq_sum as _gather_seq_sum,
     load_verified_torch as _load_verified_torch_checked,
     pack_sym_triu_fast,
@@ -611,7 +612,7 @@ class _Capture:
                 out.register_hook(self._bwd(name, row_i))
         return f
 
-    def _bwd(self, name, row_i: int | None = None):
+    def _bwd(self, name, row_i=None):
         def h(g):
             g2 = g.reshape(-1, g.shape[-1])
             if self.row_masks is not None and row_i is not None:
@@ -637,7 +638,7 @@ class _Capture:
             _gram_add(acc, g2, self.sums)
         return h
 
-    def set_row(self, i: int) -> None:
+    def set_row(self, i: int | slice | list[int] | tuple) -> None:
         """The row whose forward runs next on the calling thread (keys its expert tap and MoE output gradient)."""
         self._row.i = i
 
@@ -1034,6 +1035,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     if st.setdefault("segment", segment) != segment:
         log(f"hout: {work} runs in segments of {st['segment']} layers (asked {segment}): it resumes with its own")
     SEG = st["segment"]
+    hb = hout_batch_rows()
+    ids, valid_mask, kl_scale, domain_scales, posw, logical, trim_mask = group_hout_rows(
+        ids, valid_mask, kl_scale, domain_scales, posw, batch_rows=hb, chunk_rows=C, spans=_sr_spans,
+        eligible=SEG == 1 and not compact_history and row_threads == 1, state=st, resuming=st_p.exists())
     if SEG > 1 and nchunks > 1:
         raise HoutError(f"--segment {SEG} with row chunks ({nchunks} chunks of {C} rows): segments are one pass only")
     if SEG > 1 and compact_history:
@@ -1279,12 +1284,13 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             dst.put(i, arch.history_out(y) if compact_history else y)
 
         r0, n = span()
-        from fitq.convert.hout_fast import hout_batch_rows, run_batched_hout_fwd
         from fitq.convert.hout_rows import run_windowed, window_size
         with torch.no_grad(), arch.ple_cache(seq, ids[r0:r0 + n]):
             width = window_size(arch, lay[seq[0]], ids.shape[1]) if not is_seg and not looped and row_threads == 1 and n > 1 else 1
-            if (hb := hout_batch_rows()) > 1 and not is_seg and not compact_history and row_threads == 1:
-                run_batched_hout_fwd(inputs(src, a), ids, r0, hb, lambda xb, ib: arch.run_layer(lay[seq[0]], seq[0], xb, ib, **app_kw(a)), done, lambda: row_guard(f"forward {tag}"))
+            if (hb > 1 or (trim_mask is not None and width == 1)) and not is_seg and not compact_history and row_threads == 1:
+                run_batched_hout_fwd(inputs(src, a), ids, r0, hb,
+                                     lambda xb, ib: arch.run_layer(lay[seq[0]], seq[0], xb, ib, **app_kw(a)),
+                                     done, lambda: row_guard(f"forward {tag}"), mask=trim_mask)
             elif width > 1:
                 run_windowed(arch, lay[seq[0]], seq[0], inputs(src, a), ids[r0:r0+n], width, done, lambda: row_guard(f"forward {tag}"))
             else:
@@ -1444,14 +1450,14 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     cap0.row_done(i)
                     r.clear()
 
-                from fitq.convert.hout_fast import hout_batch_rows, run_batched_hout_bwd
                 from fitq.convert.hout_rows import run_replay, window_size
                 with arch.ple_cache([l0], ids[r0:r0 + n]):
                     items = zip(inputs(src, top), gin.rows(dev))
                     check = lambda: row_guard(f"backward {ltag}")
                     width = window_size(arch, layer0, S, capture=cap0) if not looped and row_threads == 1 and n > 1 else 1
-                    if (hb := hout_batch_rows()) > 1 and experts == "off" and row_threads == 1 and cap0.ex is None:
-                        run_batched_hout_bwd(items, ids, r0, hb, arch, layer0, l0, app_kw(top), cap0, fins[l0], write_gout, record_fins, check)
+                    if (hb > 1 or (trim_mask is not None and width == 1)) and experts == "off" and row_threads == 1 and cap0.ex is None:
+                        run_batched_hout_bwd(items, ids, r0, hb, arch, layer0, l0, app_kw(top), cap0,
+                                             fins[l0], write_gout, record_fins, check, mask=trim_mask)
                     elif width > 1:
                         run_replay(arch, layer0, l0, items, ids[r0:r0+n], width, cap0, _one_back, _one_done, check)
                     else:
@@ -1643,7 +1649,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     logits = arch.logits(arch.run_mtp(m, x, ids[r0 + i:r0 + i + 1]), W)[0]
                 row_vm = mtp_masks[i] if mtp_masks is not None else None
                 mtp_sc = _mtp_row_scale(r0 + i, int(logits.shape[0]))
-                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD,
+                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + logical[r0 + i] + MTP_SEED_ADD,
                                            mtp_sc, valid_mask=row_vm)
             else:
                 x = h.detach().requires_grad_(True)
@@ -1654,16 +1660,13 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     row_sc = kl_scale[r0 + i] if row_sc is None else (row_sc * kl_scale[r0 + i])
                 if domain_scales is not None:
                     d_sc = float(domain_scales[r0 + i].item())
-                    if row_sc is None:
-                        row_sc = torch.full((S,), d_sc, dtype=torch.float32)
-                    else:
-                        row_sc = row_sc * d_sc
+                    row_sc = torch.full((S,), d_sc, dtype=torch.float32) if row_sc is None else row_sc * d_sc
                 row_vm = valid_mask[r0 + i] if valid_mask is not None else None
-                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i, row_sc,
+                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + logical[r0 + i], row_sc,
                                            valid_mask=row_vm)
             ce += c_val
             logits.backward(grad)
-            fin.add(r0 + i, x.grad)
+            fin.add(logical[r0 + i], x.grad)
             if is_mtp:
                 cap.row_done(i)
             else:
@@ -1688,7 +1691,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                         logits = arch.logits(arch.run_mtp(m, x, ids[r0 + i:r0 + i + 1]), W)[0]
                     row_vm = mtp_masks[i] if mtp_masks is not None else None
                     mtp_sc = _mtp_row_scale(r0 + i, int(logits.shape[0]))
-                    grad, _ = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD,
+                    grad, _ = sampled_grad(logits, seed * SEED_MUL + row0 + logical[r0 + i] + MTP_SEED_ADD,
                                            mtp_sc, valid_mask=row_vm)
                     logits.backward(grad)
                     del h, x, logits, grad

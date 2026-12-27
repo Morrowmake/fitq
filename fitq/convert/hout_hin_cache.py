@@ -217,6 +217,7 @@ class DenseHinEmitter:
             valid_mask=self.valid_mask,
             text_id=text_id,
         )
+        self._row_order = None
         self._orig_run_layer = None
         self._active_hooks: dict[int, HessianHooks] = {}
         self._active_layer_id: dict[int, int] = {}
@@ -269,6 +270,7 @@ class DenseHinEmitter:
             return "fwd", 0
         try:
             st = json.loads(sp.read_text(encoding="utf-8"))
+            self._row_order = st.get("row_layout", {}).get("order")
             return str(st.get("phase", "fwd")), int(st.get("chunk", 0))
         except Exception:
             return "fwd", 0
@@ -370,13 +372,18 @@ class DenseHinEmitter:
             self._active_hooks.pop(l, None)
             return self._orig_run_layer(layer, l, x, row_ids, *args, **kw)
         if self.valid_mask is not None:
-            expect_ids = self.ids_cpu[r0 + seen_r : r0 + seen_r + bs]
+            rows = slice(r0 + seen_r, r0 + seen_r + bs)
+            if self._row_order is not None:
+                rows = self._row_order[rows]
+            width = int(row_ids.shape[1])
+            expect_ids = self.ids_cpu[rows, :width]
             got_ids = row_ids.detach().to(device="cpu")
-            if expect_ids.shape != got_ids.shape or not torch.equal(expect_ids, got_ids):
+            if (expect_ids.shape != got_ids.shape or not torch.equal(expect_ids, got_ids)
+                    or self.valid_mask[rows, width:].any()):
                 raise HinCacheError(
                     f"L{l:03d}: hout forward row_ids misaligned at chunk {chunk} offset {seen_r}; refusing H_in cache"
                 )
-            hooks.valid_mask = self.valid_mask[r0 + seen_r : r0 + seen_r + bs]
+            hooks.valid_mask = self.valid_mask[rows, :width]
         else:
             hooks.valid_mask = None
         hooks.reset_call()
