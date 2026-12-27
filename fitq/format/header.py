@@ -984,7 +984,12 @@ def dequant_packed(q: torch.Tensor, centre: float, unit: float, s_row: torch.Ten
 
 def dequant_u8(u8: torch.Tensor, scale: torch.Tensor, centre: int = 128) -> torch.Tensor:
     """fp32(scale) * fp32(u - centre) (plain8 and int8row tables)."""
-    return scale.float()[:, None] * (u8.long() - centre).float()
+    if u8.dtype == torch.uint8 and type(centre) is int and 0 <= centre <= 255:
+        # Byte values and their differences from a byte-sized centre are exact in FP32.
+        centred = u8.float().sub_(centre)
+    else:
+        centred = (u8.long() - centre).float()
+    return scale.float()[:, None] * centred
 
 
 def rht_from_signs(n: int, block: int, neg: torch.Tensor | None, device) -> RHT:
