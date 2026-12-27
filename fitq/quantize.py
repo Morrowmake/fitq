@@ -598,7 +598,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if a.width_map is not None and not Path(a.width_map).is_file():
         raise QuantizeError(f"--width-map {a.width_map}: file not found")
     if a.hout is not None and not Path(a.hout).is_dir():
-        raise QuantizeError(f"--hout {a.hout}: directory not found")
+        from fitq.stats_repo import is_hf_stats_repo_spec
+
+        if not is_hf_stats_repo_spec(a.hout):
+            raise QuantizeError(f"--hout {a.hout}: directory not found")
 
     raw_device = str(getattr(a, "device", "auto") or "auto").strip().lower()
     raw_gpus = getattr(a, "gpus", "auto")
@@ -1076,7 +1079,36 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         })
 
     # Sensitivity (1-bwd Fisher with default-ON fused H_out, or looped fast hybrid) + optional personal-calibration
-    hout_dir = Path(a.hout) if a.hout else (work_dir / "hout")
+    if a.hout:
+        from fitq.stats_repo import (
+            StatsRepoError,
+            is_hf_stats_repo_spec,
+            is_stats_repo_dir,
+            parse_hf_stats_repo_spec,
+            resolve_stats_repo_hout,
+        )
+
+        if is_stats_repo_dir(a.hout):
+            try:
+                hout_dir = resolve_stats_repo_hout(a.hout, model_dir=model_dir)
+            except StatsRepoError as e:
+                raise QuantizeError(str(e)) from None
+        elif is_hf_stats_repo_spec(a.hout):
+            try:
+                parse_hf_stats_repo_spec(a.hout, error_cls=StatsRepoError)
+            except StatsRepoError as e:
+                raise QuantizeError(str(e)) from None
+            if a.dry_run:
+                hout_dir = Path(a.hout)
+            else:
+                try:
+                    hout_dir = resolve_stats_repo_hout(a.hout, model_dir=model_dir)
+                except StatsRepoError as e:
+                    raise QuantizeError(str(e)) from None
+        else:
+            hout_dir = Path(a.hout)
+    else:
+        hout_dir = work_dir / "hout"
     uses_fused_personal_hout = bool(uses_fused_hout and opts.get("personalize"))
     emit_hout_gen = (work_dir / "hout_general") if uses_fused_personal_hout else (hout_dir if uses_fused_hout else None)
     emit_hout_pers = (work_dir / "hout_personal") if uses_fused_personal_hout else None
@@ -2032,7 +2064,12 @@ def main(argv: list[str] | None = None) -> int:
             for _cat, src in text_ingest.parse_text_specs(raw_t):
                 if not text_ingest.is_hf_dataset_spec(src):
                     protected_inputs.append(src)
-        protected_inputs.extend(p for p in (a.hout, a.sensitivity, a.width_map, getattr(a, "personalize", None)) if p)
+        from fitq.stats_repo import is_hf_stats_repo_spec
+
+        protected_inputs.extend(
+            p for p in (a.hout, a.sensitivity, a.width_map, getattr(a, "personalize", None))
+            if p and not is_hf_stats_repo_spec(p)
+        )
         protected_inputs.extend(e["out"] for e in (plan.get("also_out") or ()))
         if a.coverage and a.coverage not in ("none", "auto") and Path(a.coverage).exists():
             protected_inputs.append(a.coverage)

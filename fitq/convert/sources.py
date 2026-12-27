@@ -366,6 +366,7 @@ class HoutSource:
         self.root, self.legacy = Path(root), legacy
         self.read: dict[str, str] = {}
         self.manifest = None
+        self.is_safetensors: bool = False
         self._cached_layer: tuple[int, dict] | None = None
         self._cached_unpacked: tuple[int, dict] | None = None
         self._pf_pool: ThreadPoolExecutor | None = None
@@ -373,10 +374,21 @@ class HoutSource:
         if not self.root.is_dir():
             raise InputError(f"output statistics directory {self.root} does not exist")
         if not legacy:
+            if (self.root / "meta" / "recipe.json").is_file() and not (self.root / "manifest.json").is_file():
+                from fitq.stats_repo import StatsRepoError, verify_stats_repo
+
+                try:
+                    sres = verify_stats_repo(self.root, require_hout=True, verify_prepared=False)
+                except StatsRepoError as exc:
+                    raise InputError(str(exc)) from None
+                self.root = Path(sres["hout_dir"])
             mp = self.root / "manifest.json"
             if not mp.exists():
                 raise InputError(f"{self.root}: no manifest.json (not an fitq.convert.hout directory)")
             self.manifest = json.loads(mp.read_text())
+            self.is_safetensors = bool(
+                isinstance(self.manifest, dict) and self.manifest.get("format") == "fitq-hout-safetensors/1"
+            )
             if expect is not None:
                 estimator = self.manifest.get("estimator")
                 is_fh = estimator == "fisher_hutchinson"
@@ -432,24 +444,43 @@ class HoutSource:
                         raise InputError(f"{self.root}: output statistics were made with {have} label draw(s) per "
                                          f"position, this conversion requires 1-draw Fisher statistics")
 
+    def layer_filename(self, l: int) -> str:
+        li = int(l)
+        return f"layer-{li:03d}.safetensors" if self.is_safetensors else f"layer{li:03d}.pt"
+
+    def mtp_filename(self) -> str:
+        return "mtp.safetensors" if self.is_safetensors else "mtp.pt"
+
+    def has_layer_file(self, l: int) -> bool:
+        return (self.root / self.layer_filename(l)).is_file()
+
+    def _manifest_file_sha(self, name: str) -> str | None:
+        if self.manifest is None:
+            return None
+        rec = (self.manifest.get("files") or {}).get(name)
+        if isinstance(rec, dict):
+            return str(rec["sha256"]) if rec.get("sha256") else None
+        return str(rec) if isinstance(rec, str) else None
+
     def note(self, l: int, *, prior_files_read: dict[str, str] | None = None, allow_pruned: bool = False) -> None:
         """layer l's statistics file recorded as read (sha256 checked against the manifest) without loading it: a
         resumed conversion whose layer l was rounded and written by an earlier job that stopped before its state save
         (fitq.convert.driver quantise_layer skips the layer) records the same files_read as an uninterrupted one.
         When allow_pruned is True (internal hout pruned after L###.pt was committed and state saved), a missing file
         is accepted ONLY if its sha256 is already recorded in prior_files_read and matches the manifest."""
-        name = f"layer{l:03d}.pt"
+        name = self.layer_filename(l)
         p = self.root / name
+        want_sha = self._manifest_file_sha(name)
         if not p.exists():
             if allow_pruned and prior_files_read and name in prior_files_read:
                 sha = prior_files_read[name]
-                if self.manifest is not None and self.manifest["files"].get(name) != sha:
+                if self.manifest is not None and want_sha != sha:
                     raise InputError(f"{p}: recorded sha256 differs from the manifest")
                 self.read[name] = sha
                 return
             raise InputError(f"no output statistics for layer {l}: {p} missing")
         sha = file_sha256(p)
-        if self.manifest is not None and self.manifest["files"].get(p.name) != sha:
+        if self.manifest is not None and want_sha != sha:
             raise InputError(f"{p}: sha256 differs from the manifest")
         self.read[p.name] = sha
 
@@ -472,20 +503,21 @@ class HoutSource:
         prior = prior_files_read or {}
         for l in required_layers:
             li = int(l)
-            name = f"layer{li:03d}.pt"
+            name = self.layer_filename(li)
             p = self.root / name
             if p.is_file():
                 continue
             if li in assembled_layers and allow_pruned_assembled and name in prior:
-                if self.manifest is not None and self.manifest["files"].get(name) != prior[name]:
+                if self.manifest is not None and self._manifest_file_sha(name) != prior[name]:
                     raise InputError(f"{p}: recorded sha256 differs from the manifest")
                 continue
             raise InputError(f"no output statistics for layer {li}: {p} missing (no one-sided fallback)")
         if need_mtp:
-            p = self.root / "mtp.pt"
+            mname = self.mtp_filename()
+            p = self.root / mname
             if not p.is_file():
-                if mtp_assembled and allow_pruned_assembled and "mtp.pt" in prior:
-                    if self.manifest is not None and self.manifest["files"].get("mtp.pt") != prior["mtp.pt"]:
+                if mtp_assembled and allow_pruned_assembled and mname in prior:
+                    if self.manifest is not None and self._manifest_file_sha(mname) != prior[mname]:
                         raise InputError(f"{p}: recorded sha256 differs from the manifest")
                 else:
                     raise InputError(f"no output statistics for the MTP block: {p} missing")
@@ -499,14 +531,33 @@ class HoutSource:
             return True
         return int(file_bytes) <= max(0, int(avail) // 8)
 
-    def _load_and_verify_file(self, li: int, *, unpack_dense: bool = False) -> tuple[str, int, dict, dict | None]:
-        p = self.root / f"layer{li:03d}.pt"
+    def _load_and_verify_file(self, li: int, *, unpack_dense: bool = False) -> tuple[str, int, dict | None, dict | None]:
+        name = self.layer_filename(li)
+        p = self.root / name
         if not p.exists():
             raise InputError(f"no output statistics for layer {li}: {p} missing (no one-sided fallback)")
         sha = file_sha256(p)
-        if self.manifest is not None and self.manifest["files"].get(p.name) != sha:
+        if self.manifest is not None and self._manifest_file_sha(name) != sha:
             raise InputError(f"{p}: sha256 differs from the manifest")
         fsize = int(p.stat().st_size)
+        if self.is_safetensors:
+            from fitq.convert.hout_pack import HoutPackError, load_hout_safetensors_layer
+
+            fmeta = (self.manifest or {}).get("files", {}).get(name)
+            if not isinstance(fmeta, dict):
+                raise InputError(f"{p}: missing safetensors metadata in manifest")
+            try:
+                if unpack_dense:
+                    unpacked = load_hout_safetensors_layer(
+                        p, fmeta, unpack=True, verify=True, verify_file_sha=False,
+                    )
+                    return sha, fsize, None, unpacked
+                raw_d = load_hout_safetensors_layer(
+                    p, fmeta, unpack=False, verify=True, verify_file_sha=False,
+                )
+                return sha, fsize, raw_d, None
+            except HoutPackError as exc:
+                raise InputError(str(exc)) from None
         d = torch.load(p, map_location="cpu")
         unpacked = None
         if unpack_dense and not self.legacy and isinstance(d, dict):
@@ -516,20 +567,21 @@ class HoutSource:
         return sha, fsize, d, unpacked
 
     def prefetch(self, l: int, *, unpack_dense: bool = False) -> bool:
-        """RAM-bounded 1-layer-ahead background prefetch (SHA-256 + torch.load + optional triu unpack)."""
+        """RAM-bounded 1-layer-ahead background prefetch (SHA-256 + load + optional triu unpack)."""
         raw_env = os.environ.get("FITQ_HOUT_PREFETCH", "1").strip().lower()
         if self.legacy or raw_env in ("0", "off", "false", "no"):
             return False
         li = int(l)
-        if self._cached_layer is not None and self._cached_layer[0] == li and (not unpack_dense or (
-                self._cached_unpacked is not None and self._cached_unpacked[0] == li)):
+        if unpack_dense and self._cached_unpacked is not None and self._cached_unpacked[0] == li:
+            return True
+        if not unpack_dense and self._cached_layer is not None and self._cached_layer[0] == li:
             return True
         if self._pf_fut is not None:
             if self._pf_fut[0] == li and (self._pf_fut[1] or not unpack_dense):
                 return True
             self._pf_fut[2].cancel()
             self._pf_fut = None
-        p = self.root / f"layer{li:03d}.pt"
+        p = self.root / self.layer_filename(li)
         if not p.is_file():
             return False
         try:
@@ -554,7 +606,7 @@ class HoutSource:
             fut.cancel()
             return False
         sha, fsize, d, unpacked = fut.result()
-        self.read[f"layer{li:03d}.pt"] = sha
+        self.read[self.layer_filename(li)] = sha
         self._cached_layer = (li, d) if (not self.legacy and isinstance(d, dict) and self._can_cache_raw(fsize)) else None
         self._cached_unpacked = (li, unpacked) if unpacked is not None else None
         if self._cached_layer is None and unpacked is None:
@@ -571,13 +623,13 @@ class HoutSource:
         self._cached_layer = None
         self._cached_unpacked = None
         sha, fsize, d, _ = self._load_and_verify_file(li, unpack_dense=False)
-        self.read[f"layer{li:03d}.pt"] = sha
+        self.read[self.layer_filename(li)] = sha
         if not self.legacy and isinstance(d, dict) and self._can_cache_raw(fsize):
             self._cached_layer = (li, d)
         return d
 
     def layer_dense_keys(self, l: int) -> set[str]:
-        """Verify ``layer{l:03d}.pt`` SHA-256 and return available dense linear names without unpacking triu tensors."""
+        """Verify layer SHA-256 and return available dense linear names without unpacking triu tensors."""
         d = self._load_raw_layer(l)
         if not self.legacy:
             dense = d.get("dense", {})
@@ -587,7 +639,7 @@ class HoutSource:
         return set(d.keys()) if isinstance(d, dict) else set()
 
     def layer_dense_shapes(self, l: int) -> dict[str, tuple[int, ...]]:
-        """Verify ``layer{l:03d}.pt`` SHA-256 and return logical ``H_out`` shapes without unpacking triu tensors."""
+        """Verify layer SHA-256 and return logical ``H_out`` shapes without unpacking triu tensors."""
         d = self._load_raw_layer(l)
         if not self.legacy:
             from fitq.convert.hout import HOUT_DENSE_TRIU_KEY
@@ -612,6 +664,28 @@ class HoutSource:
         want = set(names)
         if not want:
             return {}
+        if self.is_safetensors:
+            li = int(l)
+            fname = self.layer_filename(li)
+            p = self.root / fname
+            if not p.exists():
+                raise InputError(f"H_out for layer {li} missing: {p}")
+            fmeta = (self.manifest or {}).get("files", {}).get(fname)
+            if not isinstance(fmeta, dict):
+                raise InputError(f"{p}: missing safetensors metadata in manifest")
+            from fitq.convert.hout_pack import HoutPackError, load_hout_safetensors_layer
+
+            try:
+                sha = file_sha256(p)
+                if self._manifest_file_sha(fname) != sha:
+                    raise InputError(f"{p}: sha256 differs from the manifest")
+                self.read[fname] = sha
+                rec = load_hout_safetensors_layer(
+                    p, fmeta, unpack=True, dense_subset=want, verify=True, verify_file_sha=False,
+                )
+            except HoutPackError as exc:
+                raise InputError(str(exc)) from None
+            return rec["dense"]
         d = self._load_raw_layer(l)
         if not self.legacy:
             from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
@@ -626,16 +700,36 @@ class HoutSource:
 
     def layer(self, l: int, *, packed_dense=False) -> dict:
         li = int(l)
-        if self._cached_unpacked is not None and self._cached_unpacked[0] == li:
+        if self._cached_unpacked is not None and self._cached_unpacked[0] == li and not packed_dense:
             out = self._cached_unpacked[1]
             self._cached_unpacked = None
             return out
         if self._pf_fut is not None and self._pf_fut[0] == li:
             self._consume_prefetch(li)
-            if self._cached_unpacked is not None and self._cached_unpacked[0] == li:
+            if self._cached_unpacked is not None and self._cached_unpacked[0] == li and not packed_dense:
                 out = self._cached_unpacked[1]
                 self._cached_unpacked = None
                 return out
+        if self.is_safetensors and not packed_dense and not (self._cached_layer is not None and self._cached_layer[0] == li):
+            fname = self.layer_filename(li)
+            p = self.root / fname
+            if not p.exists():
+                raise InputError(f"H_out for layer {li} missing: {p}")
+            fmeta = (self.manifest or {}).get("files", {}).get(fname)
+            if not isinstance(fmeta, dict):
+                raise InputError(f"{p}: missing safetensors metadata in manifest")
+            from fitq.convert.hout_pack import HoutPackError, load_hout_safetensors_layer
+
+            try:
+                sha = file_sha256(p)
+                if self._manifest_file_sha(fname) != sha:
+                    raise InputError(f"{p}: sha256 differs from the manifest")
+                self.read[fname] = sha
+                return load_hout_safetensors_layer(
+                    p, fmeta, unpack=True, verify=True, verify_file_sha=False,
+                )
+            except HoutPackError as exc:
+                raise InputError(str(exc)) from None
         d = self._load_raw_layer(li)
         if not self.legacy:
             from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout, unpack_expert_blocks
@@ -653,25 +747,39 @@ class HoutSource:
         self._cached_unpacked = None
 
     def fisher_hout_no_mtp(self) -> bool:
-        """True when this fused ``fisher_hutchinson`` H_out directory intentionally omits ``mtp.pt``."""
+        """True when this fused ``fisher_hutchinson`` H_out directory intentionally omits MTP statistics."""
+        mname = self.mtp_filename()
         return bool(
             self.manifest
             and self.manifest.get("estimator") == "fisher_hutchinson"
             and (self.manifest.get("labels") or {}).get("mtp") is None
-            and "mtp.pt" not in (self.manifest.get("files") or {})
+            and mname not in (self.manifest.get("files") or {})
         )
 
     def mtp(self, *, packed_dense=False) -> dict:
-        """Output statistics of the MTP block (<root>/mtp.pt, same layout as a layer file)."""
+        """Output statistics of the MTP block (<root>/mtp.pt or <root>/mtp.safetensors)."""
         if self.legacy:
             raise InputError("legacy output-statistics directories have no MTP statistics")
-        p = self.root / "mtp.pt"
+        mname = self.mtp_filename()
+        p = self.root / mname
         if not p.exists():
             raise InputError(f"no output statistics for the MTP block: {p} missing")
         sha = file_sha256(p)
-        if self.manifest["files"].get(p.name) != sha:
+        if self._manifest_file_sha(mname) != sha:
             raise InputError(f"{p}: sha256 differs from the manifest")
         self.read[p.name] = sha
+        if self.is_safetensors:
+            fmeta = (self.manifest or {}).get("files", {}).get(mname)
+            if not isinstance(fmeta, dict):
+                raise InputError(f"{p}: missing safetensors metadata in manifest")
+            from fitq.convert.hout_pack import HoutPackError, load_hout_safetensors_layer
+
+            try:
+                return load_hout_safetensors_layer(
+                    p, fmeta, unpack=not packed_dense, unpack_experts=True, verify=True, verify_file_sha=False,
+                )
+            except HoutPackError as exc:
+                raise InputError(str(exc)) from None
         d = torch.load(p, map_location="cpu")
         from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout, unpack_expert_blocks
         if packed_dense:

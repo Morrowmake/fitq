@@ -480,7 +480,13 @@ def write_dense_shard_blobs(
     from fitq.convert.runtime.atomic import atomic_torch_save
 
     use_direct_hout = bool(
-        hsrc is not None and not getattr(hsrc, "legacy", True) and (hsrc.root / f"layer{l:03d}.pt").is_file()
+        hsrc is not None
+        and not getattr(hsrc, "legacy", True)
+        and (
+            hsrc.has_layer_file(l)
+            if hasattr(hsrc, "has_layer_file")
+            else (hsrc.root / f"layer{l:03d}.pt").is_file()
+        )
     )
     leaders_todo = sorted({ld for t in todo_tasks for ld in t["leaders"]})
 

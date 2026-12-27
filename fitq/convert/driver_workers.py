@@ -463,7 +463,8 @@ def post_dense_shards(
     if blob_dir != dcap:
         man["blob_dir"] = str(blob_dir)
     if need_direct_hout and any(t["two"] for t in tasks):
-        man["hout_source"] = {"layer": int(l), "file": f"layer{l:03d}.pt"}
+        hout_fname = hsrc.layer_filename(l) if (hsrc is not None and hasattr(hsrc, "layer_filename")) else f"layer{l:03d}.pt"
+        man["hout_source"] = {"layer": int(l), "file": hout_fname}
     mp = dcap / f"manifest_{stage:02d}.json"
     if todo_tasks or not mp.exists():
         atomic_write_json(mp, man)

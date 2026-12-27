@@ -97,6 +97,9 @@ from fitq.budget.inspect_model import (
 )
 
 
+_STATS_META_SUBDIRS = frozenset({"meta", "hout", "prepared"})
+
+
 def _collect_sensitivity_files(p: Path) -> list[Path]:
     """Discover sensitivity JSON files in ``p`` (flat ``*.json`` first; recursive ``<domain>/result.json`` only if top is empty)."""
     if p.is_file():
@@ -106,11 +109,14 @@ def _collect_sensitivity_files(p: Path) -> list[Path]:
     top = sorted(f for f in p.glob("*.json") if f.is_file() and not f.name.startswith("shard_"))
     if top:
         return top
+    if (p / "meta" / "recipe.json").is_file():
+        return []
     sub_all = sorted(
         f for f in p.rglob("*.json")
         if f.is_file()
         and f.parent != p
         and not any(part.startswith(".") for part in f.relative_to(p).parts)
+        and f.relative_to(p).parts[0] not in _STATS_META_SUBDIRS
         and not f.name.startswith("shard_")
     )
     if not sub_all:
@@ -1039,6 +1045,14 @@ def generate(
         parse_bits(uniform_bits, snapshot=fmt) if uniform_bits is not None else None
     )
     validate_target_values(bpw, target_gb, error_cls=AutoMapError)
+
+    if sensitivity_dir is not None:
+        from fitq.stats_repo import StatsRepoError, resolve_stats_repo_sensitivity
+
+        try:
+            sensitivity_dir = resolve_stats_repo_sensitivity(sensitivity_dir, model_dir=model_dir)
+        except StatsRepoError as e:
+            raise AutoMapError(str(e)) from None
 
     info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
     if info.get("has_table") and table_norm is None:

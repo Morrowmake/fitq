@@ -339,7 +339,10 @@ def validate_targeting_opts(
         )
     if check_sensitivity_exists:
         if opts.get("sensitivity") and not Path(opts["sensitivity"]).exists():
-            raise error_cls(f"--sensitivity {opts['sensitivity']}: path not found")
+            from fitq.stats_repo import is_hf_stats_repo_spec
+
+            if not is_hf_stats_repo_spec(opts["sensitivity"]):
+                raise error_cls(f"--sensitivity {opts['sensitivity']}: path not found")
     validate_target_values(opts.get("bpw"), opts.get("target_gb"), error_cls=error_cls)
     mec = opts.get("max_expert_codes_per_layer")
     if mec is not None and (isinstance(mec, bool) or int(mec) not in (0, 1, 2, 3)):
