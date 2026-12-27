@@ -557,6 +557,15 @@ def _reclaim_pre_assembly_scratch(
         reclaimed += stream_reclaimed
         removed_labels.append("streams")
 
+    from fitq.convert.runtime.sidecar import SIDECAR_DIRNAME
+    lc_dir = tdir / SIDECAR_DIRNAME
+    if lc_dir.is_dir() and not _path_overlaps(lc_dir, protected):
+        lc_b = _dir_bytes(lc_dir)
+        shutil.rmtree(lc_dir, ignore_errors=True)
+        reclaimed += lc_b
+        if lc_b > 0:
+            removed_labels.append(SIDECAR_DIRNAME)
+
     # 2. Remove transient capture & capshard directories (NEVER delete a --round-from / --record-to recording).
     if not round_from and not record_to:
         tcap = tdir / "capture"

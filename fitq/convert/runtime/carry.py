@@ -9,6 +9,7 @@ import numpy as np
 
 
 VERSION = "history-slots-v1"
+from fitq.convert.runtime.sidecar import SIDECAR_VERSION, supports_sidecar  # noqa: E402, F401
 
 
 class CarryLayout:
@@ -148,7 +149,11 @@ class FieldLayout(CarryLayout):
 
 
 def supported(arch) -> bool:
-    return bool(getattr(arch, "compact_history_slots", False) or hasattr(arch, "carry_fields"))
+    return bool(
+        supports_sidecar(arch)
+        or getattr(arch, "compact_history_slots", False)
+        or hasattr(arch, "carry_fields")
+    )
 
 
 def configure(stream, arch, sig):

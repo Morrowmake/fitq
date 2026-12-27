@@ -564,6 +564,8 @@ def build_serial_stream_receipts(
     parity: int,
     serial_receipts: dict[str, tuple[int, str]],
     streams: dict,
+    *,
+    trimmed_names: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """Package per-stream ``StreamDigest`` receipts written during a serial capture step."""
     if not serial_receipts:
@@ -573,11 +575,14 @@ def build_serial_stream_receipts(
         st_obj = streams.get(name)
         if st_obj is None or not digest:
             continue
-        out[name] = {
+        rec_entry: dict[str, Any] = {
             "slices": [[0, int(end_row), str(digest)]],
             "nbytes": int(st_obj.nbytes),
             "n_rows": int(st_obj.N),
         }
+        if name in trimmed_names:
+            rec_entry["trimmed"] = True
+        out[name] = rec_entry
     if not out:
         return None
     return {"step": int(step), "parity": int(parity), "streams": out}
@@ -622,11 +627,13 @@ def build_capshard_stream_receipts(
 
 
 def _digest_file_span(path: Path, start_byte: int, nbytes: int, want: str) -> str | None:
-    from fitq.convert.runtime.streamio import STREAM_DIGEST_PREFIX, StreamDigest
+    from fitq.convert.runtime.streamio import StreamDigest
 
-    use_b2 = isinstance(want, str) and want.startswith(STREAM_DIGEST_PREFIX)
-    h = StreamDigest() if use_b2 else hashlib.sha256()
-    read_chunk = (32 << 20) if use_b2 else (4 << 20)
+    h = StreamDigest.from_receipt(want)
+    use_tree = h is not None
+    if h is None:
+        h = hashlib.sha256()
+    read_chunk = (32 << 20) if use_tree else (4 << 20)
     with path.open("rb") as f:
         f.seek(start_byte)
         left = int(nbytes)
@@ -648,6 +655,7 @@ def verify_active_streams_for_resume(
     need_mtp_stream: bool,
     need_head_stream: bool,
     last_app: int,
+    sidecar_store=None,
 ) -> None:
     """Fail-closed verification of active-parity stream files on crash-resume (``state['next'] > 0``).
 
@@ -767,3 +775,6 @@ def verify_active_streams_for_resume(
                     )
             except OSError as exc:
                 raise SystemExit(f"resuming {ctx_desc}: cannot stat stream {p}: {exc}") from exc
+
+    if sidecar_store is not None and req_names:
+        sidecar_store.verify_live_sidecars(state, step, req_names, ctx_desc=ctx_desc)

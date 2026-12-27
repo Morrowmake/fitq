@@ -732,7 +732,7 @@ class RowWriter:
     rows (r0, r1): this pass writes only those rows (a capture slice, fitq.convert.runtime.capshard; other processes write the
     rest of the file at the same time): only their bytes are punched and dropped; None = the whole file."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None):
+    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None, force_drop: bool = False):
         self.carry = carry
         self.compact = _compact_transfer(carry, compact_io, dev)
         N, S, D = (int(s) for s in shape)
@@ -760,7 +760,7 @@ class RowWriter:
         self._is_tmpfs = is_tmpfs_path(path)
         keep_warm = self._is_tmpfs and tmpfs_keep_warm(path, N * self.rowb)
         self.punched = False if keep_warm else (punch(path) if rows is None else punch(path, *self.span))
-        self.drop = False if self._is_tmpfs else (N * self.rowb > CACHE_SHARE * _mem_available())
+        self.drop = False if self._is_tmpfs else (bool(force_drop) or (N * self.rowb > CACHE_SHARE * _mem_available()))
         self.behind: list = []   # (offset, bytes) of the last batches written (drop)
         use_mmap = bool(self._is_tmpfs and _tmpfs_mmap_enabled() and (r1 > r0) and self.rowb > 0)
         if use_mmap:
@@ -1016,12 +1016,13 @@ def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop
                      reclaim_consumed=reclaim_consumed, seq_lens=seq_lens)
 
 
-def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None) -> RowWriter:
+def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None, force_drop: bool = False) -> RowWriter:
     """RowWriter of parity par of a convert.Stream (every row of it, or of rows (r0, r1), is written by the pass)"""
     t = st.h[par]
     return RowWriter(st.path(par), t.shape, t.dtype, bs, dev, rows=rows,
                      carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io,
-                     compute_digest=compute_digest, write_threads=write_threads, seq_lens=seq_lens)
+                     compute_digest=compute_digest, write_threads=write_threads, seq_lens=seq_lens,
+                     force_drop=force_drop)
 
 
 def _pin(t, pool_slot: dict | None = None, idx: int = 0):

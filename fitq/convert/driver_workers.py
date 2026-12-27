@@ -674,11 +674,12 @@ class CaptureShardCoordinator:
         streams: dict, emb_q: dict, up_on: bool, t0: float, log: Callable[[str], None],
         worker_active: Callable[[], None], comp_input: Callable, comp_advance_rows: Callable,
         apply_layer_dense_records: Callable, upstream_report: Callable, resolve_cover_stop_at: Callable,
-        need_mtp_stream: bool = True, last_pool_layer: int | None = None,
+        need_mtp_stream: bool = True, last_pool_layer: int | None = None, sidecar_store=None,
     ):
         self.a, self.arch, self.dev = a, arch, dev
         self.work, self.capd, self.sig, self.todo = work, capd, sig, todo
         self.streams, self.emb_q, self.up_on = streams, emb_q, up_on
+        self.sidecar_store = sidecar_store
         self.t0, self.log, self.worker_active = t0, log, worker_active
         self.comp_input, self.comp_advance_rows = comp_input, comp_advance_rows
         self.apply_layer_dense_records, self.upstream_report = apply_layer_dense_records, upstream_report
@@ -689,6 +690,7 @@ class CaptureShardCoordinator:
         self.enabled, self.shard_root = a.capture_shards > 1, tdir / "capshard"
         self._active_accum_dirs: set[Path] = set()
         self.last_stream_receipts: dict | None = None
+        self.last_sidecar_receipts: dict | None = None
         self.last_capture_slice_secs: dict[int, float] = {}
 
     @staticmethod
@@ -741,7 +743,13 @@ class CaptureShardCoordinator:
     @torch.no_grad()
     def capture_slice(self, l: int, layer, ex, plan: dict, j: int, who: str) -> None:
         from fitq.convert.runtime import carry
-        expected = carry.VERSION if hasattr(self.streams["base"], "carry") else None
+        from fitq.convert.runtime.sidecar import stream_seq_lens_for_io
+        use_sidecar = self.sidecar_store is not None
+        expected = (
+            carry.SIDECAR_VERSION
+            if use_sidecar
+            else (carry.VERSION if hasattr(self.streams["base"], "carry") else None)
+        )
         if plan.get("carry_storage") != expected:
             raise InputError("capture plan and stream history layout differ")
         app_s = plan.get("app")
@@ -759,6 +767,7 @@ class CaptureShardCoordinator:
         restore_sb_proxy = ensure_superbatch_proxy(ex) if ex is not None else (lambda: None)
         recd = ExpertRecorder(ex, inputs=plan["inputs"], spill=sp, ad_cap=slice_ad_cap) if ex is not None else None
         receipts = {}
+        sidecar_receipts: dict[str, dict] = {}
         trimmed_receipts: set[str] = set()
         clog = capshard.CallLog(recd, d, plan, j)
         _ps = prof.start("capture.slice")
@@ -801,7 +810,7 @@ class CaptureShardCoordinator:
                         ai_s in getattr(st_s, "carry", {})
                         or (ai_s + 1) in getattr(st_s, "carry", {})
                     )
-                    sl_s = None if has_carry_s else stream_valid_seq_lens(st_s)
+                    sl_s = None if has_carry_s else (stream_seq_lens_for_io(st_s) if use_sidecar else stream_valid_seq_lens(st_s))
                     use_sb = bool(
                         can_superbatch_offloaded_capture(ex, recd=recd, with_up=up_this, device=self.dev)
                         and (r1 - r0) > bs_s
@@ -813,8 +822,15 @@ class CaptureShardCoordinator:
                                         seq_lens=sl_s) if ai_s > 0 else None
                     csrc = (stream_reader(self.streams["comp"], par, bs_s, self.dev, rows=(r0, r1), drop=False)
                             if (up_this and ai_s > 0) else None)
+                    def _embed_s(ids_in: torch.Tensor) -> torch.Tensor:
+                        return self.arch.sidecar_embed(ids_in, seq_full) if use_sidecar else self.arch.embed(ids_in)
+
                     with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1), generation=ai_s+1,
                                         compact_io=True, seq_lens=sl_s) as out,
+                          (self.sidecar_store.open_step(
+                              name, ai_s, bs_s, self.dev, rows=(r0, r1), seq_lens=sl_s,
+                              skip_writers=bool(name == "pool" and plan.get("last_pool_layer")),
+                          ) if use_sidecar else contextlib.nullcontext()) as step_io,
                           (src or contextlib.nullcontext()), (csrc or contextlib.nullcontext())):
                         it = iter(src) if src is not None else None
                         cit = iter(csrc) if csrc is not None else None
@@ -843,7 +859,7 @@ class CaptureShardCoordinator:
                                 ids_in = ids_b[:, :s_eff].contiguous()
                                 vm_in = vm_raw[:, :s_eff].contiguous() if vm_raw is not None else None
                                 if x_b is None:
-                                    x_in = self.arch.embed(ids_in)
+                                    x_in = _embed_s(ids_in)
                                 elif int(x_b.shape[1]) == s_eff:
                                     x_in = x_b
                                 else:
@@ -851,7 +867,9 @@ class CaptureShardCoordinator:
                             else:
                                 ids_in = ids_b
                                 vm_in = vm_raw
-                                x_in = x_b if x_b is not None else self.arch.embed(ids_in)
+                                x_in = x_b if x_b is not None else _embed_s(ids_in)
+                            sc_in = step_io.next_inputs(s_eff) if step_io is not None else None
+                            sc_out: dict[str, torch.Tensor] | None = {} if (step_io is not None and step_io.has_writers) else None
                             if hooks is not None:
                                 hooks.valid_mask = vm_in
                                 hooks.reset_call()
@@ -862,7 +880,9 @@ class CaptureShardCoordinator:
                             if up_this and tap is not None:
                                 tap.valid_mask = vm_in
                                 tap.first()
-                            y_eff = self.arch.run_layer(layer, l, x_in, ids_in, **app_kw_s)
+                            sc_cm = self.arch.bind_sidecar(sc_in, sc_out, seq_full, valid_mask=vm_in) if use_sidecar else contextlib.nullcontext()
+                            with sc_cm:
+                                y_eff = self.arch.run_layer(layer, l, x_in, ids_in, **app_kw_s)
                             if up_this:
                                 fwd = lambda h: self.arch.run_layer(layer, l, h, ids_in, **app_kw_s)  # noqa: E731
                                 xt_raw = next(cit)[2] if cit is not None else self.comp_input(l, par, rows_b)
@@ -887,6 +907,8 @@ class CaptureShardCoordinator:
                                     if recd is not None:
                                         recd.on = True
                             clog.after(clog_part)
+                            if step_io is not None and sc_out is not None:
+                                step_io.put_outputs(i_b, sc_out)
                             out.put(i_b, y_eff if out.seq_lens is not None else pad_trimmed_output(y_eff, seq_full))
 
                         if use_sb:
@@ -908,7 +930,7 @@ class CaptureShardCoordinator:
                                         before_replay_fn=lambda _it: clog.before(),
                                         after_replay_fn=lambda it, y_full: (
                                             clog.after(clog_part),
-                                            out.put(it["i"], y_full if out.seq_lens is not None else pad_trimmed_output(y_full, it["s_full"])),
+                                            out.put(it["i"], y_full),
                                         ),
                                     )
                                 if not ran:
@@ -923,9 +945,23 @@ class CaptureShardCoordinator:
                                         if recd is not None:
                                             recd.valid_mask = item["vm"]
                                         clog.before()
-                                        y_e = self.arch.run_layer(layer, l, x_dev, item["ids"], **app_kw_s)
+                                        sc_out_f: dict[str, torch.Tensor] | None = {} if (step_io is not None and step_io.has_writers) else None
+                                        sc_cm_f = (
+                                            self.arch.bind_sidecar(
+                                                {k: v.to(self.dev) for k, v in (item.get("sc_in") or {}).items()},
+                                                sc_out_f,
+                                                seq_full,
+                                                valid_mask=item["vm"],
+                                            )
+                                            if use_sidecar
+                                            else contextlib.nullcontext()
+                                        )
+                                        with sc_cm_f:
+                                            y_e = self.arch.run_layer(layer, l, x_dev, item["ids"], **app_kw_s)
                                         clog.after(clog_part)
-                                        out.put(i_b_it := item["i"], y_e if out.seq_lens is not None else pad_trimmed_output(y_e, item["s_full"]))
+                                        if step_io is not None and sc_out_f is not None:
+                                            step_io.put_outputs(item["i"], sc_out_f)
+                                        out.put(item["i"], y_e if out.seq_lens is not None else pad_trimmed_output(y_e, item["s_full"]))
                                 sb_buf.clear()
                                 sb_bytes = 0
 
@@ -943,11 +979,22 @@ class CaptureShardCoordinator:
                                 ids_in = st_s.ids[rows][:, :s_eff].contiguous() if s_eff < seq_full else st_s.ids[rows]
                                 vm_in = (vm_b[:, :s_eff].contiguous() if (vm_b is not None and s_eff < seq_full) else vm_b)
                                 x_cpu = (
-                                    (x_raw[:, :s_eff].contiguous().cpu() if s_eff < seq_full else x_raw.detach().cpu())
+                                    (x_raw.detach().cpu() if int(x_raw.shape[1]) == s_eff else (x_raw[:, :s_eff].contiguous().cpu() if s_eff < seq_full else x_raw.detach().cpu()))
                                     if x_raw is not None
-                                    else self.arch.embed(ids_in).detach().cpu()
+                                    else _embed_s(ids_in).detach().cpu()
                                 )
-                                sb_buf.append({"i": i, "x": x_cpu, "ids": ids_in, "vm": vm_in, "s_full": seq_full, "s_eff": s_eff})
+                                item_d = {
+                                    "i": i, "x": x_cpu, "ids": ids_in, "vm": vm_in, "s_full": seq_full, "s_eff": s_eff,
+                                    "keep_trimmed": out.seq_lens is not None,
+                                }
+                                if use_sidecar and step_io is not None:
+                                    sc_in_b = {k: v.detach().cpu() for k, v in step_io.next_inputs(s_eff).items()}
+                                    item_d["sc_in"] = sc_in_b
+                                    item_d["sc_seq_len"] = seq_full
+                                    item_d["sc_want_out"] = step_io.has_writers
+                                    item_d["on_sc_out"] = step_io.put_outputs
+                                    sb_bytes += sum(int(v.numel()) * int(v.element_size()) for v in sc_in_b.values())
+                                sb_buf.append(item_d)
                                 sb_bytes += int(x_cpu.numel()) * int(x_cpu.element_size())
                                 if len(sb_buf) >= sb_max_m or sb_bytes >= sb_cap_bytes:
                                     _flush_sb()
@@ -965,6 +1012,8 @@ class CaptureShardCoordinator:
                         receipts[name] = (out.end_row, out.digest.hexdigest())
                         if out.seq_lens is not None:
                             trimmed_receipts.add(name)
+                    if step_io is not None and step_io.written_receipts:
+                        sidecar_receipts[name] = dict(step_io.written_receipts)
                     if name == "pool" and recd is not None and base_counts_j is not None:
                         capshard.save_slice_counts(
                             capshard.pool_counts_path(d, j),
@@ -1009,6 +1058,8 @@ class CaptureShardCoordinator:
                                         host=platform.node(), pid=os.getpid(), sec=round(time.time() - t0, 1))
             if trimmed_receipts:
                 part_obj["trimmed_receipts"] = sorted(trimmed_receipts)
+            if sidecar_receipts:
+                part_obj["sidecar_receipts"] = sidecar_receipts
             capshard.save_partial(d, j, part_obj)
         except FileNotFoundError:
             if capshard.read_plan(d) != plan:
@@ -1075,11 +1126,15 @@ class CaptureShardCoordinator:
                                   n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l,
                                   reclaim_input=reclaim_in,
                                   ad_cap=int(getattr(self.a, "ad_cap", 0) or 0))
-        if app is not None and hasattr(self.streams["base"], "carry"):
+        if self.sidecar_store is not None:
+            from fitq.convert.runtime import carry
+            plan["carry_storage"] = carry.SIDECAR_VERSION
+            self.sidecar_store.prepare_sharded_step(ai_cur)
+        elif app is not None and hasattr(self.streams["base"], "carry"):
             from fitq.convert.runtime import carry
             plan["carry_storage"] = carry.VERSION
         kept = capshard.open_plan(d, plan)
-        if kept and not capshard.outputs_intact(d, plan, self.streams):
+        if kept and not capshard.outputs_intact(d, plan, self.streams, sidecar_store=self.sidecar_store):
             capshard.write_accum_state(d, capshard.AccumState.CORRUPT, reason="missing or altered stream rows")
             kept = capshard.open_plan(d, plan)
         if self.a.record_to and l in self.todo:
@@ -1220,6 +1275,11 @@ class CaptureShardCoordinator:
             _step_out = int(plan.get("app", plan["layer"])) + 1
             self.last_stream_receipts = build_capshard_stream_receipts(
                 _step_out, 1 - int(plan["parity"]), plan, parts, self.streams
+            )
+            self.last_sidecar_receipts = (
+                self.sidecar_store.merge_sharded_receipts(_step_out - 1, plan, parts)
+                if self.sidecar_store is not None
+                else None
             )
             del parts
             return hres, recd

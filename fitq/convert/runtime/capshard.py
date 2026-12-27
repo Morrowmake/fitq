@@ -1990,18 +1990,23 @@ def prune_spill(capd: Path, name: str, used: set, alive) -> list:
     return gone
 
 
-def outputs_intact(d, plan, streams):
+def outputs_intact(d, plan, streams, *, sidecar_store=None):
     """A recreated sparse file of the expected size is not evidence of a completed forward."""
     from fitq.convert.runtime.carry import verify_partial
 
     par = 1 - plan["parity"]
-    gen = plan.get("app", plan["layer"]) + 1
+    step = plan.get("app", plan["layer"])
+    gen = step + 1
     for j in range(plan["k"]):
         path = part_path(d, j)
         if not path.exists():
             continue
         part = torch.load(path, map_location="cpu", weights_only=False)
         if part.get("plan") != plan_id(plan) or part.get("slice") != j:
+            return False
+        if sidecar_store is not None and not sidecar_store.verify_sharded_partial(
+            part, step, skip_pool=bool(plan.get("last_pool_layer"))
+        ):
             return False
         for name in ("base", "long", "pool"):
             if name not in plan:

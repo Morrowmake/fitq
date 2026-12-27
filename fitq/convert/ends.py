@@ -29,12 +29,14 @@ from fitq.convert.twosided import Item, _Capture, round_items
 
 
 @torch.no_grad()
-def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Tensor, int]:
+def head_hessian_sums(arch, stream, parity: int, bs: int, dev, *, sidecar_store=None) -> tuple[torch.Tensor, int]:
     """the head Hessian's raw sum S = sum x x^T over every row's final-norm output (fp64) and its token count n;
     H = S / n (head_hessian). The sum is what is kept (save_head_hessian): more rows can be added to it later.
 
     Uses exact BF16xBF16->FP32 Tensor Core products (_mm32) with FP64 cross-batch accumulation on CUDA BF16
     (16x-200x faster than FP64 DGEMM) and stream_reader prefetching when stream is file-backed."""
+    import contextlib
+
     D = arch.D
     H = torch.zeros(D, D, dtype=torch.float64, device=dev)
     n = 0
@@ -65,18 +67,76 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Te
             n += int(X.shape[0])
 
     if hasattr(stream, "path") and callable(stream.path):
+        from fitq.convert.runtime.sidecar import stream_seq_lens_for_io
         from fitq.convert.runtime.streamio import stream_reader, stream_valid_seq_lens
-        sl_h = stream_valid_seq_lens(stream)
-        with stream_reader(stream, parity, bs, dev, seq_lens=sl_h) as rdr:
+
+        use_sc = sidecar_store is not None and stream.name in getattr(sidecar_store, "plans", {})
+        sl_h = stream_seq_lens_for_io(stream) if use_sc else stream_valid_seq_lens(stream)
+        step_final = len(arch.schedule)
+        seq_full = int(stream.ids.shape[1]) if hasattr(stream, "ids") else int(stream.h[parity].shape[1])
+        with (
+            stream_reader(stream, parity, bs, dev, seq_lens=sl_h) as rdr,
+            (
+                sidecar_store.open_step(stream.name, step_final, bs, dev, seq_lens=sl_h, skip_writers=True)
+                if use_sc
+                else contextlib.nullcontext()
+            ) as step_io,
+        ):
             for _i0, _i1, chunk, _h in rdr:
                 vm_c = vm_all[_i0:_i1] if vm_all is not None else None
                 if vm_c is not None and int(chunk.shape[1]) < int(vm_c.shape[1]):
                     vm_c = vm_c[:, : int(chunk.shape[1])]
-                _accum(chunk, vm_c)
+                if step_io is not None:
+                    sc_in = step_io.next_inputs(int(chunk.shape[1]))
+                    with arch.bind_sidecar(sc_in, None, seq_full, valid_mask=vm_c):
+                        _accum(chunk, vm_c)
+                else:
+                    _accum(chunk, vm_c)
     else:
         for i in range(0, stream.N, bs):
             _accum(stream.h[parity][i:i + bs].to(dev), vm_all[i:i + bs] if vm_all is not None else None)
     return H, max(1, n)
+
+
+@torch.no_grad()
+def run_mtp_stream(
+    arch,
+    mtp_mod,
+    stream,
+    parity: int,
+    row_bs: int,
+    dev,
+    *,
+    hooks,
+    recd=None,
+    sidecar_store=None,
+) -> None:
+    """Feed one trunk-output stream through the MTP block, binding terminal sidecars if configured."""
+    import contextlib
+
+    use_sc = sidecar_store is not None and stream.name in getattr(sidecar_store, "plans", {})
+    step_final = len(arch.schedule)
+    seq_full = int(stream.ids.shape[1])
+    with (
+        sidecar_store.open_step(stream.name, step_final, row_bs, dev, skip_writers=True)
+        if use_sc
+        else contextlib.nullcontext()
+    ) as step_io:
+        for i in range(0, stream.N, row_bs):
+            rows = slice(i, min(stream.N, i + row_bs))
+            vm_raw = stream.valid_mask[rows] if getattr(stream, "valid_mask", None) is not None else None
+            vm_mtp = (vm_raw[:, :-1] & vm_raw[:, 1:]) if (vm_raw is not None and vm_raw.shape[1] > 1) else vm_raw
+            hooks.valid_mask = vm_mtp
+            hooks.reset_call()
+            if recd is not None:
+                recd.valid_mask = vm_mtp
+            if step_io is not None:
+                sc_in = step_io.next_inputs(seq_full)
+                with arch.bind_sidecar(sc_in, None, seq_full, valid_mask=vm_raw):
+                    h_mtp = arch.mtp_input(stream.h[parity][rows].to(dev))
+            else:
+                h_mtp = arch.mtp_input(stream.h[parity][rows].to(dev))
+            arch.run_mtp(mtp_mod, h_mtp, stream.ids[rows].to(dev))
 
 
 HEAD_HESSIAN_NAME = "head_hessian.pt"
@@ -230,7 +290,8 @@ def work_head_chunks(arch, ctx, a, head_choice, store, head_cap_dir, sig: str, l
 
 @torch.no_grad()
 def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store=None, emb_rec=None,
-                 *, head_cap_dir=None, sig: str | None = None, long_stream=None, long_bs: int = 1) -> dict:
+                 *, head_cap_dir=None, sig: str | None = None, long_stream=None, long_bs: int = 1,
+                 sidecar_store=None) -> dict:
     """head_choice: None = plain 8-bit head, 'plain6' = plain 6-bit head, else the fitq.format.codes.CodeChoice of a packed
     head. store: the chunk store of the output layer (load(key) / before() / save(key, obj), as the layers'
     ChunkStore; when SharedChunkStore with `head_cap_dir` + `sig`, row chunks are shared with `--worker` GPUs)."""
@@ -287,9 +348,9 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 "lm_head Hessian requires input stream, but streams/ is unavailable "
                 "(HEAD.done exists yet one or more work/layers/HEAD.parts/*.pt chunks are missing)"
             )
-        S, n_tok = head_hessian_sums(arch, stream, parity, a.calib_bs, dev)
+        S, n_tok = head_hessian_sums(arch, stream, parity, a.calib_bs, dev, sidecar_store=sidecar_store)
         if long_stream is not None:
-            S_l, n_l = head_hessian_sums(arch, long_stream, parity, max(1, int(long_bs)), dev)
+            S_l, n_l = head_hessian_sums(arch, long_stream, parity, max(1, int(long_bs)), dev, sidecar_store=sidecar_store)
             S = S + S_l
             n_tok = int(n_tok) + int(n_l)
         n_tok_head = int(n_tok)

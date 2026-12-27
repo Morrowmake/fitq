@@ -276,6 +276,7 @@ def run_offloaded_capture_superbatch(
 
     try:
         # Phase A: run pre-MoE prefix per batch with hooks/recd paused to capture routed-expert inputs.
+        import contextlib
         if hooks is not None:
             hooks.on = False
         if recd is not None:
@@ -284,9 +285,21 @@ def run_offloaded_capture_superbatch(
         for item in batches:
             box.clear()
             x_in = item["x"].to(dev, non_blocking=False) if item["x"].device != torch.device(dev) else item["x"]
+            sc_seq_len = item.get("sc_seq_len")
+            sc_cm = (
+                arch.bind_sidecar(
+                    {k: v.to(dev, non_blocking=False) for k, v in (item.get("sc_in") or {}).items()},
+                    None,
+                    sc_seq_len,
+                    valid_mask=item["vm"],
+                )
+                if sc_seq_len is not None
+                else contextlib.nullcontext()
+            )
             aborted = False
             try:
-                arch.run_layer(layer, l, x_in, item["ids"], **kw)
+                with sc_cm:
+                    arch.run_layer(layer, l, x_in, item["ids"], **kw)
             except _CaptureSuperbatchAbort:
                 aborted = True
             finally:
@@ -325,11 +338,26 @@ def run_offloaded_capture_superbatch(
             if before_replay_fn is not None:
                 before_replay_fn(item)
             x_in = item["x"].to(dev, non_blocking=False) if item["x"].device != torch.device(dev) else item["x"]
-            y_eff = arch.run_layer(layer, l, x_in, item["ids"], **kw)
+            sc_seq_len = item.get("sc_seq_len")
+            sc_out: dict[str, torch.Tensor] | None = {} if (sc_seq_len is not None and item.get("sc_want_out")) else None
+            sc_cm = (
+                arch.bind_sidecar(
+                    {k: v.to(dev, non_blocking=False) for k, v in (item.get("sc_in") or {}).items()},
+                    sc_out,
+                    sc_seq_len,
+                    valid_mask=item["vm"],
+                )
+                if sc_seq_len is not None
+                else contextlib.nullcontext()
+            )
+            with sc_cm:
+                y_eff = arch.run_layer(layer, l, x_in, item["ids"], **kw)
             del x_in
-            y_full = pad_trimmed_output(y_eff, item["s_full"])
+            if sc_out is not None and item.get("on_sc_out") is not None:
+                item["on_sc_out"](item["i"], sc_out)
+            y_out = y_eff if item.get("keep_trimmed") else pad_trimmed_output(y_eff, item["s_full"])
             if after_replay_fn is not None:
-                after_replay_fn(item, y_full)
+                after_replay_fn(item, y_out)
         return True
     finally:
         ex._fitq_superbatch_override = None
@@ -359,13 +387,23 @@ def run_serial_capture_stream(
     with_up: bool = False,
     stop_on_recd_done: bool = False,
     serial_receipts: dict | None = None,
+    trimmed_receipts: set[str] | None = None,
+    sidecar_store=None,
+    sidecar_receipts: dict | None = None,
 ) -> None:
     """Run one serial capture stream pass with ``S_eff`` right-pad trimming and offloaded MoE super-batching."""
     import contextlib
     from fitq.convert.capture import UpstreamTap
+    from fitq.convert.runtime.sidecar import stream_seq_lens_for_io
     from fitq.convert.runtime.streamio import stream_reader, stream_writer
 
     seq_full = int(st.ids.shape[1])
+    use_sidecar = sidecar_store is not None
+    has_carry_s = (
+        ai in getattr(st, "carry", {})
+        or (ai + 1) in getattr(st, "carry", {})
+    )
+    sl_s = stream_seq_lens_for_io(st) if (use_sidecar and not has_carry_s) else None
     ex = arch.experts(layer) if hasattr(arch, "experts") else None
     use_sb = bool(
         can_superbatch_offloaded_capture(ex, recd=recd, with_up=with_up, device=dev)
@@ -381,12 +419,22 @@ def run_serial_capture_stream(
             and int(recd.counts.min()) >= recd.stop_at
         )
 
+    def _embed_in(ids_in: torch.Tensor) -> torch.Tensor:
+        return arch.sidecar_embed(ids_in, seq_full) if use_sidecar else arch.embed(ids_in)
+
     with (
-        stream_writer(st, 1 - par, bs, dev, generation=ai + 1, compute_digest=True) as out,
+        stream_writer(st, 1 - par, bs, dev, generation=ai + 1, compute_digest=True, seq_lens=sl_s) as out,
+        (
+            sidecar_store.open_step(st.name, ai, bs, dev, seq_lens=sl_s, skip_writers=bool(stop_on_recd_done))
+            if use_sidecar
+            else contextlib.nullcontext()
+        ) as step_io,
         contextlib.ExitStack() as rd,
     ):
         it = (
-            iter(rd.enter_context(stream_reader(st, par, bs, dev, drop=True, generation=ai, reclaim_consumed=low_disk_reclaim)))
+            iter(rd.enter_context(stream_reader(
+                st, par, bs, dev, drop=True, generation=ai, reclaim_consumed=low_disk_reclaim, seq_lens=sl_s
+            )))
             if ai > 0
             else None
         )
@@ -402,10 +450,17 @@ def run_serial_capture_stream(
             if s_eff < seq_full:
                 ids_in = ids_b[:, :s_eff].contiguous()
                 vm_in = vm_raw[:, :s_eff].contiguous() if vm_raw is not None else None
-                x_in = x_b[:, :s_eff].contiguous() if x_b is not None else arch.embed(ids_in)
+                if x_b is None:
+                    x_in = _embed_in(ids_in)
+                elif int(x_b.shape[1]) == s_eff:
+                    x_in = x_b
+                else:
+                    x_in = x_b[:, :s_eff].contiguous()
             else:
                 ids_in, vm_in = ids_b, vm_raw
-                x_in = x_b if x_b is not None else arch.embed(ids_in)
+                x_in = x_b if x_b is not None else _embed_in(ids_in)
+            sc_in = step_io.next_inputs(s_eff) if step_io is not None else None
+            sc_out: dict[str, torch.Tensor] | None = {} if (step_io is not None and step_io.has_writers) else None
             if hooks is not None:
                 hooks.valid_mask = vm_in
                 hooks.reset_call()
@@ -416,7 +471,9 @@ def run_serial_capture_stream(
                 if with_up and tap is not None:
                     tap.valid_mask = vm_in
                     tap.first()
-                y_eff = arch.run_layer(layer, l, x_in, ids_in, **app_kw)
+                sc_cm = arch.bind_sidecar(sc_in, sc_out, seq_full, valid_mask=vm_in) if use_sidecar else contextlib.nullcontext()
+                with sc_cm:
+                    y_eff = arch.run_layer(layer, l, x_in, ids_in, **app_kw)
                 if with_up:
                     fwd = lambda h: arch.run_layer(layer, l, h, ids_in, **app_kw)  # noqa: E731
                     xt_raw = next(cit)[2] if cit is not None else comp_input(l, par, rows_b)
@@ -439,7 +496,9 @@ def run_serial_capture_stream(
                         hooks.on = True
                         if recd is not None:
                             recd.on = True
-            out.put(i_b, pad_trimmed_output(y_eff, seq_full))
+            if step_io is not None and sc_out is not None:
+                step_io.put_outputs(i_b, sc_out)
+            out.put(i_b, y_eff if out.seq_lens is not None else pad_trimmed_output(y_eff, seq_full))
 
         if use_sb:
             sb_buf: list[dict] = []
@@ -470,9 +529,22 @@ def run_serial_capture_stream(
                             hooks.reset_call()
                         if recd is not None:
                             recd.valid_mask = item["vm"]
-                        with torch.no_grad():
+                        sc_out_f: dict[str, torch.Tensor] | None = {} if (step_io is not None and step_io.has_writers) else None
+                        sc_cm_f = (
+                            arch.bind_sidecar(
+                                {k: v.to(dev) for k, v in (item.get("sc_in") or {}).items()},
+                                sc_out_f,
+                                seq_full,
+                                valid_mask=item["vm"],
+                            )
+                            if use_sidecar
+                            else contextlib.nullcontext()
+                        )
+                        with torch.no_grad(), sc_cm_f:
                             y_e = arch.run_layer(layer, l, x_dev, item["ids"], **app_kw)
-                        out.put(item["i"], pad_trimmed_output(y_e, item["s_full"]))
+                        if step_io is not None and sc_out_f is not None:
+                            step_io.put_outputs(item["i"], sc_out_f)
+                        out.put(item["i"], y_e if out.seq_lens is not None else pad_trimmed_output(y_e, item["s_full"]))
                 sb_buf.clear()
                 sb_bytes = 0
 
@@ -489,12 +561,26 @@ def run_serial_capture_stream(
                 s_eff = compute_trimmed_seq_len(vm_b, seq_full)
                 ids_in = st.ids[rows][:, :s_eff].contiguous() if s_eff < seq_full else st.ids[rows]
                 vm_in = (vm_b[:, :s_eff].contiguous() if (vm_b is not None and s_eff < seq_full) else vm_b)
-                x_cpu = (
-                    (x_raw[:, :s_eff].contiguous().cpu() if s_eff < seq_full else x_raw.detach().cpu())
-                    if x_raw is not None
-                    else arch.embed(ids_in).detach().cpu()
-                )
-                sb_buf.append({"i": i, "x": x_cpu, "ids": ids_in, "vm": vm_in, "s_full": seq_full, "s_eff": s_eff})
+                if x_raw is not None:
+                    x_cpu = (
+                        x_raw.detach().cpu()
+                        if int(x_raw.shape[1]) == s_eff
+                        else (x_raw[:, :s_eff].contiguous().cpu() if s_eff < seq_full else x_raw.detach().cpu())
+                    )
+                else:
+                    x_cpu = _embed_in(ids_in).detach().cpu()
+                item_d: dict[str, Any] = {
+                    "i": i, "x": x_cpu, "ids": ids_in, "vm": vm_in, "s_full": seq_full, "s_eff": s_eff,
+                    "keep_trimmed": out.seq_lens is not None,
+                }
+                if use_sidecar and step_io is not None:
+                    sc_in_b = {k: v.detach().cpu() for k, v in step_io.next_inputs(s_eff).items()}
+                    item_d["sc_in"] = sc_in_b
+                    item_d["sc_seq_len"] = seq_full
+                    item_d["sc_want_out"] = step_io.has_writers
+                    item_d["on_sc_out"] = step_io.put_outputs
+                    sb_bytes += sum(int(v.numel()) * int(v.element_size()) for v in sc_in_b.values())
+                sb_buf.append(item_d)
                 sb_bytes += int(x_cpu.numel()) * int(x_cpu.element_size())
                 if len(sb_buf) >= sb_max_m or sb_bytes >= sb_cap_bytes:
                     _flush()
@@ -510,6 +596,10 @@ def run_serial_capture_stream(
                 _run_one(i, rows, x_raw, hx_raw, vm_b)
     if out.digest is not None and serial_receipts is not None:
         serial_receipts[st.name] = (out.end_row, out.digest.hexdigest())
+        if out.seq_lens is not None and trimmed_receipts is not None:
+            trimmed_receipts.add(st.name)
+    if step_io is not None and step_io.written_receipts and sidecar_receipts is not None:
+        sidecar_receipts[st.name] = dict(step_io.written_receipts)
 
 
 # ----------------------------------------------------------------------------------------------------------------------

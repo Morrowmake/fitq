@@ -564,11 +564,12 @@ def main(argv=None):
         state.setdefault("head_done", False)
         log(f"resuming at layer {state['next']} (phase {state['phase']})")
     from fitq.convert.runtime import carry
-    if (not resumed and looped and not up_on and not a.keep_work and not a.layers and not a.record_to
-            and not a.round_from and not a.stream_dirs and carry.supported(arch)):
-        state["carry_storage"] = carry.VERSION
-    if "carry_storage" in state and state["carry_storage"] != carry.VERSION:
-        raise SystemExit("unknown stream history storage")
+    from fitq.convert.runtime.sidecar import open_carry_streams, select_carry_storage
+    sidecar_mode = select_carry_storage(
+        state, arch, resumed=resumed, looped=looped, up_on=up_on, keep_work=bool(a.keep_work),
+        has_layers=bool(a.layers), record_to=bool(a.record_to), round_from=bool(a.round_from),
+        stream_dirs=bool(a.stream_dirs),
+    )
     state["inputs"] = json.loads(json.dumps(sig_inputs, default=str))
     def save_state():
         atomic_write_json(state_p, state)
@@ -788,47 +789,32 @@ def main(argv=None):
     need_head_stream = bool(ends_too and head_choice not in ("int8row", "exact") and not _head_is_done())
     need_streams = (need_trunk or need_mtp_stream or need_head_stream) and (not a.worker or a.capture_shards > 1)
     _elem_b = torch.empty((), dtype=arch.dtype).element_size()
+    _sw = (lambda s: int(arch.sidecar_stream_width(s))) if sidecar_mode else (lambda _s: int(arch.W))
     est_stream_bytes = (
-        int(base.shape[0]) * int(base.shape[1]) * int(arch.W) * _elem_b * (2 if up_on else 1)
-        + (int(long_ids.shape[0]) * int(long_ids.shape[1]) * int(arch.W) * _elem_b if long_ids is not None else 0)
-        + (int(pool.shape[0]) * int(pool.shape[1]) * int(arch.W) * _elem_b if pool.shape[0] else 0)
+        int(base.shape[0]) * int(base.shape[1]) * _sw(int(base.shape[1])) * _elem_b * (2 if up_on else 1)
+        + (int(long_ids.shape[0]) * int(long_ids.shape[1]) * _sw(int(long_ids.shape[1])) * _elem_b if long_ids is not None else 0)
+        + (int(pool.shape[0]) * int(pool.shape[1]) * _sw(int(pool.shape[1])) * _elem_b if pool.shape[0] else 0)
     )
-    auto_shm_dir = None
+    auto_shm_dir, sidecar_store = None, None
     if need_streams:
         _shx_shm_reserve = int(_shx_shm_slots * _est_shared_ex_b) if shared_experts_shm_dir is not None else 0
         roots, auto_shm_dir = resolve_cgroup_aware_stream_roots(
-            stream_dirs=a.stream_dirs,
-            tdir=tdir,
-            work=work,
-            sig=sig,
-            est_stream_bytes=est_stream_bytes,
-            keep_work=bool(a.keep_work),
-            is_worker=bool(a.worker),
-            resumed=bool(resumed and state["next"] > 0),
-            low_disk=bool(getattr(a, "low_disk", False)),
-            dev=dev,
-            shm_reserved_bytes=_shx_shm_reserve,
-            log=log,
+            stream_dirs=a.stream_dirs, tdir=tdir, work=work, sig=sig, est_stream_bytes=est_stream_bytes,
+            keep_work=bool(a.keep_work), is_worker=bool(a.worker), resumed=bool(resumed and state["next"] > 0),
+            low_disk=bool(getattr(a, "low_disk", False)), dev=dev, shm_reserved_bytes=_shx_shm_reserve, log=log,
         )
-        # Preserve the original full-row layout for auto-placed shared memory,
-        # including subsequent resumes after its active parity moves to disk.
-        if auto_shm_dir is not None and state.get("carry_storage"):
+        # Preserve the original full-row layout for auto-placed shared memory on legacy history-slots-v1.
+        if auto_shm_dir is not None and state.get("carry_storage") == carry.VERSION:
             if state["next"] > 0:
                 raise SystemExit("compact disk stream cannot resume from shared memory")
             del state["carry_storage"]
             if not a.worker:
                 save_state()
         check_placement(tdir, roots)
-        streams = {"base": Stream(roots, "base", capture_ids, arch.W, arch.dtype, valid_mask=capture_vm)}
-        if long_ids is not None:
-            streams["long"] = Stream(roots, "long", long_ids, arch.W, arch.dtype, valid_mask=long_vm)
-        if pool.shape[0]:
-            streams["pool"] = Stream(roots, "pool", pool, arch.W, arch.dtype, valid_mask=pool_vm)
-        if up_on:   # the compressed model's hidden states of the base rows (fitq.convert.capture.UpstreamTap)
-            streams["comp"] = Stream(roots, "comp", capture_ids, arch.W, arch.dtype, valid_mask=capture_vm)
-        if state.get("carry_storage"):
-            for stream in streams.values():
-                carry.configure(stream, arch, sig)
+        streams, sidecar_store = open_carry_streams(
+            roots=roots, tdir=tdir, arch=arch, state=state, sig=sig, base=capture_ids, base_vm=capture_vm,
+            long_ids=long_ids, long_vm=long_vm, pool=pool, pool_vm=pool_vm, up_on=up_on,
+            is_worker=bool(a.worker), sidecar_mode=sidecar_mode)
         if auto_shm_dir is not None and not a.worker:
             from fitq.convert.runtime.ux import register_shm_cleanup_path
             _shm_cleaned = [False]
@@ -850,7 +836,10 @@ def main(argv=None):
             verify_active_streams_for_resume(
                 streams, state, need_trunk=need_trunk, ends_too=ends_too,
                 need_mtp_stream=need_mtp_stream, need_head_stream=need_head_stream, last_app=last_app,
+                sidecar_store=sidecar_store,
             )
+            if sidecar_store is not None:
+                sidecar_store.reclaim_dead_sidecars(state["next"], state, keep_work=bool(a.keep_work))
     else:
         roots = stream_roots(a.stream_dirs, tdir)
         streams = {}
@@ -1373,7 +1362,7 @@ def main(argv=None):
         comp_input=comp_input, comp_advance_rows=comp_advance_rows,
         apply_layer_dense_records=_apply_layer_dense_records, upstream_report=upstream_report,
         resolve_cover_stop_at=resolve_moe_cover_stop_at, need_mtp_stream=need_mtp_stream,
-        last_pool_layer=last_pool_layer,
+        last_pool_layer=last_pool_layer, sidecar_store=sidecar_store,
     )
     shards = cap_coord.enabled
     shard_root = cap_coord.shard_root
@@ -1525,10 +1514,11 @@ def main(argv=None):
 
     def _reclaim_step_streams(dead_par: int, step_ai: int) -> None:
         pool_cutoff = last_pool_layer if (last_pool_layer is not None and not looped and not a.record_to) else last_app
-        reclaim_dead_parity_streams(
-            streams, dead_par, keep_work=bool(a.keep_work),
-            drop_pool_both=bool(step_ai >= pool_cutoff and not need_mtp_stream and not a.record_to),
-        )
+        drop_pool = bool(step_ai >= pool_cutoff and not need_mtp_stream and not a.record_to)
+        reclaim_dead_parity_streams(streams, dead_par, keep_work=bool(a.keep_work), drop_pool_both=drop_pool)
+        if sidecar_store is not None:
+            sidecar_store.reclaim_dead_sidecars(step_ai + 1, state, keep_work=bool(a.keep_work),
+                                                drop_streams=({"pool"} if drop_pool else frozenset()))
 
     arch.offload_phase = "capture"
     while state["next"] <= last_app:
@@ -1604,7 +1594,10 @@ def main(argv=None):
             utap = {}
 
             serial_receipts: dict[str, tuple[int, str]] = {}
+            serial_trimmed: set[str] = set()
+            serial_sidecar_receipts: dict[str, dict] = {}
             cap_coord.last_stream_receipts = None
+            cap_coord.last_sidecar_receipts = None
             if _low_disk_reclaim and ai > 0:
                 state["stream_input_reclaimed"] = {"step": ai, "parity": par}
                 save_state()
@@ -1615,6 +1608,8 @@ def main(argv=None):
                     hooks=hooks, recd=recd, utap=utap, comp_input=comp_input, app_kw=app_kw,
                     low_disk_reclaim=_low_disk_reclaim, with_up=with_up,
                     stop_on_recd_done=stop_on_recd_done, serial_receipts=serial_receipts,
+                    trimmed_receipts=serial_trimmed, sidecar_store=sidecar_store,
+                    sidecar_receipts=serial_sidecar_receipts,
                 )
 
             _bg_published = False
@@ -1809,10 +1804,12 @@ def main(argv=None):
                     prof.stop(_ps)
             del hooks, recd, layer, ex
             if not _hin_hit:
-                record_committed_stream_state(
-                    state,
-                    cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(ai + 1, 1 - par, serial_receipts, streams),
-                )
+                rec = cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(
+                    ai + 1, 1 - par, serial_receipts, streams, trimmed_names=serial_trimmed)
+                record_committed_stream_state(state, rec)
+                if sidecar_store is not None:
+                    sidecar_store.record_committed_sidecars(
+                        state, cap_coord.last_sidecar_receipts if shards else serial_sidecar_receipts)
             state.update(next=ai + 1, parity=1 - par)
             _elastic.sync_pending(pending)
             _ps = prof.start("lead.assemble")
@@ -1897,17 +1894,10 @@ def main(argv=None):
         recd = (ExpertRecorder(exm, spill=spill_dir(tdir / "capture", "MTP") if a.capture_spill else None,
                                ad_cap=int(getattr(a, "ad_cap", 0) or 0)) if exm is not None else None)
 
+        from fitq.convert.ends import run_mtp_stream
+
         def run_m(st: Stream, row_bs: int = a.calib_bs):
-            for i in range(0, st.N, row_bs):
-                rows = slice(i, min(st.N, i + row_bs))
-                vm_raw = st.valid_mask[rows] if getattr(st, "valid_mask", None) is not None else None
-                vm_mtp = (vm_raw[:, :-1] & vm_raw[:, 1:]) if (vm_raw is not None and vm_raw.shape[1] > 1) else vm_raw
-                hooks.valid_mask = vm_mtp
-                hooks.reset_call()
-                if recd is not None:
-                    recd.valid_mask = vm_mtp
-                with torch.no_grad():
-                    arch.run_mtp(m, arch.mtp_input(st.h[par][rows].to(dev)), st.ids[rows].to(dev))
+            run_mtp_stream(arch, m, st, par, row_bs, dev, hooks=hooks, recd=recd, sidecar_store=sidecar_store)
 
         with clock.phase("capture"):
             run_m(streams["base"])
@@ -1980,7 +1970,8 @@ def main(argv=None):
             ends = convert_ends(arch, streams.get("base"), par, ctx, a, log, head_choice=head_choice,
                                 store=head_store, emb_rec=embedding_record(),
                                 head_cap_dir=(capd / "HEAD.dshards") if a.expert_workers else None,
-                                sig=sig, long_stream=streams.get("long"), long_bs=long_bs)
+                                sig=sig, long_stream=streams.get("long"), long_bs=long_bs,
+                                sidecar_store=sidecar_store)
             atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
             state["head_done"] = True
             if a.expert_workers and a.vision not in ("exact", "omit", "int8", "plain8", "int8row"):
