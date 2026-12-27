@@ -438,9 +438,21 @@ class BlockSource:
         if rows is not None:
             if not isinstance(rows, slice):
                 rows = np.asarray(rows, dtype=np.int64)
-            d = d[rows]
-            if self.kind not in ("fp8_f32", "fp8_e8m0_2d") or (s.ndim >= 1 and s.shape[0] == self.shape[-2]):
-                s = s[rows]
+                if e is None and isinstance(d, np.memmap) and d.ndim == 2 and rows.ndim == 1:
+                    from fitq.convert.mapped_rows import gather_mapped_rows
+                    d = gather_mapped_rows(d, rows)
+                else:
+                    d = d[rows]
+                if self.kind not in ("fp8_f32", "fp8_e8m0_2d") or (s.ndim >= 1 and s.shape[0] == self.shape[-2]):
+                    if e is None and isinstance(s, np.memmap) and s.ndim == 2 and rows.ndim == 1:
+                        from fitq.convert.mapped_rows import gather_mapped_rows
+                        s = gather_mapped_rows(s, rows)
+                    else:
+                        s = s[rows]
+            else:
+                d = d[rows]
+                if self.kind not in ("fp8_f32", "fp8_e8m0_2d") or (s.ndim >= 1 and s.shape[0] == self.shape[-2]):
+                    s = s[rows]
         ts = None if self.kind in ("mxfp8", "mxfp4", "fp8_f32", "fp8_e8m0_2d") else self.scales[0 if e is None else e]
         return np.array(d, order="C"), np.array(s, order="C"), ts   # copies (never views of the map)
 
@@ -522,15 +534,21 @@ class BlockSource:
                     if bool((idx_norm < 0).any() or (idx_norm >= N_tot).any()):
                         bad = int(idx_1d[np.flatnonzero((idx_norm < 0) | (idx_norm >= N_tot))[0]])
                         raise IndexError(f"index {bad} is out of bounds for axis 0 with size {N_tot}")
+                    def _gather_rows(arr: np.ndarray, r_ix: np.ndarray) -> np.ndarray:
+                        if e is None and isinstance(arr, np.memmap) and arr.ndim == 2:
+                            from fitq.convert.mapped_rows import gather_mapped_rows
+                            return np.ascontiguousarray(gather_mapped_rows(arr, r_ix))
+                        return np.array(arr[r_ix], order="C")
+
                     if s_view.size == 1 and self.kind != "fp8_e8m0_2d":
-                        d_e = np.array(d_view[idx_norm], order="C")
+                        d_e = _gather_rows(d_view, idx_norm)
                         s_e = np.array(s_view, order="C")
                         return fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=self.block_size)
                     if (s_view.ndim == 1 and int(s_view.shape[0]) == N_tot) or (
                         s_view.ndim == 2 and int(s_view.shape[0]) == N_tot and int(s_view.shape[1]) == 1
                     ):
-                        d_e = np.array(d_view[idx_norm], order="C")
-                        s_e = np.array(s_view[idx_norm], order="C")
+                        d_e = _gather_rows(d_view, idx_norm)
+                        s_e = _gather_rows(s_view, idx_norm)
                         return (fp8_e8m0_2d_values(d_e, s_e, self.elem, block_size=(1, K_tot))
                                 if self.kind == "fp8_e8m0_2d"
                                 else fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=self.block_size))
@@ -545,8 +563,8 @@ class BlockSource:
                         if (br is not None and br > 0 and bc is not None and bc > 0
                                 and sr == (N_tot + br - 1) // br
                                 and sc == (K_tot + bc - 1) // bc):
-                            d_e = np.array(d_view[idx_norm], order="C")
-                            s_e = np.array(s_view[idx_norm // br], order="C")
+                            d_e = _gather_rows(d_view, idx_norm)
+                            s_e = _gather_rows(s_view, idx_norm // br)
                             return (fp8_e8m0_2d_values(d_e, s_e, self.elem, block_size=(1, bc))
                                     if self.kind == "fp8_e8m0_2d"
                                     else fp8_f32_values(d_e, s_e, self.elem, scale_dtype=sd, block_size=(1, bc)))

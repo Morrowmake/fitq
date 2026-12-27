@@ -79,3 +79,77 @@ def test_requests_cover_the_rows(table):
         a, b = at + r * 192, at + (r + 1) * 192
         assert any(s <= a and b <= e for s, e in asked), r
     assert sum(e - s for s, e in asked) < len(mm._mmap)
+
+
+def test_gather_mapped_rows_unsorted_duplicates_and_madv_random(table):
+    mm, data = table
+    rng = np.random.default_rng(11)
+    idx = rng.integers(0, data.shape[0], size=500, dtype=np.int64)
+    idx = np.concatenate([idx, idx[:50]])  # unsorted + duplicates
+    got = mapped_rows.gather_mapped_rows(mm, idx)
+    assert np.array_equal(got, data[idx])
+
+    # Verify MADV_RANDOM is issued on sparse gathers when supported by the OS
+    if hasattr(mmap, "MADV_RANDOM"):
+        calls: list[tuple[int, int, int]] = []
+        orig_madv = mapped_rows._madvise_random_range
+
+        def _spy(mm_obj, off, nb):
+            calls.append((int(off), int(nb), len(mm_obj)))
+            return orig_madv(mm_obj, off, nb)
+
+        mapped_rows._madvise_random_range = _spy
+        try:
+            got2 = mapped_rows.gather_mapped_rows(mm, idx)
+            assert np.array_equal(got2, data[idx])
+            assert len(calls) == 1
+        finally:
+            mapped_rows._madvise_random_range = orig_madv
+
+
+def test_gather_mmap_rows_raw_parity_and_planted_fault(tmp_path):
+    data = np.random.default_rng(7).integers(0, 256, (5000, 64), dtype=np.uint8)
+    offset = 1234  # unaligned safetensors-like offset
+    p = tmp_path / "raw_table.bin"
+    p.write_bytes(b"\x00" * offset + data.tobytes() + b"\x00" * 16)
+
+    idx = np.array([4999, 10, 2500, 10, 0, 4999, 123], dtype=np.int64)
+    with open(p, "rb") as f:
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            got = mapped_rows.gather_mmap_rows_raw(mm, offset, data.shape[0], data.shape[1], idx)
+            assert np.array_equal(got, data[idx])
+            assert mapped_rows.gather_mmap_rows_raw(mm, offset, data.shape[0], data.shape[1], np.array([], dtype=np.int64)).shape == (0, 64)
+
+            # Planted fault: shifting offset by 1 byte must break parity
+            bad = mapped_rows.gather_mmap_rows_raw(mm, offset + 1, data.shape[0], data.shape[1], idx)
+            assert not np.array_equal(bad, data[idx])
+
+
+def test_heal_multi_table_per_shard_cap_avoids_cross_table_eviction():
+    """Splitting HxTableRowCache per_shard_cap_bytes across 2 tables prevents L01/L14 mutual eviction."""
+    import torch
+    from fitq.eval_weights import HxTableRowCache
+
+    class _FakeHx:
+        def entry(self, name):
+            return {"shape": [1000, 16]}
+
+        def table_rows(self, name, idx):
+            base = 1.0 if "L1" in name else 2.0
+            return torch.full((len(idx), 16), base, dtype=torch.float32)
+
+    # Budget = 640 bytes -> 20 BF16 rows of width 16 (32 B/row); split = 10 rows per table
+    cache = HxTableRowCache(_FakeHx(), dtype=torch.bfloat16, max_bytes=640, per_shard_cap_bytes=320)
+    ids_a = np.arange(0, 12, dtype=np.int64)
+    ids_b = np.arange(0, 12, dtype=np.int64)
+    cache.fetch("L1.engram", ids_a)
+    cache.fetch("L14.engram", ids_b)
+    assert cache.evictions == 0
+    assert set(cache._entries.keys()) == {"L1.engram", "L14.engram"}
+
+    # Planted contrast: without per_shard_cap_bytes, L14 evicts L1 completely
+    unbounded_shard = HxTableRowCache(_FakeHx(), dtype=torch.bfloat16, max_bytes=640, per_shard_cap_bytes=None)
+    unbounded_shard.fetch("L1.engram", np.arange(0, 15, dtype=np.int64))
+    unbounded_shard.fetch("L14.engram", np.arange(0, 15, dtype=np.int64))
+    assert unbounded_shard.evictions >= 1
+    assert "L1.engram" not in unbounded_shard._entries

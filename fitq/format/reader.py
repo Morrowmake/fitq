@@ -605,10 +605,11 @@ class HxFile:
         if exact_table:
             # Gather raw rows before interpreting the dtype. This keeps large tables
             # memory mapped and works even without native float8 advanced indexing.
+            from fitq.convert.mapped_rows import gather_mmap_rows_raw
             mm, buf_base = self._part_buf(name)
             off, nb = self._part_loc(name, "data")
-            base = np.frombuffer(mm, np.uint8, nb, buf_base + off).reshape(R, -1)
-            rows = np.ascontiguousarray(base[ix.cpu().numpy()])
+            rb_ex = nb // R
+            rows = gather_mmap_rows_raw(mm, buf_base + off, R, rb_ex, ix.cpu().numpy())
             return torch.from_numpy(rows).view(_dtypes()[e["dtype"]]).reshape(-1, d).float()
         if e["kind"] in PACKED_ROW_KINDS:
             cc, L_e, kS_e, V_e, centre_e = self.code_params(e)
@@ -623,11 +624,12 @@ class HxFile:
         mm, buf_base = self._part_buf(name)
         off, _ = self._part_loc(name, part)
         soff, _ = self._part_loc(name, "scale")
-        base = np.frombuffer(mm, np.uint8, R * rb, buf_base + off).reshape(R, rb)
+        from fitq.convert.mapped_rows import gather_mmap_rows_raw
+        n = ix.cpu().numpy()
+        raw = gather_mmap_rows_raw(mm, buf_base + off, R, rb, n)
         sc = np.frombuffer(mm, "<f2", R, buf_base + soff)
-        n = ix.numpy()
-        raw, scale = np.ascontiguousarray(base[n]), torch.from_numpy(sc[n].copy())
-        del base, sc
+        scale = torch.from_numpy(sc[n].copy())
+        del sc
         if e["kind"] == "int8row":
             return dequant_u8(torch.from_numpy(raw), scale, 128)
         raw_u32 = raw.reshape(-1).view("<u4")

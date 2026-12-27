@@ -16,6 +16,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import random
 import time
@@ -489,7 +490,15 @@ class Fitq2SRowHealer:
                 l for l in range(self.n_layers) if _layer_quant_table_names(self.arch, hx, l)
             }
             if self._layer_has_hx_tables:
-                self._table_row_cache = HxTableRowCache(hx, dtype=self.dtype, max_bytes=256 << 20)
+                _n_tbls = sum(len(_layer_quant_table_names(self.arch, hx, _tl)) for _tl in self._layer_has_hx_tables)
+                _raw_tbl_b = os.environ.get("FITQ_HEAL_TABLE_CACHE_BYTES", "").strip()
+                _heal_tbl_b = max(0, int(_raw_tbl_b)) if _raw_tbl_b else (256 << 20)
+                self._table_row_cache = HxTableRowCache(
+                    hx,
+                    dtype=self.dtype,
+                    max_bytes=_heal_tbl_b,
+                    per_shard_cap_bytes=(_heal_tbl_b // max(1, _n_tbls)),
+                )
 
             for l in range(self.n_layers):
                 # Never read/dequantize original routed expert tensors from disk when layer l's experts live in hx!
