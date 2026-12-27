@@ -868,7 +868,6 @@ def test_issue66_multistream_cache_fallback_and_hinv_cusolver_recovery(monkeypat
     def _boom_eye(*args, **kwargs):
         raise RuntimeError("cusolverDnCreate failed: CUSOLVER_STATUS_INTERNAL_ERROR")
 
-    monkeypatch.setattr(torch, "eye", _boom_eye)
     wave = [{"id": "a", "val": 11}, {"id": "b", "val": 29}]
     seen_order: list[str] = []
 
@@ -876,7 +875,10 @@ def test_issue66_multistream_cache_fallback_and_hinv_cusolver_recovery(monkeypat
         seen_order.append(t["id"])
         return {t["id"]: t["val"]}
 
-    got_seq = pa.run_multistream_wave(wave, dev0, _run_task, lambda _t: [], lambda _r: [])
+    # The CPU reference below can call torch.eye in the Torch triangular solver.
+    with monkeypatch.context() as gpu_init:
+        gpu_init.setattr(torch, "eye", _boom_eye)
+        got_seq = pa.run_multistream_wave(wave, dev0, _run_task, lambda _t: [], lambda _r: [])
     assert got_seq == {"a": 11, "b": 29}
     assert seen_order == ["a", "b"]
     # Once for low driver free VRAM before init + once inside _ensure_cuda_linalg_initialized retry.
