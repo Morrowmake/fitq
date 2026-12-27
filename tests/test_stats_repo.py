@@ -533,6 +533,7 @@ def test_full_stats_repo_with_hout_prepared_reexport_hf_mock_and_refusals(
     )
 
     # 4. Offline mock HF stats repo: standalone root-only NEVER downloads hout/; full download pulls hout/
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     all_rel = sorted(p.relative_to(stats_dir).as_posix() for p in stats_dir.rglob("*") if p.is_file())
     dl_log: list[str] = []
 
@@ -1004,6 +1005,7 @@ def test_download_hf_stats_repo_offline_local_files_only_and_traversal_guards(
             include_hout=False,
         )
 
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     monkeypatch.setattr(
         stats_repo,
         "list_hf_stats_files",
@@ -1195,3 +1197,184 @@ def test_parse_hf_stats_repo_spec_and_prepared_long_and_dtype_guards(tmp_path: P
         )
         with pytest.raises(stats_repo.StatsRepoError, match=match_re):
             stats_repo._verify_prepared_manifest(pm_p)
+
+
+def test_hf_hub_offline_env_and_offline_mode_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """HF_HUB_OFFLINE=1, --offline CLI flags, and OfflineModeIsEnabled fallback succeed against cached HF stats repos."""
+    model_dir = tmp_path / "model_env_off"
+    _make_tiny_dense_model(model_dir, n_layers=2, d=64, inter=128)
+    sp, _ = _make_tiny_sensitivity(model_dir, tmp_path / "sens_env_off", rows=8)
+    calib_dir = _make_tiny_calib_dir(tmp_path / "calib_env_off", model_dir, rows=8, seq_len=32)
+    pt_hout_dir, _, _ = _make_tiny_pt_hout(tmp_path / "pt_hout_env_off", model_dir, n_layers=2, d=64, include_mtp=False)
+
+    sha40 = "b2c3d4e5" * 5
+    snap_root = tmp_path / "hf_cache" / "datasets--example-org--cached-stats" / "snapshots" / sha40
+    stats_repo.export_stats_repo(
+        sp,
+        snap_root,
+        model_repo="example-org/tiny-model-bf16",
+        model_dir=model_dir,
+        calib_dir=calib_dir,
+        prepared_render_id="view_env_off",
+        hout_dir=pt_hout_dir,
+        include_hout=True,
+    )
+
+    dl_calls: list[tuple[str, bool]] = []
+
+    def _boom_list(*args, **kwargs):
+        raise AssertionError("list_hf_stats_files must NOT be called when HF_HUB_OFFLINE is enabled")
+
+    def _fake_dl(repo_id, filename, *, revision=None, local_files_only=False, cache_dir=None):
+        dl_calls.append((filename, local_files_only))
+        fp = snap_root / filename
+        if not fp.is_file():
+            raise FileNotFoundError(filename)
+        return fp
+
+    monkeypatch.setattr(stats_repo, "list_hf_stats_files", _boom_list)
+    monkeypatch.setattr(stats_repo, "download_hf_stats_file", _fake_dl)
+
+    out_cache = tmp_path / "stats_cache_env"
+    monkeypatch.setenv("FITQ_CACHE_DIR", str(out_cache))
+
+    # 1. HF_HUB_OFFLINE=1 (plus truthy variants) auto-enables local_files_only=True across all entrypoints
+    for raw_val in ("1", "true", "yes"):
+        monkeypatch.setenv("HF_HUB_OFFLINE", raw_val)
+        dl_calls.clear()
+        sens_p = stats_repo.resolve_stats_repo_sensitivity("example-org/cached-stats@v1", model_dir=model_dir)
+        assert (sens_p / "sensitivity.json").is_file()
+        assert dl_calls and all(lfo is True for _, lfo in dl_calls)
+        assert not any(fn.startswith("hout/") for fn, _ in dl_calls)
+
+        dl_calls.clear()
+        hout_p = stats_repo.resolve_stats_repo_hout("example-org/cached-stats@v1", model_dir=model_dir)
+        assert (hout_p / "manifest.json").is_file()
+        assert dl_calls and all(lfo is True for _, lfo in dl_calls)
+        assert any(fn == "hout/layer-000.safetensors" for fn, _ in dl_calls)
+
+    # resolve_quantize_hout_dir + CLI info/verify under HF_HUB_OFFLINE=1
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    dl_calls.clear()
+    q_hout = stats_repo.resolve_quantize_hout_dir(
+        "example-org/cached-stats@v1",
+        work_dir=tmp_path / "work_q",
+        model_dir=model_dir,
+        dry_run=False,
+    )
+    assert (q_hout / "layer-000.safetensors").is_file()
+    assert stats_repo.main(["info", "example-org/cached-stats@v1", "--json"]) == 0
+    assert stats_repo.main(["verify", "example-org/cached-stats@v1", "--model", str(model_dir), "--require-hout", "--json"]) == 0
+
+    # 2. Explicit --offline CLI flag works with HF_HUB_OFFLINE unset
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    dl_calls.clear()
+    assert stats_repo.main(["info", "example-org/cached-stats@v1", "--offline", "--json"]) == 0
+    assert stats_repo.main(["verify", "example-org/cached-stats@v1", "--offline", "--require-hout", "--json"]) == 0
+    assert dl_calls and all(lfo is True for _, lfo in dl_calls)
+
+    # 3. OfflineModeIsEnabled raised by list_hf_stats_files falls back cleanly to offline cache branch
+    class OfflineModeIsEnabled(ConnectionError):
+        pass
+
+    list_attempts: list[str] = []
+
+    def _offline_list(repo_id, *, revision=None):
+        list_attempts.append(repo_id)
+        raise OfflineModeIsEnabled("Cannot reach hub in offline mode")
+
+    monkeypatch.setattr(stats_repo, "list_hf_stats_files", _offline_list)
+    dl_calls.clear()
+    res_fb = stats_repo.load_stats_repo(
+        "example-org/cached-stats@v1",
+        model_dir=model_dir,
+        include_hout=True,
+        cache_dir=out_cache / "fallback",
+    )
+    assert list_attempts == ["example-org/cached-stats"]
+    assert res_fb["hout_available"] is True
+    assert dl_calls and all(lfo is True for _, lfo in dl_calls)
+
+
+def test_legacy_hout_model_path_sanitized_missing_sha_refusals_and_weights_only(tmp_path: Path):
+    """Legacy string hout model path is sanitized; missing/bad sha256 in hout/prepared fails closed; weights_only=True rejects arbitrary pickles."""
+    model_dir = tmp_path / "model_nit"
+    _make_tiny_dense_model(model_dir, n_layers=2, d=64, inter=128)
+    sp, _ = _make_tiny_sensitivity(model_dir, tmp_path / "sens_nit", rows=8)
+    calib_dir = _make_tiny_calib_dir(tmp_path / "calib_nit", model_dir, rows=8, seq_len=32)
+    pt_hout_dir, _, pt_man = _make_tiny_pt_hout(tmp_path / "pt_hout_nit", model_dir, n_layers=2, d=64, include_mtp=False)
+
+    # 1. Plant a string local filesystem path in legacy hout/manifest.json["model"]
+    pt_man["model"] = "/workspace/private/local_checkpoint_dir"
+    (pt_hout_dir / "manifest.json").write_text(json.dumps(pt_man, indent=2) + "\n", encoding="utf-8")
+
+    stats_dir = tmp_path / "stats_nit"
+    stats_repo.export_stats_repo(
+        sp,
+        stats_dir,
+        model_repo="example-org/tiny-model-bf16",
+        model_dir=model_dir,
+        calib_dir=calib_dir,
+        prepared_render_id="view_nit",
+        hout_dir=pt_hout_dir,
+        include_hout=True,
+    )
+    hout_man_raw = (stats_dir / "hout" / "manifest.json").read_text(encoding="utf-8")
+    assert "/workspace/private" not in hout_man_raw
+    hout_man = json.loads(hout_man_raw)
+    assert isinstance(hout_man["model"], dict)
+    assert hout_man["model"]["repo"] == "example-org/tiny-model-bf16"
+    assert hout_man["model"]["config_sha256"] == file_sha256(model_dir / "config.json")
+
+    # 2. Missing or malformed sha256 in hout/manifest.json dict entries MUST fail verify_stats_repo
+    for tag, bad_sha in (("missing", None), ("empty", ""), ("short", "abcd1234")):
+        bad_repo = tmp_path / f"bad_hout_sha_{tag}"
+        shutil.copytree(stats_dir, bad_repo)
+        hman_p = bad_repo / "hout" / "manifest.json"
+        hman = json.loads(hman_p.read_text(encoding="utf-8"))
+        if bad_sha is None:
+            hman["files"]["layer-000.safetensors"].pop("sha256", None)
+        else:
+            hman["files"]["layer-000.safetensors"]["sha256"] = bad_sha
+        hman_p.write_text(json.dumps(hman, indent=2) + "\n", encoding="utf-8")
+        # Update recipe.json manifest_sha256 so verification reaches the per-shard sha check
+        rec_p = bad_repo / "meta" / "recipe.json"
+        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        rec["hout"]["manifest_sha256"] = file_sha256(hman_p)
+        rec_p.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(stats_repo.StatsRepoError, match="64-hex SHA-256"):
+            stats_repo.verify_stats_repo(bad_repo, model_dir=model_dir, require_hout=True)
+
+    # 3. Missing or malformed sha256 in prepared/manifest.json dict entries MUST fail verify_stats_repo
+    for tag, bad_sha in (("missing", None), ("empty", ""), ("short", "deadbeef")):
+        bad_repo = tmp_path / f"bad_prep_sha_{tag}"
+        shutil.copytree(stats_dir, bad_repo)
+        pman_p = bad_repo / "prepared" / "view_nit" / "manifest.json"
+        pman = json.loads(pman_p.read_text(encoding="utf-8"))
+        if bad_sha is None:
+            pman["files"]["rows.jsonl"].pop("sha256", None)
+        else:
+            pman["files"]["rows.jsonl"]["sha256"] = bad_sha
+        pman_p.write_text(json.dumps(pman, indent=2) + "\n", encoding="utf-8")
+        rec_p = bad_repo / "meta" / "recipe.json"
+        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        rec["prepared"]["manifest_sha256"] = file_sha256(pman_p)
+        rec_p.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        with pytest.raises(stats_repo.StatsRepoError, match="64-hex SHA-256"):
+            stats_repo.verify_stats_repo(bad_repo, model_dir=model_dir, require_prepared=True)
+
+    # 4. export_hout_to_safetensors enforces weights_only=True on legacy .pt shards (refuses non-tensor custom pickle)
+    unsafe_dir = tmp_path / "unsafe_pt_hout"
+    unsafe_dir.mkdir(parents=True)
+    bad_pt = unsafe_dir / "layer000.pt"
+    # Save a pathlib.PosixPath inside the dict (disallowed under PyTorch weights_only=True)
+    torch.save({"dense": {"self_attn.q_proj": Path("/tmp/not_a_tensor")}}, bad_pt)
+    (unsafe_dir / "manifest.json").write_text(
+        json.dumps({"files": {"layer000.pt": file_sha256(bad_pt)}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(HoutPackError, match="weights_only=True"):
+        export_hout_to_safetensors(unsafe_dir, tmp_path / "unsafe_out")

@@ -558,7 +558,12 @@ def export_hout_to_safetensors(
             want_sha = src_files[fname]
             if isinstance(want_sha, str) and file_sha256(src_fp) != want_sha:
                 raise HoutPackError(f"{src_fp}: sha256 differs from manifest")
-            rec = torch.load(str(src_fp), map_location="cpu", weights_only=False)
+            try:
+                rec = torch.load(str(src_fp), map_location="cpu", weights_only=True)
+            except Exception as exc:
+                raise HoutPackError(
+                    f"{src_fp}: failed safe weights_only=True load of legacy H_out shard ({exc})"
+                ) from None
             if not isinstance(rec, dict) or not isinstance(rec.get("dense"), dict):
                 raise HoutPackError(f"{src_fp}: invalid H_out record (missing 'dense' dict)")
             triu_dims = rec.get(HOUT_DENSE_TRIU_KEY) or {}
@@ -635,7 +640,7 @@ def export_hout_to_safetensors(
     for mk in _MANIFEST_MIRROR_KEYS:
         if mk in src_man and src_man[mk] is not None:
             out_man[mk] = pathfree(src_man[mk])
-    if model_identity is not None:
+    if model_identity is not None and not isinstance(out_man.get("model"), dict):
         out_man["model"] = pathfree(model_identity)
     out_man["packing"] = {
         "packed_tensors": packed_count,

@@ -57,7 +57,7 @@ _NUMERIC_SENS_SECTIONS = frozenset({
     "expert_errors",
 })
 _ABS_LOCAL_PATH_RE = re.compile(
-    r"(?:^|[\s'\"])(?:/Users/|/home/|/mnt/|/var/|/tmp/|/data/|/srv/|/opt/|[A-Za-z]:\\)"
+    r"(?:^|[\s'\"])(?:/" + r"Users/|/home/|/mnt/|/var/|/tmp/|/data/|/srv/|/opt/|[A-Za-z]:\\)"
 )
 
 
@@ -123,6 +123,23 @@ def _validate_rel_repo_path(rel: str, *, allow_prefix: str | None = None, label:
 
 def _is_missing_hub_entry(exc: BaseException) -> bool:
     return type(exc).__name__ in ("EntryNotFoundError", "LocalEntryNotFoundError", "FileNotFoundError")
+
+
+def _hf_offline_env_enabled() -> bool:
+    """True when ``HF_HUB_OFFLINE`` requests offline-only Hugging Face Hub access."""
+    return os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_offline_mode_error(exc: BaseException) -> bool:
+    """True when ``exc`` (or its exception chain) is a Hugging Face ``OfflineModeIsEnabled`` error."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ == "OfflineModeIsEnabled":
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def is_stats_repo_dir(path: Path | str) -> bool:
@@ -234,11 +251,12 @@ def download_hf_stats_file(
     """Download one file from a Hugging Face stats dataset repository (mockable seam)."""
     from huggingface_hub import hf_hub_download
 
+    eff_local_only = bool(local_files_only) or _hf_offline_env_enabled()
     kw: dict[str, Any] = {
         "repo_id": repo_id,
         "filename": filename,
         "repo_type": "dataset",
-        "local_files_only": bool(local_files_only),
+        "local_files_only": eff_local_only,
     }
     if revision is not None:
         kw["revision"] = revision
@@ -294,27 +312,32 @@ def download_hf_stats_repo(
         lr.mkdir(parents=True, exist_ok=True)
         return lr
 
-    def _dl(rel: str, *, dl_rev: str | None) -> Path:
+    eff_local_only = bool(local_files_only) or _hf_offline_env_enabled()
+
+    def _dl(rel: str, *, dl_rev: str | None, force_local_only: bool = False) -> Path:
         safe_rel = _validate_rel_repo_path(rel, label="HuggingFace stats file")
+        use_local = True if force_local_only else eff_local_only
         try:
             return Path(
                 download_hf_stats_file(
                     repo_id,
                     safe_rel,
                     revision=dl_rev,
-                    local_files_only=local_files_only,
+                    local_files_only=use_local,
                     cache_dir=cache_dir,
                 )
             )
         except Exception as exc:
+            if not use_local and _is_offline_mode_error(exc):
+                raise
             rev_s = f"@{dl_rev}" if dl_rev else ""
             raise StatsRepoError(
                 f"failed to download {safe_rel!r} from HuggingFace stats repo {repo_id}{rev_s}: {exc}"
             ) from None
 
-    if local_files_only:
-        sens_dl = _dl("sensitivity.json", dl_rev=revision)
-        recipe_dl = _dl("meta/recipe.json", dl_rev=revision)
+    def _download_offline() -> Path:
+        sens_dl = _dl("sensitivity.json", dl_rev=revision, force_local_only=True)
+        recipe_dl = _dl("meta/recipe.json", dl_rev=revision, force_local_only=True)
         eff_rev = (
             _snapshot_sha_from_path(sens_dl, levels_up=1)
             or _snapshot_sha_from_path(recipe_dl, levels_up=2)
@@ -334,7 +357,7 @@ def download_hf_stats_repo(
 
         files_map = recipe.get("files") if isinstance(recipe.get("files"), dict) else {}
         if "meta/fisher_rows.json" in files_map:
-            fr_dl = _dl("meta/fisher_rows.json", dl_rev=revision)
+            fr_dl = _dl("meta/fisher_rows.json", dl_rev=revision, force_local_only=True)
             _materialize_cached_file(fr_dl, local_root / "meta" / "fisher_rows.json")
         else:
             try:
@@ -359,7 +382,7 @@ def download_hf_stats_repo(
             mpath_raw = prep_rec.get("manifest_path") if prep_rec.get("included") is not False else None
             if isinstance(mpath_raw, str) and mpath_raw.strip():
                 pm_rel = _validate_rel_repo_path(mpath_raw, allow_prefix="prepared/", label="prepared manifest_path")
-                pm_dl = _dl(pm_rel, dl_rev=revision)
+                pm_dl = _dl(pm_rel, dl_rev=revision, force_local_only=True)
                 _materialize_cached_file(pm_dl, local_root / pm_rel)
                 try:
                     pman = json.loads(pm_dl.read_text(encoding="utf-8"))
@@ -372,7 +395,7 @@ def download_hf_stats_repo(
                         rel_f = _validate_rel_repo_path(
                             f"{pm_parent}/{safe_f}", allow_prefix="prepared/", label="prepared file",
                         )
-                        f_dl = _dl(rel_f, dl_rev=revision)
+                        f_dl = _dl(rel_f, dl_rev=revision, force_local_only=True)
                         _materialize_cached_file(f_dl, local_root / rel_f)
 
         if include_hout:
@@ -404,13 +427,18 @@ def download_hf_stats_repo(
             for sname in sorted(hman["files"].keys()):
                 safe_s = _validate_rel_repo_path(sname, label="H_out shard")
                 rel_s = _validate_rel_repo_path(f"{hman_parent}/{safe_s}", allow_prefix="hout/", label="H_out shard")
-                s_dl = _dl(rel_s, dl_rev=revision)
+                s_dl = _dl(rel_s, dl_rev=revision, force_local_only=True)
                 _materialize_cached_file(s_dl, local_root / rel_s)
         return local_root
+
+    if eff_local_only:
+        return _download_offline()
 
     try:
         repo_files, resolved_sha = list_hf_stats_files(repo_id, revision=revision)
     except Exception as exc:
+        if _is_offline_mode_error(exc):
+            return _download_offline()
         rev_s = f"@{revision}" if revision else ""
         raise StatsRepoError(f"failed to list HuggingFace stats repo {repo_id}{rev_s}: {exc}") from None
 
@@ -440,9 +468,14 @@ def download_hf_stats_repo(
     # Pass caller's revision (None / branch / tag / SHA) so huggingface_hub populates refs/<rev>
     # for subsequent local_files_only=True offline loads.
     downloaded: list[tuple[str, Path]] = []
-    for rel in want_files:
-        safe_rel = _validate_rel_repo_path(rel, label="HuggingFace stats file")
-        downloaded.append((safe_rel, _dl(safe_rel, dl_rev=revision)))
+    try:
+        for rel in want_files:
+            safe_rel = _validate_rel_repo_path(rel, label="HuggingFace stats file")
+            downloaded.append((safe_rel, _dl(safe_rel, dl_rev=revision)))
+    except Exception as exc:
+        if _is_offline_mode_error(exc):
+            return _download_offline()
+        raise
 
     sens_snap = _snapshot_sha_from_path(downloaded[0][1], levels_up=1) if downloaded else None
     eff_rev = sens_snap or resolved_sha or revision or "main"
@@ -913,13 +946,25 @@ def export_stats_repo(
         ).encode("utf-8")
     ).hexdigest()[:16]
 
-    # 5. Default lossless upper-triangle hout/ (or explicit omission)
+    # 5. Model identity metadata (also passed to hout export to sanitize legacy string local paths)
+    model_meta = {"repo": model_repo, "revision": model_revision, **_read_model_config_meta(mdir)}
+    if "n_layers" not in model_meta and isinstance(sens_doc.get("n_layers"), int):
+        model_meta["n_layers"] = int(sens_doc["n_layers"])
+    if "n_experts" not in model_meta and isinstance(sens_doc.get("n_experts"), int):
+        model_meta["n_experts"] = int(sens_doc["n_experts"])
+
+    # 6. Default lossless upper-triangle hout/ (or explicit omission)
     hout_rec: dict[str, Any]
     if hout_dir is not None and include_hout:
         from fitq.convert.hout_pack import HoutPackError, export_hout_to_safetensors
 
         try:
-            hres = export_hout_to_safetensors(hout_dir, out / "hout", recipe_id=eff_recipe_id)
+            hres = export_hout_to_safetensors(
+                hout_dir,
+                out / "hout",
+                recipe_id=eff_recipe_id,
+                model_identity=model_meta,
+            )
         except HoutPackError as exc:
             raise StatsRepoError(f"failed exporting hout/: {exc}") from None
         hout_rec = {
@@ -936,12 +981,7 @@ def export_stats_repo(
             "reason": hout_omit_reason or "Output curvature tensors (hout/) omitted from this stats package.",
         }
 
-    # 6. meta/recipe.json
-    model_meta = {"repo": model_repo, "revision": model_revision, **_read_model_config_meta(mdir)}
-    if "n_layers" not in model_meta and isinstance(sens_doc.get("n_layers"), int):
-        model_meta["n_layers"] = int(sens_doc["n_layers"])
-    if "n_experts" not in model_meta and isinstance(sens_doc.get("n_experts"), int):
-        model_meta["n_experts"] = int(sens_doc["n_experts"])
+    # 7. meta/recipe.json
 
     tok_meta = _collect_tokenizer_meta(mdir, calib_manifest=calib_manifest, prepared_manifest=prepared_manifest)
     if fitq_commit is None:
@@ -1032,8 +1072,11 @@ def _verify_prepared_manifest(
 ) -> dict[str, Any]:
     if not pm_path.is_file():
         raise StatsRepoError(f"prepared manifest missing: {pm_path}")
-    if expected_sha is not None and file_sha256(pm_path) != expected_sha:
-        raise StatsRepoError(f"{pm_path}: prepared manifest SHA-256 mismatch")
+    if expected_sha is not None:
+        if not _is_sha256_hex(expected_sha):
+            raise StatsRepoError(f"{pm_path}: prepared manifest_sha256 must be a valid 64-hex SHA-256 digest")
+        if file_sha256(pm_path) != expected_sha:
+            raise StatsRepoError(f"{pm_path}: prepared manifest SHA-256 mismatch")
     try:
         pman = json.loads(pm_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1054,9 +1097,16 @@ def _verify_prepared_manifest(
             if isinstance(fmeta, dict):
                 if fmeta.get("bytes") is not None and int(fp.stat().st_size) != int(fmeta["bytes"]):
                     raise StatsRepoError(f"{fp}: byte size mismatch against prepared manifest")
-                if fmeta.get("sha256") and file_sha256(fp) != str(fmeta["sha256"]):
-                    raise StatsRepoError(f"{fp}: SHA-256 mismatch against prepared manifest")
-            elif isinstance(fmeta, str) and file_sha256(fp) != fmeta:
+                want_sha = fmeta.get("sha256")
+            elif isinstance(fmeta, str):
+                want_sha = fmeta
+            else:
+                want_sha = None
+            if not _is_sha256_hex(want_sha):
+                raise StatsRepoError(
+                    f"{pm_path}: files[{fname!r}] must specify a valid 64-hex SHA-256 digest"
+                )
+            if file_sha256(fp) != want_sha:
                 raise StatsRepoError(f"{fp}: SHA-256 mismatch against prepared manifest")
 
     # Verify tokenizer file digests against model_dir when provided
@@ -1327,8 +1377,11 @@ def verify_stats_repo(
 
     if eff_verify_hout and hout_available:
         want_hman_sha = hout_rec.get("manifest_sha256")
-        if want_hman_sha and file_sha256(hout_man_p) != str(want_hman_sha):
-            raise StatsRepoError(f"{hout_man_p}: SHA-256 mismatch against meta/recipe.json")
+        if want_hman_sha is not None or hout_rec.get("included") is True:
+            if not _is_sha256_hex(want_hman_sha):
+                raise StatsRepoError(f"{recipe_p}: hout.manifest_sha256 must be a valid 64-hex SHA-256 digest")
+            if file_sha256(hout_man_p) != want_hman_sha:
+                raise StatsRepoError(f"{hout_man_p}: SHA-256 mismatch against meta/recipe.json")
         try:
             hout_man = json.loads(hout_man_p.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -1358,8 +1411,18 @@ def verify_stats_repo(
             if isinstance(fmeta, dict):
                 if fmeta.get("bytes") is not None and int(fp.stat().st_size) != int(fmeta["bytes"]):
                     raise StatsRepoError(f"{fp}: byte size mismatch against hout/manifest.json")
-                if fmeta.get("sha256") and file_sha256(fp) != str(fmeta["sha256"]):
-                    raise StatsRepoError(f"{fp}: SHA-256 mismatch against hout/manifest.json")
+                want_hsha = fmeta.get("sha256")
+            elif isinstance(fmeta, str):
+                want_hsha = fmeta
+            else:
+                want_hsha = None
+            if not _is_sha256_hex(want_hsha):
+                raise StatsRepoError(
+                    f"{hout_man_p}: files[{fname!r}] must specify a valid 64-hex SHA-256 digest"
+                )
+            if file_sha256(fp) != want_hsha:
+                raise StatsRepoError(f"{fp}: SHA-256 mismatch against hout/manifest.json")
+            if isinstance(fmeta, dict):
                 if isinstance(fmeta.get("layer"), int):
                     present_layers.add(int(fmeta["layer"]))
                 if verify_hout_tensors and hout_man.get("format") == HOUT_SAFETENSORS_FORMAT:
@@ -1371,9 +1434,6 @@ def verify_stats_repo(
                         )
                     except HoutPackError as exc:
                         raise StatsRepoError(f"{fp}: tensor verification failed: {exc}") from None
-            elif isinstance(fmeta, str):
-                if file_sha256(fp) != fmeta:
-                    raise StatsRepoError(f"{fp}: SHA-256 mismatch against hout/manifest.json")
         if required_layers is not None:
             missing_l = sorted(int(l) for l in required_layers if int(l) not in present_layers)
             if missing_l:
@@ -1416,6 +1476,7 @@ def load_stats_repo(
     Defaults to standalone root-only loading (``include_hout=False``) so offline re-budgeting
     and sensitivity planning never require downloading ``hout/``.
     """
+    eff_local_only = bool(local_files_only) or _hf_offline_env_enabled()
     parsed_hf = parse_hf_stats_repo_spec(source, error_cls=StatsRepoError)
     if parsed_hf is not None:
         repo_id, rev = parsed_hf
@@ -1425,7 +1486,7 @@ def load_stats_repo(
             include_hout=include_hout,
             include_prepared=include_prepared,
             cache_dir=cache_dir,
-            local_files_only=local_files_only,
+            local_files_only=eff_local_only,
         )
     else:
         local_root = Path(source)
@@ -1446,6 +1507,7 @@ def resolve_stats_repo_sensitivity(
     *,
     model_dir: Path | str | None = None,
     cache_dir: Path | str | None = None,
+    local_files_only: bool = False,
 ) -> Path:
     """Resolve ``--sensitivity`` (legacy local file/dir, local model stats repo, or HF stats repo) root-only."""
     if is_hf_stats_repo_spec(spec):
@@ -1456,6 +1518,7 @@ def resolve_stats_repo_sensitivity(
             verify_hout=False,
             verify_prepared=False,
             cache_dir=cache_dir,
+            local_files_only=local_files_only,
         )
         return Path(res["dir"])
     p = Path(spec)
@@ -1470,6 +1533,7 @@ def resolve_stats_repo_hout(
     *,
     model_dir: Path | str | None = None,
     cache_dir: Path | str | None = None,
+    local_files_only: bool = False,
 ) -> Path:
     """Resolve ``--hout`` (legacy local hout dir, safetensors hout dir, local stats repo, or HF stats repo)."""
     if is_hf_stats_repo_spec(spec):
@@ -1480,6 +1544,7 @@ def resolve_stats_repo_hout(
             verify_hout=True,
             verify_prepared=False,
             cache_dir=cache_dir,
+            local_files_only=local_files_only,
         )
         assert res["hout_dir"] is not None
         return Path(res["hout_dir"])
@@ -1489,6 +1554,37 @@ def resolve_stats_repo_hout(
         assert res["hout_dir"] is not None
         return Path(res["hout_dir"])
     return p
+
+
+def resolve_quantize_hout_dir(
+    hout_spec: Path | str | None,
+    *,
+    work_dir: Path,
+    model_dir: Path | str | None = None,
+    dry_run: bool = False,
+    local_files_only: bool = False,
+    error_cls: type[Exception] = StatsRepoError,
+) -> Path:
+    """Resolve ``fitq quantize --hout`` (local dir, local stats repo, HF stats repo, or default work dir)."""
+    if not hout_spec:
+        return work_dir / "hout"
+    if is_stats_repo_dir(hout_spec):
+        try:
+            return resolve_stats_repo_hout(hout_spec, model_dir=model_dir, local_files_only=local_files_only)
+        except StatsRepoError as exc:
+            raise error_cls(str(exc)) from None
+    if is_hf_stats_repo_spec(hout_spec):
+        try:
+            parse_hf_stats_repo_spec(hout_spec, error_cls=StatsRepoError)
+        except StatsRepoError as exc:
+            raise error_cls(str(exc)) from None
+        if dry_run:
+            return Path(hout_spec)
+        try:
+            return resolve_stats_repo_hout(hout_spec, model_dir=model_dir, local_files_only=local_files_only)
+        except StatsRepoError as exc:
+            raise error_cls(str(exc)) from None
+    return Path(hout_spec)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1521,10 +1617,12 @@ def parser() -> argparse.ArgumentParser:
     pv.add_argument("--model-repo", default=None, help="Optional expected public model repo ID")
     pv.add_argument("--require-hout", action="store_true", help="Require hout/ presence and verify all shard SHA-256s")
     pv.add_argument("--verify-tensors", action="store_true", help="Verify exact bit-level tensor reconstruction digests")
+    pv.add_argument("--offline", action="store_true", help="Load Hugging Face stats repos from local cache only (no network)")
     pv.add_argument("--json", action="store_true", dest="as_json", help="Print verification summary as JSON")
 
     pi = sub.add_parser("info", help="Print metadata summary for a calibration statistics repository")
     pi.add_argument("path", help="Local stats repository directory or HF repo ID (owner/repo[@rev])")
+    pi.add_argument("--offline", action="store_true", help="Load Hugging Face stats repos from local cache only (no network)")
     pi.add_argument("--json", action="store_true", dest="as_json", help="Print summary as JSON")
     return p
 
@@ -1566,6 +1664,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_hout=True,
                 verify_hout_tensors=bool(a.verify_tensors),
                 verify_prepared=True,
+                local_files_only=bool(a.offline),
             )
             summary = {
                 "dir": res["dir"],
@@ -1589,6 +1688,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_hout=False,
                 verify_hout=False,
                 verify_prepared=False,
+                local_files_only=bool(a.offline),
             )
             if a.as_json:
                 print(json.dumps(res["recipe"], indent=2))

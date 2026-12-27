@@ -361,6 +361,7 @@ class HoutSource:
     """Per-layer output statistics: {'dense': {linear name: [out, out]}, 'experts': {...} | None}."""
 
     _MAX_RAW_CACHE_BYTES = 4 << 30
+    is_safetensors: bool = False
 
     def __init__(self, root: Path, legacy: bool, expect: dict | None = None, experts_optional: bool = False):
         self.root, self.legacy = Path(root), legacy
