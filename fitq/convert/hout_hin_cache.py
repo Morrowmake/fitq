@@ -192,7 +192,7 @@ class DenseHinEmitter:
         work_dir: Path,
         *,
         model_id: str,
-        row_chunk: int,
+        row_chunk: int | None,
         valid_mask: torch.Tensor | None = None,
         text_id: str | None = None,
         log=print,
@@ -202,7 +202,8 @@ class DenseHinEmitter:
         self.N = int(self.ids_cpu.shape[0])
         self.S = int(self.ids_cpu.shape[1])
         self.L = int(arch.n_layers)
-        self.row_chunk = max(1, min(int(row_chunk), self.N))
+        # None is chunk_plan's "one pass": all N rows in a single chunk, as in hout.build.
+        self.row_chunk = max(1, self.N if row_chunk is None else min(int(row_chunk), self.N))
         self.nchunks = (self.N + self.row_chunk - 1) // self.row_chunk
         self.valid_mask = valid_mask.detach().to(device="cpu", dtype=torch.bool) if valid_mask is not None else None
         self.cache_dir = Path(cache_dir)

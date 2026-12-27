@@ -724,8 +724,8 @@ def test_l0_kronecker_fp64_gram_and_skip_unshared_exact_hooks(monkeypatch):
 
 
 # ---------------------------------------------------------------------------------------------------- 7. Wave 2 Dense H_in Cache
-@pytest.mark.parametrize("row_chunk", [5, 2])
-def test_hout_dense_hin_cache_emit_verify_and_planted_faults(tmp_path: Path, row_chunk: int):
+@pytest.mark.parametrize("row_chunk", [5, 2, None])  # None: chunk_plan's "one pass" (--row-chunk off)
+def test_hout_dense_hin_cache_emit_verify_and_planted_faults(tmp_path: Path, row_chunk: int | None):
     """DenseHinEmitter captures 0-bit exact triu H_in in 1-chunk and multi-chunk hout forward passes; corrupt/stale caches fail loudly."""
     N, S, D, L = 5, 8, 16, 2
     g = torch.Generator(device="cpu").manual_seed(91)
@@ -785,11 +785,12 @@ def test_hout_dense_hin_cache_emit_verify_and_planted_faults(tmp_path: Path, row
         model_id=arch.model_id, row_chunk=row_chunk, valid_mask=vm, text_id="calib-v1",
         log=lambda _m: None,
     )
-    nchunks = (N + row_chunk - 1) // row_chunk
+    step = N if row_chunk is None else row_chunk
+    nchunks = (N + step - 1) // step
     with emitter:
         for c in range(nchunks):
-            r0 = c * row_chunk
-            r1 = min(N, r0 + row_chunk)
+            r0 = c * step
+            r1 = min(N, r0 + step)
             # Phase FWD
             (work_dir / "state.json").write_text(json.dumps({"phase": "fwd", "chunk": c}))
             x_in = [arch.embed(ids[r : r + 1]) for r in range(r0, r1)]
