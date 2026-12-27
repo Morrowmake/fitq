@@ -690,6 +690,9 @@ class HxFile:
 
     def qvalues(self, name: str, *, device=None) -> torch.Tensor:
         """u8 code values q [N, K] (int64) of a packed tensor (rotated basis)."""
+        return self._qvalues(name, device=device).to(torch.int64)
+
+    def _qvalues(self, name: str, *, device=None) -> torch.Tensor:
         e = self.entry(name)
         if e["kind"] == "packed" and (device is None or torch.device(device).type == "cpu"):
             cc, _, _, _, _ = self.code_params(e)
@@ -698,6 +701,12 @@ class HxFile:
             q = torch.from_numpy(decode_full_tiles(raw, cc, name)).reshape(n // 16, k // 16, 16, 16)
             return untile(q).long()
         cc = self._cc(e["code"], V=e.get("V"), centre=e.get("centre"))
+        if device is not None and torch.device(device).type == "mps" and e["kind"] == "packed":
+            from fitq.convert.enc.metal import decode_packed_matrix, packed_decode_kernel
+
+            kernel = packed_decode_kernel()
+            if kernel is not None:
+                return decode_packed_matrix(kernel, self._raw(name, "streams"), cc, e["shape"], device)
         st = self.states(name, device=device)
         return untile(cc.qbytes_cpu(st))
 
@@ -710,7 +719,7 @@ class HxFile:
             s_row = self._s_row(name)
             if dev is not None and dev.type != "cpu":
                 s_row = s_row.to(dev)
-            return dequant_packed(self.qvalues(name, device=dev), centre_e, e["unit"], s_row)
+            return dequant_packed(self._qvalues(name, device=dev), centre_e, e["unit"], s_row)
         if e["kind"] == "plain8":
             u = self.u8(name)
             s_row = self._s_row(name)

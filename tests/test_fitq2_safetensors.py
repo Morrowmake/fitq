@@ -16,7 +16,7 @@ from safetensors import safe_open
 
 from fitq.format import header as fq_header
 from fitq.format import reader as fq_reader
-from fitq.format.codes import CodeChoice
+from fitq.format.codes import CODES_20, CodeChoice
 from fitq.format.container import (
     ALIGN_V2,
     FORMAT_VERSION,
@@ -480,6 +480,44 @@ def test_input_major_tile_order_exact_bitstream_and_roundtrip(tmp_path: Path):
     finally:
         if str(_REPO / "reader2") in sys.path:
             sys.path.remove(str(_REPO / "reader2"))
+
+
+@pytest.mark.skipif(
+    not torch.backends.mps.is_available() or not hasattr(torch.mps, "compile_shader"),
+    reason="requires MPS with runtime shader compilation",
+)
+def test_packed_metal_decode_matches_reference(tmp_path: Path, monkeypatch):
+    from fitq.convert.enc import metal
+
+    assert metal.packed_decode_kernel() is not None
+    out = tmp_path / "metal"
+    out.mkdir()
+    (out / "config.json").write_text("{}\n", encoding="utf-8")
+    writer = Writer(out, tmp_path / "sp_metal", names=NAMES_01)
+    writer.add(SignVector(key="L0.in.48", neg=torch.zeros(48, dtype=torch.bool), block=16))
+    names = []
+    for i, code in enumerate(CODES_20):
+        name = f"model.language_model.layers.{i}.self_attn.q_proj.weight"
+        rec, _ = _pack_matrix_from_states(name, code, 32, 48, 19, sign_in="L0.in.48", layer=i)
+        writer.add(rec)
+        names.append(name)
+    writer.close(_meta_v2())
+
+    with fitq_read(out) as f:
+        for name in names:
+            expected_q = f.qvalues(name)
+            expected_w = f.rotated(name).view(torch.int32)
+            with monkeypatch.context() as mp:
+                def unexpected_states(*args, **kwargs):
+                    pytest.fail("Metal packed decode should read the stored words directly")
+
+                mp.setattr(f, "states", unexpected_states)
+                got_q = f.qvalues(name, device="mps")
+                assert got_q.device.type == "mps" and got_q.dtype == torch.int64
+                assert torch.equal(got_q.cpu(), expected_q)
+                assert torch.equal(f.rotated(name, device="mps").cpu().view(torch.int32), expected_w)
+        monkeypatch.setattr(metal, "packed_decode_kernel", lambda: None)
+        assert torch.equal(f.qvalues(names[-1], device="mps").cpu(), f.qvalues(names[-1]))
 
 
 def test_verify_pass_and_planted_corruptions_red(tmp_path: Path):

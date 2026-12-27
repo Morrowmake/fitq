@@ -21,13 +21,19 @@ import subprocess
 import sys
 import sysconfig
 import threading
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fitq._lazy import lazy_torch
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import numpy as np
     import torch
+
+    from fitq.format.codes import CodeChoice
 else:
     torch: Any = lazy_torch()
 
@@ -55,6 +61,37 @@ def is_mps_available() -> bool:
     """True when PyTorch MPS is built and available on this host."""
     mps = getattr(torch.backends, "mps", None)
     return bool(mps is not None and mps.is_available())
+
+
+@cache
+def packed_decode_kernel():
+    """Load the integer-only reader kernel through PyTorch's Metal runtime."""
+    compile_shader = getattr(torch.mps, "compile_shader", None)
+    if compile_shader is None or not is_mps_available():
+        return None
+    try:
+        shader = (HERE / "fitq2_viterbi.metal").read_text(encoding="utf-8")
+        return compile_shader(shader).fitq2_decode_packed_tiles
+    except (OSError, RuntimeError):
+        # Older PyTorch/Metal runtimes still have the ordinary tensor decoder.
+        return None
+
+
+def decode_packed_matrix(
+    kernel, raw: np.ndarray, cc: CodeChoice, shape: Sequence[int], device: str | torch.device,
+) -> torch.Tensor:
+    """Decode validated input-major tile words straight into a row-major byte matrix."""
+    n, k = shape
+    pm = cc.pm
+    cfg = torch.tensor(
+        [cc.V, cc.L, pm.kS_c, pm.f_bits, pm.fitq2["mode_id"], pm.fitq2["sc"], pm.fitq2["delta"],
+         cc.nsteps * cc.kS // 32, n // 16, k // 16],
+        dtype=torch.int32, device=device,
+    )
+    words = torch.from_numpy(raw.view("<i4")).to(device)
+    q = torch.empty((n, k // 4), dtype=torch.int32, device=device)
+    kernel(words, q, cfg, threads=n * k // cc.V)
+    return q.view(torch.uint8)
 
 
 def _sha_file(path: Path) -> str:

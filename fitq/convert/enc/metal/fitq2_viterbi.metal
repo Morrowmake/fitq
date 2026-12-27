@@ -827,3 +827,65 @@ kernel void fitq2_decode_kernel(
         }
     }
 }
+
+inline uint packed_fine(const device uint* fine, uint t, uint bits) {
+    if (bits == 0) return 0;
+    if (bits == 3) {
+        const device uint* group = fine + 3 * (t / 8);
+        const uint lane = t % 8;
+        if (lane < 6) return (group[lane / 2] >> (3 * (lane % 2))) & 0x07070707u;
+        if (lane == 6)
+            return ((group[0] >> 6) & 0x03030303u) | ((group[1] >> 4) & 0x04040404u);
+        return ((group[1] >> 7) & 0x01010101u) | ((group[2] >> 5) & 0x06060606u);
+    }
+    const uint steps_per_word = 8 / bits;
+    const uint byte_mask = (1u << bits) - 1u;
+    return (fine[t / steps_per_word] >> (bits * (t % steps_per_word))) & (byte_mask * 0x01010101u);
+}
+
+kernel void fitq2_decode_packed_tiles(
+    const device uint* words [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    const device uint* cfg [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint V = cfg[0];
+    const uint L = cfg[1];
+    const uint k = cfg[2];
+    const uint f = cfg[3];
+    const uint mode = cfg[4];
+    const uint sc = cfg[5];
+    const uint delta = cfg[6];
+    const uint W = cfg[7];
+    const uint row_tiles = cfg[8];
+    const uint col_tiles = cfg[9];
+    const uint steps = 256 / V;
+    if (gid >= row_tiles * col_tiles * steps) return;
+    const uint coarse_words = steps * k / 32;
+    const uint t = gid % steps;
+    const uint tile_idx = gid / steps;
+    const device uint* tile = words + tile_idx * W;
+    // Storage tiles are input-major. Write directly to the row-major weight matrix.
+    const uint tile_row = tile_idx % row_tiles;
+    const uint tile_col = tile_idx / row_tiles;
+    const uint end = (t + 1) * k;
+    const uint wi = (end - 1) / 32;
+    const uint shift = (-end) & 31u;
+    // The L-bit state ends at this symbol, wrapping within the coarse ring.
+    uint state = tile[wi] >> shift;
+    if (shift)
+        state |= tile[wi == 0 ? coarse_words - 1 : wi - 1] << (32u - shift);
+    state &= 0xFFFFFFFFu >> (32u - L);
+    const uint fine = packed_fine(tile + coarse_words, t, f);
+    const uint groups = V / 4;
+    const uint lane = t * groups;
+    const uint row = tile_row * 16 + lane / 4;
+    const uint col = tile_col * 4 + lane % 4;
+    const uint dest = row * (col_tiles * 4) + col;
+    for (uint group = 0; group < groups; ++group) {
+        const uint coarse = coarse_eval_q(state, int(t & 3u), int(mode), int(group));
+        // The maximum reconstructed value fits in one byte for every FITQ code,
+        // so the four parallel lanes cannot carry into one another.
+        out[dest + group] = coarse * sc + (group == 0 ? fine * delta : 0);
+    }
+}
