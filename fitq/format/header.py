@@ -754,8 +754,8 @@ def pack_fine_words(f_pack: np.ndarray, f_bits: int, name: str) -> np.ndarray:
     raise HxFormatError(f"{name}: unsupported f_bits {f_bits}")
 
 
-def unpack_fine_words(wf: np.ndarray, n_steps: int, f_bits: int, name: str) -> np.ndarray:
-    """Planar fine uint32 [B, W_f] -> f_pack int64 [B, n_steps] (f0 | f1<<4 | f2<<8 | f3<<12)."""
+def _unpack_fine_lanes(wf: np.ndarray, n_steps: int, f_bits: int, name: str) -> np.ndarray:
+    """Planar fine words to one uint32 per step, with one fine value per byte."""
     B = wf.shape[0]
     wf = np.asarray(wf, np.uint32)
     if f_bits == 1:
@@ -807,6 +807,12 @@ def unpack_fine_words(wf: np.ndarray, n_steps: int, f_bits: int, name: str) -> n
             fw[:, 8 * ng + 3] = (u1 >> np.uint32(3)) & m7
     else:
         raise HxFormatError(f"{name}: unsupported f_bits {f_bits}")
+    return fw
+
+
+def unpack_fine_words(wf: np.ndarray, n_steps: int, f_bits: int, name: str) -> np.ndarray:
+    """Planar fine uint32 [B, W_f] -> f_pack int64 [B, n_steps] (f0 | f1<<4 | f2<<8 | f3<<12)."""
+    fw = _unpack_fine_lanes(wf, n_steps, f_bits, name)
     fp = ((fw & np.uint32(0xF))
           | ((fw >> np.uint32(4)) & np.uint32(0xF0))
           | ((fw >> np.uint32(8)) & np.uint32(0xF00))

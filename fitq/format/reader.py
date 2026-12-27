@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from fitq.format.decode_cpu import decode_full_tiles
 from fitq.format.hadamard import RHT, unrotate_weight
 from fitq.format.header import (
     COMMON_KEYS,
@@ -661,6 +662,12 @@ class HxFile:
     def qvalues(self, name: str, *, device=None) -> torch.Tensor:
         """u8 code values q [N, K] (int64) of a packed tensor (rotated basis)."""
         e = self.entry(name)
+        if e["kind"] == "packed" and (device is None or torch.device(device).type == "cpu"):
+            cc, _, _, _, _ = self.code_params(e)
+            n, k = e["shape"]
+            raw = self._streams_u32_rowmajor(name)
+            q = torch.from_numpy(decode_full_tiles(raw, cc, name)).reshape(n // 16, k // 16, 16, 16)
+            return untile(q).long()
         cc = self._cc(e["code"], V=e.get("V"), centre=e.get("centre"))
         st = self.states(name, device=device)
         return untile(cc.qbytes_cpu(st))
@@ -691,17 +698,14 @@ class HxFile:
             off, _ = self._part_loc(name, "u8")
             u = np.frombuffer(mm, np.uint8, (b-a)*k, base+off+a*k).copy()
             return dequant_u8(torch.from_numpy(u).view(b-a, k), scales[a:b])
-        cc, length, bits, width, centre = self.code_params(e)
+        cc, _, bits, width, centre = self.code_params(e)
         words = words_per_stream(width, bits)
         off, nb = self._part_loc(name, "streams")
         tiles = np.frombuffer(mm, "<u4", nb//4, base+off).reshape(k//16, n//16, words)
         raw = tiles[:, a//16:b//16].transpose(1, 0, 2).copy().reshape(-1)
         del tiles
-        if cc.pm.is_split:
-            states = split_streams_to_states(raw, cc, b-a, k, name)
-        else:
-            states = streams_to_states(raw, length, bits, width, b-a, k)
-        return dequant_packed(untile(cc.qbytes_cpu(states)), centre, e["unit"], scales[a:b])
+        q = torch.from_numpy(decode_full_tiles(raw, cc, name)).reshape((b-a) // 16, k // 16, 16, 16)
+        return dequant_packed(untile(q), centre, e["unit"], scales[a:b])
 
     def weight(self, name: str) -> torch.Tensor:
         """W fp32 in the ORIGINAL basis on self.device."""
