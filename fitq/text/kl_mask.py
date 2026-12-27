@@ -1303,9 +1303,13 @@ def find_assistant_token_spans(
                 c_start = len(gen_str)
             else:
                 if has_tc and not content_s and not rc_s:
-                    tc_open = after_str.find("<tool_call>", len(before_str))
-                    if tc_open >= len(before_str):
-                        c_start = tc_open
+                    best_tc = -1
+                    for o_tag, _cl_tag in _TOOL_CALL_TAG_PAIRS:
+                        pos = after_str.find(o_tag, len(before_str))
+                        if pos >= len(before_str) and (best_tc < 0 or pos < best_tc):
+                            best_tc = pos
+                    if best_tc >= len(before_str):
+                        c_start = best_tc
                     elif gen_str is not None:
                         lcp = common_prefix_len(gen_str, after_str)
                         if len(before_str) < lcp < c_end:

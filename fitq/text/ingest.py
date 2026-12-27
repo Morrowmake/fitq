@@ -21,6 +21,7 @@ Resumable when the input signature matches an existing packed directory.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -40,6 +41,16 @@ from fitq.text.chat import (
     _merge_leading_system_messages,
     _message_char_len,
     _normalize_tool_calls,
+)
+from fitq.text.hf_calib import (
+    HFDatasetSpec,
+    LOCAL_FILE_EXTS as _LOCAL_FILE_EXTS,
+    effective_vocab_size,
+    find_local_calibration_jsonl,
+    is_hf_dataset_spec,
+    parse_hf_dataset_spec,
+    resolve_hf_calibration_repo,
+    validate_token_ids_and_masks,
 )
 from fitq.text.kl_mask import (
     DEFAULT_RAW_BURN_IN,
@@ -116,10 +127,6 @@ def _text_file_kind(path: Path) -> str | None:
     if name.endswith(".txt") or name.endswith(".txt.gz"):
         return "txt"
     return None
-_LOCAL_FILE_EXTS = frozenset({
-    ".jsonl", ".txt", ".json", ".csv", ".tsv", ".parquet", ".pt", ".pth", ".bin",
-    ".gz", ".bz2", ".xz", ".tar", ".zip", ".md", ".yaml", ".yml",
-})
 _TOKENIZER_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -130,32 +137,6 @@ _TOKENIZER_FILES = (
     "special_tokens_map.json",
     "chat_template.jinja",
 )
-
-
-def is_hf_dataset_spec(src: str) -> bool:
-    """True iff ``src`` is an explicit HuggingFace dataset spec (``hf:...``) or an extensionless ``org/repo`` hub ID.
-
-    Missing local file paths like ``data/calib.jsonl``, ``./foo/bar.txt``, ``/abs/path``, or multi-segment
-    ``a/b/c`` are NEVER mistaken for HuggingFace datasets.
-    """
-    s = str(src).strip()
-    if not s:
-        return False
-    if s.startswith("hf:"):
-        return True
-    if Path(s).exists():
-        return False
-    if s.startswith(("/", ".", "~")):
-        return False
-    base = s.split(":", 1)[0]
-    if base.count("/") != 1:
-        return False
-    org, repo = base.split("/", 1)
-    if not org or not repo:
-        return False
-    if Path(repo).suffix.lower() in _LOCAL_FILE_EXTS:
-        return False
-    return True
 
 
 class IngestError(ValueError):
@@ -395,7 +376,11 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _fingerprint_sources(specs: list[tuple[str | None, str]]) -> tuple[list[dict], list[tuple[str, str, Path | str, bool]]]:
+def _fingerprint_sources(
+    specs: list[tuple[str | None, str]],
+    *,
+    resolve_hf: bool = True,
+) -> tuple[list[dict], list[tuple[str, str, Path | str, bool]]]:
     """Stream-hash all local input sources BEFORE reading/parsing/tokenizing (enables instant cache-hit resume!).
 
     Returns ``(src_meta, plan_items)`` where each plan item is ``(kind, category, path_or_hf_spec, explicit_cat)``.
@@ -423,6 +408,13 @@ def _fingerprint_sources(specs: list[tuple[str | None, str]]) -> tuple[list[dict
             src_meta.append({"kind": kind, "name": p.name, "category": cat, "sha256": sha})
             plan_items.append((kind, cat, p, explicit))
         elif p.is_dir():
+            root_cal = find_local_calibration_jsonl(p)
+            if root_cal is not None:
+                cat = cat_override or "general"
+                sha = _sha256_file(root_cal)
+                src_meta.append({"kind": "jsonl", "name": root_cal.name, "category": cat, "sha256": sha})
+                plan_items.append(("jsonl", cat, root_cal, explicit))
+                continue
             files = sorted(f for f in p.rglob("*") if f.is_file() and _text_file_kind(f) is not None)
             if not files:
                 raise IngestError(f"{p}: directory contains no .jsonl/.jsonl.gz or .txt/.txt.gz calibration files")
@@ -437,8 +429,31 @@ def _fingerprint_sources(specs: list[tuple[str | None, str]]) -> tuple[list[dict
                 plan_items.append((kind, cat, f, explicit))
         elif is_hf_dataset_spec(src):
             cat = cat_override or "general"
-            src_meta.append({"kind": "hf_dataset", "name": src, "category": cat})
-            plan_items.append(("hf_dataset", cat, src, explicit))
+            hf_spec = parse_hf_dataset_spec(src, error_cls=IngestError)
+            resolved = (
+                resolve_hf_calibration_repo(hf_spec, error_cls=IngestError)
+                if (resolve_hf and hf_spec is not None)
+                else None
+            )
+            if resolved is not None:
+                local_cal, hf_meta = resolved
+                sha = _sha256_file(local_cal)
+                src_meta.append({
+                    "kind": "hf_calib_jsonl",
+                    "name": src,
+                    "repo_id": hf_meta["repo_id"],
+                    "revision": hf_meta.get("revision"),
+                    "filename": hf_meta["filename"],
+                    "category": cat,
+                    "sha256": sha,
+                })
+                plan_items.append(("jsonl", cat, local_cal, explicit))
+            else:
+                rec: dict[str, Any] = {"kind": "hf_dataset", "name": src, "category": cat}
+                if hf_spec is not None and hf_spec.revision is not None:
+                    rec["revision"] = hf_spec.revision
+                src_meta.append(rec)
+                plan_items.append(("hf_dataset", cat, src, explicit))
         else:
             raise IngestError(f"calibration text source not found: {src!r}")
     return src_meta, plan_items
@@ -511,13 +526,14 @@ def _tokenizer_identity(model_path: Path, tok: Any) -> dict:
             vocab_size = len(tok)
         except Exception:
             vocab_size = None
+    eff_vocab = effective_vocab_size(tok)
     file_hashes: dict[str, str] = {}
     if model_path.is_dir():
         for fname in _TOKENIZER_FILES:
             fp = model_path / fname
             if fp.is_file():
                 file_hashes[fname] = _sha256_file(fp)
-    return {
+    out: dict[str, Any] = {
         "model_name": model_path.name,
         "tokenizer_class": type(tok).__name__,
         "vocab_size": int(vocab_size) if isinstance(vocab_size, int) else None,
@@ -525,6 +541,9 @@ def _tokenizer_identity(model_path: Path, tok: Any) -> dict:
         "bos_token_id": getattr(tok, "bos_token_id", None),
         "files_sha256": file_hashes,
     }
+    if eff_vocab is not None and eff_vocab != out["vocab_size"]:
+        out["effective_vocab_size"] = int(eff_vocab)
+    return out
 
 
 from fitq.text.stratify import (
@@ -869,6 +888,7 @@ def _verify_prebuilt_calib_dir(calib_dir: Path) -> dict:
             ("valid_mask.pt", "mask_sha256"),
             ("tokens_long.pt", "ids_sha256"),
             ("valid_mask_long.pt", "mask_sha256"),
+            ("kl_mask_long.pt", "mask_sha256"),
         ):
             rec = files_rec.get(fname)
             if not isinstance(rec, dict) or not rec.get(key):
@@ -921,6 +941,368 @@ def _coverage_endings(pool, selected, shortfall, limit, width, pad_id):
         if shortfall <= 0 or len(out) >= limit:
             break
     return out
+
+
+def _streamed_doc_cache_key(doc: StructuredDoc) -> str:
+    payload: dict[str, Any] = {
+        "messages": doc.messages,
+        "text": doc.text,
+        "tools": doc.tools,
+        "reasoning_effort": doc.reasoning_effort,
+        "preserve_thinking": doc.preserve_thinking,
+        "enable_thinking": doc.enable_thinking,
+        "unscored_prefix_turns": doc.unscored_prefix_turns,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _ingest_streamed_documents(
+    docs: list[StructuredDoc],
+    tok: Any,
+    out_path: Path,
+    *,
+    seq_len: int,
+    long_seq_len: int,
+    seed: int,
+    pack_mode_s: str,
+    src_meta: list[dict],
+    tok_identity: dict,
+    ingest_sig: str,
+    weights: dict[str, float] | None,
+    prefer_unbroken: bool,
+    no_stitch: bool,
+    pad_coverage_from_default: bool,
+    eff_raw_burn_in: int,
+) -> dict:
+    """Ingest explicitly stream-partitioned (``base`` / ``long`` / ``reserve``) records in deterministic ordinal order."""
+    import torch
+
+    seen_ordinals: set[tuple[str, int]] = set()
+    by_stream: dict[str, list[tuple[int, StructuredDoc]]] = {"base": [], "long": [], "reserve": []}
+    for idx, d in enumerate(docs):
+        if d.stream is None:
+            raise IngestError("mixed streamed and un-streamed calibration records in the same input")
+        if d.ordinal is not None:
+            ord_key = (d.stream, d.ordinal)
+            if ord_key in seen_ordinals:
+                raise IngestError(f"duplicate ordinal {d.ordinal} in stream {d.stream!r} of streamed calibration input")
+            seen_ordinals.add(ord_key)
+        by_stream[d.stream].append((idx, d))
+
+    if not by_stream["base"]:
+        raise IngestError("streamed calibration input contains 0 'base' rows")
+    if by_stream["long"] and int(long_seq_len) < 16:
+        raise IngestError(
+            f"long_seq_len ({long_seq_len}) must be >= 16 when streamed calibration input contains 'long' rows"
+        )
+
+    for sname in by_stream:
+        by_stream[sname].sort(key=lambda item: (item[1].ordinal is None, item[1].ordinal or 0, item[0]))
+
+    pad_id = resolve_pad_token_id(tok)
+    raw_eos = getattr(tok, "eos_token_id", None)
+    if isinstance(raw_eos, (list, tuple)):
+        raw_eos = raw_eos[0] if raw_eos else None
+    eos_id = int(raw_eos) if isinstance(raw_eos, int) and not isinstance(raw_eos, bool) and raw_eos >= 0 else None
+    eff_vocab = effective_vocab_size(tok)
+    if eff_vocab is not None and not (0 <= int(pad_id) < eff_vocab):
+        raise IngestError(f"pad_token_id ({pad_id}) outside effective vocabulary [0, {eff_vocab})")
+
+    # Cache full rendered tokenizations so multiple windows over the same source document tokenize once.
+    render_cache: dict[str, tuple[str, list[int], list[bool], str]] = {}
+    calib_doc_hashes_set: set[str] = set()
+
+    def _tokenize_doc(d: StructuredDoc) -> tuple[str, list[int], list[bool], str]:
+        ck = _streamed_doc_cache_key(d)
+        cached = render_cache.get(ck)
+        if cached is not None:
+            return cached
+        dh = structured_doc_hash(d)
+        txt = _render_structured_doc(d, tok)
+        if not txt.strip():
+            raise IngestError(f"streamed record {d.record_id or d.ordinal!r} rendered to empty text")
+        full_ids = _encode_tokens(tok, txt)
+        if len(full_ids) < 2:
+            raise IngestError(f"streamed record {d.record_id or d.ordinal!r} produced < 2 tokens")
+        if eff_vocab is not None:
+            lo, hi = min(full_ids), max(full_ids)
+            if lo < 0 or hi >= eff_vocab:
+                raise IngestError(
+                    f"streamed record {d.record_id or d.ordinal!r} contains token ID outside "
+                    f"effective vocabulary [0, {eff_vocab}): min={lo}, max={hi}"
+                )
+        full_mask = _doc_kl_mask(
+            d if d.messages is not None else None, txt, full_ids, tok, raw_burn_in=eff_raw_burn_in,
+        )
+        doc_hash = dh or hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        calib_doc_hashes_set.add(doc_hash)
+        res_t = (txt, full_ids, full_mask, doc_hash)
+        render_cache[ck] = res_t
+        return res_t
+
+    def _slice_doc(
+        d: StructuredDoc,
+        target_width: int,
+    ) -> tuple[list[int], list[bool], int, dict[str, int], str]:
+        _txt, full_ids, full_mask, doc_hash = _tokenize_doc(d)
+        n_full = len(full_ids)
+        is_chat = d.messages is not None
+        if d.window_start is not None and d.window_tokens is not None:
+            w_start = int(d.window_start)
+            w_tokens = int(d.window_tokens)
+            if w_start >= n_full:
+                raise IngestError(
+                    f"streamed record {d.record_id or d.ordinal!r}: window.start ({w_start}) >= "
+                    f"tokenized length ({n_full})"
+                )
+            w_end = min(n_full, w_start + min(w_tokens, int(target_width)))
+            s_ids = list(full_ids[w_start:w_end])
+            s_mask = list(full_mask[w_start:w_end])
+            cut_burn = int(d.cut_burn_in) if d.cut_burn_in is not None else (eff_raw_burn_in if w_start > 0 else 0)
+        else:
+            if n_full > int(target_width):
+                w_start = (
+                    select_chat_window_start(full_mask, int(target_width), doc_ids=full_ids, tok=tok)
+                    if is_chat else 0
+                )
+                w_end = w_start + int(target_width)
+            else:
+                w_start = 0
+                w_end = n_full
+            s_ids = list(full_ids[w_start:w_end])
+            s_mask = list(full_mask[w_start:w_end])
+            cut_burn = int(d.cut_burn_in) if d.cut_burn_in is not None else (eff_raw_burn_in if w_start > 0 else 0)
+        if len(s_ids) < 2:
+            raise IngestError(
+                f"streamed record {d.record_id or d.ordinal!r} window yielded < 2 tokens "
+                f"(start={w_start}, end={w_end}, full={n_full})"
+            )
+        if cut_burn > 0:
+            for j in range(min(len(s_mask), cut_burn)):
+                s_mask[j] = False
+        rlen = len(s_ids)
+        win_meta = {"start": int(w_start), "tokens": int(rlen), "cut_burn_in": int(cut_burn)}
+        return s_ids, s_mask, rlen, win_meta, doc_hash
+
+    all_rows: list[list[int]] = []
+    all_masks: list[list[bool]] = []
+    row_lengths: list[int] = []
+    row_categories: list[str] = []
+    row_sub_domains: list[str | None] = []
+    row_sub_langs: list[str | None] = []
+    row_doc_ids: list[str] = []
+    row_ids: list[str] = []
+    row_ordinals: list[int | None] = []
+    row_streams: list[str] = []
+    row_root_keys: list[str | None] = []
+    row_source_ids: list[str | None] = []
+    row_licenses: list[str | None] = []
+    row_sources: list[str | None] = []
+    row_windows: list[dict[str, int]] = []
+    cat_counts: dict[str, int] = {}
+
+    n_base = len(by_stream["base"])
+    n_reserve = len(by_stream["reserve"])
+    for stream_name in ("base", "reserve"):
+        for _orig_i, d in by_stream[stream_name]:
+            s_ids, s_mask, rlen, win_meta, doc_hash = _slice_doc(d, int(seq_len))
+            pad_n = int(seq_len) - rlen
+            all_rows.append(s_ids + [pad_id] * pad_n)
+            all_masks.append(s_mask + [False] * pad_n)
+            row_lengths.append(rlen)
+            row_categories.append(d.category)
+            cat_counts[d.category] = cat_counts.get(d.category, 0) + 1
+            row_sub_domains.append(d.sub_domain or d.project)
+            row_sub_langs.append(d.sub_lang)
+            row_doc_ids.append(d.root_key or d.source_id or d.session_id or d.record_id or doc_hash)
+            row_ids.append(d.record_id or f"{stream_name}_{len(row_ids)}")
+            row_ordinals.append(d.ordinal)
+            row_streams.append(stream_name)
+            row_root_keys.append(d.root_key)
+            row_source_ids.append(d.source_id)
+            row_licenses.append(d.license)
+            row_sources.append(d.source)
+            row_windows.append(win_meta)
+
+    tensor = torch.tensor(all_rows, dtype=torch.int64).contiguous()
+    mask_tensor = torch.tensor(all_masks, dtype=torch.bool).contiguous()
+    rl_t = torch.tensor(row_lengths, dtype=torch.int64).unsqueeze(1)
+    valid_mask_tensor = (torch.arange(int(seq_len), dtype=torch.int64).unsqueeze(0) < rl_t).contiguous()
+    mask_tensor = (mask_tensor & valid_mask_tensor).contiguous()
+    validate_token_ids_and_masks(
+        tensor,
+        valid_mask_tensor,
+        mask_tensor,
+        row_lengths=row_lengths,
+        effective_vocab=eff_vocab,
+        pad_id=pad_id,
+        error_cls=IngestError,
+    )
+
+    valid_mask_sha = hashlib.sha256(valid_mask_tensor.numpy().tobytes()).hexdigest()
+    ids_sha = hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
+    mask_sha = hashlib.sha256(mask_tensor.numpy().tobytes()).hexdigest()
+    targets = mask_tensor[:, 1:].sum(dim=1)
+    kl_scored_tok = int(targets.sum().item())
+    kl_total_tok = int(sum(row_lengths))
+
+    # Build optional explicit 'long' stream rows without re-shuffling or re-slicing.
+    long_rows_ids: list[list[int]] = []
+    long_row_lens: list[int] = []
+    long_row_cats: list[str] = []
+    long_row_sds: list[str | None] = []
+    long_row_ids: list[str] = []
+    long_row_ordinals: list[int | None] = []
+    long_row_windows: list[dict[str, int]] = []
+    long_row_masks: list[list[bool]] = []
+    long_kl_t: Any = None
+    eff_long_width = int(long_seq_len)
+    if by_stream["long"]:
+        raw_long_slices = []
+        for _orig_i, d in by_stream["long"]:
+            s_ids, s_mask, rlen, win_meta, _dh = _slice_doc(d, int(long_seq_len))
+            raw_long_slices.append((d, s_ids, s_mask, rlen, win_meta))
+        eff_long_width = max(16, min(int(long_seq_len), max(item[3] for item in raw_long_slices)))
+        for d, s_ids, s_mask, rlen, win_meta in raw_long_slices:
+            pad_n = eff_long_width - rlen
+            long_rows_ids.append(s_ids + [pad_id] * pad_n)
+            long_row_masks.append(s_mask + [False] * pad_n)
+            long_row_lens.append(rlen)
+            long_row_cats.append(d.category)
+            long_row_sds.append(d.sub_domain or d.project)
+            long_row_ids.append(d.record_id or f"long_{len(long_row_ids)}")
+            long_row_ordinals.append(d.ordinal)
+            long_row_windows.append(win_meta)
+        long_t = torch.tensor(long_rows_ids, dtype=torch.int64).contiguous()
+        lrl_t = torch.tensor(long_row_lens, dtype=torch.int64).unsqueeze(1)
+        lvm_t = (torch.arange(eff_long_width, dtype=torch.int64).unsqueeze(0) < lrl_t).contiguous()
+        long_kl_t = (torch.tensor(long_row_masks, dtype=torch.bool).contiguous() & lvm_t).contiguous()
+        validate_token_ids_and_masks(
+            long_t, lvm_t, long_kl_t, row_lengths=long_row_lens,
+            effective_vocab=eff_vocab, pad_id=pad_id, error_cls=IngestError,
+        )
+
+    out_path.mkdir(parents=True, exist_ok=True)
+    tok_path = out_path / "tokens.pt"
+    mask_path = out_path / "kl_mask.pt"
+    valid_mask_path = out_path / "valid_mask.pt"
+    man_path = out_path / "manifest.json"
+    atomic_torch_save(tensor, tok_path)
+    atomic_torch_save(mask_tensor, mask_path)
+    atomic_torch_save(valid_mask_tensor, valid_mask_path)
+    files_rec: dict[str, Any] = {
+        "tokens.pt": {"rows": int(tensor.shape[0]), "seq_len": int(seq_len), "ids_sha256": ids_sha},
+        "kl_mask.pt": {"rows": int(mask_tensor.shape[0]), "seq_len": int(seq_len), "mask_sha256": mask_sha},
+        "valid_mask.pt": {"rows": int(valid_mask_tensor.shape[0]), "seq_len": int(seq_len), "mask_sha256": valid_mask_sha},
+    }
+    dom_lens: dict[str, list[int]] = {}
+    for c_i, rl_i in zip(row_categories, row_lengths):
+        dom_lens.setdefault(c_i, []).append(rl_i)
+
+    manifest: dict[str, Any] = {
+        "format": INGEST_FORMAT,
+        "stream_mode": "explicit",
+        "streams": {"base": n_base, "long": len(long_rows_ids), "reserve": n_reserve},
+        "text_id": f"ingest_{ids_sha[:16]}",
+        "ingest_signature": ingest_sig,
+        "pack_mode": pack_mode_s,
+        "tokenizer": tok_identity,
+        "rows": int(tensor.shape[0]),
+        "base_rows": n_base,
+        "extra_coverage_rows": n_reserve,
+        "coverage_padded_rows": 0,
+        "coverage_pad_source": None,
+        "coverage_ending_rows": 0,
+        "pad_coverage_from_default": bool(pad_coverage_from_default),
+        "unbroken_rows": int(tensor.shape[0]),
+        "stitched_rows": 0,
+        "base_unbroken_rows": n_base,
+        "base_stitched_rows": 0,
+        "row_is_unbroken": [True] * int(tensor.shape[0]),
+        "seq_len": int(seq_len),
+        "seed": int(seed),
+        "prefer_unbroken": bool(prefer_unbroken),
+        "no_stitch": bool(no_stitch),
+        "categories": cat_counts,
+        "row_categories": row_categories,
+        "domain_weights": weights,
+        "sources": src_meta,
+        "kl_scored_tokens": kl_scored_tok,
+        "kl_mask_tokens": int(mask_tensor.sum().item()),
+        "zero_target_rows": int((targets == 0).sum().item()),
+        "kl_total_tokens": kl_total_tok,
+        "kl_scored_fraction": round(float(kl_scored_tok) / float(max(1, kl_total_tok)), 6),
+        "raw_burn_in": eff_raw_burn_in,
+        "files": files_rec,
+        "pad_token_id": int(pad_id),
+        "eos_equals_pad": bool(eos_id is not None and eos_id == int(pad_id)),
+        **({"effective_vocab_size": int(eff_vocab)} if eff_vocab is not None else {}),
+        "row_lengths": row_lengths,
+        "active_tokens": int(sum(row_lengths)),
+        "base_active_tokens": int(sum(row_lengths[:n_base])),
+        "mean_row_len": round(float(sum(row_lengths)) / float(max(1, len(row_lengths))), 2),
+        "mean_row_len_by_domain": {
+            c: round(float(sum(v)) / float(len(v)), 2) for c, v in sorted(dom_lens.items())
+        },
+        "active_tokens_by_domain": {c: int(sum(v)) for c, v in sorted(dom_lens.items())},
+        "row_ids": row_ids,
+        "row_streams": row_streams,
+        "row_windows": row_windows,
+        "row_doc_ids": row_doc_ids,
+        "distinct_sessions": len(set(row_doc_ids)),
+        "base_distinct_sessions": len(set(row_doc_ids[:n_base])),
+    }
+    if any(o is not None for o in row_ordinals):
+        manifest["row_ordinals"] = row_ordinals
+    if any(rk is not None for rk in row_root_keys):
+        manifest["row_root_keys"] = row_root_keys
+    if any(si is not None for si in row_source_ids):
+        manifest["row_source_ids"] = row_source_ids
+    if any(lc is not None for lc in row_licenses):
+        manifest["row_licenses"] = row_licenses
+    if any(sr is not None for sr in row_sources):
+        manifest["row_sources"] = row_sources
+    if any(sd is not None for sd in row_sub_domains):
+        sd_counts: dict[str, int] = {}
+        for sd in row_sub_domains:
+            if sd is not None:
+                sd_counts[sd] = sd_counts.get(sd, 0) + 1
+        manifest["sub_domains"] = dict(sorted(sd_counts.items()))
+        manifest["row_sub_domains"] = row_sub_domains
+    if any(sl is not None for sl in row_sub_langs):
+        manifest["row_sub_langs"] = row_sub_langs
+
+    _write_long_calib_files(
+        out_path,
+        long_rows_ids=long_rows_ids,
+        long_row_lens=long_row_lens,
+        long_row_cats=long_row_cats,
+        long_row_sds=long_row_sds,
+        long_seq_len=eff_long_width,
+        files_rec=files_rec,
+        manifest=manifest,
+    )
+    if long_rows_ids:
+        assert long_kl_t is not None
+        manifest["long_row_ids"] = long_row_ids
+        if any(o is not None for o in long_row_ordinals):
+            manifest["long_row_ordinals"] = long_row_ordinals
+        manifest["long_row_windows"] = long_row_windows
+        long_kl_path = out_path / "kl_mask_long.pt"
+        atomic_torch_save(long_kl_t, long_kl_path)
+        files_rec["kl_mask_long.pt"] = {
+            "rows": int(long_kl_t.shape[0]),
+            "seq_len": int(eff_long_width),
+            "mask_sha256": hashlib.sha256(long_kl_t.numpy().tobytes()).hexdigest(),
+        }
+    else:
+        (out_path / "kl_mask_long.pt").unlink(missing_ok=True)
+
+    calib_doc_hashes = sorted(calib_doc_hashes_set)
+    if calib_doc_hashes:
+        manifest["calib_doc_hashes"] = calib_doc_hashes
+    atomic_write_json(man_path, manifest, indent=2, sort_keys=True, trailing_newline=True)
+    return {"dir": str(out_path), "prebuilt": False, "resumed": False, "manifest": manifest}
 
 
 def ingest_calibration_text(
@@ -1020,6 +1402,8 @@ def ingest_calibration_text(
     if want_long_rows > 0:
         sig_payload["long_rows"] = want_long_rows
         sig_payload["long_seq_len"] = eff_long_seq_len
+    elif int(long_seq_len) != DEFAULT_LONG_CALIB_SEQ_LEN:
+        sig_payload["long_seq_len"] = int(long_seq_len)
     extra_hin_plan = None
     if extra_hin_specs and int(extra_hin_rows) > 0:
         hin_src_meta, extra_hin_plan = _fingerprint_sources(parse_text_specs(extra_hin_specs))
@@ -1040,7 +1424,7 @@ def ingest_calibration_text(
             prev_cats = prev.get("categories") or {}
             # Invalidate cache if canonical domain weights changed since pack was written (even when caller passed None!)
             weights_ok = True
-            if weights is None and isinstance(prev_cats, dict) and prev_cats:
+            if weights is None and prev.get("stream_mode") != "explicit" and isinstance(prev_cats, dict) and prev_cats:
                 expected_auto_w = default_calib_domain_weights_for(prev_cats, exact=True)
                 if prev.get("domain_weights") != expected_auto_w:
                     weights_ok = False
@@ -1062,15 +1446,53 @@ def ingest_calibration_text(
     max_chars_src = max(64 << 20, cap_pack_total * int(seq_len) * 16)
     max_total_chars = max(256 << 20, max_chars_src * 2)
 
+    doc_iter = _iter_plan_structured_documents(
+        plan_items, max_chars_per_source=max_chars_src, max_total_chars=max_total_chars,
+    )
+    first_doc = next(doc_iter, None)
+    if first_doc is None:
+        raise IngestError("calibration text sources contained 0 non-empty documents")
+
+    if first_doc.stream is not None:
+        if extra_hin_plan is not None and int(extra_hin_rows) > 0:
+            doc_iter.close()
+            raise IngestError(
+                "extra_hin_specs with extra_hin_rows > 0 is not supported with explicitly "
+                "stream-partitioned calibration inputs; place long rows in the 'long' stream instead"
+            )
+        has_hf_stream = any(kind == "hf_dataset" for kind, _, _, _ in plan_items)
+        if has_hf_stream:
+            streamed_docs = [first_doc, *doc_iter]
+        else:
+            doc_iter.close()
+            streamed_docs = list(_iter_plan_structured_documents(plan_items))
+        return _ingest_streamed_documents(
+            streamed_docs,
+            tok,
+            out_path,
+            seq_len=int(seq_len),
+            long_seq_len=int(long_seq_len),
+            seed=int(seed),
+            pack_mode_s=pack_mode_s,
+            src_meta=src_meta,
+            tok_identity=tok_identity,
+            ingest_sig=ingest_sig,
+            weights=weights,
+            prefer_unbroken=bool(prefer_unbroken),
+            no_stitch=bool(no_stitch),
+            pad_coverage_from_default=bool(pad_coverage_from_default),
+            eff_raw_burn_in=eff_raw_burn_in,
+        )
+
     by_cat: dict[str, list[str]] = {}
     by_cat_docs: dict[str, list[StructuredDoc | None]] = {}
     by_cat_sub_domains: dict[str, list[str | None]] = {}
     by_cat_sub_langs: dict[str, list[str | None]] = {}
     by_cat_doc_ids: dict[str, list[str]] = {}
     calib_doc_hashes_set: set[str] = set()
-    for d in _iter_plan_structured_documents(
-        plan_items, max_chars_per_source=max_chars_src, max_total_chars=max_total_chars,
-    ):
+    for d in itertools.chain((first_doc,), doc_iter):
+        if d.stream is not None:
+            raise IngestError("mixed streamed and un-streamed calibration records in the same input")
         dh = structured_doc_hash(d)
         if dh:
             calib_doc_hashes_set.add(dh)

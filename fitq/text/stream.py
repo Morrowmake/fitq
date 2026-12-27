@@ -14,7 +14,10 @@ from fitq.text.chat import (
     _extract_record_tools,
     _message_char_len,
 )
+from fitq.text.hf_calib import parse_hf_dataset_spec
 from fitq.text.schema import extract_record_tags
+
+VALID_CALIB_STREAMS: tuple[str, ...] = ("base", "long", "reserve")
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,16 @@ class StructuredDoc:
     unscored_prefix_turns: int = 0
     session_id: str | None = None
     project: str | None = None
+    record_id: str | None = None
+    root_key: str | None = None
+    source_id: str | None = None
+    license: str | None = None
+    source: str | None = None
+    stream: str | None = None
+    ordinal: int | None = None
+    window_start: int | None = None
+    window_tokens: int | None = None
+    cut_burn_in: int | None = None
 
 
 def open_text_auto(path: Path, *, errors: str | None = None):
@@ -54,21 +67,99 @@ def extract_thinking_controls(obj: dict) -> tuple[str | None, bool | None, bool 
     return re_val, pt_val, et_val
 
 
+def _opt_str(val: Any) -> str | None:
+    if isinstance(val, str):
+        s = val.strip()
+        if s:
+            return s
+    return None
+
+
+def _parse_stream_window_meta(
+    obj: dict[str, Any],
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> tuple[str | None, int | None, int | None, int | None, int | None]:
+    raw_stream = obj.get("stream")
+    stream_val: str | None = None
+    if raw_stream is not None:
+        if not isinstance(raw_stream, str) or raw_stream.strip() not in VALID_CALIB_STREAMS:
+            raise error_cls(
+                f"invalid calibration stream {raw_stream!r}; expected one of {VALID_CALIB_STREAMS}"
+            )
+        stream_val = raw_stream.strip()
+
+    raw_ord = obj.get("ordinal")
+    ord_val: int | None = None
+    if raw_ord is not None:
+        if isinstance(raw_ord, bool) or not isinstance(raw_ord, int) or raw_ord < 0:
+            raise error_cls(f"invalid calibration ordinal {raw_ord!r}; expected non-negative int")
+        ord_val = int(raw_ord)
+
+    win_start: int | None = None
+    win_tokens: int | None = None
+    cut_burn_in: int | None = None
+    raw_win = obj.get("window")
+    if raw_win is not None:
+        if not isinstance(raw_win, dict):
+            raise error_cls(f"invalid calibration window {raw_win!r}; expected JSON object with start/tokens")
+        rs = raw_win.get("start")
+        rt = raw_win.get("tokens")
+        if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
+            raise error_cls(f"invalid window.start {rs!r}; expected non-negative int")
+        if isinstance(rt, bool) or not isinstance(rt, int) or rt < 1:
+            raise error_cls(f"invalid window.tokens {rt!r}; expected positive int")
+        win_start = int(rs)
+        win_tokens = int(rt)
+        raw_wb = raw_win.get("cut_burn_in", raw_win.get("burn_in"))
+        if raw_wb is not None:
+            if isinstance(raw_wb, bool) or not isinstance(raw_wb, int) or raw_wb < 0:
+                raise error_cls(f"invalid window cut_burn_in {raw_wb!r}; expected non-negative int")
+            cut_burn_in = int(raw_wb)
+
+    if cut_burn_in is None and obj.get("cut_burn_in") is not None:
+        raw_cb = obj.get("cut_burn_in")
+        if isinstance(raw_cb, bool) or not isinstance(raw_cb, int) or raw_cb < 0:
+            raise error_cls(f"invalid cut_burn_in {raw_cb!r}; expected non-negative int")
+        cut_burn_in = int(raw_cb)
+
+    return stream_val, ord_val, win_start, win_tokens, cut_burn_in
+
+
 def _record_to_structured_doc(
     obj: dict[str, Any],
     default_cat: str,
     *,
     explicit_cat: bool = False,
+    error_cls: type[Exception] = ValueError,
 ) -> tuple[StructuredDoc | None, int]:
     if explicit_cat:
         cat = default_cat
     else:
-        cat = str(obj.get("category") or obj.get("kind") or default_cat).strip() or default_cat
+        cat = str(obj.get("category") or obj.get("domain") or obj.get("kind") or default_cat).strip() or default_cat
     sub_dom, sub_lang = extract_record_tags(obj)
-    raw_sid = obj.get("session_id")
-    sid_val = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
-    raw_proj = obj.get("project")
-    proj_val = str(raw_proj).strip() if isinstance(raw_proj, str) and raw_proj.strip() else None
+    sid_val = _opt_str(obj.get("session_id"))
+    proj_val = _opt_str(obj.get("project"))
+    rec_id = _opt_str(obj.get("id"))
+    root_key = _opt_str(obj.get("root_key"))
+    source_id = _opt_str(obj.get("source_id"))
+    lic_val = _opt_str(obj.get("license"))
+    src_val = _opt_str(obj.get("source"))
+    stream_val, ord_val, win_start, win_tokens, cut_burn = _parse_stream_window_meta(obj, error_cls=error_cls)
+    common_meta: dict[str, Any] = {
+        "session_id": sid_val,
+        "project": proj_val,
+        "record_id": rec_id,
+        "root_key": root_key,
+        "source_id": source_id,
+        "license": lic_val,
+        "source": src_val,
+        "stream": stream_val,
+        "ordinal": ord_val,
+        "window_start": win_start,
+        "window_tokens": win_tokens,
+        "cut_burn_in": cut_burn,
+    }
     msgs, plain = _extract_record_chat_or_text(obj)
     if msgs is not None:
         tools = _extract_record_tools(obj)
@@ -77,11 +168,11 @@ def _record_to_structured_doc(
         up_val = max(0, int(raw_up)) if isinstance(raw_up, int) and not isinstance(raw_up, bool) else 0
         doc = StructuredDoc(
             cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val, up_val,
-            session_id=sid_val, project=proj_val,
+            **common_meta,
         )
         return doc, sum(_message_char_len(m) for m in msgs)
     if plain.strip():
-        return StructuredDoc(cat, None, plain, None, sub_dom, sub_lang, session_id=sid_val, project=proj_val), len(plain)
+        return StructuredDoc(cat, None, plain, None, sub_dom, sub_lang, **common_meta), len(plain)
     return None, 0
 
 
@@ -106,7 +197,7 @@ def iter_jsonl_structured(
                 raise error_cls(f"{path}:{lineno}: invalid JSON ({e})") from None
             if not isinstance(obj, dict):
                 raise error_cls(f"{path}:{lineno}: expected JSON object")
-            doc, n_chars = _record_to_structured_doc(obj, default_cat, explicit_cat=explicit_cat)
+            doc, n_chars = _record_to_structured_doc(obj, default_cat, explicit_cat=explicit_cat, error_cls=error_cls)
             if doc is not None:
                 yield doc
                 seen_chars += n_chars
@@ -156,12 +247,23 @@ def iter_hf_structured(
         raise error_cls(
             f"HuggingFace dataset {ds_name!r} requires the 'datasets' package (pip install datasets)"
         ) from e
-    parts = ds_name.split(":", 2)
-    name = parts[0]
-    subset = (parts[1] or None) if len(parts) >= 2 else None
-    split = (parts[2] or "train") if len(parts) == 3 else "train"
+    parsed = parse_hf_dataset_spec(spec, error_cls=error_cls)
+    if parsed is not None:
+        name = parsed.repo_id
+        subset = parsed.subset
+        split = parsed.split or "train"
+        revision = parsed.revision
+    else:
+        parts = ds_name.split(":", 2)
+        name = parts[0]
+        subset = (parts[1] or None) if len(parts) >= 2 else None
+        split = (parts[2] or "train") if len(parts) == 3 else "train"
+        revision = None
     try:
-        ds = load_dataset(name, subset, split=split, streaming=True)
+        load_kw: dict[str, Any] = {"split": split, "streaming": True}
+        if revision is not None:
+            load_kw["revision"] = revision
+        ds = load_dataset(name, subset, **load_kw)
     except Exception as e:
         raise error_cls(f"failed to load HuggingFace dataset {ds_name!r}: {e}") from None
     yielded = 0
@@ -170,7 +272,7 @@ def iter_hf_structured(
         if idx >= max_docs:
             break
         if isinstance(row, dict):
-            doc, n_chars = _record_to_structured_doc(row, default_cat, explicit_cat=explicit_cat)
+            doc, n_chars = _record_to_structured_doc(row, default_cat, explicit_cat=explicit_cat, error_cls=error_cls)
             if doc is not None:
                 yield doc
                 yielded += 1

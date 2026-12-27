@@ -1044,7 +1044,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         )
         eff_text_specs = list(a.text) if a.text else [parsed_text[0][1]]
         try:
-            _raw_src_meta, _ = text_ingest._fingerprint_sources(parsed_text)
+            _raw_src_meta, _ = text_ingest._fingerprint_sources(parsed_text, resolve_hf=False)
         except text_ingest.IngestError as e:
             raise QuantizeError(str(e)) from None
         calib_sources_sha256 = hashlib.sha256(
