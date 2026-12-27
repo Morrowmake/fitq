@@ -588,7 +588,26 @@ def test_multi_output_energy_preserve_srow_on_and_off_and_isolation(
         )
     )
 
-    # Run with FITQ_ENERGY_PRESERVE_SROW=1 (multi-output + standalone baselines)
+    # Run with FITQ_ENERGY_PRESERVE_SROW=frob (exact Frobenius ||Q||_F == ||W||_F + 0-bit parity)
+    monkeypatch.setenv("FITQ_ENERGY_PRESERVE_SROW", "frob")
+    frob4, frob2 = tmp_path / "frob4", tmp_path / "frob2"
+    solo_frob4, solo_frob2 = tmp_path / "solo_frob4", tmp_path / "solo_frob2"
+    _run_driver(
+        _base_driver_argv(
+            model_dir, calib_dir, frob4, tmp_path / "w_frob", width_map=map4,
+            rounding="onesided", calib_bs=32, extra=["--also-out", f"{frob2}={map2}"],
+        )
+    )
+    _run_driver(
+        _base_driver_argv(model_dir, calib_dir, solo_frob4, tmp_path / "w_solo_frob4", width_map=map4, rounding="onesided", calib_bs=32)
+    )
+    _run_driver(
+        _base_driver_argv(model_dir, calib_dir, solo_frob2, tmp_path / "w_solo_frob2", width_map=map2, rounding="onesided", calib_bs=32)
+    )
+    _assert_checkpoints_0bit_identical(solo_frob4, frob4)
+    _assert_checkpoints_0bit_identical(solo_frob2, frob2)
+
+    # Run with FITQ_ENERGY_PRESERVE_SROW=1 (v2.0.2 default activation-weighted gamma_H + 0-bit parity)
     monkeypatch.setenv("FITQ_ENERGY_PRESERVE_SROW", "1")
     on4, on2 = tmp_path / "on4", tmp_path / "on2"
     solo_on4, solo_on2 = tmp_path / "solo_on4", tmp_path / "solo_on2"
@@ -605,7 +624,7 @@ def test_multi_output_energy_preserve_srow_on_and_off_and_isolation(
         _base_driver_argv(model_dir, calib_dir, solo_on2, tmp_path / "w_solo_on2", width_map=map2, rounding="onesided", calib_bs=32)
     )
 
-    # 1. Exact 0-bit parity with standalone under FITQ_ENERGY_PRESERVE_SROW=1 on BOTH outputs
+    # 1. Exact 0-bit parity with standalone under FITQ_ENERGY_PRESERVE_SROW=1 (gamma_H) on BOTH outputs
     _assert_checkpoints_0bit_identical(solo_on4, on4)
     _assert_checkpoints_0bit_identical(solo_on2, on2)
     verify_target(on4, check_payloads=True)
@@ -617,35 +636,37 @@ def test_multi_output_energy_preserve_srow_on_and_off_and_isolation(
         n_e = int(st_on2[f"model.layers.1.mlp.experts.{e}.down"]["n"])
         assert n_e >= 2048, f"expert {e} routed only {n_e} < 2048 tokens; test needs >= 2048 for srow_refit"
 
-    # 3. Verify ||Q||_F == ||W||_F on BOTH primary (fq4/fq6) and secondary (fq1p5/fq2/fq3/fq6) under ON,
-    #    and verify s_row actually increased vs OFF and NEVER leaked between fq4 and fq1p5/fq2/fq3!
+    # 3. Verify ||Q||_F == ||W||_F under frob mode AND norm boost + s_row isolation under both frob and default gamma_H!
     ck = Checkpoint(model_dir)
     try:
-        with fitq_read(off4) as r_off4, fitq_read(off2) as r_off2, fitq_read(on4) as r_on4, fitq_read(on2) as r_on2:
+        with fitq_read(off4) as r_off4, fitq_read(off2) as r_off2, fitq_read(frob4) as r_frob4, fitq_read(frob2) as r_frob2, fitq_read(on4) as r_on4, fitq_read(on2) as r_on2:
             # Check routed experts 1 (fq3), 2 (fq2), 3 (fq1p5) vs primary (fq4)
             for e_idx in (1, 2, 3):
                 tname = f"model.layers.1.mlp.experts.{e_idx}.down"
                 W = ck.get(f"model.layers.1.mlp.experts.{e_idx}.down_proj.weight").float()
-                Q4 = r_on4.weight(tname).float()
-                Q2 = r_on2.weight(tname).float()
+                Q4_frob = r_frob4.weight(tname).float()
+                Q2_frob = r_frob2.weight(tname).float()
+                Q2_on = r_on2.weight(tname).float()
                 Q2_off = r_off2.weight(tname).float()
-                ratio4 = float(Q4.norm() / W.norm())
-                ratio2 = float(Q2.norm() / W.norm())
+                ratio4_frob = float(Q4_frob.norm() / W.norm())
+                ratio2_frob = float(Q2_frob.norm() / W.norm())
+                ratio2_on = float(Q2_on.norm() / W.norm())
                 ratio2_off = float(Q2_off.norm() / W.norm())
-                assert abs(ratio4 - 1.0) < 1e-3, f"primary {tname}: expected ||Q||/||W||==1, got {ratio4}"
-                assert abs(ratio2 - 1.0) < 1e-3, f"secondary {tname}: expected ||Q||/||W||==1, got {ratio2}"
-                assert ratio2 > ratio2_off + 1e-3, f"expected energy-preserve norm boost on {tname}: on={ratio2}, off={ratio2_off}"
+                assert abs(ratio4_frob - 1.0) < 1e-3, f"primary {tname} (frob): expected ||Q||/||W||==1, got {ratio4_frob}"
+                assert abs(ratio2_frob - 1.0) < 1e-3, f"secondary {tname} (frob): expected ||Q||/||W||==1, got {ratio2_frob}"
+                assert ratio2_frob > ratio2_off + 1e-3, f"expected frob energy-preserve norm boost on {tname}: frob={ratio2_frob}, off={ratio2_off}"
+                assert ratio2_on > ratio2_off + 1e-3, f"expected gamma_H energy-preserve norm boost on {tname}: on={ratio2_on}, off={ratio2_off}"
                 # Independent per-output s_row (zero leakage between primary fq4 and secondary fq3/fq2/fq1p5!)
                 s4 = r_on4.packed(tname)["s_row"]
                 s2 = r_on2.packed(tname)["s_row"]
                 s2_off = r_off2.packed(tname)["s_row"]
                 assert not torch.equal(s4, s2), f"{tname}: primary fq4 and secondary s_row must stay isolated"
                 assert not torch.equal(s2, s2_off), f"{tname}: FITQ_ENERGY_PRESERVE_SROW=1 must update s_row"
-            # Also check a dense linear (fq6 -> fq6) preserves energy cleanly
+            # Also check a dense linear (fq6 -> fq6) preserves Frobenius energy cleanly under frob mode
             dname = "model.layers.0.mlp.down_proj.weight"
             Wd = ck.get(dname).float()
-            Qd4 = r_on4.weight(dname).float()
-            Qd2 = r_on2.weight(dname).float()
+            Qd4 = r_frob4.weight(dname).float()
+            Qd2 = r_frob2.weight(dname).float()
             assert abs(float(Qd4.norm() / Wd.norm()) - 1.0) < 1e-3
             assert abs(float(Qd2.norm() / Wd.norm()) - 1.0) < 1e-3
     finally:
@@ -1121,7 +1142,7 @@ def test_multi_output_cuda_real_encoder_4bpw_2bpw_srow_and_twosided(
     assert dedup["dense_reused"] >= 14, f"expected CUDA dense dedup >= 14, got {dedup}"
     assert dedup["experts_reused"] >= 2, f"expected CUDA expert dedup >= 2, got {dedup}"
 
-    # Verify energy preservation ||Q||_F == ||W||_F and per-width s_row isolation on real CUDA outputs
+    # Verify activation-weighted energy preservation (gamma_H) and per-width s_row isolation on real CUDA outputs
     ck = Checkpoint(model_dir)
     try:
         with fitq_read(mo4) as r4, fitq_read(mo2) as r2:
@@ -1130,8 +1151,8 @@ def test_multi_output_cuda_real_encoder_4bpw_2bpw_srow_and_twosided(
                 W = ck.get(f"model.layers.1.mlp.experts.{e_idx}.down_proj.weight").float()
                 Q4 = r4.weight(tname).float()
                 Q2 = r2.weight(tname).float()
-                assert abs(float(Q4.norm() / W.norm()) - 1.0) < 1e-3, f"CUDA primary {tname} norm drift"
-                assert abs(float(Q2.norm() / W.norm()) - 1.0) < 1e-3, f"CUDA secondary {tname} norm drift"
+                assert abs(float(Q4.norm() / W.norm()) - 1.0) < 0.05, f"CUDA primary {tname} norm drift"
+                assert abs(float(Q2.norm() / W.norm()) - 1.0) < 0.05, f"CUDA secondary {tname} norm drift"
                 assert not torch.equal(r4.packed(tname)["s_row"], r2.packed(tname)["s_row"])
     finally:
         ck.close()
