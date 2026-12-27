@@ -188,3 +188,44 @@ def test_looped_forward_enters_stage_clean_experts_on_gpu(tmp_path: Path, monkey
     monkeypatch.setattr(HistoryStore, "run_app_forward", _spy_run_fwd)
     test_compact_history_e2e_0bit_parity_stale_cleanup_and_4d_mask(tmp_path, monkeypatch)
     assert loop_fwd_staged and all(loop_fwd_staged), "every looped MoE forward app must run inside stage_clean_experts_on_gpu"
+
+
+def test_deferred_default_and_opt_in_streaming_coexist(tmp_path: Path, monkeypatch):
+    """Default path keeps #73 deferred expert stand-ins; FITQ_FISHER_STREAM_EXPERT_STANDINS=1 bypasses deferral and matches 0-bit."""
+    model_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_defer_vs_stream", D=32, V=64, E=4)
+    text_dir = _make_calib_dir(tmp_path / "t_defer_vs_stream", n_rows=4, seq_len=12, vocab=64, seed=42)
+    monkeypatch.setattr(fs, "_choose_fisher_chunk_and_batch", lambda **kw: (2, 2))
+    monkeypatch.setattr(sf, "choose_fisher_bwd_bs", lambda **kw: 2)
+    orig_pop = sf.populate_deferred_expert_standins
+    pop_calls = [0]
+
+    def _spy_pop(*a, **kw):
+        pop_calls[0] += 1
+        return orig_pop(*a, **kw)
+
+    monkeypatch.setattr(sf, "populate_deferred_expert_standins", _spy_pop)
+    orig_build = fs._build_layer_standin_deltas
+    seen_flags: list[tuple[bool, bool]] = []
+
+    def _spy_build(*a, **kw):
+        seen_flags.append((bool(kw.get("defer_unshared_experts")), bool(kw.get("stream_expert_standins"))))
+        return orig_build(*a, **kw)
+
+    monkeypatch.setattr(fs, "_build_layer_standin_deltas", _spy_build)
+    dev_str = "cuda" if torch.cuda.is_available() else "cpu"
+
+    monkeypatch.setenv("FITQ_FISHER_STREAM_EXPERT_STANDINS", "1")
+    res_stream = fs.run_fisher_sensitivity(
+        model_dir, text_dir, tmp_path / "out_stream", device=dev_str, max_rows=4, max_tokens=12, n_probes=2, seed=7
+    )
+    assert pop_calls[0] == 0
+    assert seen_flags and all((not d) and s for d, s in seen_flags)
+
+    seen_flags.clear()
+    monkeypatch.setenv("FITQ_FISHER_STREAM_EXPERT_STANDINS", "0")
+    res_def = fs.run_fisher_sensitivity(
+        model_dir, text_dir, tmp_path / "out_def", device=dev_str, max_rows=4, max_tokens=12, n_probes=2, seed=7
+    )
+    assert seen_flags and all(not s for _d, s in seen_flags)
+    assert res_stream["document"]["units"] == res_def["document"]["units"]
+    assert res_stream["document"]["expert_fisher"] == res_def["document"]["expert_fisher"]

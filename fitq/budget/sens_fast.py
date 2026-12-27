@@ -7,7 +7,10 @@ import contextlib
 import os
 import types
 
+import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 _UNIFIED_TIGHT_RAM_BYTES = 140 << 30
 
@@ -783,3 +786,332 @@ def fisher_forward(x, ids, groups, run):
             out = y.new_zeros((*ids.shape, *y.shape[2:]))
         out[device_rows, :width] = y
     return out
+
+
+def _det_scatter_add_1d_f64(out_flat: torch.Tensor, idx: torch.Tensor, src: torch.Tensor) -> None:
+    """Deterministic FP64 scatter-add in index order (avoids CUDA FP64 atomicAdd drift)."""
+    if int(idx.numel()) == 0:
+        return
+    buf = np.zeros(int(out_flat.numel()), dtype=np.float64)
+    np.add.at(buf, idx.detach().cpu().numpy(), src.detach().cpu().numpy())
+    out_flat.add_(torch.from_numpy(buf).to(device=out_flat.device, dtype=torch.float64))
+
+
+def _det_scatter_add_2d_f64(
+    n_rows: int, n_cols: int, idx_1d: torch.Tensor, src_2d: torch.Tensor
+) -> np.ndarray:
+    """Deterministic FP64 row-wise scatter-add returning ``[n_rows, n_cols]`` numpy float64."""
+    out = np.zeros((n_rows, n_cols), dtype=np.float64)
+    if int(idx_1d.numel()) == 0:
+        return out
+    idx_np = idx_1d.detach().cpu().numpy()
+    src_np = src_2d.detach().cpu().numpy()
+    for r in range(n_rows):
+        np.add.at(out[r], idx_np, src_np[r])
+    return out
+
+
+@torch.no_grad()
+def _eval_expert_chunk_parts(
+    ex_mod: nn.Module,
+    x_c: torch.Tensor,
+    w_gu_c: torch.Tensor,
+    w_dn_c: torch.Tensor,
+    offs_loc: torch.Tensor,
+    counts_loc: torch.Tensor,
+    inter_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute unweighted ``(h_clean, y_clean_unweighted)`` for one expert chunk ``[e0:e1]``."""
+    from fitq.convert.hout import _gmm
+    from fitq.convert.runner import apply_expert_gate
+
+    if x_c.shape[0] == 0:
+        empty_h = torch.empty((0, inter_dim), dtype=x_c.dtype, device=x_c.device)
+        empty_y = torch.empty((0, int(w_dn_c.shape[-2])), dtype=x_c.dtype, device=x_c.device)
+        return empty_h, empty_y
+    if x_c.is_cuda and w_gu_c.is_cuda and w_dn_c.is_cuda:
+        gu = _gmm(x_c, w_gu_c.transpose(-2, -1), offs_loc)
+        h = apply_expert_gate(ex_mod, gu, inter_dim)
+        y = _gmm(h, w_dn_c.transpose(-2, -1), offs_loc)
+        return h, y
+    h_parts: list[torch.Tensor] = []
+    y_parts: list[torch.Tensor] = []
+    s = 0
+    for idx_e, c in enumerate(counts_loc.tolist()):
+        if c == 0:
+            continue
+        xe = x_c[s : s + c]
+        gu_e = F.linear(xe, w_gu_c[idx_e].to(xe.device, xe.dtype))
+        h_e = apply_expert_gate(ex_mod, gu_e, inter_dim)
+        y_e = F.linear(h_e, w_dn_c[idx_e].to(xe.device, xe.dtype))
+        h_parts.append(h_e)
+        y_parts.append(y_e)
+        s += c
+    if not h_parts:
+        empty_h = torch.empty((0, inter_dim), dtype=x_c.dtype, device=x_c.device)
+        empty_y = torch.empty((0, int(w_dn_c.shape[-2])), dtype=x_c.dtype, device=x_c.device)
+        return empty_h, empty_y
+    return torch.cat(h_parts, dim=0), torch.cat(y_parts, dim=0)
+
+
+@torch.no_grad()
+def _eval_expert_chunk_down(
+    h_c: torch.Tensor,
+    w_dn_c: torch.Tensor,
+    offs_loc: torch.Tensor,
+    counts_loc: torch.Tensor,
+) -> torch.Tensor:
+    """Apply ``down_proj`` on precomputed ``h_c`` for one expert chunk ``[e0:e1]``."""
+    from fitq.convert.hout import _gmm
+
+    if h_c.shape[0] == 0:
+        return torch.empty((0, int(w_dn_c.shape[-2])), dtype=h_c.dtype, device=h_c.device)
+    if h_c.is_cuda and w_dn_c.is_cuda:
+        return _gmm(h_c, w_dn_c.transpose(-2, -1), offs_loc)
+    y_parts: list[torch.Tensor] = []
+    s = 0
+    for idx_e, c in enumerate(counts_loc.tolist()):
+        if c == 0:
+            continue
+        he = h_c[s : s + c]
+        y_parts.append(F.linear(he, w_dn_c[idx_e].to(he.device, he.dtype)))
+        s += c
+    return torch.cat(y_parts, dim=0) if y_parts else torch.empty((0, int(w_dn_c.shape[-2])), dtype=h_c.dtype, device=h_c.device)
+
+
+@torch.no_grad()
+def _score_fused_experts_chunked(
+    *,
+    ex_mod: nn.Module,
+    x_sorted: torch.Tensor,
+    wts_sorted: torch.Tensor,
+    tok_sorted: torch.Tensor,
+    exp_sorted: torch.Tensor,
+    row_sorted: torch.Tensor,
+    dom_sorted: torch.Tensor,
+    vm_sorted: torch.Tensor,
+    counts: torch.Tensor,
+    offs: torch.Tensor,
+    g_flat: torch.Tensor,
+    W_gu_clean: torch.Tensor,
+    W_dn_clean: torch.Tensor,
+    specs: list[str],
+    ref_spec: str,
+    gu_uid: str | None,
+    dn_uid: str | None,
+    gu_wq_by_sp: dict[str, torch.Tensor] | None,
+    dn_wq_by_sp: dict[str, torch.Tensor] | None,
+    n_experts: int,
+    n_probes: int,
+    bs_cur: int,
+    domains: list[str],
+    ls: str,
+    B: int,
+    c_slice: slice,
+    eff_exp_accum: str,
+    a_unit_by_spec: dict[str, dict[str, np.ndarray]],
+    exp_signed_coh: dict[str, dict[str, np.ndarray]],
+    exp_incoh_dom_acc: dict[str, dict[str, dict[str, np.ndarray]]],
+    cnt_acc: torch.Tensor | None,
+    e_dn_acc: torch.Tensor | None,
+    e_gu_acc: torch.Tensor | None,
+    w_dn_col_e: torch.Tensor | None,
+    a_shrink_by_uid: dict[str, np.ndarray] | None = None,
+    chunk_size: int = 48,
+    x_flat_unindexed: bool = False,
+    gu_seed: int | None = None,
+    dn_seed: int | None = None,
+    rot_in_max: int | None = 128,
+) -> None:
+    """Single-pass chunked MoE expert scorer fusing routing energy, clean output, and gate_up/down stand-ins.
+
+    For CPU-offloaded experts (e.g. 25+ GiB/layer), streams each expert chunk once to ``dev`` via
+    ``F.grouped_mm``, reuses ``W_dn_clean`` for ``gate_up`` stand-ins, and reuses ``h_clean`` for
+    both routing energy and ``down`` stand-ins (eliminating 3 of 6 GEMMs and 2x PCIe H2D traffic).
+    """
+    dev = x_sorted.device
+    inter_dim = int(W_dn_clean.shape[-1])
+    n_dom = len(domains)
+    stream_gu = bool(gu_uid is not None and not gu_wq_by_sp and gu_seed is not None)
+    stream_dn = bool(dn_uid is not None and not dn_wq_by_sp and dn_seed is not None)
+    any_cpu_weights = (
+        W_gu_clean.device.type == "cpu"
+        or W_dn_clean.device.type == "cpu"
+        or any(w.device.type == "cpu" for w in (gu_wq_by_sp or {}).values())
+        or any(w.device.type == "cpu" for w in (dn_wq_by_sp or {}).values())
+    )
+    step = (
+        max(1, int(chunk_size))
+        if (any_cpu_weights or stream_gu or stream_dn or x_flat_unindexed or int(tok_sorted.shape[0]) > 65536)
+        else max(1, int(n_experts))
+    )
+
+    offs_cpu = [0] + [int(v) for v in offs.detach().cpu().tolist()]
+    vm_f_all = vm_sorted.float()
+    bkey_all = exp_sorted * bs_cur + row_sorted
+    de_key_all = dom_sorted * n_experts + exp_sorted
+
+    def _accum_delta(kind_k: str, uid_k: str, sp: str, delta_c: torch.Tensor, s0: int, s1: int) -> None:
+        n_c = s1 - s0
+        dots = torch.empty((n_probes, n_c), dtype=torch.float32, device=dev)
+        tc_all = tok_sorted[s0:s1]
+        vc_all = vm_f_all[s0:s1]
+        for q0 in range(0, n_c, 16384):
+            q1 = min(n_c, q0 + 16384)
+            tc = tc_all[q0:q1]
+            dc = delta_c[q0:q1]
+            vc = vc_all[q0:q1]
+            for p_idx in range(n_probes):
+                ga = g_flat[p_idx].index_select(0, tc).float()
+                dots[p_idx, q0:q1] = (ga * dc).sum(dim=-1) * vc
+        a_er_np = _det_scatter_add_2d_f64(
+            n_probes, n_experts * bs_cur, bkey_all[s0:s1], dots.double()
+        ).reshape(n_probes, n_experts, bs_cur)
+        a_unit_by_spec[sp][uid_k][:, c_slice] += a_er_np.sum(axis=1)
+        if sp == ref_spec:
+            if eff_exp_accum == "coherent":
+                if ls not in exp_signed_coh[kind_k]:
+                    exp_signed_coh[kind_k][ls] = np.zeros((n_probes, n_experts, B), dtype=np.float64)
+                exp_signed_coh[kind_k][ls][:, :, c_slice] += a_er_np
+            else:
+                inc_np = _det_scatter_add_2d_f64(
+                    n_probes, n_dom * n_experts, de_key_all[s0:s1], dots.double().pow(2)
+                ).reshape(n_probes, n_dom, n_experts).mean(axis=0)
+                for di, dom in enumerate(domains):
+                    if ls not in exp_incoh_dom_acc[kind_k][dom]:
+                        exp_incoh_dom_acc[kind_k][dom][ls] = np.zeros(n_experts, dtype=np.float64)
+                    exp_incoh_dom_acc[kind_k][dom][ls] += inc_np[di]
+                del inc_np
+        del dots, a_er_np
+
+    for e0 in range(0, n_experts, step):
+        e1 = min(n_experts, e0 + step)
+        s0, s1 = offs_cpu[e0], offs_cpu[e1]
+        if s0 == s1:
+            continue
+        x_c = x_sorted.index_select(0, tok_sorted[s0:s1]) if x_flat_unindexed else x_sorted[s0:s1]
+        w_c = wts_sorted[s0:s1]
+        counts_loc = counts[e0:e1]
+        offs_loc = (offs[e0:e1] - s0).to(torch.int32)
+
+        w_gu_c = W_gu_clean[e0:e1] if W_gu_clean.device == dev else W_gu_clean[e0:e1].to(dev, x_c.dtype)
+        w_dn_c = W_dn_clean[e0:e1] if W_dn_clean.device == dev else W_dn_clean[e0:e1].to(dev, x_c.dtype)
+        h_clean, y_clean_unw = _eval_expert_chunk_parts(ex_mod, x_c, w_gu_c, w_dn_c, offs_loc, counts_loc, inter_dim)
+        if not stream_gu:
+            del w_gu_c
+        y_clean = y_clean_unw * w_c[:, None]
+
+        # Fuse free-routing energy from the exact clean intermediates we just computed!
+        if cnt_acc is not None and e_dn_acc is not None and e_gu_acc is not None and w_dn_col_e is not None:
+            vm_c = vm_sorted[s0:s1]
+            v_idx = torch.nonzero(vm_c, as_tuple=False).squeeze(-1)
+            if int(v_idx.numel()) > 0:
+                e_v = exp_sorted[s0:s1].index_select(0, v_idx)
+                d_v = dom_sorted[s0:s1].index_select(0, v_idx)
+                g2_v = w_c.index_select(0, v_idx).float().pow(2).double()
+                dn_v = y_clean_unw.index_select(0, v_idx).float().pow(2).sum(dim=-1, dtype=torch.float64) * g2_v
+                gu_v = (
+                    h_clean.index_select(0, v_idx).float().pow(2).sum(dim=-1, dtype=torch.float64)
+                    * g2_v
+                    * w_dn_col_e.double().index_select(0, e_v)
+                )
+                flat_key = e_v * n_dom + d_v
+                _det_scatter_add_1d_f64(e_dn_acc.reshape(-1), flat_key, dn_v)
+                _det_scatter_add_1d_f64(e_gu_acc.reshape(-1), flat_key, gu_v)
+                cnt_acc.reshape(-1).add_(torch.bincount(flat_key, minlength=cnt_acc.numel()))
+        del y_clean_unw
+
+        # 0. Exact layer shrink-direction Fisher projection: a_shrink[p, r] = sum_{t,e in r} <g_p, y_clean> * vc.
+        if a_shrink_by_uid is not None and (dn_uid is not None or gu_uid is not None):
+            n_c = s1 - s0
+            dots_s = torch.empty((n_probes, n_c), dtype=torch.float32, device=dev)
+            tc_all = tok_sorted[s0:s1]
+            vc_all = vm_f_all[s0:s1]
+            for q0 in range(0, n_c, 16384):
+                q1 = min(n_c, q0 + 16384)
+                tc = tc_all[q0:q1]
+                yc = y_clean[q0:q1].float()
+                vc = vc_all[q0:q1]
+                for p_idx in range(n_probes):
+                    ga = g_flat[p_idx].index_select(0, tc).float()
+                    dots_s[p_idx, q0:q1] = (ga * yc).sum(dim=-1) * vc
+            a_sr_np = _det_scatter_add_2d_f64(
+                n_probes, bs_cur, row_sorted[s0:s1], dots_s.double()
+            )
+            for s_uid in (dn_uid, gu_uid):
+                if s_uid is not None:
+                    if s_uid not in a_shrink_by_uid:
+                        a_shrink_by_uid[s_uid] = np.zeros((n_probes, B), dtype=np.float64)
+                    a_shrink_by_uid[s_uid][:, c_slice] += a_sr_np
+            del dots_s, a_sr_np
+
+        # 1. gate_up stand-in(s): reuses w_dn_c still resident on GPU!
+        if gu_uid is not None and (gu_wq_by_sp or stream_gu):
+            gu_iter = iter_expert_chunk_standins(
+                w_gu_c if stream_gu else None, gu_wq_by_sp, specs, e0, e1, dev, x_c.dtype,
+                stream_seed=gu_seed, rot_in_max=rot_in_max,
+            )
+            if stream_gu:
+                del w_gu_c
+            for sp, w_gu_qc in gu_iter:
+                _h_q, y_q_unw = _eval_expert_chunk_parts(ex_mod, x_c, w_gu_qc, w_dn_c, offs_loc, counts_loc, inter_dim)
+                del w_gu_qc, _h_q
+                delta_gu = (y_q_unw * w_c[:, None] - y_clean).float()
+                del y_q_unw
+                _accum_delta("gate_up", gu_uid, sp, delta_gu, s0, s1)
+                del delta_gu
+            del gu_iter
+
+        # 2. down stand-in(s): reuses h_clean directly (0 W_gu_clean copy, 0 gate_up GEMM)!
+        if dn_uid is not None and (dn_wq_by_sp or stream_dn):
+            dn_iter = iter_expert_chunk_standins(
+                w_dn_c if stream_dn else None, dn_wq_by_sp, specs, e0, e1, dev, x_c.dtype,
+                stream_seed=dn_seed, rot_in_max=rot_in_max,
+            )
+            del w_dn_c
+            for sp, w_dn_qc in dn_iter:
+                y_q_unw = _eval_expert_chunk_down(h_clean, w_dn_qc, offs_loc, counts_loc)
+                del w_dn_qc
+                delta_dn = (y_q_unw * w_c[:, None] - y_clean).float()
+                del y_q_unw
+                _accum_delta("down", dn_uid, sp, delta_dn, s0, s1)
+                del delta_dn
+            del dn_iter
+        else:
+            del w_dn_c
+        del x_c, h_clean, y_clean
+
+
+def _eval_fused_experts_sorted(
+    ex_mod: nn.Module,
+    x_sorted: torch.Tensor,
+    w_gu: torch.Tensor,
+    w_dn: torch.Tensor,
+    offs: torch.Tensor,
+    wts_sorted: torch.Tensor,
+    counts: torch.Tensor,
+) -> torch.Tensor:
+    """Evaluate fused 3D MoE experts on pre-sorted tokens (uses ``F.grouped_mm`` on CUDA BF16, exact fallback on CPU)."""
+    from fitq.convert.hout import _gmm
+    from fitq.convert.runner import apply_expert_gate
+
+    inter_dim = int(w_dn.shape[-1])
+    if x_sorted.shape[0] == 0:
+        return torch.empty((0, int(w_dn.shape[-2])), dtype=x_sorted.dtype, device=x_sorted.device)
+    if x_sorted.is_cuda and w_gu.is_cuda and w_dn.is_cuda:
+        gu = _gmm(x_sorted, w_gu.transpose(-2, -1), offs)
+        h = apply_expert_gate(ex_mod, gu, inter_dim)
+        return _gmm(h, w_dn.transpose(-2, -1), offs) * wts_sorted[:, None]
+    # CPU / offloaded fallback
+    parts: list[torch.Tensor] = []
+    s = 0
+    for e_i, c in enumerate(counts.tolist()):
+        if c == 0:
+            continue
+        xe = x_sorted[s : s + c]
+        gu_e = F.linear(xe, w_gu[e_i].to(xe.device, xe.dtype))
+        h_e = apply_expert_gate(ex_mod, gu_e, inter_dim)
+        y_e = F.linear(h_e, w_dn[e_i].to(xe.device, xe.dtype)) * wts_sorted[s : s + c, None]
+        parts.append(y_e)
+        s += c
+    return torch.cat(parts, dim=0) if parts else torch.empty((0, int(w_dn.shape[-2])), dtype=x_sorted.dtype, device=x_sorted.device)
