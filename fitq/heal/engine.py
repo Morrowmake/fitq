@@ -275,7 +275,16 @@ def plan_vram_config(
 
     if offload_q or stream_packed:
         micro_bs = max(1, min(int(cfg.micro_bs), int(local_batch_rows))) if cfg.micro_bs is not None else 1
-        eval_bs = max(1, int(cfg.eval_bs)) if cfg.eval_bs is not None else 1
+        if cfg.eval_bs is not None:
+            eval_bs = max(1, int(cfg.eval_bs))
+        elif stream_packed and device.type == "cuda":
+            # Inference-only eval_val only holds one active layer's activations + streaming chunk;
+            # batching eval rows cuts full-model disk streaming passes proportionally on high-VRAM GPUs.
+            per_eval_row_b = max(1 << 30, int(act_per_layer_per_row * 2))
+            eval_headroom_b = max(0, int(free_b) - (20 << 30))
+            eval_bs = max(1, min(6, eval_headroom_b // per_eval_row_b))
+        else:
+            eval_bs = 1
         logit_chunk = max(1, int(cfg.logit_chunk)) if cfg.logit_chunk is not None else 256
         ckpt_every = int(cfg.ckpt_every) if cfg.ckpt_every is not None else 1
         ckpt_mask = _build_ckpt_mask(n_layers, ckpt_every)
@@ -411,6 +420,8 @@ class Fitq2SRowHealer:
         self._hx: HxFile | None = None
         self._table_row_cache: HxTableRowCache | None = None
         self._layer_has_hx_tables: set[int] = set()
+        self._layer_sync_barrier: Any = None
+        self._layer_sync_active: bool = False
         if device.type == "cuda":
             torch.cuda.set_device(device)
             torch.cuda.reset_peak_memory_stats(device)
@@ -867,6 +878,10 @@ class Fitq2SRowHealer:
             self.arch.embed_w = prev_w
         return out.to(device=self.device, dtype=self.dtype)
 
+    def attach_layer_sync_barrier(self, barrier: Any) -> None:
+        """Attach a multi-GPU barrier so stream-mode ranks step through layers in lockstep (shared page cache)."""
+        self._layer_sync_barrier = barrier
+
     def _run_layer_forward(
         self,
         l: int,
@@ -875,6 +890,8 @@ class Fitq2SRowHealer:
         *,
         app_idx: int | None = None,
     ) -> torch.Tensor:
+        if self._layer_sync_active and self._layer_sync_barrier is not None:
+            self._layer_sync_barrier.wait()
         layer = self.layers[l]
         if l in self._layer_has_hx_tables and self._hx is not None:
             with _hx_host_tables_ctx(

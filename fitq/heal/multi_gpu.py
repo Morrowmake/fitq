@@ -24,6 +24,32 @@ import traceback
 from typing import Any
 
 
+def _compute_stream_layer_sync_flags(
+    peer_plans: list[dict[str, Any]],
+    *,
+    batch_rows: int,
+    world_size: int,
+    n_train_rows: int,
+    all_train_rows_nonempty: bool = True,
+) -> tuple[bool, bool, bool]:
+    """Return ``(train_sync, val_sync, guard_val_sync)`` only when all ranks agree on exact layer call counts."""
+    if world_size <= 1 or not peer_plans or not all(bool(p.get("stream")) for p in peer_plans):
+        return False, False, False
+    same_micro = len({int(p["micro_bs"]) for p in peer_plans}) == 1
+    same_ckpt = len({tuple(bool(c) for c in p["ckpt"]) for p in peer_plans}) == 1
+    train_sync = bool(
+        same_micro
+        and same_ckpt
+        and all_train_rows_nonempty
+        and int(batch_rows) > 0
+        and int(n_train_rows) >= int(batch_rows)
+        and (int(batch_rows) % int(world_size) == 0)
+    )
+    val_sync = len({int(p["val_iters"]) for p in peer_plans}) == 1 and int(peer_plans[0]["val_iters"]) > 0
+    gval_sync = len({int(p["gval_iters"]) for p in peer_plans}) == 1 and int(peer_plans[0]["gval_iters"]) > 0
+    return train_sync, val_sync, gval_sync
+
+
 def _row_ranges(n_total: int, world_size: int) -> list[tuple[int, int]]:
     base = n_total // world_size
     rem = n_total % world_size
@@ -289,15 +315,63 @@ def _dp_worker_main(
         vr0, vr1 = v_ranges[rank]
         my_val_rows = list(range(vr0, vr1))
 
+        guard_val_cache_pre = tcache.get("guard_val")
+        if guard_val_cache_pre is not None:
+            gr0_pre, gr1_pre = _row_ranges(int(guard_val_cache_pre["ids"].shape[0]), world_size)[rank]
+            n_my_gval = gr1_pre - gr0_pre
+        else:
+            n_my_gval = 0
+
+        # Exchange per-rank plans so stream-mode layer-sync only engages when every rank has identical loop counts.
+        _eb_local = max(1, int(vplan["eval_bs"]))
+        _my_sync_meta = {
+            "stream": bool(vplan["stream_packed"]),
+            "micro_bs": int(vplan["micro_bs"]),
+            "ckpt": [bool(c) for c in vplan["ckpt_mask"]],
+            "val_iters": (len(my_val_rows) + _eb_local - 1) // _eb_local if my_val_rows else 0,
+            "gval_iters": (n_my_gval + _eb_local - 1) // _eb_local if n_my_gval else 0,
+        }
+        _sp = work_p / f"sync_{run_id}_r{rank}.json"
+        _sp.write_text(json.dumps(_my_sync_meta), encoding="utf-8")
+        try:
+            barrier.wait()
+            _peer_plans = [
+                json.loads((work_p / f"sync_{run_id}_r{k}.json").read_text(encoding="utf-8"))
+                for k in range(world_size)
+            ]
+            barrier.wait()
+        finally:
+            try:
+                _sp.unlink()
+            except OSError:
+                pass
+        _tr_sm = tcache["train"]["score_mask"]
+        _n_train_rows = int(_tr_sm.shape[0])
+        _all_tr_nonempty = bool((_tr_sm.sum(dim=1) > 0).all().item()) if _n_train_rows > 0 else False
+        train_layer_sync, val_layer_sync, gval_layer_sync = _compute_stream_layer_sync_flags(
+            _peer_plans,
+            batch_rows=cfg.batch_rows,
+            world_size=world_size,
+            n_train_rows=_n_train_rows,
+            all_train_rows_nonempty=_all_tr_nonempty,
+        )
+        if train_layer_sync or val_layer_sync or gval_layer_sync:
+            healer.attach_layer_sync_barrier(barrier)
+
         def _sharded_val_eval() -> dict[str, Any]:
             tag = val_counter[0]
             val_counter[0] += 1
-            local_ev = healer.eval_val(
-                tcache["val"],
-                row_indices=my_val_rows,
-                eval_bs=vplan["eval_bs"],
-                logit_chunk=vplan["logit_chunk"],
-            )
+            prev_sync = healer._layer_sync_active
+            healer._layer_sync_active = val_layer_sync
+            try:
+                local_ev = healer.eval_val(
+                    tcache["val"],
+                    row_indices=my_val_rows,
+                    eval_bs=vplan["eval_bs"],
+                    logit_chunk=vplan["logit_chunk"],
+                )
+            finally:
+                healer._layer_sync_active = prev_sync
             vp = work_p / f"val_{run_id}_{tag}_r{rank}.json"
             vp.write_text(json.dumps(local_ev), encoding="utf-8")
             barrier.wait()
@@ -347,12 +421,17 @@ def _dp_worker_main(
             def _sharded_guard_val_eval() -> dict[str, Any]:
                 tag = val_counter[0]
                 val_counter[0] += 1
-                local_ev = healer.eval_val(
-                    guard_val_cache,
-                    row_indices=my_gval_rows,
-                    eval_bs=vplan["eval_bs"],
-                    logit_chunk=vplan["logit_chunk"],
-                )
+                prev_sync = healer._layer_sync_active
+                healer._layer_sync_active = gval_layer_sync
+                try:
+                    local_ev = healer.eval_val(
+                        guard_val_cache,
+                        row_indices=my_gval_rows,
+                        eval_bs=vplan["eval_bs"],
+                        logit_chunk=vplan["logit_chunk"],
+                    )
+                finally:
+                    healer._layer_sync_active = prev_sync
                 vp = work_p / f"gval_{run_id}_{tag}_r{rank}.json"
                 vp.write_text(json.dumps(local_ev), encoding="utf-8")
                 barrier.wait()
@@ -369,23 +448,27 @@ def _dp_worker_main(
 
             guard_val_eval_fn = _sharded_guard_val_eval
 
-        summary, best_snap = train_srow_healing(
-            healer,
-            tcache["train"],
-            tcache["val"],
-            b0_val,
-            cfg=cfg,
-            micro_bs=vplan["micro_bs"],
-            eval_bs=vplan["eval_bs"],
-            logit_chunk=vplan["logit_chunk"],
-            rank=rank,
-            world_size=world_size,
-            grad_sync_fn=_cpu_staged_grad_sync,
-            val_eval_fn=_sharded_val_eval,
-            guard_val_cache=guard_val_cache,
-            guard_val_eval_fn=guard_val_eval_fn,
-            guard_max_regress_pct=cfg.guard_max_regress_pct,
-        )
+        healer._layer_sync_active = train_layer_sync
+        try:
+            summary, best_snap = train_srow_healing(
+                healer,
+                tcache["train"],
+                tcache["val"],
+                b0_val,
+                cfg=cfg,
+                micro_bs=vplan["micro_bs"],
+                eval_bs=vplan["eval_bs"],
+                logit_chunk=vplan["logit_chunk"],
+                rank=rank,
+                world_size=world_size,
+                grad_sync_fn=_cpu_staged_grad_sync,
+                val_eval_fn=_sharded_val_eval,
+                guard_val_cache=guard_val_cache,
+                guard_val_eval_fn=guard_val_eval_fn,
+                guard_max_regress_pct=cfg.guard_max_regress_pct,
+            )
+        finally:
+            healer._layer_sync_active = False
 
         # Verify bit-exact parameter sync across all ranks!
         healer.load_snapshot(best_snap, alpha=1.0)

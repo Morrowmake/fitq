@@ -946,3 +946,109 @@ raise SystemExit(main(sys.argv[1:]))
         if "--dry-run" in args:
             doc = json.loads(r.stdout)
             assert doc["weight_mode"] == "stream"
+
+
+def test_teacher_only_offload_threshold_and_stream_eval_bs_and_sync_guards(tmp_path: Path, monkeypatch):
+    """teacher_only=True keeps 25.3 GiB experts resident on 64 GiB GPUs while still offloading on 24-32 GiB GPUs."""
+    from fitq.heal.multi_gpu import _compute_stream_layer_sync_flags
+    from fitq.heal.teacher import _teacher_ple_cache_bytes
+
+    modes: list[str] = []
+    stub_arch = types.SimpleNamespace(
+        moe=True,
+        expert_taps_alloc=True,
+        configure_expert_offload=lambda mode="auto", **_kw: modes.append(mode),
+    )
+    monkeypatch.setattr("fitq.heal.teacher.estimate_layer_expert_bytes", lambda _a: int(25.3 * (1 << 30)))
+
+    # 64 GiB GPU: teacher_only=True keeps experts resident (30.6 GiB peak < 63 GiB); teacher_only=False still offloads
+    monkeypatch.setattr("fitq.heal.teacher.mem_get_info", lambda _d: (63 << 30, 64 << 30))
+    _configure_teacher_expert_offload(stub_arch, torch.device("cuda:0"), teacher_only=True)
+    assert modes == []
+    _configure_teacher_expert_offload(stub_arch, torch.device("cuda:0"), teacher_only=False)
+    assert modes == ["always"]
+
+    # Planted tight-VRAM guard: 32 GiB GPU STILL forces offload for 25.3 GiB experts even with teacher_only=True
+    modes.clear()
+    monkeypatch.setattr("fitq.heal.teacher.mem_get_info", lambda _d: (31 << 30, 32 << 30))
+    _configure_teacher_expert_offload(stub_arch, torch.device("cuda:0"), teacher_only=True)
+    assert modes == ["always"]
+
+    # Small MoE on 16 GiB GPU must NOT regress into unnecessary offload (preserves free_b // 3 floor)
+    modes.clear()
+    monkeypatch.setattr("fitq.heal.teacher.estimate_layer_expert_bytes", lambda _a: int(2 << 30))
+    monkeypatch.setattr("fitq.heal.teacher.mem_get_info", lambda _d: (15 << 30, 16 << 30))
+    _configure_teacher_expert_offload(stub_arch, torch.device("cuda:0"), teacher_only=True)
+    assert modes == []
+
+    # FITQ_TEACHER_PLE_CACHE_BYTES override + default
+    monkeypatch.delenv("FITQ_TEACHER_PLE_CACHE_BYTES", raising=False)
+    assert _teacher_ple_cache_bytes() == (256 << 20)
+    monkeypatch.setenv("FITQ_TEACHER_PLE_CACHE_BYTES", str(1 << 30))
+    assert _teacher_ple_cache_bytes() == (1 << 30)
+
+    # Stream mode auto-scales eval_bs on high-VRAM GPUs while keeping eval_bs=1 on 24 GiB cards
+    orig = tmp_path / "orig_eb"
+    orig.mkdir()
+    (orig / "config.json").write_text(json.dumps({
+        "model_type": "deepseek_v41",
+        "hidden_size": 5120,
+        "intermediate_size": 1024,
+        "moe_intermediate_size": 2304,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 40,
+        "vocab_size": 151936,
+    }), encoding="utf-8")
+    monkeypatch.setattr("fitq.heal.engine.estimate_checkpoint_q_bytes", lambda _p: (515 << 30, 40, True))
+    monkeypatch.setattr("fitq.heal.engine.is_unified_memory_device", lambda _d: False)
+    monkeypatch.setattr("fitq.heal.engine.available_host_ram_bytes", lambda **_kw: 56 << 30)
+
+    monkeypatch.setattr("fitq.heal.engine.mem_get_info", lambda _d: (23 << 30, 24 << 30))
+    p24 = plan_vram_config(orig, tmp_path / "q", device=torch.device("cuda:0"), local_batch_rows=1, seq_len=2048, cfg=HealConfig(), world_size=4)
+    assert p24["weight_mode"] == "stream" and p24["eval_bs"] == 1
+
+    monkeypatch.setattr("fitq.heal.engine.mem_get_info", lambda _d: (63 << 30, 64 << 30))
+    p64 = plan_vram_config(orig, tmp_path / "q", device=torch.device("cuda:0"), local_batch_rows=1, seq_len=2048, cfg=HealConfig(), world_size=4)
+    assert p64["weight_mode"] == "stream" and p64["eval_bs"] >= 4
+
+    # Layer-sync barrier agreement vs planted heterogeneous/empty-row mismatches (must disable sync to avoid deadlock)
+    equal_peers = [
+        {"stream": True, "micro_bs": 1, "ckpt": [True, True], "val_iters": 2, "gval_iters": 1},
+        {"stream": True, "micro_bs": 1, "ckpt": [True, True], "val_iters": 2, "gval_iters": 1},
+    ]
+    assert _compute_stream_layer_sync_flags(
+        equal_peers, batch_rows=4, world_size=2, n_train_rows=16, all_train_rows_nonempty=True
+    ) == (True, True, True)
+    # Planted short dataset or zero-scored train row disables train_sync while keeping val/gval sync
+    assert _compute_stream_layer_sync_flags(
+        equal_peers, batch_rows=4, world_size=2, n_train_rows=3, all_train_rows_nonempty=True
+    ) == (False, True, True)
+    assert _compute_stream_layer_sync_flags(
+        equal_peers, batch_rows=4, world_size=2, n_train_rows=16, all_train_rows_nonempty=False
+    ) == (False, True, True)
+
+    # Planted mismatch: unequal val_iters or odd batch_rows must disable the mismatched sync flag
+    skew_peers = [
+        {"stream": True, "micro_bs": 1, "ckpt": [True, True], "val_iters": 3, "gval_iters": 0},
+        {"stream": True, "micro_bs": 1, "ckpt": [True, True], "val_iters": 2, "gval_iters": 0},
+    ]
+    assert _compute_stream_layer_sync_flags(
+        skew_peers, batch_rows=3, world_size=2, n_train_rows=16, all_train_rows_nonempty=True
+    ) == (False, False, False)
+
+    # Barrier hook fires only when _layer_sync_active is True
+    waits: list[int] = []
+    fake_healer = object.__new__(Fitq2SRowHealer)
+    fake_healer._layer_sync_barrier = None
+    fake_healer._layer_sync_active = False
+    fake_healer.layers = [object()]
+    fake_healer._layer_has_hx_tables = set()
+    fake_healer._hx = None
+    fake_healer._sched_info = types.SimpleNamespace(is_looped=False)
+    fake_healer.arch = types.SimpleNamespace(run_layer=lambda _layer, _l, x, ids=None: x)
+    fake_healer.attach_layer_sync_barrier(types.SimpleNamespace(wait=lambda: waits.append(1)))
+    fake_healer._run_layer_forward(0, torch.zeros(1), torch.zeros(1, dtype=torch.long))
+    assert waits == []
+    fake_healer._layer_sync_active = True
+    fake_healer._run_layer_forward(0, torch.zeros(1), torch.zeros(1, dtype=torch.long))
+    assert waits == [1]

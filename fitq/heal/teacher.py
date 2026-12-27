@@ -620,8 +620,20 @@ def load_train_val_tokens(
     return tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats
 
 
-def _configure_teacher_expert_offload(arch: Any, device: torch.device) -> None:
-    """Force CPU expert offload on CUDA whenever one MoE layer's experts exceed free VRAM / 3."""
+def _teacher_ple_cache_bytes() -> int:
+    """Per-worker host-table cache cap for TeacherCache passes (override via FITQ_TEACHER_PLE_CACHE_BYTES)."""
+    raw = os.environ.get("FITQ_TEACHER_PLE_CACHE_BYTES", "").strip()
+    return max(0, int(raw)) if raw else (256 << 20)
+
+
+def _configure_teacher_expert_offload(arch: Any, device: torch.device, *, teacher_only: bool = False) -> None:
+    """Force CPU expert offload on CUDA when one MoE layer's experts exceed the safe VRAM budget.
+
+    ``teacher_only=False`` reserves two-thirds of free VRAM for paths that hold both teacher and quantized
+    layers simultaneously (e.g. ``compute_exact_streaming_val_b0``). ``teacher_only=True`` applies to the
+    inference-only TeacherCache pass where only one BF16 teacher layer is resident at a time, allowing
+    48-64 GiB GPUs to keep ~25 GiB MoE experts resident instead of thrashing CPU RAM/disk offload.
+    """
     arch.expert_taps_alloc = False
     if device.type != "cuda" or not getattr(arch, "moe", False):
         return
@@ -632,7 +644,12 @@ def _configure_teacher_expert_offload(arch: Any, device: torch.device) -> None:
         free_b, _ = mem_get_info(device)
     except Exception:
         return
-    if ex_b > (int(free_b) // 3):
+    budget_b = (
+        max(int(free_b) // 3, min(int(free_b * 0.60), max(0, int(free_b) - (18 << 30))))
+        if teacher_only
+        else (int(free_b) // 3)
+    )
+    if ex_b > budget_b:
         arch.configure_expert_offload(mode="always")
 
 
@@ -657,7 +674,7 @@ def compute_teacher_ref_activations_shard(
     pred_len = S - 1
 
     arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16, offload_experts="auto")
-    _configure_teacher_expert_offload(arch, device)
+    _configure_teacher_expert_offload(arch, device, teacher_only=True)
     if (
         shared_experts_dir is not None
         and getattr(arch, "moe", False)
@@ -694,8 +711,8 @@ def compute_teacher_ref_activations_shard(
             layer = arch.build_layer(l, raw=raw)
             del raw
             # Bounded per-layer host-table cache (handles Qwen4 PLE, DeepSeekV41 Engram, and HyV4Flash Engram
-            # with <= 256 MiB RAM, never materializing multi-GiB full-model ple_emb tensors).
-            with arch.ple_cache([l], ids_shard, max_bytes=256 << 20):
+            # without materializing multi-GiB full-model ple_emb tensors).
+            with arch.ple_cache([l], ids_shard, max_bytes=_teacher_ple_cache_bytes()):
                 for r0 in range(0, N_all, eval_bs):
                     r1 = min(N_all, r0 + eval_bs)
                     xb = h_buf[r0:r1].to(device, torch.bfloat16)
@@ -703,6 +720,8 @@ def compute_teacher_ref_activations_shard(
                     h_buf[r0:r1].copy_(yb.cpu())
                     del xb, yb
             del layer
+            if device.type == "cuda" and getattr(arch, "moe", False):
+                torch.cuda.empty_cache()
             if (app_idx + 1) % 16 == 0 or app_idx == n_apps - 1:
                 print(
                     f"  [TeacherCache {rank_label}] L{l:02d} ({app_idx + 1}/{n_apps}) ({N_all} rows) elapsed={time.time() - t0:.1f}s",
@@ -1159,7 +1178,7 @@ def compute_exact_streaming_val_b0(
                             h_buf[r0:r1].copy_(yb.cpu())
                             del xb, yb
                 else:
-                    with arch.ple_cache([l], ids, max_bytes=256 << 20):
+                    with arch.ple_cache([l], ids, max_bytes=_teacher_ple_cache_bytes()):
                         for r0 in range(0, N, eval_bs):
                             r1 = min(N, r0 + eval_bs)
                             xb = h_buf[r0:r1].to(device, torch.bfloat16)
