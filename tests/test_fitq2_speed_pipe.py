@@ -380,6 +380,7 @@ def test_moe_dshards_and_window3_end_to_end_cpu_zero_bit_parity(tmp_path: Path):
     ids = torch.randint(0, 128, (4, 16), generator=torch.Generator().manual_seed(127), dtype=torch.int64)
     calib_dir = _make_calib_dir(tmp_path / "calib_cpu", ids)
 
+    # Compare pipeline scheduling at the same CPU reduction thread count.
     def _argv(out_d: Path, work_d: Path, extra: list[str] | None = None) -> list[str]:
         av = [
             "--model", str(model_dir), "--text", str(calib_dir), "--calib-n", "4", "--coverage", "none",
@@ -387,13 +388,17 @@ def test_moe_dshards_and_window3_end_to_end_cpu_zero_bit_parity(tmp_path: Path):
             "--role-code", "attn=plain8", "--role-code", "mlp=plain8",
             "--role-code", "shared=plain8", "--role-code", "experts=plain8",
             "--head", "int8row", "--mtp", "omit", "--tap-chunk", "8",
-            "--calib-bs", "2", "--write-procs", "1", "--device", "cpu",
+            "--calib-bs", "2", "--write-procs", "1", "--device", "cpu", "--threads", "1",
             "--out", str(out_d), "--work", str(work_d),
         ]
         return av + list(extra or [])
 
     out_1g, work_1g = tmp_path / "out_1g_cpu", tmp_path / "work_1g_cpu"
-    driver.main(_argv(out_1g, work_1g))
+    prev_threads = torch.get_num_threads()
+    try:
+        driver.main(_argv(out_1g, work_1g))
+    finally:
+        torch.set_num_threads(prev_threads)
     assert verify_target(out_1g)["ok"] is True
     dig_1g, blobs_1g = _logical_fitq_digest(out_1g)
 
