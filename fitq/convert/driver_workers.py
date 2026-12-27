@@ -669,6 +669,8 @@ def drain_dense_shards_block(
 class CaptureShardCoordinator:
     """Multi-GPU ``--capture-shards K > 1`` coordinator for forward capture and ``comp_advance`` slices."""
 
+    sidecar_store = None
+
     def __init__(
         self, *, a, arch, dev: str, work: Path, tdir: Path, capd: Path, sig: str, todo: set[int],
         streams: dict, emb_q: dict, up_on: bool, t0: float, log: Callable[[str], None],
@@ -1129,14 +1131,17 @@ class CaptureShardCoordinator:
         if self.sidecar_store is not None:
             from fitq.convert.runtime import carry
             plan["carry_storage"] = carry.SIDECAR_VERSION
-            self.sidecar_store.prepare_sharded_step(ai_cur)
         elif app is not None and hasattr(self.streams["base"], "carry"):
             from fitq.convert.runtime import carry
             plan["carry_storage"] = carry.VERSION
+        if self.sidecar_store is not None and capshard.read_plan(d) != plan:
+            self.sidecar_store.prepare_sharded_step(ai_cur, skip_pool=bool(plan.get("last_pool_layer")))
         kept = capshard.open_plan(d, plan)
         if kept and not capshard.outputs_intact(d, plan, self.streams, sidecar_store=self.sidecar_store):
             capshard.write_accum_state(d, capshard.AccumState.CORRUPT, reason="missing or altered stream rows")
             kept = capshard.open_plan(d, plan)
+        if self.sidecar_store is not None:
+            self.sidecar_store.prepare_sharded_step(ai_cur, skip_pool=bool(plan.get("last_pool_layer")))
         if self.a.record_to and l in self.todo:
             self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
         done0 = [j for j in range(plan["k"]) if capshard.part_path(d, j).exists()]

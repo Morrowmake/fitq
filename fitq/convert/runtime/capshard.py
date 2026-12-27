@@ -2005,7 +2005,7 @@ def outputs_intact(d, plan, streams, *, sidecar_store=None):
         if part.get("plan") != plan_id(plan) or part.get("slice") != j:
             return False
         if sidecar_store is not None and not sidecar_store.verify_sharded_partial(
-            part, step, skip_pool=bool(plan.get("last_pool_layer"))
+            part, step, skip_pool=bool(plan.get("last_pool_layer")), cap_plan=plan
         ):
             return False
         for name in ("base", "long", "pool"):

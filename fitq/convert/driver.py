@@ -814,7 +814,7 @@ def main(argv=None):
         streams, sidecar_store = open_carry_streams(
             roots=roots, tdir=tdir, arch=arch, state=state, sig=sig, base=capture_ids, base_vm=capture_vm,
             long_ids=long_ids, long_vm=long_vm, pool=pool, pool_vm=pool_vm, up_on=up_on,
-            is_worker=bool(a.worker), sidecar_mode=sidecar_mode)
+            is_worker=bool(a.worker), sidecar_mode=sidecar_mode, stream_cls=Stream)
         if auto_shm_dir is not None and not a.worker:
             from fitq.convert.runtime.ux import register_shm_cleanup_path
             _shm_cleaned = [False]
@@ -1804,9 +1804,9 @@ def main(argv=None):
                     prof.stop(_ps)
             del hooks, recd, layer, ex
             if not _hin_hit:
-                rec = cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(
+                stream_rec = cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(
                     ai + 1, 1 - par, serial_receipts, streams, trimmed_names=serial_trimmed)
-                record_committed_stream_state(state, rec)
+                record_committed_stream_state(state, stream_rec)
                 if sidecar_store is not None:
                     sidecar_store.record_committed_sidecars(
                         state, cap_coord.last_sidecar_receipts if shards else serial_sidecar_receipts)

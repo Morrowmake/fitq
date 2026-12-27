@@ -112,8 +112,13 @@ def dead_slots(plan: list[SidecarSlot], next_step: int) -> list[SidecarSlot]:
 
 def _ensure_sparse_file(path: Path, nbytes: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as f:
-        f.truncate(int(nbytes))
+    want = int(nbytes)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        if os.fstat(fd).st_size != want:
+            os.ftruncate(fd, want)
+    finally:
+        os.close(fd)
 
 
 def _pad_seq(t: torch.Tensor, seq_full: int) -> torch.Tensor:
@@ -312,9 +317,11 @@ class SidecarStore:
             self, stream_name, step, bs, dev, rows=rows, seq_lens=seq_lens, skip_writers=skip_writers
         )
 
-    def prepare_sharded_step(self, step: int) -> None:
-        """Pre-allocate output sidecar files for sharded capture slices before workers start."""
+    def prepare_sharded_step(self, step: int, *, skip_pool: bool = False) -> None:
+        """Pre-allocate output sidecar files for sharded capture slices without truncating intact files."""
         for name, plan in self.plans.items():
+            if skip_pool and name == "pool":
+                continue
             for slot in write_slots(plan, step):
                 p = sidecar_path(self.tdir, name, slot.name)
                 _ensure_sparse_file(p, self.slot_nbytes(name, slot))
@@ -495,12 +502,31 @@ class SidecarStore:
                         f"resuming {desc}: sidecar {p} receipt only covers [0, {cursor}) of {N} rows"
                     )
 
-    def verify_sharded_partial(self, part: dict, step: int, *, skip_pool: bool = False) -> bool:
+    def verify_sharded_partial(
+        self,
+        part: dict,
+        step: int,
+        *,
+        skip_pool: bool = False,
+        cap_plan: dict | None = None,
+    ) -> bool:
         """Verify sidecar slices written by one ``capshard`` partial during resume check."""
         srecs = part.get("sidecar_receipts") or {}
+        slice_idx = int(part.get("slice", -1))
         for sname, plan in self.plans.items():
             if skip_pool and sname == "pool":
                 continue
+            exp_range: tuple[int, int] | None = None
+            if cap_plan is not None:
+                if sname not in cap_plan:
+                    continue
+                ranges = cap_plan[sname]
+                if not (0 <= slice_idx < len(ranges)):
+                    return False
+                r_start, r_stop = int(ranges[slice_idx][0]), int(ranges[slice_idx][1])
+                if r_start == r_stop:
+                    continue
+                exp_range = (r_start, r_stop)
             wslots = write_slots(plan, step)
             if not wslots:
                 continue
@@ -518,14 +544,25 @@ class SidecarStore:
                 sl_trim = stream_valid_seq_lens(st_obj) if is_trimmed else None
                 if is_trimmed and sl_trim is None:
                     return False
+                slices = sorted(entry.get("slices") or (), key=lambda it: int(it[0]))
+                if not slices:
+                    return False
                 tok_bytes = int(slot.width) * self.elem_size
                 row_bytes = S * tok_bytes
-                for r0, end_row, want in (entry.get("slices") or ()):
+                cursor = exp_range[0] if exp_range is not None else None
+                for r0, end_row, want in slices:
+                    r0_i, end_i = int(r0), int(end_row)
+                    if cursor is not None:
+                        if r0_i != cursor or not (exp_range[0] <= r0_i <= end_i <= exp_range[1]):
+                            return False
+                        cursor = end_i
                     got = digest_stream_rows(
-                        p, int(r0), int(end_row), row_bytes, tok_bytes, str(want), seq_lens=sl_trim
+                        p, r0_i, end_i, row_bytes, tok_bytes, str(want), seq_lens=sl_trim
                     )
                     if got != str(want):
                         return False
+                if exp_range is not None and cursor != exp_range[1]:
+                    return False
         return True
 
 
@@ -584,23 +621,25 @@ def open_carry_streams(
     up_on: bool,
     is_worker: bool,
     sidecar_mode: bool,
+    stream_cls=None,
 ) -> tuple[dict[str, Any], "SidecarStore | None"]:
     """Allocate ping-pong ``Stream`` objects and attach either ``SidecarStore`` or legacy ``carry`` layouts."""
     from fitq.convert.runtime import carry
-    from fitq.convert.runtime.workers import Stream
+    if stream_cls is None:
+        from fitq.convert.runtime.workers import Stream as stream_cls
 
     def _w(seq_len: int) -> int:
         return int(arch.sidecar_stream_width(seq_len)) if sidecar_mode else int(arch.W)
 
     streams: dict[str, Any] = {
-        "base": Stream(roots, "base", base, _w(int(base.shape[1])), arch.dtype, valid_mask=base_vm)
+        "base": stream_cls(roots, "base", base, _w(int(base.shape[1])), arch.dtype, valid_mask=base_vm)
     }
     if long_ids is not None:
-        streams["long"] = Stream(roots, "long", long_ids, _w(int(long_ids.shape[1])), arch.dtype, valid_mask=long_vm)
+        streams["long"] = stream_cls(roots, "long", long_ids, _w(int(long_ids.shape[1])), arch.dtype, valid_mask=long_vm)
     if pool.shape[0]:
-        streams["pool"] = Stream(roots, "pool", pool, _w(int(pool.shape[1])), arch.dtype, valid_mask=pool_vm)
+        streams["pool"] = stream_cls(roots, "pool", pool, _w(int(pool.shape[1])), arch.dtype, valid_mask=pool_vm)
     if up_on:
-        streams["comp"] = Stream(roots, "comp", base, _w(int(base.shape[1])), arch.dtype, valid_mask=base_vm)
+        streams["comp"] = stream_cls(roots, "comp", base, _w(int(base.shape[1])), arch.dtype, valid_mask=base_vm)
 
     store: SidecarStore | None = None
     cs = state.get("carry_storage")
