@@ -133,7 +133,8 @@ def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float, *, inplace: b
             raise HessianError("prepare_hessian: input Hessian contains NaN or Inf")
         if not bool(torch.isfinite(W).all()):
             raise HessianError("prepare_hessian: weight matrix contains NaN or Inf")
-    H = H.to(dtype=torch.float64, copy=True)
+    # Symmetrization allocates the writable result, so FP64 inputs can be borrowed.
+    H = H.to(dtype=torch.float64)
     H = (H + H.T).mul_(0.5)
     diag = torch.diagonal(H)
     dead = diag <= 0

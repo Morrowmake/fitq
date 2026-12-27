@@ -66,7 +66,8 @@ def prepare_hout(Ho: torch.Tensor, damp_out: float) -> torch.Tensor:
     """Dense output factor: symmetrised, dead outputs (diag <= 0) decoupled, normalised to mean diagonal 1 over
     LIVE outputs FIRST (matching prepare_hessian so dead channels never wash out small live Fisher entries), then
     dead diagonals set to 1.0, plus damp_out * I (fp64)."""
-    Ho = Ho.to(dtype=torch.float64, copy=True)
+    # Only the new symmetric matrix is modified below.
+    Ho = Ho.to(dtype=torch.float64)
     in_fin = torch.isfinite(Ho).all()
     Ho = (Ho + Ho.T).mul_(0.5)
     diag = torch.diagonal(Ho)
@@ -143,7 +144,8 @@ def precompute_twosided_in(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Precompute shared input-side two-sided LDLQ factors ``(dead, Ui, Uibinv_rev, Ui3_rev)`` once for an input
     Hessian ``H`` shared across multiple two-sided projections (0-bit identical to per-job ``_Job.__init__``)."""
-    Hc = H.to(dtype=torch.float64, copy=True)
+    # Only the new symmetric matrix is modified below.
+    Hc = H.to(dtype=torch.float64)
     in_fin = torch.isfinite(Hc).all()
     Hc = (Hc + Hc.T).mul_(0.5)
     diag = torch.diagonal(Hc)
