@@ -563,6 +563,14 @@ class UpstreamTap:
         return out
 
 
+def _select_valid_rows(tensor: torch.Tensor, rows: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    # Keep boolean indexing's shape check for malformed inputs. Integer indices alone
+    # would silently accept a longer tensor when all selected indices are in bounds.
+    if tensor.ndim == 0 or tensor.shape[0] != mask.numel() or tensor.layout != torch.strided:
+        return tensor[mask.to(tensor.device)]
+    return tensor.index_select(0, rows.to(tensor.device))
+
+
 class _RecordedCallList(list):
     """In-memory recorded expert call list carrying optional MoE coverage top-up metadata."""
 
@@ -618,6 +626,30 @@ class ExpertRecorder:
         )
         fwd = ex.forward
 
+        def _valid_call(hs, idx, wt, *, skip_empty=False):
+            w = self.w
+            if self.valid_mask is None:
+                return hs, idx, wt, w
+            vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+            if vm.numel() != hs.shape[0]:
+                raise RuntimeError(f"ExpertRecorder: {hs.shape[0]} expert-input tokens, "
+                                   f"{vm.numel()} valid_mask entries")
+            # Find the valid rows once on the mask's device. Share the index across
+            # activations and routes, and use the original for host position weights.
+            rows = vm.nonzero(as_tuple=True)[0]
+            if skip_empty and rows.numel() == 0:
+                return None
+            rows_dev = rows.to(hs.device)
+            hs_use = _select_valid_rows(hs, rows_dev, vm)
+            idx = _select_valid_rows(idx, rows_dev, vm)
+            wt = _select_valid_rows(wt, rows_dev, vm)
+            if w is not None:
+                if w.numel() != hs.shape[0]:
+                    raise RuntimeError(f"ExpertRecorder: {hs.shape[0]} expert-input tokens, "
+                                       f"{w.numel()} position weights")
+                w = _select_valid_rows(w, rows, vm)
+            return hs_use, idx, wt, w
+
         def _append_raw_call(hs_use, idx_use, wt_use, w_use) -> torch.Tensor:
             idx = idx_use.detach().to(torch.int32).cpu()
             if not inputs:
@@ -666,23 +698,10 @@ class ExpertRecorder:
                     finally:
                         ex._fitq_online_tap_hook = None
 
-                    hs_use, idx_use, wt_use, w_use = hidden_states, top_k_index, top_k_weights, self.w
-                    if self.valid_mask is not None:
-                        vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
-                        if vm.numel() != hidden_states.shape[0]:
-                            raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
-                                               f"{vm.numel()} valid_mask entries")
-                        vm_dev = vm.to(hidden_states.device)
-                        hs_use = hidden_states[vm_dev]
-                        if hs_use.shape[0] == 0:
-                            return out
-                        idx_use = top_k_index[vm_dev]
-                        wt_use = top_k_weights[vm_dev]
-                        if w_use is not None:
-                            if w_use.numel() != hidden_states.shape[0]:
-                                raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
-                                                   f"{w_use.numel()} position weights")
-                            w_use = w_use[vm.to(w_use.device)]
+                    call = _valid_call(hidden_states, top_k_index, top_k_weights, skip_empty=True)
+                    if call is None:
+                        return out
+                    hs_use, idx_use, wt_use, w_use = call
 
                     if hook_res["called"]:
                         n_e = hook_res["n_e"]
@@ -736,23 +755,9 @@ class ExpertRecorder:
                     self.ntok += int(hs_use.shape[0])
                     return out
 
-                hs_use, idx_use, wt_use, w_use = hidden_states, top_k_index, top_k_weights, self.w
-                if self.valid_mask is not None:
-                    vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
-                    if vm.numel() != hidden_states.shape[0]:
-                        raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
-                                           f"{vm.numel()} valid_mask entries")
-                    vm_dev = vm.to(hidden_states.device)
-                    hs_use = hidden_states[vm_dev]
-                    idx_use = top_k_index[vm_dev]
-                    wt_use = top_k_weights[vm_dev]
-                    if w_use is not None:
-                        if w_use.numel() != hidden_states.shape[0]:
-                            raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
-                                               f"{w_use.numel()} position weights")
-                        w_use = w_use[vm.to(w_use.device)]
-                    if hs_use.shape[0] == 0:
-                        return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
+                hs_use, idx_use, wt_use, w_use = _valid_call(hidden_states, top_k_index, top_k_weights)
+                if self.valid_mask is not None and hs_use.shape[0] == 0:
+                    return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
                 n_e = _append_raw_call(hs_use, idx_use, wt_use, w_use)
                 if topup_mask is not None:
                     n_e = n_e * topup_mask.to(dtype=n_e.dtype)
@@ -1330,12 +1335,13 @@ class ExpertTap:
             vm = valid_mask.reshape(-1).to(dtype=torch.bool)
             if vm.numel() != x.shape[0]:
                 raise RuntimeError(f"ExpertTap: {x.shape[0]} tokens, {vm.numel()} valid_mask entries")
-            vm_dev = vm.to(x.device)
-            x = x[vm_dev]
-            top_k_index = top_k_index[vm_dev]
-            top_k_weights = top_k_weights[vm_dev]
+            rows = vm.nonzero(as_tuple=True)[0]
+            rows_dev = rows.to(x.device)
+            x = _select_valid_rows(x, rows_dev, vm)
+            top_k_index = _select_valid_rows(top_k_index, rows_dev, vm)
+            top_k_weights = _select_valid_rows(top_k_weights, rows_dev, vm)
             if pw is not None:
-                pw = pw[vm.to(pw.device)]
+                pw = _select_valid_rows(pw, rows, vm)
             if x.shape[0] == 0:
                 return
         is_topup = topup_quota is not None

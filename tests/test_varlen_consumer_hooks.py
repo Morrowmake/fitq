@@ -17,6 +17,7 @@ import json
 import types
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
@@ -137,7 +138,8 @@ def test_hessian_hooks_valid_mask_invariance_and_red_control():
     assert max((ra_un["H"][k] - rb_un["H"][k]).abs().max().item() for k in ra_un["H"]) > 10.0
 
 
-def test_expert_recorder_and_tap_valid_mask_invariance_and_red_control():
+@pytest.mark.parametrize("weighted", [False, True])
+def test_expert_recorder_and_tap_valid_mask_invariance_and_red_control(weighted):
     g = torch.Generator().manual_seed(202)
     E, D, I, B, S, K = 4, 16, 24, 2, 8, 2
     row_lengths = [5, 3]
@@ -158,6 +160,7 @@ def test_expert_recorder_and_tap_valid_mask_invariance_and_red_control():
     hs_a = torch.randn(B * S, D, generator=g)
     idx_a = torch.randint(0, E, (B * S, K), generator=g)
     wts_a = torch.softmax(torch.randn(B * S, K, generator=g), dim=-1)
+    pw = torch.linspace(0.5, 2.0, B * S) if weighted else None
 
     hs_b = hs_a.clone()
     idx_b = idx_a.clone()
@@ -170,12 +173,20 @@ def test_expert_recorder_and_tap_valid_mask_invariance_and_red_control():
     def _run_rec_and_tap(hs, idx, wts, mask):
         rec = fq_cap.ExpertRecorder(ex)
         rec.valid_mask = mask
+        rec.w = pw
         with torch.no_grad():
             ex(hs, idx, wts)
         rec.remove()
         tap = fq_cap.ExpertTap(ex, list(range(E)), device="cpu")
-        for x_c, i_c, w_c in rec.calls:
-            tap.feed(x_c, i_c.long(), w_c)
+        for x_c, i_c, w_c, *pw_c in rec.calls:
+            if mask is not None:
+                active = mask.reshape(-1).bool()
+                assert torch.equal(x_c, hs[active])
+                assert torch.equal(i_c.long(), idx[active])
+                assert torch.equal(w_c, wts[active])
+                if weighted:
+                    assert torch.equal(pw_c[0], pw[active])
+            tap.feed(x_c, i_c.long(), w_c, *pw_c)
         return rec.counts, rec.ntok, tap.result()
 
     ca, na, ta = _run_rec_and_tap(hs_a, idx_a, wts_a, vm)
@@ -188,12 +199,28 @@ def test_expert_recorder_and_tap_valid_mask_invariance_and_red_control():
     # Also verify direct ExpertTap.feed(..., valid_mask=vm)
     tap_da = fq_cap.ExpertTap(ex, list(range(E)), device="cpu")
     tap_db = fq_cap.ExpertTap(ex, list(range(E)), device="cpu")
-    tap_da.feed(hs_a, idx_a, wts_a, valid_mask=vm)
-    tap_db.feed(hs_b, idx_b, wts_b, valid_mask=vm)
+    tap_da.feed(hs_a, idx_a, wts_a, pw, valid_mask=vm)
+    tap_db.feed(hs_b, idx_b, wts_b, pw, valid_mask=vm)
+    # An empty mask must leave the previous stats and counts intact.
+    tap_da.feed(hs_b, idx_b, wts_b, pw, valid_mask=torch.zeros_like(vm))
     da_res, db_res = tap_da.result(), tap_db.result()
     for field in ("Hall", "R", "Rd", "Ad", "gbar", "n"):
         assert torch.equal(da_res[field], db_res[field])
         assert torch.equal(da_res[field], ta[field])
+
+    rec = fq_cap.ExpertRecorder(ex)
+    try:
+        rec.w = pw
+        rec.valid_mask = torch.zeros_like(vm)
+        with torch.no_grad():
+            ex(hs_b, idx_b, wts_b)
+        assert rec.ntok == 0 and not rec.calls and not rec.counts.any()
+        # Integer indices could silently accept a longer tensor here.
+        rec.valid_mask = vm
+        with pytest.raises(IndexError):
+            ex(hs_a, torch.cat((idx_a, idx_a[:1])), wts_a)
+    finally:
+        rec.remove()
 
     # Planted-fault RED control: disabling valid_mask breaks invariance immediately
     ca_u, na_u, ta_u = _run_rec_and_tap(hs_a, idx_a, wts_a, None)
