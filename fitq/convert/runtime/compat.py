@@ -43,6 +43,24 @@ _BMM_OUT_DTYPE_OK: bool | None = None
 _UNIFIED_MEM_CACHE: dict[int, bool] = {}
 
 
+def all_finite(t: torch.Tensor) -> torch.Tensor:
+    """Test finiteness with bounded scratch for large contiguous CPU float tensors."""
+    step = 1 << 20
+    if (
+        t.device.type == "cpu"
+        and t.dtype in (torch.float32, torch.float64)
+        and t.numel() >= step
+        and t.is_contiguous()
+        and not t.is_neg()
+    ):
+        import numpy as np
+
+        flat = t.detach().view(-1).numpy()
+        result = all(np.isfinite(flat[i:i + step]).all() for i in range(0, flat.size, step))
+        return torch.tensor(result, device=t.device)
+    return torch.isfinite(t).all()
+
+
 def clear_unified_memory_cache() -> None:
     """Clear cached unified-memory device detection results (primarily for tests)."""
     _UNIFIED_MEM_CACHE.clear()

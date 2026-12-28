@@ -28,7 +28,7 @@ from fitq.convert.cholesky import (
     should_use_cpu_cholesky,
     trtri_lower_fp64,
 )
-from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
+from fitq.convert.runtime.compat import all_finite, mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 
 class HessianError(RuntimeError):
@@ -123,15 +123,15 @@ def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float, *, inplace: b
     When ``inplace=True`` and ``W`` is contiguous, dead columns are zeroed on ``W`` directly without allocating a clone.
     """
     if H.device == W.device:
-        fin_h, fin_w = torch.stack([torch.isfinite(H).all(), torch.isfinite(W).all()]).tolist()
+        fin_h, fin_w = torch.stack([all_finite(H), all_finite(W)]).tolist()
         if not fin_h:
             raise HessianError("prepare_hessian: input Hessian contains NaN or Inf")
         if not fin_w:
             raise HessianError("prepare_hessian: weight matrix contains NaN or Inf")
     else:
-        if not bool(torch.isfinite(H).all()):
+        if not bool(all_finite(H)):
             raise HessianError("prepare_hessian: input Hessian contains NaN or Inf")
-        if not bool(torch.isfinite(W).all()):
+        if not bool(all_finite(W)):
             raise HessianError("prepare_hessian: weight matrix contains NaN or Inf")
     # Symmetrization allocates the writable result, so FP64 inputs can be borrowed.
     H = H.to(dtype=torch.float64)
@@ -153,7 +153,7 @@ def prepare_hessian(H: torch.Tensor, W: torch.Tensor, damp: float, *, inplace: b
     diag.add_(damp * mean_live)
     if has_dead:
         H[dead, dead] = 1.0
-    if not bool(torch.isfinite(H).all()):
+    if not bool(all_finite(H)):
         raise HessianError("prepare_hessian: damped Hessian is non-finite")
     return H, W
 
@@ -488,7 +488,7 @@ def _prepare_hessians_batch_fp64(
     Hc = torch.empty((B, n, n), dtype=torch.float64, device=dev)
     for i, H in enumerate(Hs):
         Hc[i].copy_(H)
-    in_fin = torch.isfinite(Hc).all()
+    in_fin = all_finite(Hc)
     Hc = (Hc + Hc.transpose(-1, -2)).mul_(0.5)
     diag = Hc.diagonal(dim1=-2, dim2=-1)
     dead = diag <= 0
@@ -496,7 +496,7 @@ def _prepare_hessians_batch_fp64(
     fin_ok, has_dead = torch.stack([in_fin, dead.any()]).tolist()
     if not fin_ok:
         for H, w in zip(Hs, whats):
-            if not bool(torch.isfinite(H).all()):
+            if not bool(all_finite(H)):
                 raise HessianError(f"{w}: input Hessian contains NaN or Inf")
         raise HessianError(f"{whats[0]}: input Hessian contains NaN or Inf")
     if has_dead:
@@ -517,9 +517,9 @@ def _prepare_hessians_batch_fp64(
     diag.add_((damp * mean_live).unsqueeze(1))
     if has_dead:
         diag.masked_fill_(dead, 1.0)
-    if not bool(torch.isfinite(Hc).all()):
+    if not bool(all_finite(Hc)):
         for i in range(B):
-            if not bool(torch.isfinite(Hc[i]).all()):
+            if not bool(all_finite(Hc[i])):
                 raise HessianError(f"{whats[i]}: damped Hessian is non-finite")
     return Hc, dead
 
@@ -642,7 +642,7 @@ def precompute_ldlq(
             cache.put(cache_key, res)
         return res
     Hc = H.to(dtype=torch.float64, copy=True)
-    in_fin = torch.isfinite(Hc).all()
+    in_fin = all_finite(Hc)
     Hc = (Hc + Hc.T).mul_(0.5)
     diag = torch.diagonal(Hc)
     dead = diag <= 0
@@ -659,7 +659,7 @@ def precompute_ldlq(
     diag.add_(damp * mean_live)
     if has_dead:
         Hc[dead, dead] = 1.0
-    if not bool(torch.isfinite(Hc).all()):
+    if not bool(all_finite(Hc)):
         raise HessianError(f"{what}: damped Hessian is non-finite")
     U = hinv_chol(Hc, f"{what}: input Hessian", out_dtype=torch.float32, _assume_finite=True)
     del Hc

@@ -19,6 +19,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from fitq._lazy import lazy_torch
+from fitq.convert.runtime.compat import all_finite
 
 if TYPE_CHECKING:
     import torch
@@ -444,7 +445,7 @@ def precompute_ldlq_cpu_single(
     try:
         Hc = H_cpu.to(dtype=torch.float64, copy=True)
         del H_cpu
-        if not bool(torch.isfinite(Hc).all()):
+        if not bool(all_finite(Hc)):
             raise err_cls(f"{what}: input Hessian contains NaN or Inf")
         Hc = (Hc + Hc.T).mul_(0.5)
         diag = torch.diagonal(Hc)
@@ -460,7 +461,7 @@ def precompute_ldlq_cpu_single(
         diag.add_(damp * mean_live)
         if has_dead:
             Hc[dead_cpu, dead_cpu] = 1.0
-        if not bool(torch.isfinite(Hc).all()):
+        if not bool(all_finite(Hc)):
             raise err_cls(f"{what}: damped Hessian is non-finite")
         U_cpu, info_i, kind = _cpu_hinv_one_ex(Hc, mode, torch.float32, None, assume_finite=True)
         del Hc
@@ -1055,9 +1056,9 @@ def _prepare_batch_hessians_cpu_fp64(
     """Exact-FP64 CPU symmetrization, dead-channel decoupling, and relative damping for ``[B, n, n]``."""
     B, n, _ = Hs_cpu.shape
     Hc = Hs_cpu.to(dtype=torch.float64, copy=True)
-    if not bool(torch.isfinite(Hc).all()):
+    if not bool(all_finite(Hc)):
         for i in range(B):
-            if not bool(torch.isfinite(Hc[i]).all()):
+            if not bool(all_finite(Hc[i])):
                 raise err_cls(f"{labels[i]}: input Hessian contains NaN or Inf")
         raise err_cls(f"{labels[0]}: input Hessian contains NaN or Inf")
     Hc = (Hc + Hc.transpose(-1, -2)).mul_(0.5)
@@ -1076,9 +1077,9 @@ def _prepare_batch_hessians_cpu_fp64(
     diag.add_((damp * mean_live).unsqueeze(1))
     if has_dead:
         diag.masked_fill_(dead, 1.0)
-    if not bool(torch.isfinite(Hc).all()):
+    if not bool(all_finite(Hc)):
         for i in range(B):
-            if not bool(torch.isfinite(Hc[i]).all()):
+            if not bool(all_finite(Hc[i])):
                 raise err_cls(f"{labels[i]}: damped Hessian is non-finite")
         raise err_cls(f"{labels[0]}: damped Hessian is non-finite")
     return Hc, dead
