@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+from fitq.convert.expert_fired import FiredAccum
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.runner import wide_fp64_to_host
 from fitq.convert.runtime.compat import mm_f32
@@ -1179,6 +1180,7 @@ class ExpertTap:
         self.gsum = torch.zeros(E, device=dev, dtype=torch.float64)
         self.n = torch.zeros(E, device=dev, dtype=torch.long)
         self.app_n = torch.zeros(E, device=dev, dtype=torch.long)   # application-local counts (independent of load_state for looped models)
+        self.fired = FiredAccum(E, I, D)   # which neurons were non-zero on a token of their expert (expert_fired)
         self.ad_tok = torch.zeros(E, dtype=torch.long)
         self.ad_wsum: torch.Tensor | None = None
         self._has_ad_counts: bool = ad_cap_i > 0
@@ -1266,7 +1268,9 @@ class ExpertTap:
             else:
                 self.R[j].add_(_gram(xr))
 
-        def _accum_rd(j: int, ar: torch.Tensor) -> None:
+        def _accum_rd(j: int, a: torch.Tensor, sw: torch.Tensor) -> None:
+            self.fired.note(j, a, routed=not is_topup)   # the activations as computed, before cast and weights
+            ar = a.float() * sw
             if rd_buf is not None:
                 rd_buf.add(j, ar, self.Rd)
             else:
@@ -1315,17 +1319,17 @@ class ExpertTap:
                                     self.ad_wsum = torch.zeros(len(self.ids), dtype=torch.float64)
                                 self.ad_wsum[j] += pw_sum
                         if c:
-                            _accum_rd(j, a[tk].float() * sw)
+                            _accum_rd(j, a[tk], sw)
                     elif c:
                         a_routed = down_input(
                             self.ex, x[tk], e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
                         )
-                        _accum_rd(j, a_routed.float() * sw)
+                        _accum_rd(j, a_routed, sw)
                 elif c:
                     a_routed = down_input(
                         self.ex, x[tk], e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
                     )
-                    _accum_rd(j, a_routed.float() * sw)
+                    _accum_rd(j, a_routed, sw)
             del a_grp
 
     @torch.no_grad()
@@ -1456,6 +1460,7 @@ class ExpertTap:
             self._has_ad_counts = True
         self.N = int(state["N"])
         self.Wsum = None if state.get("Wsum") is None else float(state["Wsum"])
+        self.fired.load(state.get("fired"))   # a state saved without flags: these experts are not recorded
         if self.Hall is not None:
             hsrc = hall_state if hall_state is not None else state
             if hsrc.get("Hall") is None:
@@ -1488,6 +1493,7 @@ class ExpertTap:
             "n": self.n.cpu().clone(),
             "N": int(self.N),
             "Wsum": self.Wsum,
+            "fired": self.fired.state(),
         }
         if self._has_ad_counts:
             out["ad_tok"] = self.ad_tok.cpu().clone()

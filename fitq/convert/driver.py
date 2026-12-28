@@ -231,7 +231,7 @@ def main(argv=None):
     apply_model_recipe(a, st, argv)
     kind_defaults(a, st, argv)
     from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
-    from fitq.convert import dead_neurons
+    from fitq.convert import dead_neurons, expert_fired
     from fitq.convert.capture import (ExpertRecorder, HessianHooks, UpstreamTap, _mm32, accumulate_loop_etap,
                           cover_summary, drop_spill, format_coverage_warning, load_calls, merge_results, spill_dir)
     from fitq.format.codes import CodeChoice, default_code, resolve_effort
@@ -563,7 +563,9 @@ def main(argv=None):
         state.setdefault("layers", {})
         state.setdefault("head_done", False)
         log(f"resuming at layer {state['next']} (phase {state['phase']})")
-    dead = dead_neurons.Report(log, work, resumed=resumed)
+    dead = dead_neurons.Report(log, work, resumed=resumed, quiet=not a.record_to)   # quiet: the lines come at the end
+    if not resumed:
+        expert_fired.forget(work)
     from fitq.convert.runtime import carry
     from fitq.convert.runtime.sidecar import open_carry_streams, select_carry_storage
     sidecar_mode = select_carry_storage(
@@ -891,7 +893,7 @@ def main(argv=None):
                    up_lambda=a.upstream_lambda, up_rho=a.upstream_rho,
                    moe_keep=(0 if explicit_role_exp_effort else mk),
                    fp32_scales=True, settings=st, ad_cap=int(getattr(a, "ad_cap", 0) or 0),
-                   full_stats=bool(getattr(a, "full_stats", False)))
+                   full_stats=bool(getattr(a, "full_stats", False)), work=work)
     layer_diag_on = False
     if not (up_on or layer_diag_on):
         ctx.expert_names = file_names_hdr

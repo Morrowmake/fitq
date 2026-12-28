@@ -91,6 +91,9 @@ def test_converter_reports_dead_neurons_and_changes_nothing_else(tmp_path: Path,
     assert {k.removeprefix("layer "): d["zero_down"] for k, d in got["layers"].items()} == per_layer
     assert all(d["width"] == width and d["zero_in"] == 0 for d in got["layers"].values())
     n_exp = len(downs) // len(all_layers)
+    fired = [d["fired"] for d in got["layers"].values()]            # this conversion recorded firing (test_expert_fired)
+    assert all(f["never_fired"] == 0 for f in fired) and got["total"].pop("layers_fired") == len(fired)
+    assert got["total"].pop("fired") == {"never_fired": 0, "experts_below_floor": sum(f["experts_below_floor"] for f in fired)}
     assert got["total"] == {
         "experts": n_exp * len(all_layers), "neurons": n_exp * width * len(all_layers), "experts_affected": n_exp * len(per_layer),
         "zero_down": sum(per_layer.values()), "zero_in": 0, "layers_scanned": len(all_layers), "layers_affected": len(per_layer),
@@ -132,7 +135,8 @@ def test_sensitivity_stage_reports_dead_neurons_and_writes_the_same_files(tmp_pa
         assert log.count(f"[fitq fisher_sens] layer {layer}: dead by weights: ") == 1
     monkeypatch.setattr(dn.Report, "layer", lambda *a, **k: None)
     fisher_sens.run_fisher_sensitivity(model_dir, calib_dir, tmp_path / "without", **kw)
-    assert _hashes(tmp_path / "with") == _hashes(tmp_path / "without")
+    with_report = _hashes(tmp_path / "with")
+    assert with_report.pop("expert_fired.safetensors") and with_report == _hashes(tmp_path / "without")
 
 
 def test_totals_cover_every_scanned_layer_and_only_those(tmp_path: Path):
@@ -157,7 +161,7 @@ def test_totals_cover_every_scanned_layer_and_only_those(tmp_path: Path):
     t = dn.Report(lines.append, tmp_path / "a").totals()
     assert t == two.totals() == whole.totals() and len(lines) == 1 and list(t["layers"]) == ["layer 3"]
     assert t["total"] == {"experts": 6, "neurons": 48, "experts_affected": 1, "zero_down": 4, "zero_in": 0,
-                          "layers_scanned": 2, "layers_affected": 1, "layers_not_scanned": 0}
+                          "layers_scanned": 2, "layers_affected": 1, "layers_not_scanned": 0, "layers_fired": 0}
     assert "of 2 scanned layers: dead by weights: 4 of 48 expert neurons (8.3%)" in two.total_line()
     assert dn.Report(lines.append, tmp_path / "a", resumed=False).totals() is None
 
@@ -219,6 +223,8 @@ def test_recorded_layers_keep_their_counts_when_rounded_from_another_folder(tmp_
 
     out = run("round", ["--round-from", str(rec)])
     got = json.loads((out / STATS_NAME).read_text())["dead_neurons"]
+    fired = got["layers"]["layer 1"].pop("fired")                    # recorded where the layer is rounded
+    assert fired["never_fired"] == 0 and got["total"]["layers_fired"] == 1
     assert got["layers"] == {"layer 1": want} and got["total"]["layers_scanned"] == 1
     assert capsys.readouterr().out.count("routed experts of 1 scanned layers: dead by weights: ") == 1
 

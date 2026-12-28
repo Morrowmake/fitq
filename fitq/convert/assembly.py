@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from fitq.convert import dead_neurons
+from fitq.convert import dead_neurons, expert_fired
 from fitq.convert.cli_args import effective_starts, exact_stored, fp32_ieee, vision_records
 from fitq.convert.runtime.version import deploy_record, version as converter_version
 from fitq.convert.sources import pathfree
@@ -1260,8 +1260,10 @@ def assemble_and_write(
                 except Exception:
                     pass
         dead = dead_neurons.Report(log, work)
-        if dead.totals() is not None:   # absent when no routed expert has a dead neuron
-            log(dead.total_line())
+        dead.fired = expert_fired.kept(work)
+        if dead.totals() is not None:   # absent when no routed expert has a dead or never-fired neuron
+            for line in dead.lines():
+                log(line)
             stats_extra = {**(stats_extra or {}), "dead_neurons": dead.totals()}
         meta["source_files"] = dict(
             src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"), extra=stats_extra)}

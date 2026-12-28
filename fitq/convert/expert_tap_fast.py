@@ -20,6 +20,7 @@ from typing import Sequence
 import torch
 import torch.nn.functional as F
 
+from fitq.convert import expert_fired
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.syrk import _TRITON_OK, syrk_gram, syrk_mode, triton_syrk, _use_triton_for
 
@@ -706,6 +707,7 @@ class OnlineExpertTap:
         self._r_buf = BufferedGramAccum(E, D) if (dev.type == "cuda" and E > 0 and D >= 512) else None
         self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
         self._ad_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
+        self.fired = expert_fired.FiredAccum(E, I, D)   # which neurons were non-zero on a token of their expert
 
     def _accum_ad_all(self, hs_use: torch.Tensor, *, sp: torch.Tensor | None = None) -> None:
         from fitq.convert.capture import down_input
@@ -1017,6 +1019,7 @@ class OnlineExpertTap:
                         if tm_list[e]:
                             sw_e = sw_all[s0:s1]
                             xr = x_routed[s0:s1].float() * sw_e
+                            self.fired.note(e, h_routed[s0:s1], routed=not is_topup)
                             hr = h_routed[s0:s1].float() * sw_e
                             if r_buf is not None:
                                 r_buf.add(e, xr, self.R)
@@ -1061,7 +1064,8 @@ class OnlineExpertTap:
                             loc1 = loc + c_eff
                             if tm_list is None or tm_list[e]:
                                 xr_e = xr_sl[loc:loc1]
-                                hr_e = hr_sl[loc:loc1]
+                                hr_e = hr_sl[loc:loc1]   # the flags: the forward's own activations, before cast and weights
+                                self.fired.note(e, h_routed[sl_s0 + loc:sl_s0 + loc1], routed=not is_topup)
                                 if r_buf is not None:
                                     # Detach buffered slice from whole-slab storage so BufferedGramAccum never pins slabs.
                                     r_buf.add(e, xr_e.clone() if (c_eff < r_buf.flush_rows and xr_e.is_cuda) else xr_e, self.R)
@@ -1180,13 +1184,16 @@ class OnlineExpertTap:
                                 self.ad_wsum = torch.zeros(self.E, dtype=torch.float64)
                             self.ad_wsum[e] += pw_sum
                         if c:
-                            ar = a[tk].float() * sw
+                            a_routed = a[tk]
+                            self.fired.note(e, a_routed)
+                            ar = a_routed.float() * sw
                             if rd_buf is not None:
                                 rd_buf.add(e, ar, self.Rd)
                             else:
                                 _gram_add_fp64_(self.Rd[e], ar)
                     elif c:
                         a_routed = down_input(self.ex, x[tk], e)
+                        self.fired.note(e, a_routed)
                         ar = a_routed.float() * sw
                         if rd_buf is not None:
                             rd_buf.add(e, ar, self.Rd)
@@ -1194,6 +1201,7 @@ class OnlineExpertTap:
                             _gram_add_fp64_(self.Rd[e], ar)
                 elif c and want_e:
                     a_routed = down_input(self.ex, x[tk], e)
+                    self.fired.note(e, a_routed, routed=False)
                     ar = a_routed.float() * sw
                     if rd_buf is not None:
                         rd_buf.add(e, ar, self.Rd)
@@ -1224,6 +1232,7 @@ class OnlineExpertTap:
         self._n_cpu = [0] * self.E
         self.N = 0
         self.Wsum = None
+        self.fired = expert_fired.FiredAccum(self.E, self.I, self.D)
 
     def release_gpu(self) -> None:
         """Release all GPU accumulator buffers immediately."""
@@ -1568,6 +1577,7 @@ class OnlineExpertTap:
             spill_dir=spill_dir,
             ad_tok=ad_tok_cpu,
             ad_wsum=ad_wsum_cpu,
+            fired=self.fired.state(),
         )
 
 
@@ -1602,8 +1612,10 @@ class PrecomputedExpertGrams:
         topup_quota: int | None = None,
         ad_tok: torch.Tensor | None = None,
         ad_wsum: torch.Tensor | None = None,
+        fired: dict | None = None,
     ):
         self.E, self.D, self.I = int(E), int(D), int(I)
+        self.fired = fired   # whole-layer expert_fired.FiredAccum.state() measured with the sums (None: without)
         self.N = int(N)
         self.Wsum = None if Wsum is None else float(Wsum)
         self.gvec = gvec.detach().cpu()   # gbar (f32) when finalized_f32 else gsum (f64)
@@ -1724,6 +1736,8 @@ class PrecomputedExpertGrams:
             tap._has_ad_counts = True
         tap.N = int(self.N)
         tap.Wsum = self.Wsum
+        if hasattr(tap, "fired"):
+            tap.fired.load(expert_fired.rows(self.fired, tap.ids))
         if tap.Hall is not None:
             tap.Hall.copy_(unpack_sym_triu(h_v, self.D, device=tap.dev, dtype=torch.float64))
 
@@ -1791,6 +1805,7 @@ class PrecomputedExpertGrams:
             **({"topup_quota": int(self.topup_quota)} if self.topup_quota is not None else {}),
             **({"ad_tok": self.ad_tok} if self.ad_tok is not None else {}),
             **({"ad_wsum": self.ad_wsum} if self.ad_wsum is not None else {}),
+            **({"fired": self.fired} if self.fired is not None else {}),
         }
         tmp = cp.with_name(f"{cp.name}.{os.getpid()}.tmp")
         try:
@@ -1836,4 +1851,5 @@ class PrecomputedExpertGrams:
             topup_quota=idx.get("topup_quota"),
             ad_tok=idx.get("ad_tok"),
             ad_wsum=idx.get("ad_wsum"),
+            fired=idx.get("fired"),
         )
