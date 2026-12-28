@@ -58,7 +58,14 @@ from fitq.budget.probe_math import (
 from fitq.budget.sens_io import AutoSensitivityError
 from fitq.budget.shard_split import resolve_shards_here, run_identity, shard_lengths
 from fitq.budget.shard_split import shard_whole_batch_positions as _shard_whole_batch_positions
-from fitq.convert.runtime.compat import restore_fp32_state, save_fp32_state, set_ieee_fp32
+from fitq.convert.runtime.compat import (
+    configure_unified_cuda_allocator,
+    is_unified_memory_device,
+    release_unified_cuda_cache,
+    restore_fp32_state,
+    save_fp32_state,
+    set_ieee_fp32,
+)
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.streamio import _read_threads
 from fitq.text.kl_mask import summarize_kl_mask
@@ -712,6 +719,8 @@ def run_fisher_sensitivity(
         choose_fisher_bwd_bs,
         choose_fisher_shard_block,
         choose_offload_expert_chunk,
+        format_stream_expert_standins_log,
+        resolve_stream_expert_standins,
     )
 
     max_layer_bf16_b = max(
@@ -719,9 +728,20 @@ def run_fisher_sensitivity(
         default=0,
     )
     huge_layer_vram = bool(dev.type == "cuda" and max_layer_bf16_b > (16 << 30))
+    eff_offload_experts = (
+        "always" if (huge_layer_vram and str(offload_experts) == "auto") else offload_experts
+    )
+    est_shared_store = bool(is_moe and sh_here > 1 and str(eff_offload_experts) != "never")
+    run_stream_ex_standins, run_stream_ex_reason = resolve_stream_expert_standins(
+        shared_expert_store_active=est_shared_store,
+        huge_layer_vram=huge_layer_vram,
+        offload_experts_mode=str(eff_offload_experts),
+        error_cls=FisherSensitivityError,
+    )
     eff_offload_expert_chunk = choose_offload_expert_chunk(
         explicit_chunk=offload_expert_chunk, dev=dev, huge_layer_vram=huge_layer_vram,
         n_experts=n_experts, max_layer_bytes=max_layer_bf16_b, sh_num=sh_here,
+        stream_expert_standins=run_stream_ex_standins,
     )
     # Shard in whole max(fwd_bs, bwd_bs) blocks so multi-GPU runs execute identical forward AND backward micro-batches.
     hw_bwd_bs = choose_fisher_bwd_bs(
@@ -785,12 +805,13 @@ def run_fisher_sensitivity(
         try:
             # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
             # force expert offloading and disable next-layer GPU prefetch so backward never OOMs 64 GiB cards.
+            is_uni_cuda = bool(dev.type == "cuda" and torch.cuda.is_available() and is_unified_memory_device(dev))
+            configure_unified_cuda_allocator(
+                dev, stage="fisher_sens", log_fn=(lambda m: print(m, flush=True)) if here_idx == 0 else (lambda _m: None),
+            )
             act_spill_root, hout_carry_path = _resolve_fisher_scratch_dirs(
                 out_path, emit_hout, scratch_dir=scratch_dir, act_spill_dir=act_spill_dir,
                 hout_carry_dir=hout_carry_dir, sh_idx=sh_idx, sh_num=sh_num,
-            )
-            eff_offload_experts = (
-                "always" if (huge_layer_vram and str(offload_experts) == "auto") else offload_experts
             )
             arch = load_arch(
                 str(model_path), str(dev), dtype, settings=model_settings,
@@ -876,6 +897,13 @@ def run_fisher_sensitivity(
             spill_parent = act_spill_root if (act_spill_root != out_path or out_path.is_dir()) else out_path.parent
             spill_parent.mkdir(parents=True, exist_ok=True)
 
+            run_stream_ex_standins, run_stream_ex_reason = resolve_stream_expert_standins(
+                shared_expert_store_active=(shared_expert_store is not None),
+                huge_layer_vram=huge_layer_vram,
+                offload_experts_mode=str(eff_offload_experts),
+                error_cls=FisherSensitivityError,
+            )
+
             def _sizes(n_rows: int) -> tuple[int, int, int, bool, bool]:
                 """``(chunk_rows, fwd_bs, bwd_bs, use_act_spill, g_cur_cpu)`` of a shard of ``n_rows`` rows here."""
                 dims = dict(
@@ -886,6 +914,7 @@ def run_fisher_sensitivity(
                 cr, bwd_bs = _choose_fisher_chunk_and_batch(**dims, target_bwd_bs=hw_bwd_bs)
                 use_act_spill, spill_cr = _should_spill_fisher_acts(
                     **dims, ram_chunk_rows=cr, bwd_bs=bwd_bs, spill_parent=spill_parent, max_layer_bytes=max_layer_bf16_b,
+                    stream_expert_standins=run_stream_ex_standins,
                     **({"explicit_act_spill": explicit_sp} if explicit_sp is not None else {}),
                 )
                 if explicit_cr is not None:
@@ -920,10 +949,7 @@ def run_fisher_sensitivity(
             _sp_dir = act_spill_root / _act_spill_dir_name()
             hist_store = _HistoryStore(arch, A, saved_w, _sp_dir if use_act_spill else None) if compact_history else None
             act_spill = _DiskActSpill(_sp_dir) if (use_act_spill and not compact_history) else None
-            stream_ex_standins = (
-                os.environ.get("FITQ_FISHER_STREAM_EXPERT_STANDINS", "0").strip().lower() in ("1", "on", "true", "yes")
-                and shared_expert_store is None
-            )
+            logged_dynamic_stream = False
 
             ckpt_on = _chunk_ckpt_enabled() and (hout_acc is None or hout_acc.persist_carry)
             ckpt_sig = _build_chunk_ckpt_signature(
@@ -1006,6 +1032,8 @@ def run_fisher_sensitivity(
                     f"act_spill={'on' if use_act_spill else 'off'}, g_cur={'cpu' if g_cur_cpu else 'gpu'})",
                     flush=True,
                 )
+                if is_moe:
+                    print(format_stream_expert_standins_log(run_stream_ex_standins, run_stream_ex_reason), flush=True)
 
             from fitq.budget.sens_fast import choose_fisher_ple_hoist
 
@@ -1051,6 +1079,8 @@ def run_fisher_sensitivity(
                             else:
                                 app_in_cpu[app_idx] = h_cur.detach().cpu()
                         with (ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram) if ple_mode == "off" else contextlib.nullcontext()):
+                            if is_uni_cuda:
+                                release_unified_cuda_cache(dev)
                             lmod = prefetcher.build(l_i, nxt_l)
                             if shx_prepop is not None and app_idx + 1 < A:
                                 nxt_shx_l = sched[app_idx + 1][0]
@@ -1076,10 +1106,12 @@ def run_fisher_sensitivity(
                                         lambda x, tok: run_app(arch, lmod, l_i, x, tok, app_idx, is_looped),
                                     )
                             release_layer_mod(arch, lmod)
-                            del lmod
+                            del ex_mod_f, lmod
                     assert h_cur is not None
                     h_last = h_cur.detach()
                     del h_cur
+                if is_uni_cuda:
+                    release_unified_cuda_cache(dev)
                 t_fwd_end = time.monotonic()
 
                 # 2. Head Fisher probes per micro-batch (exact 0 on prompt/unscored positions & empty-masked rows;
@@ -1130,13 +1162,33 @@ def run_fisher_sensitivity(
                     ls = str(l_i)
 
                     with (ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram) if ple_mode == "off" else contextlib.nullcontext()):
+                        if is_uni_cuda:
+                            release_unified_cuda_cache(dev)
                         lmod = prefetcher.build(l_i, prev_l)
                         if is_moe:
                             _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
                         from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
                         ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe)
-                        stream_ex_layer = bool(stream_ex_standins and has_fused_ex)
+                        layer_offloaded = bool(
+                            has_fused_ex and ex_mod is not None and (
+                                bool(getattr(ex_mod, "_offload_experts", False))
+                                or (dev.type == "cuda" and ex_mod.gate_up_proj.device.type == "cpu")
+                            )
+                        )
+                        stream_ex_flag, stream_ex_reason = resolve_stream_expert_standins(
+                            shared_expert_store_active=(shared_expert_store is not None),
+                            huge_layer_vram=huge_layer_vram,
+                            offload_experts_mode=str(eff_offload_experts),
+                            layer_offloaded=layer_offloaded,
+                            error_cls=FisherSensitivityError,
+                        )
+                        stream_ex_layer = bool(stream_ex_flag and has_fused_ex)
+                        if stream_ex_layer and not run_stream_ex_standins and not logged_dynamic_stream and here_idx == 0:
+                            print(format_stream_expert_standins_log(True, stream_ex_reason, layer_idx=l_i), flush=True)
+                            logged_dynamic_stream = True
                         defer_ex_std = bool(shared_expert_store is None and huge_layer_vram and not stream_ex_layer)
+                        if is_uni_cuda and has_fused_ex and not stream_ex_layer and not defer_ex_std:
+                            release_unified_cuda_cache(dev)
                         spec_w_by_pid, params_by_uid, unit_by_uid = _build_layer_standin_deltas(
                             lmod, l_i, arch.layer_prefix(l_i), l_units, st, specs,
                             dev=dev, base_seed=seed, rot_in_max=rot_in_max,
@@ -1363,8 +1415,8 @@ def run_fisher_sensitivity(
                                         )
                                     gu_wq = spec_w_by_pid[expert_units[gu_uid][1]] if gu_uid is not None else None
                                     dn_wq = spec_w_by_pid[expert_units[dn_uid][1]] if dn_uid is not None else None
-                                    gu_sd = _unit_seed(gu_uid, seed) if (stream_ex_standins and gu_uid is not None and not gu_wq) else None
-                                    dn_sd = _unit_seed(dn_uid, seed) if (stream_ex_standins and dn_uid is not None and not dn_wq) else None
+                                    gu_sd = _unit_seed(gu_uid, seed) if (stream_ex_layer and gu_uid is not None and not gu_wq) else None
+                                    dn_sd = _unit_seed(dn_uid, seed) if (stream_ex_layer and dn_uid is not None and not dn_wq) else None
                                     _score_fused_experts_chunked(
                                         ex_mod=ex_mod, x_sorted=x_sorted, wts_sorted=wts_sorted, tok_sorted=tok_sorted,
                                         exp_sorted=exp_sorted, row_sorted=row_sorted, dom_sorted=dom_sorted,
@@ -1402,6 +1454,9 @@ def run_fisher_sensitivity(
                         if rtap is not None:
                             rtap.remove()
                         W_gu_clean = W_dn_clean = gu_wq = dn_wq = None
+                        mod_l = rtap = None
+                        ex_cap = None
+                        ex_score_bufs.clear()
                         release_layer_mod(arch, lmod)
                         del lmod, ex_mod, x_app_all, spec_w_by_pid, params_by_uid, unit_by_uid, dense_mod_map, expert_units
                         if (defer_ex_std or stream_ex_layer) and dev.type == "cuda" and torch.cuda.is_available():

@@ -225,6 +225,8 @@ def main(argv=None):
     )
     a.threads, a.read_threads = _thr_plan.torch_threads, _thr_plan.read_threads
     precision = fp32_ieee()
+    from fitq.convert.runtime.compat import configure_unified_cuda_allocator, release_unified_cuda_cache
+    configure_unified_cuda_allocator(a.device, stage="convert", log_fn=log)
     from fitq.convert.families import load_arch
     from fitq.convert.settings import for_model
     st = for_model(a.model, a.model_settings)
@@ -2021,6 +2023,7 @@ def main(argv=None):
     )
     if ends_too and tables:
         set_phase(RunPhase.WRITE)
+    release_unified_cuda_cache(dev)
 
     _mo.dispatch_assemble(
         multi_plan, assemble_fn=assemble_and_write, cleanup_fn=_cleanup_work_after_verify, save_state_fn=save_state,

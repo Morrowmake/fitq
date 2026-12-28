@@ -693,6 +693,7 @@ def choose_spill_chunk_rows(
     unified_override: bool | None = None,
     max_layer_bytes: int = 0,
     explicit_act_spill: bool | None = None,
+    stream_expert_standins: bool = False,
 ) -> tuple[bool, int]:
     """Decide whether spilling ``app_in_cpu`` to NVMe unlocks larger ``chunk_rows`` (up to ``min(B, 64)``).
 
@@ -772,8 +773,9 @@ def choose_spill_chunk_rows(
                 if huge_layer_vram:
                     base_uni = int(raw_avail_ram) if (raw_avail_ram is not None and raw_avail_ram > 0) else int(avail_ram)
                     phys_uni = min(base_uni, int(vram_tot)) if (vram_tot is not None and vram_tot > 0) else base_uni
-                    # Unified pool holds both clean offloaded experts and stand-in experts simultaneously (2x layer).
-                    usable_uni = max(0, phys_uni - 2 * int(max_layer_bytes))
+                    # Chunked stand-in streaming keeps only 1x clean layer resident (vs 2x clean + full stand-in copy).
+                    layer_mult = 1 if stream_expert_standins else 2
+                    usable_uni = max(0, phys_uni - layer_mult * int(max_layer_bytes))
                     g_ram_budget = int(usable_uni * 0.10)
                     if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
                         cap_budget = int(max(0, int(max_host_ram_bytes) - int(max_layer_bytes)) * 0.25)
