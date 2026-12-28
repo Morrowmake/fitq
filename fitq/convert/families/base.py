@@ -17,6 +17,7 @@ from typing import Any
 
 import torch
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
+from fitq.convert.runtime.head_linear import head_linear
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -855,7 +856,7 @@ class FamilyAdapter(ABC):
         return self.ck.get(self.head_name)
 
     def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
-        return F.linear(h, W)
+        return head_linear(h, W)
 
     def experts(self, layer: nn.Module):
         ex = _attr(layer, self.st.arch["experts"]["module"])
