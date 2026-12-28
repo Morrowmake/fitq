@@ -201,14 +201,15 @@ def reconstructed_triu_sha256(packed: torch.Tensor, n: int, *, name: str = "tens
         src_u32 = np.ascontiguousarray(src_u32.astype("<u4"))
     h = hashlib.sha256()
     row_buf = np.empty((ni,), dtype="<u4")
-    for i in range(ni):
+    # For j <= i, the packed index of (j, i) is row_base[j] + i.
+    rows = np.arange(ni, dtype=np.int64)
+    row_base = rows * ni - rows * (rows + 1) // 2
+    for i, base in enumerate(row_base):
         if i > 0:
-            js = np.arange(i, dtype=np.int64)
-            idx = js * ni - (js * (js - 1)) // 2 + (i - js)
-            row_buf[:i] = src_u32[idx]
-        off = i * ni - (i * (i - 1)) // 2
+            row_buf[:i] = src_u32[row_base[:i] + i]
+        off = base + i
         row_buf[i:] = src_u32[off : off + (ni - i)]
-        h.update(row_buf.tobytes())
+        h.update(row_buf)
     return h.hexdigest()
 
 

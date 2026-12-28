@@ -284,6 +284,11 @@ def test_hout_lossless_packing_symmetry_signed_zero_asymmetric_rect_already_pack
     assert packed.numel() * 4 < sym.numel() * 4 * 0.55
     assert meta["reconstructed_sha256"] == canonical_tensor_sha256(sym)
     assert reconstructed_triu_sha256(packed, n) == canonical_tensor_sha256(sym)
+    strided = torch.empty(packed.numel() * 2, dtype=packed.dtype)[::2]
+    strided.copy_(packed)
+    assert reconstructed_triu_sha256(strided, n) == meta["reconstructed_sha256"]
+    strided[-1] = strided[-1] + 1
+    assert reconstructed_triu_sha256(strided, n) != meta["reconstructed_sha256"]
     recon = unpack_hout_tensor(packed, meta, name="dense.sym", verify=True)
     assert np.array_equal(recon.numpy().view(np.uint32), sym.numpy().view(np.uint32))
 
