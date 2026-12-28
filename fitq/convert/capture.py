@@ -1077,6 +1077,12 @@ def _gram(X: torch.Tensor) -> torch.Tensor:
     return syrk_gram(X, psd_tol=None)
 
 
+def _gram_add_lower(H: torch.Tensor, X: torch.Tensor) -> None:
+    from fitq.convert.syrk import gram_lower_add_
+
+    gram_lower_add_(H, X)
+
+
 def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None) -> torch.Tensor:
     """a = act(gate_e x, up_e x) in the input's dtype (as the HF forward computes it; Qwen3.5 experts: no bias,
     gate rows first in gate_up_proj)."""
@@ -1307,7 +1313,8 @@ class ExpertTap:
                         a = a_grp[k_loc] if a_grp is not None else down_input(
                             self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
                         )
-                        self.Ad[j].add_(_gram(a if sp is None else (a.float() * sp)))
+                        _gram_add_lower(self._ad[j], a if sp is None else (a.float() * sp))
+                        self._ad_stale = True
                         if self._has_ad_counts:
                             self.ad_tok[j] += n_tok_x
                             if pw_sum is not None:
@@ -1466,6 +1473,22 @@ class ExpertTap:
             self.Hall.copy_(
                 unpack_sym_f64(hsrc["Hall"], D, device=self.dev) if h_packed else hsrc["Hall"].to(self.dev, torch.float64)
             )
+
+    @property
+    def Ad(self) -> torch.Tensor | None:
+        """Activation Gram sums [E, I, I] in FP64. A call adds to the lower triangle only; reading completes the upper one.
+        A tensor or view kept from an earlier read is stale above the diagonal after the next feed: read ``tap.Ad`` again."""
+        if self._ad_stale:
+            from fitq.convert.syrk import mirror_lower_
+
+            for a in self._ad:
+                mirror_lower_(a)
+            self._ad_stale = False
+        return self._ad
+
+    @Ad.setter
+    def Ad(self, value: torch.Tensor | None) -> None:
+        self._ad, self._ad_stale = value, False
 
     def save_state(self, *, packed_triu: bool = True, include_hall: bool = True, meta: dict | None = None) -> dict:
         """Snapshot exact FP64 accumulators to CPU (upper-triangle packed by default for 2x smaller storage)."""

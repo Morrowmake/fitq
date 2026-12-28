@@ -436,6 +436,41 @@ def is_gram_psd(H: torch.Tensor, tol: float = 1e-3, *, symmetric: bool = False) 
     return bool(ok.item())
 
 
+_LOWER_ROWS = 512   # row block of the lower-triangle update
+
+
+def gram_lower_add_(H: torch.Tensor, X: torch.Tensor, *, mode: str | None = None) -> None:
+    """Add ``syrk_gram(X, psd_tol=None)`` to the lower triangle (with the diagonal) of the FP64 accumulator ``H``.
+
+    A Gram is symmetric, so the sums above the diagonal are those below it. They get no update here and are
+    stale until ``mirror_lower_`` writes them, once, before ``H`` is read. The Triton kernel then only has to
+    write its lower triangle too.
+    """
+    m = syrk_mode() if mode is None else mode
+    if X.dtype != torch.float64 and _use_triton_for(X, m):
+        G = triton_syrk(X, layout="lower")   # nothing written above the diagonal
+    else:
+        G = syrk_gram(X, mode=m, psd_tol=None)
+    D = H.shape[-1]
+    for r0 in range(0, D, _LOWER_ROWS):
+        r1 = min(D, r0 + _LOWER_ROWS)
+        H[r0:r1, :r0].add_(G[r0:r1, :r0])
+        H[r0:r1, r0:r1].add_(G[r0:r1, r0:r1].tril())
+
+
+def mirror_lower_(H: torch.Tensor) -> torch.Tensor:
+    """Copy the lower triangle of the square matrix ``H`` onto the upper one, in place and without arithmetic."""
+    D = H.shape[-1]
+    for r0 in range(0, D, _LOWER_ROWS):
+        r1 = min(D, r0 + _LOWER_ROWS)
+        if r1 < D:
+            H[r0:r1, r1:] = H[r1:, r0:r1].T
+        d = H[r0:r1, r0:r1]
+        iu = torch.triu_indices(r1 - r0, r1 - r0, 1, device=H.device)
+        d[iu[0], iu[1]] = d[iu[1], iu[0]]
+    return H
+
+
 def syrk_gram(
     X: torch.Tensor,
     *,
