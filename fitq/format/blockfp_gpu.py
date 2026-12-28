@@ -36,6 +36,7 @@ SUPPORTED_GPU_KINDS = frozenset({"mxfp4", "fp4_e8m0", "nvfp4", "mxfp8", "fp8_e8m
 DEFAULT_EXPERT_CHUNK = 16
 DEFAULT_ROW_CHUNK = 4096
 MAX_CHUNK_ELEMS = 256 << 20  # cap temporary FP32 chunk buffer (~1 GiB) for 1T-class layers
+_PARTIAL_BLOCK_MIN_ELEMS = 1 << 20
 
 _LUT_LOCK = threading.Lock()
 _LUT_CACHE: dict[torch.device, dict[str, torch.Tensor]] = {}
@@ -135,13 +136,35 @@ def _mul_2d_block_torch(
     br: int,
     bc: int,
 ) -> torch.Tensor:
+    """Apply block scales to freshly decoded FP32 values."""
     lead = ev.shape[:-2]
     sr, sc = sf.shape[-2], sf.shape[-1]
     if N == sr * br and K == sc * bc:
         out = ev.reshape(*lead, sr, br, sc, bc) * sf.unsqueeze(-2).unsqueeze(-1)
         return out.reshape(*lead, N, K)
-    s_exp = sf.repeat_interleave(br, dim=-2)[..., :N, :].repeat_interleave(bc, dim=-1)[..., :, :K]
-    return ev * s_exp
+    if ev.numel() < _PARTIAL_BLOCK_MIN_ELEMS or (
+        torch.is_grad_enabled() and (ev.requires_grad or sf.requires_grad)
+    ):
+        s_exp = sf.repeat_interleave(br, dim=-2)[..., :N, :].repeat_interleave(bc, dim=-1)[..., :, :K]
+        return ev * s_exp
+
+    # Each region has a uniform block shape. Broadcast into views of the
+    # decoded buffer so each value is multiplied once, in place.
+    full_rows = N - N % br
+    full_cols = K - K % bc
+    row_ranges = ((0, full_rows, br), (full_rows, N, N - full_rows))
+    col_ranges = ((0, full_cols, bc), (full_cols, K, K - full_cols))
+    for r0, r1, height in row_ranges:
+        if r0 == r1:
+            continue
+        for c0, c1, width in col_ranges:
+            if c0 == c1:
+                continue
+            shape = (*lead, (r1 - r0) // height, height, (c1 - c0) // width, width)
+            scales = sf[..., r0 // br : (r1 + br - 1) // br, c0 // bc : (c1 + bc - 1) // bc]
+            values = ev[..., r0:r1, c0:c1].view(shape)
+            values.mul_(scales.unsqueeze(-2).unsqueeze(-1))
+    return ev
 
 
 # ---------------------------------------------------------------------------------------------------- Direct Dequant
