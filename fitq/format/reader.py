@@ -72,6 +72,7 @@ from fitq.format.header import (
 )
 from fitq.format.tables import (
     PACKED_ROW_KINDS,
+    PIECE,
     TABLE_KINDS,
     check_packedrow_pad_bits,
     packed_row_qvalues,
@@ -215,12 +216,22 @@ def _decode_packed_table_rows(name, e, code_params, raw, scale):
     cc, L, kS, V, centre = code_params
     d = e["shape"][1]
     rows = scale.shape[0]
-    raw_u32 = raw.view("<u4")
-    if cc.pm.is_split:
-        states = split_rows_to_states(raw_u32, cc, rows, d, name)
-    else:
-        states = rows_to_states(raw_u32, L, kS, V, rows, d)
-    return dequant_packed(packed_row_qvalues(cc, states, d), centre, e["unit"], scale)
+    full, tail = pieces(d)
+    raw_u32 = raw.view("<u4").reshape(rows, row_words(d, V, kS))
+    full_words = full * words_per_stream(V, kS)
+    q = None
+    if full:
+        decoded = decode_full_tiles(raw_u32[:, :full_words], cc, name)
+        q = torch.from_numpy(decoded).reshape(rows, full * PIECE)
+    if tail:
+        tail_words = raw_u32[:, full_words:]
+        if cc.pm.is_split:
+            states = split_rows_to_states(tail_words, cc, rows, tail, name)
+        else:
+            states = rows_to_states(tail_words, L, kS, V, rows, tail)
+        tail_q = packed_row_qvalues(cc, states, tail)
+        q = tail_q if q is None else torch.cat((q, tail_q.to(torch.uint8)), dim=1)
+    return dequant_packed(q, centre, e["unit"], scale)
 
 
 def hash_threads() -> int:
@@ -597,7 +608,7 @@ class HxFile:
         return out
 
     def table_values(self, name: str) -> torch.Tensor:
-        """fp32 [R, d] values of a table (CPU, pure torch)."""
+        """fp32 [R, d] values of a table (CPU)."""
         e = self.entry(name)
         if e["kind"] not in TABLE_KINDS:
             raise KeyError(f"{name!r} is a {e['kind']} tensor, not a table")
@@ -616,7 +627,7 @@ class HxFile:
             raw = np.frombuffer(mm, np.uint8, (b - a) * rb, base + off + a * rb).copy()
             return _decode_packed_table_rows(name, e, params, raw, scale[a:b])
 
-        # Keep the int64 trellis states and code values bounded by a strip of rows.
+        # Bound decoder scratch and keep the FP32 output in one preallocated tensor.
         step = max(1, _PACKED_TABLE_CHUNK_VALUES // d)
         if R <= step:
             return decode(0, R)
@@ -627,7 +638,7 @@ class HxFile:
         return out
 
     def table_rows(self, name: str, idx) -> torch.Tensor:
-        """fp32 [len(idx), d] values of selected rows of a table (CPU, pure torch)."""
+        """fp32 [len(idx), d] values of selected rows of a table (CPU)."""
         e = self.entry(name)
         exact_table = e["kind"] == "exact" and e.get("role") == "table" and len(e["shape"]) == 2
         if not exact_table and e["kind"] not in TABLE_KINDS:

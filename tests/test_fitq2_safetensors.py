@@ -42,7 +42,7 @@ from fitq.format.container import (
     split_ring_words,
     split_rings_to_states,
 )
-from fitq.format.header import dequant_packed
+from fitq.format.header import dequant_packed, words_per_stream
 from fitq.format.safetensors_v2 import read_safetensors_header
 from fitq.format.tables import int8_rows
 from fitq.format.writer import encode_record
@@ -272,7 +272,7 @@ def _check_shard_alignment_and_safe_open(folder: Path, shard_files: list[str]) -
                 seen_tiny = True
 
 
-@pytest.mark.parametrize("code,width", [("fq1", 512), ("fq5p5", 320)])
+@pytest.mark.parametrize("code,width", [("fq1", 512), ("fq5p5", 288)])
 def test_full_packed_table_decodes_in_bounded_chunks(tmp_path, monkeypatch, code, width):
     rows = 7
     cc = CodeChoice(code, snapshot="2.0-dev")
@@ -312,6 +312,14 @@ def test_full_packed_table_decodes_in_bounded_chunks(tmp_path, monkeypatch, code
         idx = [6, 0, 3, 6]
         assert torch.equal(f.table_rows(name, idx).view(torch.int32), expected[idx])
         assert torch.equal(f.table(name)["data"], states)
+        if code == "fq5p5":
+            raw = f._raw(name, "streams")
+            coarse, _ = split_ring_words(tail // cc.V, cc.pm.kS_c, cc.pm.f_bits)
+            full_words = words_per_stream(cc.V, cc.kS)
+            raw.view("<u4").reshape(rows, -1)[0, full_words + coarse - 1] |= 1
+            entry = f.entry(name)
+            with pytest.raises(HxFormatError, match="pad bits"):
+                decode(name, entry, f.code_params(entry), raw, scale)
 
 
 def test_safetensors_safe_open_alignment_and_config_single_and_sharded(tmp_path: Path):
