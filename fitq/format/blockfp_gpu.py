@@ -245,7 +245,7 @@ def dequant_nvfp4(
     """Bit-exact device dequantization of NVFP4 ``[*lead, N, K/2]`` + E4M3 ``[*lead, N, K/16]`` + FP32 tensor_scale."""
     dev = _resolve_device(device)
     luts = get_luts(dev)
-    u = _as_u8_tensor(data, dev).long()
+    u = _as_u8_tensor(data, dev)
     s = _as_u8_tensor(scale, dev).long()
     if u.ndim < 2:
         raise BlockFPError(f"nvfp4 expects >=2D packed tensor, got shape {tuple(u.shape)}")
@@ -276,11 +276,11 @@ def dequant_nvfp4(
         )
     if bool(((s & 0x7F) == 0x7F).any()):
         raise BlockFPError("nvfp4 scale byte is 0x7F/0xFF (E4M3 NaN)")
-    e2m1, e4m3 = luts["e2m1"], luts["E4M3"]
+    pairs = luts["e2m1_pair"].index_select(0, u.reshape(-1).int())
+    v = pairs.reshape(*lead, K // 16, 16)
     # Exact two-step FP32 product order matching blockfp.nvfp4_values
-    v = torch.stack((e2m1[u & 15], e2m1[u >> 4]), dim=-1).reshape(*lead, K // 16, 16)
-    v = v * e4m3[s].unsqueeze(-1)
-    v = v * ts_b
+    v.mul_(luts["E4M3"][s].unsqueeze(-1))
+    v.mul_(ts_b)
     if not bool(torch.isfinite(v).all()):
         raise BlockFPError(f"nvfp4 dequantized weight contains non-finite values for shape {(*lead, K)}")
     out = v.reshape(*lead, K)
