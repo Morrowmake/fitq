@@ -398,3 +398,23 @@ def test_sensitivity_and_hout(tiny, tmp_path):
     dense = torch.load(tmp_path / "hout" / "layer003.pt", weights_only=False)["dense"]
     assert {"attention.wo", "shared_experts.w1", "routed_expert_down_proj", "routed_expert_up_proj"} <= set(dense)
     assert not torch.load(tmp_path / "hout" / "layer004.pt", weights_only=False)["dense"]
+
+
+@pytest.mark.parametrize("block", ["mtp_layers.0.", "mtp.layers.0."])
+def test_draft_block_experts_are_found_by_name(tiny, tmp_path, block):
+    """The draft block's experts are experts for the reader and for verify, with this family's names and the usual ones."""
+    from fitq.format.container import read
+    from fitq.format.header import Names
+    from fitq.verify import _check_expert_completeness, verify_target
+    from tests.test_canonical_bpw import _build_folder_with_records, _make_packed_record
+
+    names = Names.of(for_model(tiny[0]).record_names())
+    records = [_make_packed_record(f"{p}experts.{e}.{k}", "fq6", shape, layer=l, role=role)
+               for p, l, role in (("layers.3.", 3, "experts"), (block, -1, "mtp")) for e in range(2)
+               for k, shape in (("gate_up", (256, 64)), ("down", (64, 256)))]
+    out = _build_folder_with_records(tmp_path / "package", tmp_path, records, use_direct=True, names=names)
+    assert verify_target(out)["ok"]
+    with read(out) as r:
+        assert r.experts("mtp")["down_proj"].shape == r.experts(3)["down_proj"].shape == (2, 64, 256)
+        tensors = {k: v for k, v in r.tensors.items() if k != f"{block}experts.1.down"}
+    assert [e.split(":")[0] for e in _check_expert_completeness(tensors, names)] == ["layer mtp.0"]
