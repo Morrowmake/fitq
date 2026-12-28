@@ -12,6 +12,31 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("vocab,tied", [(1, False), (4, True), (16384, False), (16384, True)])
+def test_cpu_logit_ranking_matches_argmax_and_topk(vocab, tied):
+    from fitq.eval import _compute_logit_tensors
+
+    orig = torch.zeros(4, vocab)
+    orig[:, 0] = 20
+    quant = orig.clone()
+    quant[1, -1] = 25
+    if tied:
+        quant[2].zero_()  # More tied winners than top-k slots for the large vocabulary.
+        quant[3, -1] = 20
+    targets = torch.zeros(4, dtype=torch.long)
+    log_q = quant.log_softmax(dim=-1)
+    expected_top1 = log_q.argmax(dim=-1) == 0
+    expected_top5 = (log_q.topk(min(5, vocab), dim=-1).indices == 0).any(dim=-1)
+    for mask in (None, torch.tensor([True, False, True, True])):
+        result = _compute_logit_tensors(orig, quant, targets, mask=mask, return_top1_prob=True)
+        active = torch.ones(4, dtype=torch.bool) if mask is None else mask
+        assert torch.equal(result[2], expected_top1 & active)
+        assert torch.equal(result[3], expected_top5 & active)
+        assert torch.equal(result[5], ~expected_top1 & active)
+        assert result[8].item()
+        assert torch.equal(result[9], orig.log_softmax(dim=-1).exp()[:, 0] * active)
+
+
 def test_compute_logit_metrics_identity_perturbation_and_faults():
     from fitq.eval import EvalError, compute_logit_metrics
 
