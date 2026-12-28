@@ -8,7 +8,9 @@ including NaN payloads, infinities, signed zeros and subnormals, because the tab
 
 ``fn`` must be elementwise (the result at a position depends on the value at that position only), must not
 depend on anything that changes after the table is built, and must return BF16 for BF16 input. Give each
-function with its parameters its own ``Bf16Table``: the table is cached per device only.
+function with its parameters its own ``Bf16Table``: the table is cached per device only, 128 KiB per device,
+for as long as the ``Bf16Table`` lives. A table is built once, under a lock, and enters the cache only after
+the stream that built it has finished, so other threads and CUDA streams can read it from then on.
 
 Used on CUDA for BF16 inputs that need no gradient: a Triton kernel reads the 16-bit pattern and writes the
 table entry (2 bytes in, 2 bytes out per element), and without Triton ``index_select`` with 32-bit indices
@@ -17,6 +19,7 @@ goes through ``fn`` unchanged.
 """
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 
 import torch
@@ -76,15 +79,23 @@ class Bf16Table:
     def __init__(self, fn: Callable[[torch.Tensor], torch.Tensor]):
         self.fn = fn
         self._tables: dict[torch.device, torch.Tensor] = {}
+        self._lock = threading.Lock()
 
     def table(self, device: torch.device) -> torch.Tensor:
+        device = torch.device(device)
         tab = self._tables.get(device)
         if tab is None:
-            with torch.no_grad():
-                tab = self.fn(all_patterns(device))
-            if tab.dtype != torch.bfloat16 or tab.shape != (65536,):
-                raise TypeError(f"Bf16Table: the function returned {tab.dtype} {tuple(tab.shape)} for 65,536 BF16 values")
-            tab = self._tables[device] = tab.contiguous()
+            with self._lock:
+                tab = self._tables.get(device)
+                if tab is None:
+                    with torch.no_grad():
+                        tab = self.fn(all_patterns(device))
+                    if tab.dtype != torch.bfloat16 or tab.shape != (65536,):
+                        raise TypeError(f"Bf16Table: the function returned {tab.dtype} {tuple(tab.shape)} for 65,536 BF16 values")
+                    tab = tab.contiguous()
+                    if tab.is_cuda:
+                        torch.cuda.current_stream(tab.device).synchronize()   # complete before another stream can read it
+                    self._tables[device] = tab
         return tab
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:

@@ -112,7 +112,7 @@ def _routed_gate(h, clamp):
     return _clamped(h, clamp).to(h.dtype).float().relu().square().to(h.dtype)
 
 
-_ROUTED_GATES: dict[float, Bf16Table] = {}   # by clamp: BF16 activations on a GPU are one table lookup
+_ROUTED_GATES: dict[float, Bf16Table] = {}   # by clamp, kept until the process ends: BF16 activations on a GPU are one table lookup
 
 
 class _Weight(nn.Module):
@@ -146,7 +146,7 @@ class _Experts(nn.Module):
         clamp = float(self.clamp)
         gate = _ROUTED_GATES.get(clamp)
         if gate is None:
-            gate = _ROUTED_GATES[clamp] = Bf16Table(functools.partial(_routed_gate, clamp=clamp))
+            gate = _ROUTED_GATES.setdefault(clamp, Bf16Table(functools.partial(_routed_gate, clamp=clamp)))   # one per clamp, also across threads
         return gate(h)
 
 
