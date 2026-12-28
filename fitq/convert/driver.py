@@ -269,6 +269,10 @@ def main(argv=None):
         atexit.register(prof.dump, work / "prof" / f"{'worker' if a.worker else 'lead'}_{os.getpid()}.json")
     tdir = Path(a.transient) if a.transient else work   # transient layer data (--transient)
     tdir.mkdir(parents=True, exist_ok=True)
+    from fitq.budget.sens_chunk import warn_if_convert_paths_on_fuse
+    warn_if_convert_paths_on_fuse(
+        model=a.model, out=folder, work=work, transient=(tdir if a.transient else None), log_fn=log,
+    )
     # the recorded expert calls and dense tasks: <transient>/capture, or a recording (--record-to / --round-from)
     capd = Path(a.record_to or a.round_from) if (a.record_to or a.round_from) else tdir / "capture"
     if a.record_to and a.round_from:

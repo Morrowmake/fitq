@@ -1351,3 +1351,56 @@ def warn_if_huge_layer_on_fuse(
     )
     print(msg, flush=True)
     return msg
+
+
+def warn_if_convert_paths_on_fuse(
+    *,
+    model: Path | str | None,
+    out: Path | str | None,
+    work: Path | str | None,
+    transient: Path | str | None = None,
+    log_fn=None,
+    mounts_path: Path | str | None = "/proc/mounts",
+    mounts_text: str | None = None,
+) -> str | None:
+    """Emit a one-line startup warning in ``fitq.convert.driver`` if model/output/work/transient sits on FUSE.
+
+    Distinguishes ``--model`` weight reads from workspace/output paths (``--out``, ``--work``, ``--transient``)
+    so operators know which I/O stream sits on FUSE/SSHFS. Skips non-existent relative HF repo IDs for ``--model``.
+    """
+    model_p: Path | str | None = None
+    if model is not None:
+        mp = Path(model)
+        if mp.is_absolute() or mp.exists():
+            model_p = mp
+    paths: dict[str, Path | str | None] = {
+        "--model": model_p,
+        "--out": out,
+        "--work": work,
+    }
+    if transient is not None:
+        try:
+            same_as_work = work is not None and Path(transient).resolve() == Path(work).resolve()
+        except OSError:
+            same_as_work = str(transient) == str(work)
+        if not same_as_work:
+            paths["--transient"] = transient
+    hits = detect_fuse_mounts(paths, mounts_path=mounts_path, mounts_text=mounts_text)
+    if not hits:
+        return None
+    model_hits = [f"{lbl}={p} ({fs})" for lbl, p, _mp, fs in hits if lbl == "--model"]
+    work_hits = [f"{lbl}={p} ({fs})" for lbl, p, _mp, fs in hits if lbl != "--model"]
+    sections: list[str] = []
+    if model_hits:
+        sections.append(f"weight reads: {', '.join(model_hits)}")
+    if work_hits:
+        sections.append(f"workspace/output: {', '.join(work_hits)}")
+    msg = (
+        f"WARNING: conversion path(s) on FUSE ({'; '.join(sections)}); "
+        f"sequential I/O may degrade severely — prefer local NVMe or kernel NFSv4 (nconnect=8)"
+    )
+    if log_fn is not None:
+        log_fn(msg)
+    else:
+        print(f"[fitq convert] {msg}", flush=True)
+    return msg
