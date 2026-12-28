@@ -1,0 +1,211 @@
+{
+  "format": "fitq-model/1",
+  "name": "nanbeige43_3b",
+  "describes": "Nanbeige4.3-3B looped dense text model (Nanbeige/Nanbeige4.3-3B, Apache-2.0): NanbeigeForCausalLM (model_type nanbeige, code path nanbeige_loop: 22 physical layers executed across num_loops=2 loops = 44 effective layers with inter-loop RMSNorm when skip_loop_final_norm=false, hidden 3072, intermediate 10752, 48 Q / 8 KV heads, head_dim 128, vocab 166144, 512K context, rope_theta 120000000, untied head) with ChatML + <think> + XML tool-call template (enable_thinking, preserve_thinking).",
+  "match": {
+    "model_type": [
+      "nanbeige"
+    ]
+  },
+  "prefix": "model.",
+  "roles": [
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.(q|k|v|o)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(input_layernorm|post_attention_layernorm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed_tokens\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    }
+  ],
+  "linear_roles": {
+    "self_attn.q_proj": "attn",
+    "self_attn.k_proj": "attn",
+    "self_attn.v_proj": "attn",
+    "self_attn.o_proj": "attn",
+    "mlp.gate_proj": "mlp",
+    "mlp.up_proj": "mlp",
+    "mlp.down_proj": "mlp"
+  },
+  "rounding": {
+    "onesided": [
+      "self_attn.v_proj"
+    ],
+    "shared_expert_inputs": []
+  },
+  "engine_groups": [
+    [
+      "self_attn.q_proj",
+      "self_attn.k_proj",
+      "self_attn.v_proj"
+    ],
+    [
+      "mlp.gate_proj",
+      "mlp.up_proj"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "self_attn.q_proj": "attn_in",
+      "self_attn.k_proj": "attn_in",
+      "self_attn.v_proj": "attn_in",
+      "self_attn.o_proj": "attn_out",
+      "mlp.gate_proj": "mlp_in",
+      "mlp.up_proj": "mlp_in",
+      "mlp.down_proj": "mlp_out"
+    },
+    "group_patterns": []
+  },
+  "architecture": {
+    "code_path": "nanbeige_loop",
+    "code_path_note": "fitq.convert.families.nanbeige_loop.NanbeigeLoopArch: self-contained looped GQA/SwiGLU decoder executing all physical layers num_loops times with inter-loop RMSNorm when skip_loop_final_norm=false.",
+    "transformers_module": null,
+    "classes": {},
+    "text_config": null,
+    "layer_types": {
+      "full_attention": "create_causal_mask"
+    },
+    "default_layer_type": "full_attention",
+    "moe": false,
+    "experts": {
+      "module": "mlp.experts",
+      "router": "mlp.gate",
+      "layout": null
+    },
+    "routers": {},
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": null,
+    "no_grad_linears": [],
+    "inmemory": false,
+    "carry_stream": {
+      "kind": "loop_all",
+      "loop_all_layers": true,
+      "loop_passes_keys": [
+        "num_loops"
+      ],
+      "default_carry_mult": 1
+    }
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "num_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "drafting_layers": [
+      "mtp_num_hidden_layers"
+    ]
+  },
+  "chat_template": {
+    "file": "tokenizer_config.json",
+    "turn_start": "<|im_start|>",
+    "turn_end": "<|im_end|>",
+    "roles": {
+      "system": "system",
+      "user": "user",
+      "assistant": "assistant",
+      "tool": "tool"
+    },
+    "think_start": "<think>",
+    "think_end": "</think>",
+    "tool_call": {
+      "syntax": "qwen_xml",
+      "start": "<tool_call>",
+      "end": "</tool_call>",
+      "tools_start": "<tools>",
+      "tools_end": "</tools>"
+    },
+    "stop": [
+      "<|im_end|>",
+      "<|endoftext|>"
+    ],
+    "thinking_switch": "enable_thinking",
+    "effort_switch": null,
+    "preserve_thinking_switch": "preserve_thinking",
+    "note": "Chat template is embedded inside tokenizer_config.json: enable_thinking defaults true (false for fast non-thinking mode); preserve_thinking=true for agentic/tool/code workflows and false for general chat/QA; tool_call_format='xml' recommended."
+  },
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 0,
+      "presence_penalty": 0.0
+    },
+    "plain": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20
+    },
+    "template_kwargs": {
+      "enable_thinking": true,
+      "preserve_thinking": true,
+      "tool_call_format": "xml"
+    },
+    "source": "Nanbeige/Nanbeige4.3-3B model card (README.md): agentic/tool-use temperature 1.0, top_p 0.95, max_new_tokens 65536 (preserve_thinking=true, tool_call_format='xml'); reasoning/chat temperature 0.6, top_p 0.95, max_new_tokens 131072 (preserve_thinking=false).",
+    "think_max_new": 65536,
+    "think_max_len": 131072
+  },
+  "memory": {
+    "kv_bytes_per_token": "num_hidden_layers * get('num_loops', 1) * 2 * num_key_value_heads * head_dim * 2",
+    "kv_bytes_per_token_check": {
+      "bytes": 180224,
+      "source": "Nanbeige4.3-3B (22 physical layers x 2 loops = 44 KV caches x 2 x 8 KV heads x 128 head_dim x 2 B = 180,224 B/tok BF16 KV)."
+    },
+    "host_side": {
+      "contains": [],
+      "prefixes": []
+    },
+    "embedding_on_card": "int8row",
+    "kv_replicated": false,
+    "state_gib_per_seq": 0.0,
+    "applications": [
+      {
+        "layers": [
+          0,
+          21
+        ],
+        "count": 2
+      }
+    ]
+  },
+  "verified": false,
+  "tp_sharding": {
+    "col_sharded": [],
+    "row_sharded": [],
+    "replicated": []
+  }
+}

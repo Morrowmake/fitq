@@ -587,6 +587,12 @@ def kind_defaults(a, st, argv) -> None:
     if kind == "dense":
         if os.environ.get("FITQ_UPSTREAM", "1").strip().lower() in ("0", "false", "no", "off"):
             return
+        model_path = getattr(a, "model", None)
+        if model_path is not None:
+            from fitq.budget.fisher_stage import is_looped_architecture
+
+            if is_looped_architecture(None, st=st, model_dir=model_path):
+                return
     for k, v in KIND_DEFAULTS[kind].items():
         if k in st.recipe:
             continue

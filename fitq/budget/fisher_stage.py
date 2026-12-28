@@ -75,7 +75,7 @@ def is_looped_architecture(
                 pass_vals = [
                     int(d[k])
                     for d in scopes
-                    for k in ("num_loop_passes", "loop_num_passes", "num_passes", "loop_count", "loop_repeat")
+                    for k in ("num_loop_passes", "loop_num_passes", "num_passes", "num_loops", "loop_count", "loop_repeat")
                     if k in d and d[k] is not None and not isinstance(d[k], bool)
                 ]
                 if any(v > 1 for v in pass_vals):
