@@ -250,6 +250,7 @@ def score_module_fisher_1bwd(
 
 
 # ---------------------------------------------------------------------------------------------------- layer-streamed production runner
+from fitq.convert import dead_neurons
 from fitq.budget.sens_fast import (
     _det_scatter_add_1d_f64,
     _det_scatter_add_2d_f64,
@@ -762,6 +763,7 @@ def run_fisher_sensitivity(
         {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")} if is_moe else {}
     )
     has_routed_energy = False
+    dead = dead_neurons.Report(lambda m: print(f"[fitq fisher_sens] {m}", flush=True))
 
     eff_exp_accum = expert_accum_mode
     if eff_exp_accum == "auto":
@@ -1135,6 +1137,7 @@ def run_fisher_sensitivity(
                             _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
                         from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
                         ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe)
+                        dead.layer(f"layer {l_i}", ex_mod)
                         stream_ex_layer = bool(stream_ex_standins and has_fused_ex)
                         defer_ex_std = bool(shared_expert_store is None and huge_layer_vram and not stream_ex_layer)
                         spec_w_by_pid, params_by_uid, unit_by_uid = _build_layer_standin_deltas(

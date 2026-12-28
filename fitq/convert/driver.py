@@ -231,6 +231,7 @@ def main(argv=None):
     apply_model_recipe(a, st, argv)
     kind_defaults(a, st, argv)
     from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
+    from fitq.convert import dead_neurons
     from fitq.convert.capture import (ExpertRecorder, HessianHooks, UpstreamTap, _mm32, accumulate_loop_etap,
                           cover_summary, drop_spill, format_coverage_warning, load_calls, merge_results, spill_dir)
     from fitq.format.codes import CodeChoice, default_code, resolve_effort
@@ -562,6 +563,7 @@ def main(argv=None):
         state.setdefault("layers", {})
         state.setdefault("head_done", False)
         log(f"resuming at layer {state['next']} (phase {state['phase']})")
+    dead = dead_neurons.Report(log, work, resumed=resumed)
     from fitq.convert.runtime import carry
     from fitq.convert.runtime.sidecar import open_carry_streams, select_carry_storage
     sidecar_mode = select_carry_storage(
@@ -1298,6 +1300,7 @@ def main(argv=None):
         for l in todo:   # the coverage record of each layer, as its forward left it
             if man["layers"][f"L{l:03d}"].get("coverage") is not None:
                 state["coverage"][str(l)] = man["layers"][f"L{l:03d}"]["coverage"]
+            dead.restore(f"layer {l}", man["layers"][f"L{l:03d}"])
         pending = [l for l in todo if not _layer_done(l)]
         state["next"] = last_app + 1
         state["phase"] = RunPhase.DRAIN_PENDING.value
@@ -1585,6 +1588,8 @@ def main(argv=None):
             else:
                 _committer.flush()
             ex = arch.experts(layer) if layer is not None else None
+            if l in todo:   # only the layers this run converts
+                dead.layer(f"layer {l}", ex)
             # a layer outside --layers is only forwarded (its output feeds the next layer): no input statistics and no
             # host copies of its experts' inputs, only their routing (the coverage record); the same hidden states
             # --capture-shards K > 1: the slices' processes make their own hooks and recorders (sharded_capture)
@@ -1744,6 +1749,7 @@ def main(argv=None):
             if l in todo and a.record_to:   # recorded, nothing rounded: the manifest names the layer last
                 record_layer(capd, rec_inputs, converter_version(), f"L{l:03d}", dict(
                     coverage=state["coverage"].get(str(l)), calls=len(recd.calls) if recd is not None else 0,
+                    dead_neurons=dead.seen.get(f"layer {l}"),
                     calls_bytes=sum(s["bytes"] for s in recd.calls.shards) if recd is not None else 0,
                     **({"capture_shards": a.capture_shards} if shards else {}),   # fitq.convert.runtime.capshard (K > 1 only)
                     package=package_hashes(), time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
@@ -1899,6 +1905,7 @@ def main(argv=None):
         ctx_m = _mtp_ctx(ctx, mtp_choice, a, force_onesided=_fh_no_mtp)
         m = arch.build_mtp()
         exm = arch.experts(arch.mtp_layer(m))
+        dead.layer("MTP", exm)
         ml, kp = arch.mtp_records   # record layer field (-1 for 'mtp.' names) and the module prefix of its layer
         hooks = HessianHooks(m)
         recd = (ExpertRecorder(exm, spill=spill_dir(tdir / "capture", "MTP") if a.capture_spill else None,
