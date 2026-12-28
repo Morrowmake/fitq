@@ -157,7 +157,7 @@ def mxfp8_values(fp8: np.ndarray, scale: np.ndarray, elem: str) -> np.ndarray:
     N, K = fp8.shape
     v = ELEM[elem][fp8].reshape(N, -1, 32)
     with np.errstate(over="ignore", invalid="ignore"):
-        v = v * E8M0[scale][:, :, None]
+        v *= E8M0[scale][:, :, None]
     return v.reshape(N, K)
 
 
@@ -424,9 +424,7 @@ class BlockSource:
             return data[list(self.scale_rows)]
         return data
 
-    def raw_bytes(self, e: int | None = None, rows=None) -> tuple[np.ndarray, np.ndarray, float | None]:
-        """(element bytes [n, K/2 or K], scale bytes [n, K/16 or K/32], tensor_scale or None) of expert e (None for a
-        2-D weight), rows = row indices in the order wanted (None = all), as host copies of the shipped bytes"""
+    def _raw_arrays(self, e: int | None, rows) -> tuple[np.ndarray, np.ndarray, float | None]:
         if (e is None) != (self.experts is None):
             raise BlockFPError(f"{self.name}: expert index {e!r} for shape {self.shape}")
         sk = self.scale_name or (self.name + "_scale")
@@ -454,7 +452,13 @@ class BlockSource:
                 if self.kind not in ("fp8_f32", "fp8_e8m0_2d") or (s.ndim >= 1 and s.shape[0] == self.shape[-2]):
                     s = s[rows]
         ts = None if self.kind in ("mxfp8", "mxfp4", "fp8_f32", "fp8_e8m0_2d") else self.scales[0 if e is None else e]
-        return np.array(d, order="C"), np.array(s, order="C"), ts   # copies (never views of the map)
+        return d, s, ts
+
+    def raw_bytes(self, e: int | None = None, rows=None) -> tuple[np.ndarray, np.ndarray, float | None]:
+        """(element bytes [n, K/2 or K], scale bytes [n, K/16 or K/32], tensor_scale or None) of expert e (None for a
+        2-D weight), rows = row indices in the order wanted (None = all), as host copies of the shipped bytes"""
+        d, s, ts = self._raw_arrays(e, rows)
+        return np.array(d, order="C"), np.array(s, order="C"), ts
 
     def values(self, e: int | None = None, rows=None) -> np.ndarray:
         """fp32 values (the official loader's numbers bit for bit) of expert e / the 2-D weight, rows as raw_bytes"""
@@ -577,6 +581,11 @@ class BlockSource:
             if rows is not None:
                 return v[rows] if isinstance(rows, slice) else v[np.asarray(rows, dtype=np.int64)]
             return v
+        if self.kind == "mxfp8":
+            # The LUT gather owns its output, so the input maps only need
+            # to live through the synchronous decode.
+            d, s, _ = self._raw_arrays(e, rows)
+            return mxfp8_values(d, s, self.elem)
         d, s, ts = self.raw_bytes(e, rows)
         return values(self.kind, d, s, ts, self.elem, block_size=self.block_size)
 

@@ -10,6 +10,35 @@ import torch
 from fitq.format import blockfp
 
 
+@pytest.mark.parametrize("elem", ["E4M3", "E5M2"])
+def test_mxfp8_memmap_decode_preserves_bits_and_raw_copy_contract(tmp_path, elem):
+    rng = np.random.default_rng(745)
+    data = rng.integers(0, 256, size=(2, 16, 64), dtype=np.uint8)
+    scales = rng.integers(0, 256, size=(2, 16, 2), dtype=np.uint8)
+    data[1, 0, :2] = [0, 128]
+    scales[1, 0, 0] = 127
+    path = tmp_path / "mx-weights.bin"
+    path.write_bytes(data.tobytes() + scales.tobytes())
+    header = dict(file=str(path), base=0, dtype="U8")
+    source = blockfp.BlockSource(
+        "weight", "mxfp8", elem, data.shape,
+        {
+            "weight": dict(header, shape=data.shape, data_offsets=(0, data.nbytes)),
+            "weight_scale": dict(header, shape=scales.shape, data_offsets=(data.nbytes, data.nbytes + scales.nbytes)),
+        },
+    )
+    with np.errstate(over="ignore", invalid="ignore"):
+        expected = (blockfp.ELEM[elem][data[1]].reshape(16, 2, 32) * blockfp.E8M0[scales[1]][..., None])
+        expected = expected.reshape(16, 64).view(np.uint32)
+    for rows in (slice(None), slice(1, None, 2), [3, 0, 3]):
+        actual = source.values(1, rows)
+        assert np.array_equal(actual.view(np.uint32), expected[rows])
+    raw, raw_scales, _ = source.raw_bytes(1)
+    raw.fill(0)
+    raw_scales.fill(0)
+    assert np.array_equal(source.values(1).view(np.uint32), expected)
+
+
 def test_blockfp_registry_builtin_formats_and_planted_faults():
     """All 5 built-in source formats decode accurately and fail loudly on NaN scale bytes."""
     for name in ("nvfp4", "mxfp8", "mxfp4", "fp8_f32", "fp8_e8m0_2d"):
