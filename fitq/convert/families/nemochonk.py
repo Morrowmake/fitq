@@ -9,6 +9,7 @@ passes the streams through. A dense feed-forward has its own index.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from fitq.convert.families import (
     FamilyAdapter, RMSNormFP32, apply_checkpoint_transforms, fill_module, read_layer_tensors, register_family,
     register_router, topk_lowest,
 )
+from fitq.convert.runtime.bf16_table import Bf16Table
 from fitq.convert.runtime.gdn_fast import fast_causal_conv1d_fn, make_fast_chunk_gdn
 
 _MIXERS = {"M": "linear_attention", "*": "indexed_attention"}
@@ -105,6 +107,14 @@ def _clamped(x, clamp):
     return clamp * torch.tanh(x.float() / clamp)
 
 
+def _routed_gate(h, clamp):
+    # The routed activation rounds the clamp before squaring. The shared one does not.
+    return _clamped(h, clamp).to(h.dtype).float().relu().square().to(h.dtype)
+
+
+_ROUTED_GATES: dict[float, Bf16Table] = {}   # by clamp: BF16 activations on a GPU are one table lookup
+
+
 class _Weight(nn.Module):
     def __init__(self, *shape):
         super().__init__()
@@ -133,8 +143,11 @@ class _Experts(nn.Module):
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, d, i))
 
     def _apply_gate(self, h):
-        # The routed activation rounds the clamp before squaring. The shared one does not.
-        return _clamped(h, self.clamp).to(h.dtype).float().relu().square().to(h.dtype)
+        clamp = float(self.clamp)
+        gate = _ROUTED_GATES.get(clamp)
+        if gate is None:
+            gate = _ROUTED_GATES[clamp] = Bf16Table(functools.partial(_routed_gate, clamp=clamp))
+        return gate(h)
 
 
 class _Reader(nn.Module):
