@@ -910,11 +910,12 @@ def verify_target(
         sample = ", ".join(zero_scales[:5])
         errors.append(f"zero or subnormal row scales in {len(zero_scales)} tensor(s): {sample}")
 
-    # 3. Drafter target metadata check & model folder completeness (checked BEFORE writing sidecar!)
+    # 3. Drafter target & hot_vocab metadata checks and model folder completeness (checked BEFORE writing sidecar!)
     is_drafter = bool(meta.get("drafter"))
     if is_drafter:
         dmeta = meta.get("drafter")
-        dtgt = dmeta.get("target") if isinstance(dmeta, dict) else None
+        dmeta_obj = dmeta if isinstance(dmeta, dict) else {}
+        dtgt = dmeta_obj.get("target")
         if not isinstance(dtgt, dict):
             errors.append("meta.drafter.target: missing or not an object")
         else:
@@ -928,6 +929,102 @@ def verify_target(
                 wsha = dtgt["weights_sha256"]
                 if not isinstance(wsha, str) or not hx._HEX64_RE.match(wsha):
                     errors.append("meta.drafter.target.weights_sha256: not 64 lowercase hex digits")
+
+        hv_present_in_meta = "hot_vocab" in dmeta_obj
+        hv_meta = dmeta_obj.get("hot_vocab")
+        hv_rec = tensors.get("hot_vocab")
+        if hv_rec is not None or hv_present_in_meta:
+            hv_k: int | None = None
+            if hv_rec is None:
+                errors.append("meta.drafter.hot_vocab: metadata is present but tensor 'hot_vocab' is missing")
+            else:
+                if hv_rec.get("kind") != "exact":
+                    errors.append(f"hot_vocab: kind must be 'exact', got {hv_rec.get('kind')!r}")
+                if hv_rec.get("dtype") != "U32":
+                    errors.append(f"hot_vocab: dtype must be 'U32', got {hv_rec.get('dtype')!r}")
+                hv_sh = hv_rec.get("shape")
+                if (
+                    not isinstance(hv_sh, list)
+                    or len(hv_sh) != 1
+                    or not isinstance(hv_sh[0], int)
+                    or isinstance(hv_sh[0], bool)
+                ):
+                    errors.append(f"hot_vocab: shape must be 1-D [K], got {hv_sh!r}")
+                else:
+                    hv_k = int(hv_sh[0])
+                    if hv_k <= 0 or (hv_k % 128) != 0:
+                        errors.append(f"hot_vocab: count K={hv_k} must be > 0 and divisible by 128")
+
+            hv_want_sha: str | None = None
+            if not hv_present_in_meta:
+                errors.append("hot_vocab: tensor is present but meta.drafter.hot_vocab is missing")
+            elif not isinstance(hv_meta, dict):
+                errors.append("meta.drafter.hot_vocab: must be an object")
+            else:
+                if "tensor" in hv_meta and hv_meta["tensor"] != "hot_vocab":
+                    errors.append(f"meta.drafter.hot_vocab.tensor: expected 'hot_vocab', got {hv_meta['tensor']!r}")
+                hv_m_count = hv_meta.get("count")
+                if not isinstance(hv_m_count, int) or isinstance(hv_m_count, bool) or hv_m_count <= 0:
+                    errors.append(f"meta.drafter.hot_vocab.count: expected positive int, got {hv_m_count!r}")
+                elif hv_k is not None and hv_m_count != hv_k:
+                    errors.append(f"meta.drafter.hot_vocab.count: {hv_m_count} != tensor shape [{hv_k}]")
+                if "sha256" in hv_meta:
+                    raw_hv_sha = hv_meta["sha256"]
+                    if not isinstance(raw_hv_sha, str) or not hx._HEX64_RE.match(raw_hv_sha):
+                        errors.append("meta.drafter.hot_vocab.sha256: not 64 lowercase hex digits")
+                    else:
+                        hv_want_sha = raw_hv_sha
+
+            if (
+                hv_rec is not None
+                and hv_rec.get("kind") == "exact"
+                and hv_rec.get("dtype") == "U32"
+                and hv_k is not None
+                and hv_k > 0
+            ):
+                si_hv = hv_rec.get("shard")
+                if isinstance(si_hv, int) and 0 <= si_hv < len(shard_paths):
+                    st_hdr_hv = shard_st_headers[si_hv]
+                    st_name_hv = (hv_rec.get("parts") or {}).get("data")
+                    sp_hv = shard_paths[si_hv]
+                    if st_hdr_hv is not None and isinstance(st_name_hv, str) and st_name_hv in st_hdr_hv and sp_hv.is_file():
+                        s0_hv, s1_hv = int(st_hdr_hv[st_name_hv]["data_offsets"][0]), int(st_hdr_hv[st_name_hv]["data_offsets"][1])
+                        want_hv_bytes = hv_k * 4
+                        if (s1_hv - s0_hv) != want_hv_bytes:
+                            errors.append(f"hot_vocab: payload byte length {s1_hv - s0_hv} != expected {want_hv_bytes}")
+                        else:
+                            with open(sp_hv, "rb") as hv_fh:
+                                hv_fh.seek(int(shard_data_offsets[si_hv]) + s0_hv)
+                                hv_raw = hv_fh.read(want_hv_bytes)
+                            if len(hv_raw) != want_hv_bytes:
+                                errors.append(f"hot_vocab: truncated payload ({len(hv_raw)} B != {want_hv_bytes} B)")
+                            else:
+                                if hv_want_sha is not None:
+                                    got_hv_sha = hashlib.sha256(hv_raw).hexdigest()
+                                    if got_hv_sha != hv_want_sha:
+                                        errors.append(
+                                            f"meta.drafter.hot_vocab.sha256 mismatch "
+                                            f"(computed {got_hv_sha[:16]} != metadata {hv_want_sha[:16]})"
+                                        )
+                                hv_ids = np.frombuffer(hv_raw, dtype="<u4")
+                                uniq_cnt = int(np.unique(hv_ids).size)
+                                if uniq_cnt != hv_k:
+                                    errors.append(
+                                        f"hot_vocab: IDs must be unique ({hv_k - uniq_cnt} duplicate(s) in {hv_k} entries)"
+                                    )
+                                src_obj = dmeta_obj.get("source") if isinstance(dmeta_obj.get("source"), dict) else {}
+                                src_cfg = src_obj.get("config") if isinstance(src_obj.get("config"), dict) else {}
+                                hv_vocab_sz = src_cfg.get("vocab_size")
+                                if hv_vocab_sz is None and isinstance(src_cfg.get("text_config"), dict):
+                                    hv_vocab_sz = src_cfg["text_config"].get("vocab_size")
+                                if isinstance(hv_vocab_sz, int) and not isinstance(hv_vocab_sz, bool) and hv_vocab_sz > 0:
+                                    max_id = int(hv_ids.max())
+                                    if max_id >= hv_vocab_sz:
+                                        errors.append(
+                                            f"hot_vocab: token ID {max_id} >= meta.drafter.source.config.vocab_size {hv_vocab_sz}"
+                                        )
+        elif dmeta_obj.get("codebooks_sliced_to_hot_vocab"):
+            errors.append("meta.drafter.codebooks_sliced_to_hot_vocab is true but hot_vocab is missing")
 
     folder_checks: dict[str, str] = {}
     is_synthetic_weights_only = (

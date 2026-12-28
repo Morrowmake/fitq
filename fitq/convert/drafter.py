@@ -19,6 +19,11 @@ Rounding (H = I, no input statistics):
 - Optional ``--hot-vocab FILE.bin`` (``uint32[K]``, K > 0 and K % 128 == 0, unique token ids):
   embeds the hot vocabulary table as an exact U32 record ``hot_vocab`` (role ``drafter``) and
   records ``meta.drafter.hot_vocab``.
+- Optional ``--codebook-kind int8row``: stores matching 2-D codebook / embedding tables per row
+  in FITQ 2.0 ``int8row`` format (default ``exact``).
+- Optional ``--slice-codebooks-to-hot-vocab`` (with ``--hot-vocab``): row-slices matching 2-D
+  ``[V, D]`` codebook tensors where ``V == target_vocab_size`` down to ``[K_hot, D]`` indexed by
+  ``hot_vocab``, recording ``meta.drafter.codebooks_sliced_to_hot_vocab = true``.
 """
 from __future__ import annotations
 
@@ -35,6 +40,9 @@ if TYPE_CHECKING:
     import torch
 
 LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|dense)\.weight$"
+CODEBOOK_RE = r"(^|\.)([a-z0-9_]*codebook[a-z0-9_]*|[a-z0-9_]*embeddings?|embed_tokens)(\.weight)?$"
+SLICE_CODEBOOK_RE = r"(^|\.)[a-z0-9_]*codebook[a-z0-9_]*(\.weight)?$"
+CODEBOOK_KINDS = ("exact", "int8row")
 PACKED_KINDS = ("fq4", "fq5", "fq6")
 KINDS = ("exact", "int8", "plain8") + PACKED_KINDS
 FORMATS = ("2.0", "2.0-dev")
@@ -406,6 +414,26 @@ def source_record(model: Path, ck, prefix: str) -> dict:
     )
 
 
+def _target_vocab_size(target) -> int | None:
+    _, thdr, _ = _target_header(target)
+    tensors_map = thdr.get("tensors") or {}
+    if not isinstance(tensors_map, dict):
+        return None
+    emb_vocab = None
+    for tname, tinfo in tensors_map.items():
+        if not isinstance(tinfo, dict):
+            continue
+        sh = tinfo.get("shape")
+        if not (isinstance(sh, list) and sh):
+            continue
+        role = tinfo.get("role")
+        if role == "head" or str(tname).endswith("lm_head.weight"):
+            return int(sh[0])
+        if emb_vocab is None and (role == "embedding" or str(tname).endswith("embed_tokens.weight")):
+            emb_vocab = int(sh[0])
+    return emb_vocab
+
+
 def convert(
     model,
     target,
@@ -423,6 +451,8 @@ def convert(
     hot_vocab: str | Path | None = None,
     pin_target_weights: bool = False,
     starts: int | None = None,
+    codebook_kind: str = "exact",
+    slice_codebooks_to_hot_vocab: bool = False,
 ) -> dict:
     """Write a FITQ 2.0 drafter folder ``out``; returns ``hxfile`` result dict."""
     import torch
@@ -433,6 +463,7 @@ def convert(
     from fitq.format.codes import CodeChoice, code_set, set_snapshot
     from fitq.format.hadamard import Rotations
     from fitq.format.records import ExactTensor
+    from fitq.format.tables import int8_rows
 
     if fmt == "2.0-dev":
         fmt = "2.0"
@@ -443,6 +474,10 @@ def convert(
             f"--linear {linear}: expected one of exact / int8 / fq6 / fq5 / fq4 "
             f"(other packed codes need input statistics from target taps)"
         )
+    if codebook_kind not in CODEBOOK_KINDS:
+        raise SystemExit(f"--codebook-kind {codebook_kind}: expected one of {' / '.join(CODEBOOK_KINDS)}")
+    if slice_codebooks_to_hot_vocab and hot_vocab is None:
+        raise SystemExit("--slice-codebooks-to-hot-vocab requires --hot-vocab")
     if linear == "int8":
         linear = "plain8"
     fp32_scales = True
@@ -489,36 +524,29 @@ def convert(
         ident = target_identity(target, pin_target_weights=pin_target_weights)
         ck = Checkpoint(model)
         src_rec = source_record(model, ck, prefix)
-        hv_rec, hv_meta = None, None
+        hv_rec, hv_meta, hv_idx = None, None, None
+        slice_vocab_sz = None
         if hot_vocab is not None:
             cfg_doc = src_rec.get("config") or {}
-            vocab_sz = cfg_doc.get("vocab_size")
-            if vocab_sz is None and isinstance(cfg_doc.get("text_config"), dict):
-                vocab_sz = cfg_doc["text_config"].get("vocab_size")
-            if vocab_sz is None:
-                _, thdr, _ = _target_header(target)
-                tensors_map = thdr.get("tensors") or {}
-                if isinstance(tensors_map, dict):
-                    emb_vocab = None
-                    for tname, tinfo in tensors_map.items():
-                        if not isinstance(tinfo, dict):
-                            continue
-                        sh = tinfo.get("shape")
-                        if not (isinstance(sh, list) and sh):
-                            continue
-                        role = tinfo.get("role")
-                        if role == "head" or str(tname).endswith("lm_head.weight"):
-                            vocab_sz = int(sh[0])
-                            break
-                        if emb_vocab is None and (role == "embedding" or str(tname).endswith("embed_tokens.weight")):
-                            emb_vocab = int(sh[0])
-                    if vocab_sz is None:
-                        vocab_sz = emb_vocab
+            cfg_vocab_sz = cfg_doc.get("vocab_size")
+            if cfg_vocab_sz is None and isinstance(cfg_doc.get("text_config"), dict):
+                cfg_vocab_sz = cfg_doc["text_config"].get("vocab_size")
+            tgt_vocab_sz = _target_vocab_size(target) if (cfg_vocab_sz is None or slice_codebooks_to_hot_vocab) else None
+            vocab_sz = cfg_vocab_sz if cfg_vocab_sz is not None else tgt_vocab_sz
             hv_rec, hv_meta = load_hot_vocab(hot_vocab, int(vocab_sz) if vocab_sz is not None else None)
+            if slice_codebooks_to_hot_vocab:
+                slice_vocab_sz = int(tgt_vocab_sz if tgt_vocab_sz is not None else cfg_vocab_sz) if (tgt_vocab_sz is not None or cfg_vocab_sz is not None) else None
+                if slice_vocab_sz is None:
+                    raise SystemExit(
+                        "--slice-codebooks-to-hot-vocab: unable to determine target vocab_size from target or source config"
+                    )
+                hv_idx = hv_rec.tensor.to(torch.int64)
         names = sorted(k for k in ck.map if k.startswith(prefix))
         if not names:
             raise SystemExit(f"{model}: no tensor under prefix {prefix!r}")
         rx = re.compile(linear_re)
+        cb_rx = re.compile(CODEBOOK_RE)
+        slice_cb_rx = re.compile(SLICE_CODEBOOK_RE)
         if prefix:
             layer_prefix = prefix + "layers."
             emb_name = prefix + "embed_tokens.weight"
@@ -547,10 +575,11 @@ def convert(
             eff_rot_in_max = validate_rot_in_max(rot_in_max)
         rots = Rotations(seed, dev, eff_rot_in_max, None)
         choice = CodeChoice(linear, effort=effort, snapshot=fmt, starts=starts) if linear in PACKED_KINDS else None
-        recs, nlin = [], 0
+        recs, nlin, ncb, ncb_sliced = [], 0, 0, 0
         for k in names:
             t = ck.get(k)
-            if linear != "exact" and t.dim() == 2 and rx.search(k[len(prefix):]):
+            rel_k = k[len(prefix):]
+            if linear != "exact" and t.dim() == 2 and rx.search(rel_k):
                 rec, sv = rounded(
                     k, t.float(), linear, rots, file_names.layer_of(k), choice=choice, fp32_scales=fp32_scales,
                     orig_tensor=t,
@@ -560,10 +589,29 @@ def convert(
                     recs.append(sv)
                 nlin += 1
             else:
-                recs.append(ExactTensor(name=k, tensor=t, role=ROLE))
+                if (
+                    slice_codebooks_to_hot_vocab
+                    and hv_idx is not None
+                    and slice_vocab_sz is not None
+                    and t.dim() == 2
+                    and int(t.shape[0]) == slice_vocab_sz
+                    and slice_cb_rx.search(rel_k)
+                ):
+                    t = t.index_select(0, hv_idx)
+                    ncb_sliced += 1
+                if codebook_kind == "int8row" and t.dim() == 2 and cb_rx.search(rel_k):
+                    cb_rec, _ = int8_rows(k, t, role=ROLE, need_recon=False)
+                    recs.append(cb_rec)
+                    ncb += 1
+                else:
+                    recs.append(ExactTensor(name=k, tensor=t, role=ROLE))
         if linear != "exact" and not nlin:
             raise SystemExit(
                 f"--linear-re {linear_re!r} matches no 2-D tensor under {prefix!r}: nothing would be rounded"
+            )
+        if slice_codebooks_to_hot_vocab and not ncb_sliced:
+            raise SystemExit(
+                f"--slice-codebooks-to-hot-vocab: no 2-D codebook tensor matched shape[0] == {slice_vocab_sz}"
             )
         if hv_rec is not None:
             recs.append(hv_rec)
@@ -574,6 +622,10 @@ def convert(
                 drafter_meta["starts"] = int(starts)
         if hv_meta is not None:
             drafter_meta["hot_vocab"] = hv_meta
+        if codebook_kind != "exact":
+            drafter_meta["codebook_kind"] = codebook_kind
+        if slice_codebooks_to_hot_vocab:
+            drafter_meta["codebooks_sliced_to_hot_vocab"] = True
         meta = dict(
             converter=converter or converter_version(),
             partial=None,
@@ -594,11 +646,13 @@ def convert(
                 for chunk in iter(lambda: fh.read(1 << 22), b""):
                     h.update(chunk)
             atomic_write_text(out.with_name(out.name + ".sha256"), f"{h.hexdigest()}  {out.name}\n")
+        cb_note = f", {ncb} {codebook_kind} codebook(s)" if ncb else ""
+        sl_note = f", {ncb_sliced} sliced" if ncb_sliced else ""
         hv_note = f", hot_vocab={hv_meta['count']}" if hv_meta is not None else ""
         tgt_meta = meta["drafter"]["target"]
         pin_note = f" weights_sha256={tgt_meta['weights_sha256'][:16]}" if "weights_sha256" in tgt_meta else " (generic)"
         log(
-            f"drafter: {len(names)} tensors ({nlin} {linear}, {len(names) - nlin} exact{hv_note}) -> {out} "
+            f"drafter: {len(names)} tensors ({nlin} {linear}, {len(names) - nlin - ncb} exact{cb_note}{sl_note}{hv_note}) -> {out} "
             f"({res['file_bytes']} bytes), for target {tgt_meta['model_type']} "
             f"config_sha256={tgt_meta['config_sha256'][:16]}{pin_note}"
         )
@@ -645,6 +699,17 @@ def parser() -> argparse.ArgumentParser:
         help="Linear weight storage: int8 (default, unrotated plain8) | exact | fq6 | fq5 | fq4",
     )
     g_core.add_argument("--hot-vocab", default=None, help="Optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
+    g_core.add_argument(
+        "--codebook-kind",
+        default="exact",
+        choices=CODEBOOK_KINDS,
+        help="Storage for matching 2-D codebook / embedding tables: exact (default) | int8row",
+    )
+    g_core.add_argument(
+        "--slice-codebooks-to-hot-vocab",
+        action="store_true",
+        help="Row-slice matching 2-D [V, D] codebooks (V == target_vocab_size) down to [K_hot, D] using --hot-vocab",
+    )
 
     g_adv = ap.add_argument_group("Advanced")
     g_adv.add_argument("--effort", default=None, help="Code effort for packed drafters (e.g. 1x, 2x, keep1024)")
@@ -675,7 +740,8 @@ def main(argv=None) -> int:
         convert(
             a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, "2.0",
             effort=a.effort, device=a.device, hot_vocab=a.hot_vocab, pin_target_weights=a.pin_target_weights,
-            starts=a.starts,
+            starts=a.starts, codebook_kind=a.codebook_kind,
+            slice_codebooks_to_hot_vocab=a.slice_codebooks_to_hot_vocab,
         )
     except (FileNotFoundError, ValueError, re.error, HxFormatError, BlockFPError, OSError) as exc:
         print(f"fitq drafter: {exc}", file=sys.stderr)
