@@ -336,6 +336,15 @@ def _run_batched_layer(
     return out
 
 
+def _finite_logits(logits: torch.Tensor, dim: int | None = None) -> torch.Tensor:
+    # CPU aminmax propagates NaNs and checks both infinities without a full-size mask.
+    if (logits.device.type == "cpu" and logits.is_contiguous() and logits.numel() >= 16384
+            and logits.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)):
+        low, high = torch.aminmax(logits.detach(), dim=dim)
+        return torch.isfinite(low) & torch.isfinite(high)
+    return torch.isfinite(logits).all(dim=dim)
+
+
 def _compute_logit_tensors(
     orig_logits: torch.Tensor,
     quant_logits: torch.Tensor,
@@ -365,10 +374,10 @@ def _compute_logit_tensors(
             raise EvalError(f"Mask length {m_dev.shape[0]} != logit rows {orig_logits.shape[0]}")
 
     if m_dev is not None:
-        fin_row = torch.isfinite(orig_logits).all(dim=-1) & torch.isfinite(quant_logits).all(dim=-1)
+        fin_row = _finite_logits(orig_logits, dim=-1) & _finite_logits(quant_logits, dim=-1)
         fin_ok = torch.where(m_dev, fin_row, torch.ones_like(fin_row)).all()
     else:
-        fin_ok = torch.isfinite(orig_logits).all() & torch.isfinite(quant_logits).all()
+        fin_ok = _finite_logits(orig_logits) & _finite_logits(quant_logits)
     log_p = F.log_softmax(orig_logits.float(), dim=-1)
     log_q = F.log_softmax(quant_logits.float(), dim=-1)
     p = log_p.exp()
@@ -446,9 +455,9 @@ def compute_logit_metrics(
         raise EvalError(f"Logit shape mismatch: orig {tuple(orig_logits.shape)} != quant {tuple(quant_logits.shape)}")
     if orig_logits.dim() != 2 or orig_logits.shape[0] == 0:
         raise EvalError(f"Expected non-empty 2D logits [T, V], got {tuple(orig_logits.shape)}")
-    if not bool(torch.isfinite(orig_logits).all()):
+    if not bool(_finite_logits(orig_logits)):
         raise EvalError("Non-finite (NaN/Inf) logits produced by original model")
-    if not bool(torch.isfinite(quant_logits).all()):
+    if not bool(_finite_logits(quant_logits)):
         raise EvalError("Non-finite (NaN/Inf) logits produced by quantized model")
 
     kl_t, rkl_t, t1_t, t5_t, hcm_t, hcf_t, no_t, nq_t, ok = _compute_logit_tensors(

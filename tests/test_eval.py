@@ -56,6 +56,31 @@ def test_compute_logit_metrics_identity_perturbation_and_faults():
         compute_logit_metrics(orig, orig[:, :64], targets)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_cpu_logit_finiteness_keeps_masked_faults_local(dtype):
+    from fitq.eval import _compute_logit_tensors, _finite_logits
+
+    logits = torch.linspace(-5, 5, 4 * 4096, dtype=dtype).reshape(4, 4096)
+    faulty = logits.clone()
+    faulty[0, 123] = float("nan")
+    faulty[1, 456] = float("inf")
+    faulty[2, 789] = -float("inf")
+    for row in range(3):
+        single_fault = logits.clone()
+        single_fault[row] = faulty[row]
+        assert not _finite_logits(single_fault).item()
+    for view in (logits, faulty, faulty.T, faulty[:2]):
+        assert torch.equal(_finite_logits(view), torch.isfinite(view).all())
+        assert torch.equal(_finite_logits(view, dim=-1), torch.isfinite(view).all(dim=-1))
+
+    targets = torch.arange(logits.shape[0])
+    valid = torch.tensor([False, False, False, True])
+    masked = _compute_logit_tensors(logits, faulty, targets, mask=valid, return_top1_prob=True)
+    expected = _compute_logit_tensors(logits, logits, targets, mask=valid, return_top1_prob=True)
+    assert all(torch.equal(actual, reference) for actual, reference in zip(masked, expected, strict=True))
+    assert not _compute_logit_tensors(logits, faulty, targets)[-1].item()
+
+
 def _write_tiny_qwen3_ckpt(model_dir: Path, *, seed: int = 42) -> tuple[dict[str, torch.Tensor], dict]:
     """Create a tiny valid Qwen3 safetensors checkpoint on disk for CPU unit testing."""
     from safetensors.torch import save_file
