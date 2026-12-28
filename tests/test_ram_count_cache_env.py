@@ -44,6 +44,9 @@ def test_gauge_wire_passes_flag(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("fitq.convert.runner._CGROUP_V2_MAX_PATH", cg / "memory.max")
     monkeypatch.setattr("fitq.convert.runner._CGROUP_V2_CUR_PATH", cg / "memory.current")
+    # The gauge also checks v1 limits and the process's cgroup ancestors.
+    monkeypatch.setattr("fitq.convert.runner._CGROUP_V1_LIM_PATH", tmp_path / "missing")
+    monkeypatch.setattr("fitq.convert.runner._PROC_CGROUP_PATH", tmp_path / "missing")
     monkeypatch.setattr("fitq.convert.runner._PROC_MEMINFO_PATH", mi)
     monkeypatch.delenv("FITQ_MAX_HOST_RAM_BYTES", raising=False)
 
