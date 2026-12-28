@@ -1149,6 +1149,42 @@ class CompactTail:
                 yield x[used], idx, weights, position[0] if position else None, mapping
 
 
+_ROUTE_CACHE_DEVICE_BYTES = 128 << 20
+
+
+def _stage_route(groups, device_bytes: int, route_bytes: int):
+    # Spill indices and weights to the host when the device cache is full.
+    if device_bytes + route_bytes <= _ROUTE_CACHE_DEVICE_BYTES:
+        return groups
+    tok, weights, counts, offsets = groups
+    return tok.cpu(), weights.cpu(), counts, offsets
+
+
+class ExpertRouteCache:
+    """Layer-local routes and replay metadata shared by expert tap chunks."""
+
+    def __init__(self):
+        self.scratch: dict = {}
+        self._routes: dict = {}
+        self._device_bytes: dict[torch.device, int] = {}
+
+    def get(self, call_idx: int):
+        return self._routes.get(call_idx)
+
+    def store_new(self, call_idx: int, groups, device: torch.device) -> None:
+        route_bytes = groups[0].nbytes + groups[1].nbytes
+        stored = _stage_route(groups, self._device_bytes.get(device, 0), route_bytes)
+        self._routes[call_idx] = stored
+        # Count the tensors on their storage device, including CPU spill.
+        storage_device = stored[0].device
+        self._device_bytes[storage_device] = self._device_bytes.get(storage_device, 0) + route_bytes
+
+    def clear(self) -> None:
+        self.scratch.clear()
+        self._routes.clear()
+        self._device_bytes.clear()
+
+
 class ExpertTap:
     """Expert Hessian ingredients over the recorded calls:
     Hall = E_t[x x^T], R_e = (1/N) sum_t g_te x x^T, Ad_e = E_t[a_e a_e^T], Rd_e = (1/N) sum_t g_te a_e a_e^T, gbar_e,
@@ -1158,7 +1194,7 @@ class ExpertTap:
     stays the routed-token count. Calls without weights take the unchanged arithmetic; a mix is refused."""
 
     def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None, device=None,
-                 route_cache: dict | None = None, ad_cap: int = 0):
+                 route_cache: ExpertRouteCache | dict | None = None, ad_cap: int = 0):
         ad_cap_i = int(ad_cap)
         if ad_cap_i < 0:
             raise ValueError(f"ExpertTap: ad_cap must be >= 0, got {ad_cap!r}")
@@ -1225,25 +1261,25 @@ class ExpertTap:
         return tok_all, w_all, counts, offs
 
     def _route_groups_cached(self, top_k_index: torch.Tensor, top_k_weights: torch.Tensor, call_idx: int | None):
-        if self._route_cache is None or call_idx is None:
+        cache = self._route_cache
+        if cache is None or call_idx is None:
             return self._route_groups(top_k_index, top_k_weights)
-        cached = self._route_cache.get(call_idx)
+        cached = cache.get(call_idx)
         if cached is not None:
             tok_all, w_all, counts, offs = cached
             if tok_all.device != self.dev:
                 tok_all = tok_all.to(self.dev, non_blocking=True)
                 w_all = w_all.to(self.dev, non_blocking=True)
             return tok_all, w_all, counts, offs
-        tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
-        # Keep routing indices on device while cache stays small (<= 128 MiB), else stage on CPU (still 0 GPU->CPU syncs on reuse).
-        cur_bytes = sum(t[0].numel() * t[0].element_size() + t[1].numel() * t[1].element_size()
-                        for t in self._route_cache.values() if isinstance(t, tuple) and t[0].device == self.dev)
-        item_bytes = tok_all.numel() * tok_all.element_size() + w_all.numel() * w_all.element_size()
-        if cur_bytes + item_bytes <= (128 << 20):
-            self._route_cache[call_idx] = (tok_all, w_all, counts, offs)
+        groups = self._route_groups(top_k_index, top_k_weights)
+        if isinstance(cache, ExpertRouteCache):
+            cache.store_new(call_idx, groups, self.dev)
         else:
-            self._route_cache[call_idx] = (tok_all.cpu(), w_all.cpu(), counts, offs)
-        return tok_all, w_all, counts, offs
+            # A caller-owned dict may have been prefilled or modified between taps.
+            cur_bytes = sum(t[0].nbytes + t[1].nbytes for t in cache.values()
+                            if isinstance(t, tuple) and t[0].device == self.dev)
+            cache[call_idx] = _stage_route(groups, cur_bytes, groups[0].nbytes + groups[1].nbytes)
+        return groups
 
     def _feed_group(self, x, tok_all, w_all, counts, offs, j0: int, j1: int, gu_src, *, pw=None, sp=None, pw_sum: float | None = None, topup_quota: int | None = None):
         """Process experts ``j0..j1`` using batched ``down_input`` and buffered FP32 Gram updates when on CUDA."""
@@ -1687,7 +1723,7 @@ def accumulate_loop_etap(
     if cur_grp:
         groups.append(cur_grp)
 
-    route_cache: dict = {}
+    route_cache = ExpertRouteCache()
     dummy_hall = torch.empty(0, device=device)
     meta = {"sig": sig, "apps": want_apps}
     _t_quota = getattr(rec_calls, "topup_quota", None)

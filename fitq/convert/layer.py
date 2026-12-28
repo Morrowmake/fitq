@@ -18,7 +18,7 @@ from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # ho
 
 from fitq.convert.runtime import prof
 from fitq.convert.expert_upload import expert_to_device
-from fitq.convert.capture import ExpertTap, cover_summary, expert_hessians, load_loop_etap_chunk, shrink_alpha
+from fitq.convert.capture import ExpertRouteCache, ExpertTap, cover_summary, expert_hessians, load_loop_etap_chunk, shrink_alpha
 from fitq.format.hadamard import RHT, Rotations, hadamard_matrix, rotate_hessian, rotate_weight, unrotate_weight
 _ORIG_UNROTATE_WEIGHT = unrotate_weight
 from fitq.convert.dense_row_shard import (
@@ -1558,7 +1558,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
     reordered = (flat_order != list(range(E))) or any(len(es) != tap_chunk for _, es, _ in tap_plans[:-1])
     queue, qi = [c0 for c0, _, _ in tap_plans], 0
     cached_hall = try_load_shared_hall(hall_path, D, torch.device(dev)) if (hall_path is not None and prior_etap is None) else None
-    route_cache: dict = {}
+    route_cache = ExpertRouteCache()
     # General N-GPU super-tap: fuse multiple tap chunks (up to VRAM & fair ceil(E / N) share) into ONE
     # ExpertTap pass and ONE cross-chunk code-grouped round_items batch, cutting redundant multi-GB SpilledCalls
     # passes and boosting CUDA trellis batch width B for any N = 1, 2, 3, 4, 6, 8 GPUs.
@@ -1702,7 +1702,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     from fitq.convert.capture import CompactTail
                     stream_src = rec_calls.tail_calls
                     if rec_calls.topup_quota is not None:
-                        stream_src = route_cache.setdefault("tail", CompactTail(rec_calls))
+                        stream_src = route_cache.scratch.setdefault("tail", CompactTail(rec_calls))
                 else:
                     if prior_etap is not None:
                         chunk_st, hall_st = load_loop_etap_chunk(
@@ -1716,10 +1716,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         tap.load_state(chunk_st, hall_state=hall_st)
                         del chunk_st, hall_st
                     stream_src = rec_calls
-                call_cache = route_cache.get("__call_cache__")
+                call_cache = route_cache.scratch.get("__call_cache__")
                 if call_cache is None:
                     call_cache = DeviceCallCache(dev, enabled=(len(tap_plans) > 1))
-                    route_cache["__call_cache__"] = call_cache
+                    route_cache.scratch["__call_cache__"] = call_cache
                 # VRAM-guarded device layer call cache (0-bit identical to calls_on; falls back seamlessly on tight VRAM)
                 _t_quota = getattr(rec_calls, "topup_quota", None)
                 _t_start = 0 if isinstance(rec_calls, PrecomputedExpertGrams) else getattr(rec_calls, "topup_start", None)
