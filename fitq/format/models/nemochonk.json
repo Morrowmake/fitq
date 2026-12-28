@@ -1,0 +1,354 @@
+{
+  "format": "fitq-model/1",
+  "name": "nemochonk",
+  "describes": "NemoChonk consolidated checkpoint (params.json converted with python -m fitq.convert.families.nemochonk). Rank-R gated delta product and indexed NoPE MQA mixers over wide residual streams, dense clamped ReLU^2 feed-forwards, latent shortcut MoE with ungated MXFP4 experts, one bundled draft block. The vision tower is retained as shipped.",
+  "match": {
+    "model_type": [
+      "nemochonk"
+    ]
+  },
+  "prefix": "",
+  "roles": [
+    {
+      "role": "embedding",
+      "match": "^tok_embeddings\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^output\\.weight$",
+      "kind": "plain8"
+    },
+    {
+      "role": "norms",
+      "match": "^norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "mixer_final",
+      "match": "^wide_residual_readout\\.read_logit$",
+      "kind": "exact"
+    },
+    {
+      "role": "linear_attn",
+      "match": "{layer}attention\\.(wq|wk|wv|wo_gate|wo)\\.weight$",
+      "kind": "packed",
+      "layer_types": [
+        "linear_attention"
+      ]
+    },
+    {
+      "role": "attn",
+      "match": "{layer}attention\\.(wq|wk|wv|wo)\\.weight$",
+      "kind": "packed",
+      "layer_types": [
+        "indexed_attention"
+      ]
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attention\\.(w_decay|w_beta|[qkv]_conv1d)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attention\\.decay\\.(A_log|dt_bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "indexer",
+      "match": "{layer}attention\\.indexer\\.(wq_b|wk)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}attention\\.indexer\\.weights_proj\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}attention\\.indexer\\.(k_norm|q_input_norm)\\.(weight|bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(attention_norm|ffn_norm|shortcut_moe_pre_norm|routed_expert_norm|attention\\.o_norm)\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}((attention|ffn)_connection\\.(reader\\.read_logit|writer\\.(write_logit|discount\\.retention_logit))|shortcut_moe_reader\\.read_logit)$",
+      "kind": "exact"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}ffn\\.ffn\\.w[12]\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}(shared_experts\\.w[12]|routed_expert_(down|up)_proj)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}experts\\.\\d+\\.w[12]\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}experts\\.\\d+\\.w[12]\\.weight_scale$",
+      "kind": "exact"
+    },
+    {
+      "role": "router",
+      "match": "{layer}(gate\\.weight|router_biases)$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp_experts",
+      "match": "^mtp_layers\\.0\\.experts\\.\\d+\\.w[12]\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "^mtp_linear\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "^mtp_layers\\.0\\.(attention\\.(wq|wk|wv|wo|indexer\\.(wq_b|wk))|shared_experts\\.w[12]|routed_expert_(down|up)_proj)\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mtp",
+      "match": "^mtp_(norm|norm_e|norm_h|layers\\.0\\.(attention_norm|ffn_norm|routed_expert_norm|gate|attention\\.indexer\\.weights_proj))\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "^mtp_layers\\.0\\.(attention\\.indexer\\.(k_norm|q_input_norm)\\.(weight|bias)|router_biases|experts\\.\\d+\\.w[12]\\.weight_scale)$",
+      "kind": "exact"
+    },
+    {
+      "role": "vision",
+      "match": "^(vision_encoder|patch_merger|pre_mm_projector_norm|vision_language_adapter)\\.",
+      "kind": "exact"
+    }
+  ],
+  "linear_roles": {
+    "attention.wo_gate": "linear_attn",
+    "attention.w_decay": "exact_misc",
+    "attention.w_beta": "exact_misc",
+    "attention.indexer.wq_b": "indexer",
+    "attention.indexer.wk": "indexer",
+    "attention.indexer.weights_proj": "exact_misc",
+    "ffn.ffn.w1": "mlp",
+    "ffn.ffn.w2": "mlp",
+    "shared_experts.w1": "shared",
+    "shared_experts.w2": "shared",
+    "routed_expert_down_proj": "shared",
+    "routed_expert_up_proj": "shared",
+    "linear": "mtp_fc"
+  },
+  "linear_roles_by_type": {
+    "linear_attention": {
+      "attention.wq": "linear_attn",
+      "attention.wk": "linear_attn",
+      "attention.wv": "linear_attn",
+      "attention.wo": "linear_attn"
+    },
+    "indexed_attention": {
+      "attention.wq": "attn",
+      "attention.wk": "attn",
+      "attention.wv": "attn",
+      "attention.wo": "attn"
+    }
+  },
+  "rounding": {
+    "onesided": [
+      "attention.indexer.wq_b",
+      "attention.indexer.wk"
+    ],
+    "shared_expert_inputs": []
+  },
+  "engine_groups": [
+    [
+      "attention.wq",
+      "attention.wk",
+      "attention.wv",
+      "attention.wo_gate"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "attention.wq": "attn_in",
+      "attention.wk": "attn_in",
+      "attention.wv": "attn_in",
+      "attention.wo_gate": "attn_in",
+      "attention.wo": "attn_out",
+      "attention.indexer.wq_b": "idx_q",
+      "attention.indexer.wk": "idx_k",
+      "ffn.ffn.w1": "mlp_in",
+      "ffn.ffn.w2": "mlp_out",
+      "shared_experts.w1": "sh_in",
+      "shared_experts.w2": "sh_out",
+      "routed_expert_down_proj": "latent_in",
+      "routed_expert_up_proj": "latent_out"
+    },
+    "group_patterns": []
+  },
+  "architecture": {
+    "code_path": "nemochonk",
+    "transformers_module": null,
+    "classes": {
+      "layer": "_Block",
+      "norm": "RMSNormFP32",
+      "rotary": null,
+      "inmemory_model": null
+    },
+    "text_config": null,
+    "layer_types": {
+      "linear_attention": null,
+      "indexed_attention": null,
+      "feed_forward": null,
+      "merged_experts": null
+    },
+    "layer_types_key": "sublayer_types",
+    "default_layer_type": "linear_attention",
+    "moe": true,
+    "experts": {
+      "module": "experts",
+      "router": "gate",
+      "gated": false,
+      "gate_grad": "module",
+      "dispatch": "f32_loop"
+    },
+    "routers": {
+      "NemoChonkRouter": "nemochonk_sigmoid_logit_bias"
+    },
+    "embedding": "tok_embeddings.weight",
+    "final_norm": "norm.weight",
+    "head": "output.weight",
+    "checkpoint_renames": {
+      "router_biases": "gate.router_biases"
+    },
+    "drafting": {
+      "prefix": "mtp_",
+      "marker": "mtp_linear.weight",
+      "layers_key": "num_nextn_predict_layers",
+      "layer_type": "indexed_attention",
+      "layers": [
+        1
+      ],
+      "kind": "nemochonk_mtp"
+    },
+    "no_grad_linears": [
+      "attention.indexer.wq_b",
+      "attention.indexer.wk",
+      "attention.indexer.weights_proj"
+    ],
+    "carry_stream": {
+      "kind": "wide_residual",
+      "hc_mult_keys": [
+        "num_residual_streams"
+      ]
+    },
+    "fp32_leaves": [
+      "router_biases"
+    ],
+    "inmemory": false
+  },
+  "tp_sharding": {
+    "col_sharded": [
+      ".wo",
+      ".w2"
+    ],
+    "row_sharded": [
+      ".wq",
+      ".wk",
+      ".wv",
+      ".wo_gate",
+      ".wq_b",
+      ".w1"
+    ],
+    "replicated": [
+      "attention.indexer.wk",
+      "attention.indexer.weights_proj",
+      "attention.w_decay",
+      "attention.w_beta",
+      "routed_expert_down_proj",
+      "routed_expert_up_proj",
+      "linear"
+    ]
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "num_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "expert_hidden_size": [
+      "expert_hidden_size"
+    ],
+    "drafting_layers": [
+      "num_nextn_predict_layers"
+    ]
+  },
+  "recipe": {
+    "rot_in_max": 1024
+  },
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": null,
+    "turn_start": null,
+    "turn_end": null,
+    "roles": {},
+    "think_start": "[THINK]",
+    "think_end": "[/THINK]",
+    "stop": [
+      "</s>"
+    ],
+    "thinking_switch": null
+  },
+  "sampling": {
+    "thinking": {
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "top_k": 0,
+      "min_p": 0.005,
+      "presence_penalty": 0.0
+    },
+    "template_kwargs": {
+      "reasoning_effort": "high"
+    },
+    "source": "mistralai/NemoChonk-Flash-422B-A24B-Preview README.md, recommended sampling and default reasoning effort"
+  },
+  "memory": {
+    "kv_bytes_per_token": "(count('indexed_attention') + num_nextn_predict_layers) * 2 * (2 * head_dim + index_head_dim)",
+    "kv_note": "BF16 key, value and index key per indexed layer and for the draft block.",
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "mtp_",
+        "vision_encoder.",
+        "patch_merger.",
+        "pre_mm_projector_norm.",
+        "vision_language_adapter."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "kv_replicated": true
+  },
+  "verified": false
+}

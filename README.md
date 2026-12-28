@@ -135,8 +135,8 @@ For full walkthroughs, hardware sizing tables, multi-machine sensitivity shardin
 ### Supported Model Architectures
 
 - **Standard Hugging Face dense & MoE models (zero config):** `llama`, `qwen2`, `qwen3`, `qwen3_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v2`/`v3`, and standard `transformers` CausalLM checkpoints (pass `--trust-remote-code` for custom Hub modeling code).
-- **30 built-in profiles & dedicated plugins (`fitq/format/models/` + `fitq/convert/families/`):**
-  - `deepseek_v41`, `deepseek_v4_pro`, `ergo`, `ernie55_flash`, `gemma`, `glm5`, `glm5_next`, `glm_loop`, `hy_v4_flash`, `hy_v4_vl`, `inkling2_loop`, `inkling2_small`, `kimi_k3`, `kolibri1`, `ling3`, `llama`, `mimo_v2`, `minimax_m3`, `mistral_large4`, `mixtral`, `muse_glimmer`, `muse_spark`, `nanbeige43_33b`, `olmoe`, `phi3`, `qwen3_5`, `qwen3_5_moe`, `qwen3_8_27b`, `qwen4_exp`, `step5`
+- **31 built-in profiles & dedicated plugins (`fitq/format/models/` + `fitq/convert/families/`):**
+  - `deepseek_v41`, `deepseek_v4_pro`, `ergo`, `ernie55_flash`, `gemma`, `glm5`, `glm5_next`, `glm_loop`, `hy_v4_flash`, `hy_v4_vl`, `inkling2_loop`, `inkling2_small`, `kimi_k3`, `kolibri1`, `ling3`, `llama`, `mimo_v2`, `minimax_m3`, `mistral_large4`, `mixtral`, `muse_glimmer`, `muse_spark`, `nanbeige43_33b`, `nemochonk`, `olmoe`, `phi3`, `qwen3_5`, `qwen3_5_moe`, `qwen3_8_27b`, `qwen4_exp`, `step5`
 - **Adding a new architecture:** 1 JSON profile (custom tensor names) or 2 files (`@register_family` / `@register_router`, zero core edits) — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
