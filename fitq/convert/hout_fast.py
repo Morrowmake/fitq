@@ -328,6 +328,18 @@ if _TRITON_OK:
         tl.store(OUT_ptr + pid_t * stride_ot + offs_d * stride_od, acc, mask=mask_d)
 
 
+_CPU_TRIU_DTYPES = (torch.float32, torch.float64, torch.float16, torch.bfloat16)
+_CPU_TRIU_MIN_DIM = 1024
+
+
+def _cpu_triu_view(t: torch.Tensor):
+    return t.view(torch.int16).numpy() if t.dtype == torch.bfloat16 else t.numpy()
+
+
+def _use_cpu_triu_view(t: torch.Tensor, n: int) -> bool:
+    return t.device.type == "cpu" and n >= _CPU_TRIU_MIN_DIM and t.dtype in _CPU_TRIU_DTYPES and not t.is_neg()
+
+
 def pack_sym_triu_fast(t: torch.Tensor) -> torch.Tensor:
     """Bit-exact upper-triangle pack ``[n, n] -> [n*(n+1)//2]`` (Triton on CUDA, vectorized/row-sliced on CPU)."""
     if t.ndim != 2 or t.shape[0] != t.shape[1]:
@@ -342,14 +354,16 @@ def pack_sym_triu_fast(t: torch.Tensor) -> torch.Tensor:
         with torch.cuda.device(tc.device):
             _pack_triu_row_kernel[(n,)](tc, out, N=n, BLOCK=blk, num_warps=4 if blk == 256 else 8)
         return out
-    if n <= 1024:
+    use_view = _use_cpu_triu_view(tc, n)
+    if n <= 1024 and not use_view:
         r, c = torch.triu_indices(n, n, device=tc.device)
         return tc[r, c].contiguous()
     out = torch.empty((n * (n + 1) // 2,), dtype=tc.dtype, device=tc.device)
+    src, dst = (_cpu_triu_view(tc), _cpu_triu_view(out)) if use_view else (tc, out)
     off = 0
     for i in range(n):
         k = n - i
-        out[off : off + k] = tc[i, i:]
+        dst[off : off + k] = src[i, i:]
         off += k
     return out
 
@@ -375,27 +389,28 @@ def unpack_sym_triu_fast(packed: torch.Tensor, n: int, *, device=None) -> torch.
         with torch.cuda.device(dst_dev):
             _unpack_triu_tile_kernel[(nt, nt)](p, out, N=ni, TILE=tile, num_warps=4)
         return out
-    if ni <= 1024:
-        out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
+    out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
+    use_view = _use_cpu_triu_view(p, ni)
+    if ni <= 1024 and not use_view:
         r, c = torch.triu_indices(ni, ni, device=dst_dev)
         out[r, c] = p
         out[c, r] = p
         return out
-    out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
+    src, dst = (_cpu_triu_view(p), _cpu_triu_view(out)) if use_view else (p, out)
     off = 0
     for i in range(ni):
         k = ni - i
-        out[i, i:] = p[off : off + k]
+        dst[i, i:] = src[off : off + k]
         off += k
-    blk = 256
+    blk = 128 if use_view else 256
     for i0 in range(0, ni, blk):
         i1 = min(ni, i0 + blk)
-        sub = out[i0:i1, i0:i1]
+        sub = dst[i0:i1, i0:i1]
         for r_i in range(1, i1 - i0):
             sub[r_i, :r_i] = sub[:r_i, r_i]
         for j0 in range(i1, ni, blk):
             j1 = min(ni, j0 + blk)
-            out[j0:j1, i0:i1] = out[i0:i1, j0:j1].T
+            dst[j0:j1, i0:i1] = dst[i0:i1, j0:j1].T
     return out
 
 
