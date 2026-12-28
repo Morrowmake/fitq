@@ -262,6 +262,17 @@ def _make_tiny_pt_hout(
     return hout_dir, originals, man
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_hout_finite_validation_rejects_non_finite_value_in_last_chunk(monkeypatch, value):
+    monkeypatch.setattr(hout_pack, "_FINITE_CHECK_CHUNK_ELEMS", 8)
+    matrix = torch.ones((5, 5), dtype=torch.float32)
+    stored, meta = pack_hout_tensor(matrix, name="test")
+    assert torch.equal(unpack_hout_tensor(stored, meta, name="test"), matrix)
+    matrix[-1, -1] = value
+    with pytest.raises(HoutPackError, match="test: non-finite value"):
+        pack_hout_tensor(matrix, name="test")
+
+
 def test_hout_lossless_packing_symmetry_signed_zero_asymmetric_rect_already_packed_and_nonfinite():
     n = 32
     rng = torch.Generator().manual_seed(7)
