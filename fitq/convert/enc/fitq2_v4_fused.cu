@@ -1702,7 +1702,16 @@ __device__ __noinline__ void eval_hits_v4() {
     T_hi = __fmul_ru(T, 1.00001f);
     const float span = __fsub_ru(T_hi, base_rd);
     if (T < 1e12f && span > 1e-30f && isfinite(span)) {
+#ifdef __HIP_PLATFORM_AMD__
+      {
+        const double q = 240.0 / (double)span;
+        float r = (float)q;
+        if ((double)r > q) r = nextafterf(r, -FITQ2_INF);
+        q8_scale = r;
+      }
+#else
       q8_scale = __fdiv_rd(240.0f, span);
+#endif
       use_q8 = isfinite(q8_scale) && (q8_scale > 0.0f);
     }
     if (use_q8) {
