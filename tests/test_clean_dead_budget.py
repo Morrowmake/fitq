@@ -13,6 +13,7 @@ from fitq.budget import automap, clean_dead_plan as cdp
 from fitq.budget import memory as mem
 from fitq.budget.inspect_model import _width_bits, inspect_model
 from fitq.convert import clean_dead as cd
+from fitq.convert import clean_dead_shares as cds
 from fitq.format.container import MANIFEST_NAME
 from tests.test_clean_dead_convert import I, P, _convert, tiny  # noqa: F401  (fixture)
 from tests.test_multi_output_convert import (  # noqa: F401  (fixtures)
@@ -266,6 +267,21 @@ def test_per_expert_allocation_prices_every_expert_by_its_own_width(tmp_path: Pa
     assert _solve_bytes(clean["units"], silo["width_map"]["groups"]) == silo["summary"]["clean_dead"]["solve_bytes"]
 
 
+def test_the_weight_counts_cover_every_moe_layer_not_only_the_narrowed_ones(tmp_path: Path):
+    from tests.test_global_per_expert_alloc import _make_moe_model
+
+    n_exp, width = 4, 256
+    mdir = _make_moe_model(tmp_path / "moe", n_layers=2, n_experts=n_exp, I=width)
+    layer = lambda w: {"full": width, "in_dim": D, "live": [w] * n_exp, "kept": [w] * n_exp}   # noqa: E731
+    plan = {"format": cdp.FORMAT, "mode": "zero", "layers": {"0": layer(width), "1": layer(width // 2)}}
+    cs = automap.generate(mdir, uniform_bits=4, clean_dead_plan=plan)["summary"]["clean_dead"]
+    per_layer = n_exp * 3 * D * width                       # gate, up and down of every expert
+    assert (cs["layers"], cs["experts_narrowed"]) == (1, n_exp)
+    assert (cs["expert_params_original"], cs["removed_params"]) == (2 * per_layer, per_layer // 2)
+    assert cs["expert_params_stored"] == 2 * per_layer - per_layer // 2 and cs["removed_expert_fraction"] == 0.25
+    assert cs["mapped_params_original"] - cs["mapped_params_stored"] == per_layer // 2
+
+
 def test_a_plan_for_another_model_is_refused(scanned):
     model_dir, _, _, plan = scanned
     doc = cdp.json_part(plan)
@@ -280,11 +296,12 @@ def test_a_plan_for_another_model_is_refused(scanned):
 def _fired_file(path: Path, fired: torch.Tensor, routed: list[int], key: str = "1") -> Path:
     """A share file of a sensitivity stage in which a neuron that fired carried its expert's whole output on some
     token (share 1) and one that did not has share 0."""
-    save_file({f"share_max.{key}": fired.to(torch.float32), f"tokens.{key}": torch.tensor(routed, dtype=torch.int64)}, str(path))
+    save_file({f"share_max.{key}": fired.to(torch.float32), f"tokens.{key}": torch.tensor(routed, dtype=torch.int64)},
+              str(path), metadata={"format": cds.SHARES_FORMAT})
     return path
 
 
-def test_apply_fired_respects_the_floor_and_only_removes(tmp_path: Path, scanned):
+def test_apply_shares_respects_the_floor_and_only_removes(tmp_path: Path, scanned):
     _, _, live, plan = scanned
     fired = torch.ones((4, I), dtype=torch.bool)
     fired[0, live[0].nonzero().flatten()[:200]] = False      # expert 0: 200 live neurons never fired -> 184 left
@@ -334,6 +351,21 @@ def test_apply_fired_respects_the_floor_and_only_removes(tmp_path: Path, scanned
         cdp.apply_shares(cdp.json_part(plan), f)
 
 
+def test_the_budget_reads_the_share_file_with_the_converters_checks(tmp_path: Path, scanned):
+    _, _, _, plan = scanned
+    text = tmp_path / "text.safetensors"
+    text.write_text("not a share file\n")
+    other = tmp_path / "other.safetensors"
+    save_file({"share_max.1": torch.zeros((4, 384)), "tokens.1": torch.ones(4, dtype=torch.int64)}, str(other))
+    f64 = tmp_path / "f64.safetensors"
+    save_file({"share_max.1": torch.zeros((4, 384), dtype=torch.float64), "tokens.1": torch.ones(4, dtype=torch.int64)},
+              str(f64), metadata={"format": cds.SHARES_FORMAT})
+    for bad, said in ((text, "not a fitq.clean_dead_contrib/1 file"), (other, "not a fitq.clean_dead_contrib/1 file"),
+                      (f64, "share_max torch.float64")):
+        with pytest.raises(cdp.CleanDeadPlanError, match=said):
+            cdp.apply_shares(plan, bad)
+
+
 def test_empirical_plan_shrinks_the_budget_further(tmp_path: Path, scanned):
     model_dir, _, _, plan = scanned
     fired = torch.ones((4, I), dtype=torch.bool)
@@ -380,6 +412,15 @@ def test_fitq_plan_reports_both_averages_and_the_weight_counts(tmp_path: Path, t
     # the scan is the plan's only source: no option names a stored plan
     with pytest.raises(SystemExit):
         fq_plan.main([str(model_dir), "--bpw", "3.0", "--clean-dead", "zero", "--clean-dead-plan", str(tmp_path / "p.json")])
+
+
+def test_fitq_plan_has_no_option_for_the_sensitivity_stage(tiny, capsys):
+    from fitq import plan as fq_plan
+
+    model_dir, _, _ = tiny
+    with pytest.raises(SystemExit) as stop:      # fitq plan runs no sensitivity stage: not accepted and ignored
+        fq_plan.main([str(model_dir), "--bpw", "3.0", "--record-shares"])
+    assert stop.value.code == 2 and "unrecognized arguments: --record-shares" in capsys.readouterr().err
 
 
 def test_fitq_plan_refuses_rule_options_that_cannot_apply(tiny, capsys):

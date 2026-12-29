@@ -49,7 +49,10 @@ EMPIRICAL_PLAN_NAME = "clean_dead_plan.empirical.json"   # ... and that plan tig
 _MEMORY_ONLY = (MASKS, STRUCTURAL, NORMS)
 PRICED = "priced_from"          # empirical runs: which widths the allocator was given
 BOUND, ESTIMATE = "structural_bound", "phase1_estimate"
-_PENDING: dict[str, dict] = {}   # plans of a dry run, by the path a real run writes them to
+# The plan of a dry run, by the path a real run keeps it at. A dry run writes nothing: its plan (scanned, or read
+# from that path when it is still valid) is held here, :func:`read` returns it in place of whatever is at the path,
+# and :func:`for_allocation` writes no tightened plan beside it. A real run removes the entry.
+_PENDING: dict[str, dict] = {}
 
 
 class CleanDeadPlanError(ValueError):
@@ -245,7 +248,7 @@ def write(plan: dict, path: Path | str) -> Path:
 def read(path: Path | str, *, masks: bool = False) -> dict:
     """Read a plan written by :func:`write`. ``masks=True`` also loads and checks the masks file."""
     p = Path(path)
-    if not p.is_file() and str(p) in _PENDING:
+    if str(p) in _PENDING:      # a dry run: its own plan, not a file an earlier run left at the path
         return dict(_PENDING[str(p)]) if masks else json_part(_PENDING[str(p)])
     try:
         plan = json.loads(p.read_text(encoding="utf-8"))
@@ -312,9 +315,9 @@ def apply_shares(plan: dict, shares_path: Path | str, *, epsilon: float | None =
     and no expert goes below one block.
     """
     import torch
-    from safetensors.torch import load_file
 
     from fitq.convert import clean_dead as cd
+    from fitq.convert.clean_dead_shares import CleanDeadSharesError, load_shares
 
     validate(json_part(plan))
     _check_masks(plan, "apply_shares")
@@ -332,7 +335,10 @@ def apply_shares(plan: dict, shares_path: Path | str, *, epsilon: float | None =
     fp = Path(shares_path)
     if not fp.is_file():
         raise CleanDeadPlanError(f"output shares file {fp} not found")
-    shares = load_file(str(fp))
+    try:
+        shares = load_shares(fp)      # the checks the converter applies to the same file
+    except CleanDeadSharesError as e:
+        raise CleanDeadPlanError(str(e)) from None
     layers: dict[str, dict] = {}
     masks: dict[str, Any] = {}
     unmeasured: list[str] = []
@@ -340,12 +346,12 @@ def apply_shares(plan: dict, shares_path: Path | str, *, epsilon: float | None =
     for key, lay in plan["layers"].items():
         base = plan[MASKS][key].to(torch.bool)
         n_exp, width = base.shape
-        f, r = shares.get(f"share_max.{key}"), shares.get(f"tokens.{key}")
+        f, r = shares.get(key, (None, None))
         new = base.clone()
-        if f is None and r is None:
+        if f is None:
             unmeasured.append(key)
         else:
-            if f is None or r is None or tuple(f.shape) != (n_exp, width) or tuple(r.shape) != (n_exp,):
+            if tuple(f.shape) != (n_exp, width) or tuple(r.shape) != (n_exp,):
                 raise CleanDeadPlanError(
                     f"{fp}: layer {key} needs share_max.{key} [{n_exp}, {width}] and tokens.{key} [{n_exp}]")
             for e in range(n_exp):
@@ -425,8 +431,8 @@ def for_allocation(plan: dict | str | Path, *, mode: str | None = None, sensitiv
     sensitivity stage wrote there (:func:`apply_shares` at ``epsilon`` and ``weight_limit``) and written beside a
     plan file as ``clean_dead_plan.empirical.json``: an estimate that can be off in both directions, since the
     converter judges by the larger share of two measurements and applies the token floor to the tokens of its own
-    pass. ``size_target`` (the request is a size on disk): the size is filled from the same estimate, so the package
-    can end slightly above or below it; the log says so.
+    pass. ``size_target`` (the request is a size, the target for the GPU weight bytes): the size is filled from the
+    same estimate, so the package can end slightly above or below it; the log says so.
     """
     src = None if isinstance(plan, dict) else Path(plan)
     if mode is None:
@@ -458,7 +464,7 @@ def for_allocation(plan: dict | str | Path, *, mode: str | None = None, sensitiv
             "with --clean-dead zero)"
             + (". A --size target is filled from this estimate, so the package can end slightly above or below it"
                if size_target else ""))
-    if src is not None and src.is_file():
+    if src is not None and src.is_file() and str(src) not in _PENDING:      # not in a dry run
         write(out, src.with_name(EMPIRICAL_PLAN_NAME))
     return out
 
@@ -548,27 +554,13 @@ def convert_argv(argv: list[str], opts: dict, stages: list[dict], model_dir: Pat
     statistics merged from slices do not carry output shares: ``empirical`` is refused. ``--record-shares`` is a
     request to the sensitivity stage alone, and refused when the run has none.
     """
-    empirical, shards = str(opts.get("clean_dead") or "none") == "empirical", int(capture_shards)
-    if shards > 1 and empirical:
-        raise error_cls(f"--clean-dead empirical: the conversion runs with {shards} capture shards, and the expert "
-                        "statistics merged from capture slices do not carry the output shares; give one GPU (--gpus)")
+    empirical = str(opts.get("clean_dead") or "none") == "empirical"
+    sens = given_shares_dir(opts, model_dir, capture_shards=capture_shards, error_cls=error_cls)
     if opts.get("record_shares") and not any(s.get("name") == "sensitivity" for s in stages):
         raise error_cls("--record-shares: this run has no sensitivity stage to record in")
     if not empirical:
         return argv
-    sens = opts.get("sensitivity")
-    if sens is not None:
-        from fitq.stats_repo import StatsRepoError, resolve_stats_repo_sensitivity
-
-        try:
-            sens = resolve_stats_repo_sensitivity(sens, model_dir=model_dir)
-        except StatsRepoError as e:
-            raise error_cls(str(e)) from None
-        sens = sens if sens.is_dir() else sens.parent
-        if not (sens / SHARES_FILE).is_file():
-            raise error_cls(f"--clean-dead empirical: --sensitivity {sens} holds no {SHARES_FILE} (run its sensitivity "
-                            "stage with --record-shares, or use --clean-dead zero)")
-    else:
+    if sens is None:
         sens = next((s["config"]["sensitivity_dir"] for s in stages
                      if s.get("name") == "plan_map" and (s.get("config") or {}).get("sensitivity_dir")), None)
         if sens is None:
@@ -582,14 +574,51 @@ def convert_argv(argv: list[str], opts: dict, stages: list[dict], model_dir: Pat
             *(["--clean-dead-min-tokens", str(int(floor))] if floor is not None else [])]
 
 
+def given_shares_dir(opts: dict, model_dir: Path | str | None, *, capture_shards: int = 1,
+                     error_cls: type[Exception] = ValueError) -> Path | None:
+    """What ``--clean-dead empirical`` can be refused for without reading a weight: a conversion in several capture
+    shards, and a ``--sensitivity DIR`` without a readable share file. Returns that directory (``None`` when the
+    run measures the shares itself, or for another mode)."""
+    if str(opts.get("clean_dead") or "none") != "empirical":
+        return None
+    if int(capture_shards) > 1:
+        raise error_cls(f"--clean-dead empirical: the conversion runs with {int(capture_shards)} capture shards, and "
+                        "the expert statistics merged from capture slices do not carry the output shares; give one "
+                        "GPU (--gpus)")
+    sens = opts.get("sensitivity")
+    if sens is None:
+        return None
+    from fitq.convert.clean_dead_shares import CleanDeadSharesError, check_file
+    from fitq.stats_repo import StatsRepoError, resolve_stats_repo_sensitivity
+
+    try:
+        sens = resolve_stats_repo_sensitivity(sens, model_dir=model_dir)
+    except StatsRepoError as e:
+        raise error_cls(str(e)) from None
+    sens = sens if sens.is_dir() else sens.parent
+    if not (sens / SHARES_FILE).is_file():
+        raise error_cls(f"--clean-dead empirical: --sensitivity {sens} holds no {SHARES_FILE} (run its sensitivity "
+                        "stage with --record-shares, or use --clean-dead zero)")
+    try:
+        check_file(sens)
+    except CleanDeadSharesError as e:
+        raise error_cls(f"--clean-dead empirical: --sensitivity: {e}") from None
+    return sens
+
+
 def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: bool, needs_plan: bool,
-                     all_roles_pinned: bool, drafter: bool, error_cls: type[Exception] = ValueError) -> list[str]:
+                     all_roles_pinned: bool, drafter: bool, capture_shards: int = 1,
+                     error_cls: type[Exception] = ValueError) -> list[str]:
     """``--clean-dead`` in ``fitq quantize``: return the converter's arguments and, when the run allocates widths
     (``needs_plan``), put the plan's file into ``opts["clean_dead_plan"]`` for every allocation of the run.
 
     The plan in the work directory is reused when it was scanned from the same weights;
     otherwise the weights are scanned and the plan is written (a dry run keeps it in memory). Cleaning off: no
     arguments, nothing read, nothing written.
+
+    Whatever can be refused without reading weights is refused first (:func:`given_shares_dir`, and ``--heal`` /
+    ``--eval``, which read every expert of a layer at one width: with ``empirical`` the conversion decides the
+    widths, so they are refused with it; with ``zero`` they are refused as soon as the scan shows a narrower expert).
     """
     import sys
 
@@ -600,6 +629,12 @@ def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: 
         return []
     if not is_moe:
         raise error_cls("--clean-dead removes neurons of routed experts; this model has none")
+    after = [f"--{k}" for k in ("heal", "eval") if getattr(a, k, False)]
+    wide = (f"{' and '.join(after)} read every routed expert of a layer at one width, and --clean-dead {mode} "
+            "{} experts narrower; run {} on a package converted without --clean-dead")
+    if after and mode == "empirical":
+        raise error_cls(wide.format("can make", "them" if len(after) > 1 else "it"))
+    given_shares_dir(opts, model_dir, capture_shards=capture_shards, error_cls=error_cls)
     argv = ["--clean-dead", mode]
     if not needs_plan:
         return argv
@@ -612,6 +647,8 @@ def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: 
     def say(msg: str) -> None:
         print(f"[fitq quantize] {msg}", file=sys.stderr, flush=True)
 
+    dry_run = bool(getattr(a, "dry_run", False))
+    _PENDING.pop(str(path), None)
     try:
         fingerprint = model_fingerprint(model_dir, opts.get("model_settings"))
         stored = None
@@ -624,6 +661,7 @@ def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: 
             bool(stored.get("drafter")) or not drafter
         ) and stored.get(NORMS):      # a plan of a version without the down-column norms is scanned again
             say(f"--clean-dead: reusing {path}")
+            plan = stored
         else:
             if not weights_present(model_dir):
                 raise error_cls(
@@ -632,12 +670,15 @@ def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: 
             say("--clean-dead: reading routed-expert weights for dead neurons (CPU)...")
             plan = scan(model_dir, opts.get("model_settings"), mtp=drafter, log=say)
             plan["drafter"] = bool(drafter)
-            _PENDING.pop(str(path), None)
-            if bool(getattr(a, "dry_run", False)):
-                _PENDING[str(path)] = plan
-            else:
+            if after and shrinks(plan):
+                raise error_cls(wide.format("makes", "them" if len(after) > 1 else "it"))
+            if not dry_run:
                 write(plan, path)
+        if dry_run:
+            _PENDING[str(path)] = plan
     except (CleanDeadPlanError, CleanDeadError) as e:
         raise error_cls(f"--clean-dead: {e}") from None
+    if after and shrinks(plan):
+        raise error_cls(wide.format("makes", "them" if len(after) > 1 else "it"))
     opts["clean_dead_plan"] = str(path)
     return argv

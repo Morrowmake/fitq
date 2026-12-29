@@ -96,18 +96,14 @@ def add_targeting_arguments(
                        help=H("Explicit model settings JSON path"))
     g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
                        help=H("Restrict or pin widths per role (e.g. core=6,experts=4 or experts=fq3,fq4)"))
-    g_adv.add_argument("--record-shares", action="store_true",
-                       help=H("the sensitivity stage also records each routed-expert neuron's share of its expert's "
-                              "output (clean_dead_contrib.safetensors, what --clean-dead empirical reads; on by "
-                              "itself with that mode); nothing else that is written changes"))
     g_adv.add_argument("--clean-dead", choices=["none", "zero", "empirical"], default="none",
                        help=H("Remove dead intermediate neurons of routed experts: none (default) | zero (exactly "
                               "inert by their weights) | empirical (also neurons with a small down column and the "
                               "smallest output shares on the calibration tokens; nothing is known about those "
                               "neurons on other text). An expert keeps whole 128-neuron blocks, at least one. Needs "
                               "the model weights. The target then applies to what is stored: --bpw is bits per "
-                              "remaining weight (the output gets smaller by the removed weights), --size is the size "
-                              "on disk (the freed bytes go to the remaining weights)"))
+                              "remaining weight (the output gets smaller by the removed weights), --size stays the "
+                              "target for the GPU weight bytes (the freed bytes go to the remaining weights)"))
     g_adv.add_argument("--clean-dead-min-tokens", type=int, default=None, metavar="N",
                        help=H("--clean-dead empirical: routed tokens an expert needs before neurons are removed "
                               "from it by their output shares; an integer >= 1 (default 1)"))

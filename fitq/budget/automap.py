@@ -1834,23 +1834,26 @@ def generate(
     if clean_info is not None:
         # Two averages, so the number is not misread: over the weights the file stores, and over the weights the
         # model has (removed neurons count with zero bits).
+        # The removed count comes from the narrowed layers; the routed-expert totals count every MoE layer, also
+        # those in which nothing is narrower.
         removed = int(clean_info["expert_params_full"]) - int(clean_info["expert_params_kept"])
         mapped_full = int(mapped_params) + removed
+        expert_original = int(expert_stored_params) + removed
         summary["clean_dead"] = {
             "mode": clean_info["mode"],
             **({"priced_from": clean_dead_plan["priced_from"]} if clean_dead_plan.get("priced_from") else {}),
             "layers": clean_info["layers"], "experts_narrowed": clean_info["experts_narrowed"],
-            "expert_params_original": int(clean_info["expert_params_full"]),
-            "expert_params_stored": int(clean_info["expert_params_kept"]),
+            "expert_params_original": expert_original,
+            "expert_params_stored": int(expert_stored_params),
             "removed_params": removed,
-            "removed_expert_fraction": round(removed / float(max(1, clean_info["expert_params_full"])), 6),
+            "removed_expert_fraction": round(removed / float(max(1, expert_original)), 6),
             "drafter_params_removed": int(clean_info["drafter_params_removed"]),
             "mapped_params_stored": int(mapped_params), "mapped_params_original": mapped_full,
             "bpw_stored_weights": round(mapped_payload * 8.0 / float(max(1, mapped_params)), 4),
             "bpw_original_weights": round(mapped_payload * 8.0 / float(max(1, mapped_full)), 4),
             "expert_bpw_stored_weights": round(expert_payload_bytes * 8.0 / float(max(1, expert_stored_params)), 4),
             "expert_bpw_original_weights": round(
-                expert_payload_bytes * 8.0 / float(max(1, expert_stored_params + removed)), 4),
+                expert_payload_bytes * 8.0 / float(max(1, expert_original)), 4),
             "solve_bytes": int(round(cur_bytes)),
             "disk_bytes": int(round(predicted_disk_bytes)),
         }

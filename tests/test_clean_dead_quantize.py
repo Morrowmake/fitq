@@ -17,7 +17,7 @@ from fitq.convert import clean_dead as cd
 from fitq.convert import clean_dead_shares as cds
 from fitq.format.container import MANIFEST_NAME
 from tests.test_clean_dead_budget import D, KEPT, REMOVED, _size_gb, _solve_bytes
-from tests.test_clean_dead_convert import _convert, _file_hashes, tiny  # noqa: F401  (fixture)
+from tests.test_clean_dead_convert import _convert, _file_hashes, _make_calib_dir, tiny  # noqa: F401  (fixture)
 from tests.test_clean_dead_empirical import I, P, _shares_file, planted  # noqa: F401  (fixture)
 from tests.test_clean_dead_phases import _widths
 from tests.test_multi_output_convert import (  # noqa: F401  (fixtures)
@@ -152,6 +152,51 @@ def test_the_scan_is_written_once_and_reused_when_the_weights_match(tmp_path: Pa
     assert len(calls) == 3
 
 
+def test_a_dry_run_prices_a_fresh_scan_and_leaves_the_work_folder_as_it_is(tmp_path: Path, tiny):
+    model_dir, calib_dir, _ = tiny
+    work = tmp_path / "work"
+    run = ["--bpw", "3.0", "--clean-dead", "zero"]
+    fresh = fq_quantize.build_plan(_args(model_dir, calib_dir, tmp_path, *run, dry_run=False))
+    # The stored plan is of other weights now: other widths, another fingerprint.
+    path = work / cdp.PLAN_NAME
+    doc = json.loads(path.read_text())
+    lay = doc["layers"]["1"]
+    path.write_text(json.dumps({**doc, "model_fingerprint": "0" * 64,
+                                "layers": {"1": {**lay, "live": [lay["full"]] * 4, "kept": [lay["full"]] * 4}}}))
+    before = {f.name: f.read_bytes() for f in work.iterdir()}
+    dry = fq_quantize.build_plan(_args(model_dir, calib_dir, tmp_path, *run))
+    assert dry["auto_width_map"]["clean_dead"] == fresh["auto_width_map"]["clean_dead"] and dry["sizing"] == fresh["sizing"]
+    assert dry["auto_width_map"]["clean_dead"]["removed_params"] == 3 * D * REMOVED
+    assert {f.name: f.read_bytes() for f in work.iterdir()} == before
+
+
+def test_a_dry_run_with_a_sensitivity_directory_tightens_in_memory_only(tmp_path: Path):
+    from tests.test_global_per_expert_alloc import _make_moe_model, _make_moe_sens_20
+
+    n_exp, width = 16, 256
+    mdir = _make_moe_model(tmp_path / "moe", n_layers=2, n_experts=n_exp, I=width)
+    sdir = _make_moe_sens_20(tmp_path / "sens", n_layers=2, n_experts=n_exp)
+    work = tmp_path / "work"
+    full = {str(l): torch.ones((n_exp, width)) for l in range(2)}
+    scan = {"format": cdp.FORMAT, "mode": "zero", "model_fingerprint": cdp.model_fingerprint(mdir), "drafter": True,
+            cdp.MASKS: {k: v.to(torch.uint8) for k, v in full.items()}, cdp.NORMS: full,
+            "layers": {str(l): {"full": width, "in_dim": D, "live": [width] * n_exp, "kept": [width] * n_exp} for l in range(2)}}
+    cdp.write(scan, work / cdp.PLAN_NAME)
+    share = torch.ones((n_exp, width))
+    share[4:, 100:] = 0.0                                   # experts 4..15 of layer 0 use 100 neurons only
+    _shares_file(sdir, share, 10 ** 4, key="0")
+    (work / cdp.EMPIRICAL_PLAN_NAME).write_text("left by an earlier run")
+    before = {f.name: f.read_bytes() for f in work.iterdir()}
+    emp = ["--bpw", "3.2", "--clean-dead", "empirical", "--sensitivity", str(sdir)]
+    calib = _make_calib_dir(tmp_path / "calib", rows=4, seq_len=16)
+    cs = fq_quantize.build_plan(_args(mdir, calib, tmp_path, *emp))["auto_width_map"]["clean_dead"]
+    assert cs["priced_from"] == cdp.ESTIMATE and cs["removed_params"] == 3 * D * 12 * 128
+    assert {f.name: f.read_bytes() for f in work.iterdir()} == before
+    # The real run writes the tightened plan.
+    fq_quantize.build_plan(_args(mdir, calib, tmp_path, *emp, dry_run=False))
+    assert cdp.read(work / cdp.EMPIRICAL_PLAN_NAME)["mode"] == "empirical"
+
+
 def test_empirical_estimates_from_the_scan_until_the_sensitivity_stage_has_run(tmp_path: Path, tiny, capsys):
     model_dir, calib_dir, _ = tiny
     run = ["--bpw", "3.0", "--clean-dead", "empirical", "--clean-dead-min-tokens", "7"]
@@ -174,12 +219,12 @@ def test_empirical_estimates_from_the_scan_until_the_sensitivity_stage_has_run(t
     # A precomputed sensitivity directory must hold the flags already.
     pre = tmp_path / "sens_pre"
     pre.mkdir()
-    with pytest.raises(fq_quantize.QuantizeError, match="did not write"):
+    with pytest.raises(fq_quantize.QuantizeError, match=f"holds no {cdp.SHARES_FILE}"):
         fq_quantize.build_plan(_args(model_dir, calib_dir, tmp_path, "--bpw", "3.0", "--clean-dead", "empirical",
                                      "--sensitivity", str(pre)))
 
 
-def test_plan_map_tightens_the_plan_with_the_fired_flags_and_allocates_again(tmp_path: Path):
+def test_plan_map_tightens_the_plan_with_the_shares_and_allocates_again(tmp_path: Path):
     from tests.test_global_per_expert_alloc import _make_moe_model, _make_moe_sens_20
 
     n_exp, width = 16, 256
@@ -195,7 +240,7 @@ def test_plan_map_tightens_the_plan_with_the_fired_flags_and_allocates_again(tmp
     fired[4:, 100:] = False                                 # experts 4..15 of layer 0 fire on 100 neurons only
     save_file({"share_max.0": fired.to(torch.float32), "tokens.0": torch.full((n_exp,), 10 ** 4, dtype=torch.int64),
                "share_max.1": torch.zeros((n_exp, width), dtype=torch.float32), "tokens.1": torch.zeros(n_exp, dtype=torch.int64)},
-              str(sdir / cdp.SHARES_FILE))
+              str(sdir / cdp.SHARES_FILE), metadata={"format": cds.SHARES_FORMAT})
     cfg = {"bpw": 3.2, "target_gb": None, "tp_safe": 1, "sensitivity": None, "model_settings": None,
            "model": str(mdir), "sensitivity_dir": str(sdir), "per_expert": True,
            "out_map": str(work / "auto_width_map.json"), "out_result": str(work / "plan_map_result.json"),
@@ -276,6 +321,41 @@ def test_quantize_hands_the_converter_the_shares_and_the_floor(tmp_path: Path, t
     _shares_file(pre, torch.ones((4, I)), 1)
     assert cdp.convert_argv(["--clean-dead", "empirical"], opts, []) == [
         "--clean-dead", "empirical", "--clean-dead-shares", str(pre), "--clean-dead-min-tokens", "3"]
+
+
+def test_what_needs_no_weights_is_refused_before_they_are_read(tmp_path: Path, tiny, monkeypatch):
+    model_dir, calib_dir, _ = tiny
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    scans = []
+    monkeypatch.setattr(cdp, "scan", lambda *x, **k: scans.append(1) or pytest.fail("the weights were scanned"))
+
+    def refused(said: str, *extra: str, gpus: str = "") -> None:
+        with pytest.raises(fq_quantize.QuantizeError, match=said):
+            fq_quantize.build_plan(fq_quantize.parser().parse_args([
+                "--model", str(model_dir), "--calib", str(calib_dir), "--out", str(tmp_path / "out"), "--work",
+                str(tmp_path / "work"), "--device", "cpu", "--gpus", gpus, "--bpw", "3.0", *extra]))
+        assert not scans and not (tmp_path / "work").exists() and not (tmp_path / "out").exists()
+
+    refused("runs with 2 capture shards", "--clean-dead", "empirical", gpus="0,1")
+    pre = tmp_path / "pre"
+    pre.mkdir()
+    refused(f"holds no {cds.SHARES_FILE}", "--clean-dead", "empirical", "--sensitivity", str(pre))
+    (pre / cds.SHARES_FILE).write_text("not a share file\n")
+    refused("--sensitivity: .* not a fitq.clean_dead_contrib/1 file", "--clean-dead", "empirical", "--sensitivity", str(pre))
+    refused("--heal read every routed expert of a layer at one width", "--clean-dead", "empirical", "--heal")
+    refused("--heal and --eval read every routed expert", "--clean-dead", "empirical", "--heal", "--eval")
+
+
+def test_heal_and_eval_are_refused_once_the_scan_shows_a_narrower_expert(tmp_path: Path, tiny):
+    model_dir, calib_dir, _ = tiny
+    for flag in ("--heal", "--eval"):
+        with pytest.raises(fq_quantize.QuantizeError, match=f"{flag} read every routed expert .* zero makes experts narrower"):
+            fq_quantize.build_plan(_args(model_dir, calib_dir, tmp_path, "--bpw", "3.0", "--clean-dead", "zero", flag,
+                                         dry_run=False))
+    assert not (tmp_path / "work").exists()                 # also a real run has written nothing by then
+    # without cleaning both are scheduled as before
+    plan = fq_quantize.build_plan(_args(model_dir, calib_dir, tmp_path, "--bpw", "3.0", "--heal", "--eval"))
+    assert {"heal", "eval"} <= {s["name"] for s in plan["stages"]}
 
 
 def test_quantize_records_shares_in_the_sensitivity_stage_only(tmp_path: Path, tiny, monkeypatch):
