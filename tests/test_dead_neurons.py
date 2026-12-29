@@ -135,8 +135,7 @@ def test_sensitivity_stage_reports_dead_neurons_and_writes_the_same_files(tmp_pa
         assert log.count(f"[fitq fisher_sens] layer {layer}: dead by weights: ") == 1
     monkeypatch.setattr(dn.Report, "layer", lambda *a, **k: None)
     fisher_sens.run_fisher_sensitivity(model_dir, calib_dir, tmp_path / "without", **kw)
-    with_report = _hashes(tmp_path / "with")
-    assert with_report.pop("expert_fired.safetensors") and with_report == _hashes(tmp_path / "without")
+    assert _hashes(tmp_path / "with") == _hashes(tmp_path / "without")
 
 
 def test_totals_cover_every_scanned_layer_and_only_those(tmp_path: Path):
@@ -192,6 +191,9 @@ def test_counts_travel_with_a_recording(tmp_path: Path):
     rnd = dn.Report(lambda m: None, tmp_path / "round", resumed=False)
     for l in (1, 4, 6):                                              # --layers 1 4 6: gaps, and layer 6 is old
         rnd.restore(f"layer {l}", recording[f"L{l:03d}"])
+    rnd.fired("layer 1", {"never_fired": 2, "experts_below_floor": 0, "min_tokens": 8})
+    rnd.restore("layer 1", recording["L001"])                        # a resumed job: what the run added stays
+    assert rnd.seen["layer 1"]["fired"]["never_fired"] == 2
     t = dn.Report(lambda m: None, tmp_path / "round").totals()
     assert list(t["layers"]) == ["layer 1"]
     assert (t["total"]["layers_scanned"], t["total"]["layers_not_scanned"], t["total"]["neurons"]) == (2, 1, 48)

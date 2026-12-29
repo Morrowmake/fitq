@@ -1064,8 +1064,7 @@ def merge_looped_hybrid_shards(
     out_path.mkdir(parents=True, exist_ok=True)
     fisher_merged = merge_fisher_shards([d["fisher_shard_path"] for d in docs], out_path / "fisher")
     from fitq.convert import expert_fired
-    expert_fired.merge([d["fisher_shard_path"] for d in docs], out_path / "fisher",
-                       lambda m: print(f"[fitq looped_hybrid_sens] {m}", flush=True))
+    expert_fired.merge([d["fisher_shard_path"] for d in docs], lambda m: print(f"[fitq looped_hybrid_sens] {m}", flush=True))
     info = inspect_model(model_path, model_settings=model_settings, fmt="2.0")
     exp_dkl, dense_dkl = _aggregate_qbg_layer_scores(merged_kl_sums, merged_nsc, n_layers)
     qbg_meta = {

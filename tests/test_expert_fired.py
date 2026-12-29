@@ -76,9 +76,28 @@ def test_note_sorted_skips_rows_that_are_not_tokens_and_the_floor_judges_by_rout
     acc.note(1, torch.ones((9, 2)), routed=False)            # top-up rows set flags and are not routed tokens
     assert acc.fired.tolist() == [[True, False], [True, True], [False, True]] and acc.routed.tolist() == [2, 0, 2]
     dead = torch.tensor([[False, True], [False, False], [False, False]])
-    assert ef.counts(acc.fired, acc.routed, dead, 2) == {"never_fired": 1, "experts_below_floor": 1, "min_tokens": 2}
-    assert ef.counts(acc.fired, acc.routed, dead, 3) == {"never_fired": 0, "experts_below_floor": 3, "min_tokens": 3}
+    st = acc.state()
+    assert ef.never_fired({**st, "floor": 2}, dead) == [0, None, 1] and ef.never_fired({**st, "floor": 2}) == [1, None, 1]
+    assert ef.counts([0, None, 1], 2) == {"never_fired": 1, "experts_below_floor": 1, "min_tokens": 2}
+    assert ef.counts(ef.never_fired({**st, "floor": 3}, dead), 3) == {"never_fired": 0, "experts_below_floor": 3, "min_tokens": 3}
+    assert ef.FiredAccum(3, 2, 2, dead=dead).fired.tolist() == dead.tolist()
     assert ef.FiredAccum(3, 2, 2).load(None).state() is None  # statistics without flags: nothing is recorded
+
+
+@pytest.mark.parametrize("width", [1, 7, 8, 9, 64, 1027])
+def test_packed_flags_are_exact_for_every_width(width: int):
+    mask = torch.rand((5, width), generator=torch.Generator().manual_seed(width)) < 0.5
+    mask[0], mask[1] = True, False
+    bits = ef.pack(mask)
+    assert bits.dtype == torch.uint8 and tuple(bits.shape) == (5, (width + 7) // 8)
+    assert torch.equal(ef.unpack(bits, width), mask)
+    acc = ef.FiredAccum(5, width, 1, dead=mask)
+    acc.routed += 2
+    state = acc.state()
+    assert torch.equal(state["fired"], bits) and state["width"] == width
+    assert torch.equal(ef.FiredAccum(0, 0, 0).load(state).fired, mask)
+    assert torch.equal(ef.unpack(ef.rows(state, [3, 1])["fired"], width), mask[[3, 1]])
+    assert ef.never_fired(state) == (~mask).sum(dim=1).tolist()       # the padding bits of the last byte count for nothing
 
 
 @pytest.mark.parametrize("gated", [True, False])
@@ -149,34 +168,102 @@ def test_online_sums_measure_keep_and_hand_over_the_flags(tmp_path: Path):
         on.feed_from_dispatch(x, x[tok], h, tok, w.reshape(-1)[order], counts, torch.cumsum(counts, 0))
     grams = on.to_precomputed(n_calls=len(calls), spill_dir=tmp_path / "spill")
     ref, routed = _reference(ex, calls)
-    assert torch.equal(grams.fired["fired"], ref) and grams.fired["routed"].tolist() == routed.tolist()
+    assert torch.equal(ef.unpack(grams.fired["fired"], I), ref) and grams.fired["routed"].tolist() == routed.tolist()
     cp = tmp_path / "L000.calls.pt"
     grams.write_index(cp)
     loaded = capture.load_calls(cp)
     assert isinstance(loaded, PrecomputedExpertGrams)
     sub = ef.rows(loaded.fired, [3, 1])
-    assert torch.equal(sub["fired"], ref[[3, 1]]) and not bool(ref[3, 2]) and sub["floor"] == 2 * D
+    assert torch.equal(ef.unpack(sub["fired"], I), ref[[3, 1]]) and not bool(ref[3, 2]) and sub["floor"] == 2 * D
     loaded.fired = None                  # sums written without flags, or merged from capture slices
     assert ef.rows(loaded.fired, [0]) is None
 
 
-def test_kept_passes_report_a_block_only_when_every_expert_was_seen(tmp_path: Path):
+def _state(fired: torch.Tensor, routed: list[int], floor: int = 32) -> dict:
+    return {"fired": ef.pack(fired), "width": fired.shape[1], "routed": torch.tensor(routed), "floor": floor}
+
+
+def _seen(work: Path, *blocks) -> dn.Report:
+    """The report of a run that scanned ``blocks`` (label, experts), as a job of that run opens it."""
+    work.mkdir(parents=True, exist_ok=True)
+    rep = dn.Report(lambda m: None, work, quiet=True)
+    for label, ex in blocks:
+        rep.layer(label, ex)
+    return rep
+
+
+def test_collected_counts_need_every_expert_and_leave_no_files(tmp_path: Path):
     ex = _stub_experts(4, 16, 12)
     ex.down_proj[0, :, 2] = 0.0
     fired = torch.ones((4, 12), dtype=torch.bool)
     fired[0, 2] = fired[0, 4] = fired[3, 7] = False
-    state = {"fired": fired, "routed": torch.tensor([40, 40, 40, 3]), "floor": 32}
-    ef.keep(tmp_path, "L7", ex, [0, 1], ef.rows(state, [0, 1]))
-    ef.keep(None, "L7", ex, [2, 3], ef.rows(state, [2, 3]))     # no work directory, or statistics without flags
-    ef.keep(tmp_path, "L7", ex, [2, 3], None)
-    assert ef.kept(tmp_path) == {} and ef.kept(None) == {}
-    ef.keep(tmp_path, "MTP", ex, [0, 1, 2, 3], state)
-    ef.keep(tmp_path, "L7", ex, [2, 3], ef.rows(state, [2, 3]))
-    ef.keep(tmp_path, "L7", ex, [1, 2], ef.rows(state, [1, 2]))  # a pass over other chunks: every expert counts once
+    state = _state(fired, [40, 40, 40, 3])
     want = {"never_fired": 1, "experts_below_floor": 1, "min_tokens": 32}
-    assert ef.kept(tmp_path) == {"layer 7": want, "MTP": want}
-    ef.forget(tmp_path)
-    assert ef.kept(tmp_path) == {}
+
+    def collected(work: Path) -> dict:
+        rep = _seen(work, ("layer 7", ex))
+        ef.collect(work, rep)
+        assert not (work / ef.WORK_DIR).exists()
+        return rep.seen["layer 7"].get("fired")
+
+    a = tmp_path / "a"
+    ef.keep(a, "layer 7", ex, [0, 1], ef.rows(state, [0, 1]))
+    ef.keep(None, "layer 7", ex, [2, 3], ef.rows(state, [2, 3]))     # no work directory, or statistics without flags
+    ef.keep(a, "layer 7", ex, [2, 3], None)
+    assert collected(a) is None                                      # two experts were never seen: not recorded
+    b = tmp_path / "b"
+    for ids in ([0, 1], [2, 3], [1, 2]):                             # a pass over other chunks: every expert counts once
+        ef.keep(b, "layer 7", ex, ids, ef.rows(state, ids))
+    assert collected(b) == want
+    assert collected(b) == want                                      # another output, or a job after this one: from the state
+    # A resumed job measures only the first experts of a pass again: what the first pass saw of the others stays, and
+    # the later pass counts for the experts it covers.
+    c = tmp_path / "c"
+    ef.keep(c, "layer 7", ex, [0, 1, 2, 3], state)
+    ef.keep(c, "layer 7", ex, [0, 1], ef.rows(_state(torch.zeros((4, 12), dtype=torch.bool), [40] * 4), [0, 1]))
+    assert len(list((c / ef.WORK_DIR).iterdir())) == 1
+    assert collected(c) == {**want, "never_fired": 11 + 12}          # expert 0 has a neuron dead by its weights
+    ef.keep(c, "layer 7", ex, [0], ef.rows(state, [0]))
+    assert ef.start(print, c, [7], {}, resumed=False, quiet=True).seen == {} and not (c / ef.WORK_DIR).exists()
+
+
+def test_a_stop_between_saving_the_counts_and_deleting_their_files_changes_nothing(tmp_path: Path, monkeypatch):
+    ex = _stub_experts(2, 16, 12)
+    fired = torch.ones((2, 12), dtype=torch.bool)
+    fired[1, 3:6] = False
+    _seen(tmp_path, ("layer 0", ex))
+    ef.keep(tmp_path, "layer 0", ex, [0, 1], _state(fired, [40, 40]))
+    with monkeypatch.context() as m:
+        def stop(*a, **k):
+            raise KeyboardInterrupt
+        m.setattr(ef.shutil, "rmtree", stop)
+        with pytest.raises(KeyboardInterrupt):
+            ef.collect(tmp_path, _seen(tmp_path))
+    assert len(list((tmp_path / ef.WORK_DIR).iterdir())) == 1
+    first = dn.Report(print, tmp_path).totals()
+    again = _seen(tmp_path)
+    ef.collect(tmp_path, again)
+    assert again.totals() == first and first["layers"]["layer 0"]["fired"]["never_fired"] == 3
+    assert not (tmp_path / ef.WORK_DIR).exists() and dn.Report(print, tmp_path).totals() == first
+
+
+def test_draft_blocks_keep_apart(tmp_path: Path):
+    """One label per draft block: in the names of the files, in the state and in the report."""
+    assert [dn.label(7), dn.label(78, ""), dn.label(-1, "layers.0."), dn.label(-1, "layers.1."), dn.label(-1, "")] == [
+        "layer 7", "layer 78", "mtp.0", "mtp.1", "mtp.0"]
+    blocks = [(dn.label(-1, f"layers.{i}."), _stub_experts(2, 16, 12, seed=i)) for i in range(2)]
+    for n in (1, 2):
+        work = tmp_path / str(n)
+        rep = _seen(work, ("layer 3", _stub_experts(2, 16, 12)), *reversed(blocks[:n]))
+        for i, (label, ex) in enumerate(blocks[:n]):
+            fired = torch.ones((2, 12), dtype=torch.bool)
+            fired[0, : i + 1] = False
+            ef.keep(work, label, ex, [0, 1], _state(fired, [40, 40]))
+        assert sorted(p.name for p in (work / ef.WORK_DIR).iterdir()) == [f"mtp.{i}.from0000.json" for i in range(n)]
+        ef.collect(work, rep)
+        assert {k: d["fired"]["never_fired"] for k, d in rep.totals()["layers"].items()} == {f"mtp.{i}": i + 1 for i in range(n)}
+        assert rep.totals()["total"]["layers_scanned"] == 1 + n
+        assert [x.split(":")[0] for x in rep.lines()] == [*(f"mtp.{i}" for i in range(n)), f"routed experts of {1 + n} scanned layers"]
 
 
 def test_report_lines_and_totals_with_and_without_flags():
@@ -184,15 +271,16 @@ def test_report_lines_and_totals_with_and_without_flags():
     dead.down_proj[0, :, :4] = 0.0
     lines: list[str] = []
     rep = dn.Report(lines.append, quiet=True)
-    for label, ex in (("layer 10", dead), ("layer 2", clean), ("MTP", clean), ("layer 0", None)):
+    for label, ex in (("layer 10", dead), ("layer 2", clean), ("mtp.0", clean), ("layer 0", None)):
         rep.layer(label, ex)
     assert lines == [] and len(rep.lines()) == 2                # weights only: as before, and said so
     assert rep.lines()[0] == ("layer 10: dead by weights: 4 of 48 expert neurons (8.3%) have an all-zero down column "
                               "(1 of 4 experts)")
     assert rep.lines()[1].endswith("(1 of 12 experts); firing was not recorded in this run")
     assert rep.totals()["total"]["layers_fired"] == 0 and "fired" not in rep.totals()["total"]
-    rep.fired = {"layer 2": {"never_fired": 12, "experts_below_floor": 2, "min_tokens": 32},
-                 "layer 10": {"never_fired": 0, "experts_below_floor": 1, "min_tokens": 32}}
+    rep.fired("layer 2", {"never_fired": 12, "experts_below_floor": 2, "min_tokens": 32})
+    rep.fired("layer 10", {"never_fired": 0, "experts_below_floor": 1, "min_tokens": 32})
+    rep.fired("layer 0", {"never_fired": 1, "experts_below_floor": 0, "min_tokens": 32})     # not a scanned layer: ignored
     got = rep.lines()
     assert got == [
         "layer 2: 12 of 48 expert neurons (25.0%) never fired on the calibration tokens",
@@ -201,21 +289,21 @@ def test_report_lines_and_totals_with_and_without_flags():
         "column (1 of 12 experts); another 12 never fired on the calibration tokens (3 experts with too few routed "
         "tokens were not judged); firing was recorded for 2 of these layers"]
     t = rep.totals()
-    assert t["layers"]["layer 2"]["fired"] == rep.fired["layer 2"] and t["total"]["layers_fired"] == 2
+    assert t["layers"]["layer 2"]["fired"]["experts_below_floor"] == 2 and t["total"]["layers_fired"] == 2
     assert t["total"]["fired"] == {"never_fired": 12, "experts_below_floor": 3}
-    rep.fired["layer 2"] = {"never_fired": 0, "experts_below_floor": 2, "min_tokens": 32}
+    rep.fired("layer 2", {"never_fired": 0, "experts_below_floor": 2, "min_tokens": 32})
     assert rep.lines() == [                                     # recorded, none found: said once, in the totals
         "layer 10: dead by weights: 4 of 48 expert neurons (8.3%) have an all-zero down column (1 of 4 experts)",
         "routed experts of 3 scanned layers: dead by weights: 4 of 144 expert neurons (2.8%) have an all-zero down "
         "column (1 of 12 experts); all other judged neurons fired on the calibration tokens (3 experts with too few "
         "routed tokens were not judged); firing was recorded for 2 of these layers"]
-    rep.fired = {"layer 2": {"never_fired": 7, "experts_below_floor": 0, "min_tokens": 32}}
+    rep.fired("layer 2", {"never_fired": 7, "experts_below_floor": 0, "min_tokens": 32})
     del rep.seen["layer 10"]
     assert rep.lines() == [                                     # no neuron dead by weights: those words do not appear
         "layer 2: 7 of 48 expert neurons (14.6%) never fired on the calibration tokens",
         "routed experts of 2 scanned layers: 7 of 96 expert neurons (7.3%) never fired on the calibration tokens; "
         "firing was recorded for 1 of these layers"]
-    rep.fired = {"layer 2": {"never_fired": 0, "experts_below_floor": 4, "min_tokens": 32}}
+    rep.fired("layer 2", {"never_fired": 0, "experts_below_floor": 4, "min_tokens": 32})
     assert rep.lines() == [] and rep.totals() is None           # experts below the floor alone: nothing to report
 
 
@@ -251,13 +339,17 @@ def _recording_off(monkeypatch) -> None:
 def test_converter_counts_never_fired_neurons_and_changes_no_weight(tmp_path: Path, cpu_trellis, monkeypatch, capsys):
     model_dir = _make_tiny_moe_ling3(tmp_path / "model", balanced_router=True)
     calib_dir = _make_calib_dir(tmp_path / "calib", rows=8, seq_len=32)
-    clean = _convert(tmp_path, model_dir, calib_dir, "clean")       # every neuron fires: no line, no entry
+    passes: list = []
+    with monkeypatch.context() as m:
+        keep = ef.keep
+        m.setattr(ef, "keep", lambda work, label, ex, ids, st: (passes.append((label, list(ids), st)), keep(work, label, ex, ids, st)))
+        clean = _convert(tmp_path, model_dir, calib_dir, "clean")   # every neuron fires: no line, no entry
     log = capsys.readouterr().out
     assert "dead by weights" not in log and "never fired" not in log
     assert "dead_neurons" not in json.loads((clean / STATS_NAME).read_text())
-    assert sorted(p.name for p in (tmp_path / "work_clean" / ef.WORK_DIR).iterdir()) == ["L1.0000.safetensors"]
-    kept = load_file(str(tmp_path / "work_clean" / ef.WORK_DIR / "L1.0000.safetensors"))
-    assert bool(kept["fired"].all()) and int(kept["min_tokens"]) == 2 * 64
+    [(label, ids, kept)] = passes
+    assert (label, ids) == ("layer 1", [0, 1, 2, 3]) and bool(ef.unpack(kept["fired"], W).all()) and kept["floor"] == 2 * 64
+    assert not (tmp_path / "work_clean" / ef.WORK_DIR).exists()     # collected; the work directory itself was kept
     routed = kept["routed"].tolist()
     below = sum(1 for r in routed if r < 128)
     assert sum(routed) == 8 * 32 * 2 and 0 < below < E, routed      # the default floor judges some experts only
@@ -303,7 +395,6 @@ def test_converter_counts_never_fired_neurons_and_changes_no_weight(tmp_path: Pa
     assert "never fired" not in log and log.count("; firing was not recorded in this run\n") == 1
     weights = json.loads((ref / STATS_NAME).read_text())["dead_neurons"]
     assert weights["layers"] == {"layer 1": _weights_part(want)} and weights["total"]["layers_fired"] == 0
-    assert not (tmp_path / "work_ref" / ef.WORK_DIR).exists()
     for other in (out, low, high):
         a, b = _hashes(other), _hashes(ref)
         differ = sorted(k for k in a if a[k] != b[k])
@@ -359,11 +450,106 @@ def test_capture_slices_and_several_outputs_convert_as_before(tmp_path: Path, cp
     assert a.keys() == b.keys() and sorted(k for k in a if a[k] != b[k]) == sorted([STATS_NAME, "fitq_manifest.json"])
 
 
+@pytest.mark.parametrize("stop", ["rounding", "writing"])
+def test_an_interrupted_conversion_ends_with_the_same_report(tmp_path: Path, cpu_trellis, monkeypatch, capsys, stop: str):
+    """Stopped after the first of two expert groups, or while the weights are written (the counts are collected and
+    their files are gone by then): the resumed job gives the package of an uninterrupted run."""
+    from fitq.convert import assembly, cli_args
+
+    model_dir = _make_tiny_moe_ling3(tmp_path / "model", balanced_router=True)
+    calib_dir = _make_calib_dir(tmp_path / "calib", rows=8, seq_len=32)
+    _plant(model_dir)
+    monkeypatch.setattr(ef, "min_tokens", lambda d_in: 1)
+    monkeypatch.setitem(cli_args.DEFAULTS, "expert_chunk", 2)
+
+    def run(tag: str) -> Path:
+        argv = _base_driver_argv(model_dir, calib_dir, tmp_path / f"out_{tag}", tmp_path / f"work_{tag}",
+                                 extra=["--tap-chunk", "2"])
+        _run_driver([x for x in argv if x != "--allow-split-groups"])
+        return tmp_path / f"out_{tag}"
+
+    whole = run("whole")
+    never = json.loads((whole / STATS_NAME).read_text())["dead_neurons"]["layers"]["layer 1"]["fired"]["never_fired"]
+    assert never == len(SILENT) * E
+    keep, seen = ef.keep, []
+
+    def keep_then_stop(work, label, ex, ids, state):
+        if seen:
+            raise KeyboardInterrupt
+        keep(work, label, ex, ids, state)
+        seen.append(list(ids))
+
+    def stop_writing(*a, **k):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        if stop == "rounding":
+            m.setattr(ef, "keep", keep_then_stop)
+        else:
+            m.setattr(assembly.DirectWriter, "begin", stop_writing)
+        with pytest.raises(KeyboardInterrupt):
+            run("cut")
+    parts = tmp_path / "work_cut" / ef.WORK_DIR
+    assert parts.exists() == (stop == "rounding") and seen == ([[0, 1]] if stop == "rounding" else [])
+    capsys.readouterr()
+    cut = run("cut")
+    assert "resuming at layer" in capsys.readouterr().out
+    assert _hashes(cut) == _hashes(whole) and not parts.exists()
+
+
+@pytest.mark.parametrize("n_blocks", [1, 2])
+def test_a_draft_model_is_reported_per_block(tmp_path: Path, cpu_trellis, monkeypatch, capsys, n_blocks: int):
+    """A real conversion with one draft block. The converter has no path for two yet (``check_mtp`` refuses them), so
+    the second block is stood in for where the converter hands over the first."""
+    pytest.importorskip("transformers.models.qwen3_5_moe")
+    from tests.test_all_adapters_fitq2 import _make_calib_dir as _calib, _make_tiny_qwen35_moe_dir
+
+    model_dir = _make_tiny_qwen35_moe_dir(tmp_path / "model")
+    calib_dir = _calib(tmp_path / "calib")
+    f = model_dir / "model.safetensors"
+    t = load_file(str(f))
+    downs = [k for k in t if k.startswith("mtp.layers.0.") and ".experts" in k and "down_proj" in k]
+    assert downs
+    for k in downs:
+        t[k][..., :2] = 0.0
+    save_file(t, str(f))
+    monkeypatch.setattr(ef, "min_tokens", lambda d_in: 1)
+    layer, keep, names = dn.Report.layer, ef.keep, set()
+
+    def both_layer(self, label, ex):
+        if label == "mtp.0" and n_blocks == 2:
+            other = types.SimpleNamespace(gate_up_proj=ex.gate_up_proj, down_proj=ex.down_proj.clone())
+            other.down_proj[..., :5] = 0.0
+            layer(self, dn.label(-1, "layers.1."), other)
+        return layer(self, label, ex)
+
+    def both_keep(work, label, ex, ids, state):
+        if label == "mtp.0" and n_blocks == 2:
+            keep(work, dn.label(-1, "layers.1."), ex, ids, {**state, "fired": torch.zeros_like(state["fired"])})
+        keep(work, label, ex, ids, state)
+        names.update(p.name for p in (Path(work) / ef.WORK_DIR).iterdir())
+
+    monkeypatch.setattr(dn.Report, "layer", both_layer)
+    monkeypatch.setattr(ef, "keep", both_keep)
+    argv = _base_driver_argv(model_dir, calib_dir, tmp_path / "out", tmp_path / "work", extra=["--mtp", "packed4", "--vision", "int8row"])
+    _run_driver([x for x in argv if x != "--allow-split-groups"])
+    got = json.loads((tmp_path / "out" / STATS_NAME).read_text())["dead_neurons"]
+    log = capsys.readouterr().out
+    want = [f"mtp.{i}" for i in range(n_blocks)]
+    assert {n for n in names if n.startswith("mtp")} == {f"{b}.from0000.json" for b in want}
+    assert sorted(k for k in got["layers"] if not k.startswith("layer ")) == want
+    assert [got["layers"][b]["zero_down"] for b in want] == [2 * 4, 5 * 4][:n_blocks]
+    assert got["total"]["layers_scanned"] == got["total"]["layers_fired"] == 2 + n_blocks
+    if n_blocks == 2:
+        assert got["layers"]["mtp.1"]["fired"]["never_fired"] > got["layers"]["mtp.0"]["fired"]["never_fired"]
+    assert [log.count(f"{b}: dead by weights: ") for b in ("mtp.0", "mtp.1", "MTP")] == [1, n_blocks - 1, 0]
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # The sensitivity stage
 # ----------------------------------------------------------------------------------------------------------------------
 def _files(folder: Path) -> dict[str, bytes]:
-    return {p.name: p.read_bytes() for p in sorted(folder.iterdir()) if p.is_file() and not p.name.endswith(ef.FILE_NAME)}
+    return {p.name: p.read_bytes() for p in sorted(folder.iterdir()) if p.is_file() and not p.name.endswith("expert_fired.safetensors")}
 
 
 def test_sensitivity_stage_records_reports_and_writes_the_same_files(tmp_path: Path, monkeypatch, capsys):
@@ -381,25 +567,26 @@ def test_sensitivity_stage_records_reports_and_writes_the_same_files(tmp_path: P
     log = capsys.readouterr().out
     assert log.count(f"[fitq fisher_sens] layer 1: {line}") == 1 and log.count("dead by weights") == 2
     assert log.count(f"[fitq fisher_sens] routed experts of 1 scanned layers: {line}") == 1
-    got = load_file(str(tmp_path / "single" / ef.FILE_NAME))
-    assert sorted(got) == ["dead.1", "fired.1", "min_tokens.1", "routed.1"]
     counts = single["document"]["route_counts"]
-    assert got["routed.1"].tolist() == [sum(counts[d]["1"][e] for d in counts) for e in range(E)]
     silent = torch.zeros((E, W), dtype=torch.bool)
-    silent[:, [*SILENT, NO_OUT, NO_IN]] = True
-    dead = torch.zeros((E, W), dtype=torch.bool)
-    dead[:, [NO_OUT, NO_IN]] = True
-    assert min(got["routed.1"].tolist()) > 0 and torch.equal(got["fired.1"], ~silent) and torch.equal(got["dead.1"], dead)
+    silent[:, list(SILENT)] = True                                  # the neurons dead by their weights are flagged
 
+    flags = torch.zeros((E, W), dtype=torch.bool)
+    routed = torch.zeros(E, dtype=torch.long)
     for i in range(2):                                              # shards report their weights; the merge the rest
         fisher_sens.run_fisher_sensitivity(model_dir, calib_dir, tmp_path / f"sh{i}", shard=f"{i}/2", **kw)
         log = capsys.readouterr().out
         assert log.count("dead by weights") == 1 and "never fired" not in log and "not recorded" not in log
-    assert fisher_sens.main(["--merge", str(tmp_path / "sh0"), str(tmp_path / "sh1"), "--out", str(tmp_path / "merged")]) == 0
-    log = capsys.readouterr().out
-    assert log.count(f"[fitq fisher_sens] layer 1: {line}") == 1 and log.count("dead by weights") == 2
-    merged = load_file(str(tmp_path / "merged" / ef.FILE_NAME))
-    assert merged.keys() == got.keys() and all(torch.equal(merged[k], got[k]) for k in got)
+        got = load_file(str(tmp_path / f"sh{i}" / f"shard_{i}_of_2.expert_fired.safetensors"))
+        assert {k: (v.dtype, tuple(v.shape)) for k, v in got.items()} == {
+            "fired.1": (torch.uint8, (E, W // 8)), "routed.1": (torch.int64, (E,))}
+        flags |= ef.unpack(got["fired.1"], W)
+        routed += got["routed.1"]
+    assert torch.equal(flags, ~silent) and routed.tolist() == [sum(counts[d]["1"][e] for d in counts) for e in range(E)]
+    for _ in range(2):                                              # a repeated merge reports the same
+        assert fisher_sens.main(["--merge", str(tmp_path / "sh0"), str(tmp_path / "sh1"), "--out", str(tmp_path / "merged")]) == 0
+        log = capsys.readouterr().out
+        assert log.count(f"[fitq fisher_sens] layer 1: {line}") == 1 and log.count("dead by weights") == 2
 
     with monkeypatch.context() as m:                                # the same runs without the recording
         _recording_off(m)
@@ -408,31 +595,29 @@ def test_sensitivity_stage_records_reports_and_writes_the_same_files(tmp_path: P
             fisher_sens.run_fisher_sensitivity(model_dir, calib_dir, tmp_path / f"r{i}", shard=f"{i}/2", **kw)
         assert fisher_sens.main(["--merge", str(tmp_path / "r0"), str(tmp_path / "r1"), "--out", str(tmp_path / "rm")]) == 0
     for with_flags, without in (("single", "ref"), ("sh0", "r0"), ("sh1", "r1"), ("merged", "rm")):
-        assert ef.side_file(tmp_path / with_flags).is_file() and not ef.side_file(tmp_path / without).exists()
+        assert not ef.side_file(tmp_path / without).exists()
         assert _files(tmp_path / with_flags) == _files(tmp_path / without), with_flags
-    assert "sensitivity.json" in _files(tmp_path / "merged") and "sensitivity.json" in _files(tmp_path / "single")
-    assert ef.side_file(tmp_path / "sh1").name == "shard_1_of_2.expert_fired.safetensors"
+    for tag in ("single", "merged"):                                # only shards leave flags
+        assert "sensitivity.json" in _files(tmp_path / tag) and not list((tmp_path / tag).glob("*expert_fired*"))
     # both shards written to one directory keep their own flags
     for i in range(2):
         fisher_sens.run_fisher_sensitivity(model_dir, calib_dir, tmp_path / "both", shard=f"{i}/2", **kw)
     jsons = [str(tmp_path / "both" / f"shard_{i}_of_2.json") for i in range(2)]
-    assert fisher_sens.main(["--merge", *jsons, "--out", str(tmp_path / "both")]) == 0
-    assert (tmp_path / "both" / ef.FILE_NAME).read_bytes() == (tmp_path / "single" / ef.FILE_NAME).read_bytes()
-    assert (tmp_path / "both" / "sensitivity.json").read_bytes() == (tmp_path / "merged" / "sensitivity.json").read_bytes()
     capsys.readouterr()
-    # a shard of an older run has no flags: the merge works as before, reports nothing, and the flags an earlier
-    # merge left in the same folder are removed
+    assert fisher_sens.main(["--merge", *jsons, "--out", str(tmp_path / "both")]) == 0
+    assert capsys.readouterr().out.count(f"[fitq fisher_sens] layer 1: {line}") == 1
+    assert (tmp_path / "both" / "sensitivity.json").read_bytes() == (tmp_path / "merged" / "sensitivity.json").read_bytes()
+    # a shard of an older run has no flags: the merge works as before and reports nothing
     assert fisher_sens.main(["--merge", str(tmp_path / "sh0"), str(tmp_path / "r1"), "--out", str(tmp_path / "merged")]) == 0
     assert "dead by weights" not in capsys.readouterr().out
-    assert _files(tmp_path / "merged") == _files(tmp_path / "rm") and not (tmp_path / "merged" / ef.FILE_NAME).exists()
+    assert _files(tmp_path / "merged") == _files(tmp_path / "rm")
 
 
 @pytest.mark.parametrize("stop_after,old_checkpoint", [(1, False), (1, True), (2, False)])
 def test_sensitivity_stage_resumes_with_and_without_flags_in_the_checkpoint(tmp_path: Path, monkeypatch, capsys,
                                                                             stop_after, old_checkpoint):
     """Interrupted after the first of two chunks, or after the last one (nothing is left to run and no layer is
-    scanned again): the same flags and the same report as an uninterrupted run. A checkpoint without flags gives
-    the weights part only, and the flags file an earlier run left in the folder goes."""
+    scanned again): the same report as an uninterrupted run. A checkpoint without flags gives the weights part only."""
     from fitq.budget import fisher_sens
 
     model_dir = _make_tiny_moe_ling3(tmp_path / "model", balanced_router=True)
@@ -443,8 +628,6 @@ def test_sensitivity_stage_resumes_with_and_without_flags_in_the_checkpoint(tmp_
     fisher_sens.run_fisher_sensitivity(model_dir, calib_dir, tmp_path / "whole", **kw)
     report = [x for x in capsys.readouterr().out.splitlines() if "expert neurons" in x]
     assert len(report) == 2 and all(f"another {len(SILENT) * E} never fired" in x for x in report)
-    (tmp_path / "cut").mkdir()
-    (tmp_path / "cut" / ef.FILE_NAME).write_bytes((tmp_path / "whole" / ef.FILE_NAME).read_bytes()[:-1])
     save, calls = fisher_sens._save_chunk_ckpt, []
 
     def save_and_stop(*a, extra=None, **k):
@@ -465,8 +648,6 @@ def test_sensitivity_stage_resumes_with_and_without_flags_in_the_checkpoint(tmp_
     assert f"resumed mid-shard checkpoint: done_rows={2 * stop_after}/4" in log
     assert _files(tmp_path / "cut") == _files(tmp_path / "whole")
     if old_checkpoint:                                              # the first rows have no flags: the weights part only
-        assert not (tmp_path / "cut" / ef.FILE_NAME).exists()
         assert "never fired" not in log and log.count("(4 of 4 experts); firing was not recorded in this run\n") == 1
     else:
-        assert (tmp_path / "cut" / ef.FILE_NAME).read_bytes() == (tmp_path / "whole" / ef.FILE_NAME).read_bytes()
         assert [x for x in log.splitlines() if "expert neurons" in x] == report

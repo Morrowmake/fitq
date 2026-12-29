@@ -20,6 +20,7 @@ Nothing is changed and nothing is reported for a layer without such neurons.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import torch
@@ -57,6 +58,14 @@ def _counts(m) -> dict | None:
             "zero_in": int(no_in.sum()), "experts_affected": int((no_out | no_in).any(dim=1).sum())}
 
 
+def label(l: int, kp: str = "") -> str:
+    """The name of a block in the report, as the reader and ``fitq verify`` key it: ``layer <l>`` for a block that the
+    checkpoint names as a layer (a draft block after the last decoder layer too), else ``mtp.<i>`` for draft block
+    ``i``, from its module prefix ``kp`` (``"layers.<i>."``)."""
+    block = re.search(r"(\d+)\.$", kp)
+    return f"layer {l}" if l >= 0 else f"mtp.{block[1] if block else 0}"
+
+
 def format_line(label: str, d: dict) -> str | None:
     """One log line for a layer (or for the totals), None when it has no such neuron."""
     never = d.get("fired", {}).get("never_fired", 0) if d else 0   # recorded firing: neurons not in the weight counts
@@ -82,13 +91,11 @@ class Report:
     directory) the counts of every scanned layer are kept there, the clean ones too, so that a resumed job has
     them and the totals are taken over everything that was scanned. ``resumed=False`` starts without them.
     ``quiet``: a layer is not logged when it is scanned; :meth:`lines` gives every line at the end of the run, with
-    the firing counts in ``fired`` (label -> ``expert_fired.counts``, for the layers whose firing was recorded).
+    the firing counts of the layers that have them (:meth:`fired`).
     """
 
     def __init__(self, log, work=None, *, resumed: bool = True, quiet: bool = False):
         self.log, self.quiet = log, quiet
-        self.fired: dict = {}
-        self.masks: dict = {}   # label -> dead by weights, bool [E, I], of the layers scanned by this object
         self.path = Path(work) / STATE_NAME if work is not None else None
         old = resumed and self.path is not None and self.path.is_file()
         self.seen: dict = json.loads(self.path.read_text(encoding="utf-8")) if old else {}
@@ -100,29 +107,35 @@ class Report:
             tmp.write_text(json.dumps(self.seen, sort_keys=True), encoding="utf-8")
             tmp.replace(self.path)
 
-    def layer(self, label: str, ex) -> None:
-        """Scan the experts module of a layer this run works on (None: the layer has no routed experts)."""
+    def layer(self, label: str, ex) -> torch.Tensor | None:
+        """Scan the experts module of a layer this run works on (None: the layer has no routed experts). Returns the
+        neurons dead by their weights, bool ``[E, I]``; None when nothing was scanned (now, or at all)."""
         if label in self.seen:
-            return
+            return None
         m = masks(getattr(ex, "gate_up_proj", None), getattr(ex, "down_proj", None)) if ex is not None else None
         d = _counts(m)
         self._keep(label, d)   # only after the scan went through
-        if m is not None:
-            self.masks[label] = m[0] | m[1]
         line = format_line(label, d)
         if line is not None and not self.quiet:
             self.log(line)
+        return None if m is None else m[0] | m[1]
+
+    def fired(self, label: str, counts: dict) -> None:
+        """Add the firing counts (``expert_fired.counts``) of a scanned layer."""
+        if isinstance(self.seen.get(label), dict):
+            self._keep(label, {**self.seen[label], "fired": counts})
 
     def restore(self, label: str, recorded: dict) -> None:
-        """Take a layer's counts from its entry in a recording; an entry without them is kept as not scanned."""
-        self._keep(label, recorded["dead_neurons"] if "dead_neurons" in recorded else NOT_SCANNED)
+        """Take a layer's counts from its entry in a recording, unless an earlier job of the run has; an entry without
+        them is kept as not scanned."""
+        if label not in self.seen:
+            self._keep(label, recorded.get("dead_neurons", NOT_SCANNED))
 
     def totals(self) -> dict | None:
         """``{"layers": affected layers, "total": counts over every scanned layer}``, None when no scanned layer
         has a dead or never-fired neuron. ``total`` says how many layers were scanned, how many could not be, and
         for how many firing was recorded (``layers_fired``; the firing counts are over those)."""
-        scanned = {k: {**d, **({"fired": self.fired[k]} if k in self.fired else {})}
-                   for k, d in self.seen.items() if isinstance(d, dict)}
+        scanned = {k: d for k, d in self.seen.items() if isinstance(d, dict)}
         layers = {k: d for k, d in scanned.items() if format_line(k, d) is not None}
         if not layers:
             return None
@@ -160,6 +173,5 @@ class Report:
         t = self.totals()
         if t is None:
             return []
-        num = lambda k: k.rpartition(" ")[2]   # noqa: E731  ("layer <l>" in layer order, then the MTP block)
-        order = sorted(t["layers"], key=lambda k: (not num(k).isdigit(), int(num(k)) if num(k).isdigit() else 0))
+        order = sorted(t["layers"], key=lambda k: (k.startswith("mtp"), int(re.search(r"\d+$", k)[0])))
         return [format_line(k, t["layers"][k]) for k in order] + [self.total_line()]

@@ -1260,7 +1260,7 @@ def assemble_and_write(
                 except Exception:
                     pass
         dead = dead_neurons.Report(log, work)
-        dead.fired = expert_fired.kept(work)
+        expert_fired.collect(work, dead)
         if dead.totals() is not None:   # absent when no routed expert has a dead or never-fired neuron
             for line in dead.lines():
                 log(line)

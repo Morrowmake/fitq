@@ -1177,7 +1177,9 @@ def run_fisher_sensitivity(
                             _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
                         from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
                         ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe)
-                        dead.layer(f"layer {l_i}", ex_mod)
+                        m_dead = dead.layer(f"layer {l_i}", ex_mod)
+                        if m_dead is not None and fired is not None:   # scanned now: the layer's first visit in this run
+                            fired[ls] = expert_fired.FiredAccum(*m_dead.shape, ex_mod.gate_up_proj.shape[2], dead=m_dead)
                         layer_offloaded = bool(
                             has_fused_ex and ex_mod is not None and (
                                 bool(getattr(ex_mod, "_offload_experts", False))
@@ -1426,9 +1428,6 @@ def run_fisher_sensitivity(
                                     dn_wq = spec_w_by_pid[expert_units[dn_uid][1]] if dn_uid is not None else None
                                     gu_sd = _unit_seed(gu_uid, seed) if (stream_ex_layer and gu_uid is not None and not gu_wq) else None
                                     dn_sd = _unit_seed(dn_uid, seed) if (stream_ex_layer and dn_uid is not None and not dn_wq) else None
-                                    if fired is not None and ls not in fired:
-                                        fired[ls] = expert_fired.FiredAccum(
-                                            n_experts, W_dn_clean.shape[-1], W_gu_clean.shape[-1])
                                     _score_fused_experts_chunked(
                                         ex_mod=ex_mod, x_sorted=x_sorted, wts_sorted=wts_sorted, tok_sorted=tok_sorted,
                                         exp_sorted=exp_sorted, row_sorted=row_sorted, dom_sorted=dom_sorted,
@@ -1441,7 +1440,7 @@ def run_fisher_sensitivity(
                                         exp_incoh_dom_acc=exp_incoh_dom_acc, cnt_acc=cnt_acc, e_dn_acc=e_dn_acc,
                                         e_gu_acc=e_gu_acc, w_dn_col_e=w_dn_col_e, a_shrink_by_uid=a_shrink_by_uid,
                                         chunk_size=ex_chk, x_flat_unindexed=True, gu_seed=gu_sd, dn_seed=dn_sd,
-                                        rot_in_max=rot_in_max, fired_acc=(fired[ls] if fired is not None else None),
+                                        rot_in_max=rot_in_max, fired_acc=(fired or {}).get(ls),
                                     )
                                     if gu_uid is not None and experts_are_gated:
                                         shrink_gated_uids.add(gu_uid)
@@ -1777,7 +1776,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.merge:
             res = merge_fisher_shards(a.merge, a.out)
-            expert_fired.merge(a.merge, a.out, _say)
+            expert_fired.merge(a.merge, _say)
             doc = res["document"]
             if a.emit_hout:
                 from fitq.budget.fisher_hout import merge_fisher_hout_shards

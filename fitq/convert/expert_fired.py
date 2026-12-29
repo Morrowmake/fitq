@@ -6,10 +6,11 @@ sent to ``e``. The flag is taken from the activation itself, in the dtype the fo
 (:meth:`FiredAccum.note`): one comparison, no tolerance. It is never derived from a sum of squares, because the
 square of a tiny activation underflows to zero and a live neuron would look dead.
 
-The flags only feed the report of :mod:`fitq.convert.dead_neurons` (:func:`counts`). The sensitivity stage writes them
-to ``expert_fired.safetensors`` beside its result (:func:`side_file`; per layer ``l``: ``fired.<l>`` and ``dead.<l>`` bool
-``[E, I]``, ``routed.<l>`` int64 ``[E]``, ``min_tokens.<l>``); the converter keeps those of every statistics pass in
-``<work>/expert_fired/``. Statistics that come without flags (written by an older version, or merged from capture
+The flags only feed the report of :mod:`fitq.convert.dead_neurons`; no result depends on them. The converter reduces
+those of each statistics pass to one count per expert (:func:`keep`: small JSON files in ``<work>/expert_fired/``),
+and :func:`collect` moves the counts into the report's own state and deletes that folder. Only a shard of the
+sensitivity stage writes flags to disk, for its merge (:func:`side_file`). Stored flags are bit-packed along the
+neurons (:func:`pack`). Statistics that come without flags (written by an older version, or merged from capture
 slices) leave their layer unrecorded; they are never read as "nothing fired".
 """
 from __future__ import annotations
@@ -18,13 +19,23 @@ import json
 import shutil
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from fitq.convert import dead_neurons
-from fitq.convert.runtime.atomic import atomic_write_bytes
+from fitq.convert.runtime.atomic import atomic_write_bytes, atomic_write_json
 
-FILE_NAME = "expert_fired.safetensors"
-WORK_DIR = "expert_fired"   # in the converter's work directory: one file per statistics pass
+WORK_DIR = "expert_fired"   # in the converter's work directory, until the counts are collected
+
+
+def pack(mask: torch.Tensor) -> torch.Tensor:
+    """Bool ``[E, I]`` as uint8 ``[E, ceil(I / 8)]`` (``np.packbits``, the first neuron in the highest bit)."""
+    return torch.from_numpy(np.packbits(mask.cpu().numpy(), axis=1))
+
+
+def unpack(bits: torch.Tensor, width: int) -> torch.Tensor:
+    """The bool ``[E, width]`` of :func:`pack`."""
+    return torch.from_numpy(np.unpackbits(bits.numpy(), axis=1, count=int(width)).astype(bool))
 
 
 def min_tokens(d_in: int) -> int:
@@ -34,10 +45,11 @@ def min_tokens(d_in: int) -> int:
 
 class FiredAccum:
     """``fired [n, I]`` ("activation != 0 at least once") and ``routed [n]`` (really routed tokens) of ``n`` experts
-    with input width ``d_in``. ``fired`` is None once a part of the statistics came without flags."""
+    with input width ``d_in``. ``fired`` is None once a part of the statistics came without flags. Neurons given as
+    ``dead`` (bool ``[n, I]``, dead by their weights) are flagged from the start, so that they are not counted."""
 
-    def __init__(self, n: int, width: int, d_in: int):
-        self.fired = torch.zeros((int(n), int(width)), dtype=torch.bool)
+    def __init__(self, n: int, width: int, d_in: int, dead: torch.Tensor | None = None):
+        self.fired = torch.zeros((int(n), int(width)), dtype=torch.bool) if dead is None else dead.clone()
         self.routed = torch.zeros(int(n), dtype=torch.long)
         self.floor = min_tokens(d_in)
 
@@ -63,16 +75,18 @@ class FiredAccum:
             s += int(c)
 
     def state(self) -> dict | None:
-        """CPU copy for a saved statistics state (None: no flags)."""
+        """CPU copy for a saved statistics state, with packed flags (None: no flags)."""
         if self.fired is None:
             return None
-        return {"fired": self.fired.cpu().clone(), "routed": self.routed.clone(), "floor": self.floor}
+        return {"fired": pack(self.fired), "width": int(self.fired.shape[1]), "routed": self.routed.clone(),
+                "floor": self.floor}
 
     def load(self, state) -> "FiredAccum":
         """Replace the contents with a saved :meth:`state`; a state without flags leaves nothing to record."""
         self.fired = self.routed = None
         if isinstance(state, dict):
-            self.fired, self.routed, self.floor = state["fired"].clone(), state["routed"].clone(), int(state["floor"])
+            self.fired, self.routed = unpack(state["fired"], state["width"]), state["routed"].clone()
+            self.floor = int(state["floor"])
         return self
 
 
@@ -81,93 +95,69 @@ def rows(state: dict | None, ids) -> dict | None:
     if state is None:
         return None
     idx = torch.as_tensor([int(e) for e in ids], dtype=torch.long)
-    return {"fired": state["fired"][idx], "routed": state["routed"][idx], "floor": state["floor"]}
+    return {**state, "fired": state["fired"][idx], "routed": state["routed"][idx]}
 
 
-def counts(fired: torch.Tensor, routed: torch.Tensor, dead: torch.Tensor, floor) -> dict:
-    """What the report says about experts with these flags: among those with at least ``floor`` routed tokens, the
-    neurons that never fired and are not dead by their weights (``dead``: ``dead_neurons.masks``); the experts
-    below the floor are not judged."""
-    judged = routed.cpu() >= int(floor)
-    return {"never_fired": int((~fired.cpu() & ~dead.cpu())[judged].sum()),
-            "experts_below_floor": int((~judged).sum()), "min_tokens": int(floor)}
+def never_fired(state: dict, dead: torch.Tensor | None = None) -> list[int | None]:
+    """Per expert of a :meth:`FiredAccum.state`: the neurons without a flag that are not ``dead`` by their weights;
+    None for an expert with fewer routed tokens than the floor, which is not judged."""
+    silent = ~unpack(state["fired"], state["width"])
+    if dead is not None:
+        silent &= ~dead
+    return [n if r >= state["floor"] else None for n, r in zip(silent.sum(dim=1).tolist(), state["routed"].tolist())]
 
 
-def side_file(result, name: str = "expert_fired") -> Path:
-    """The side file ``name`` of a stage result: ``<name>.safetensors`` beside ``sensitivity.json``, and
-    ``<stem>.<name>.safetensors`` beside any other result (a shard's ``shard_<i>_of_<n>.json``), so that shards
-    written to one directory keep their own. A directory stands for its result as in ``merge_fisher_shards``."""
-    p = Path(result)
-    if p.is_dir():
-        p = (sorted(p.glob("shard_*_of_*.json")) or sorted(p.glob("*.json")) or [p / "sensitivity.json"])[0]
-    return p.with_name(f"{name}.safetensors" if p.stem == "sensitivity" else f"{p.stem}.{name}.safetensors")
-
-
-def _write(path: Path, tensors: dict, metadata: dict | None = None) -> None:
-    """Write ``path`` atomically; with nothing to write, remove it (an earlier run's file would look current)."""
-    from safetensors.torch import save
-
-    if not tensors:
-        return path.unlink(missing_ok=True)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_bytes(path, save({k: torch.as_tensor(v).cpu().contiguous() for k, v in tensors.items()}, metadata))
+def counts(never: list[int | None], floor: int) -> dict:
+    """What the report says about the experts of a layer with these :func:`never_fired` counts."""
+    judged = [n for n in never if n is not None]
+    return {"never_fired": sum(judged), "experts_below_floor": len(never) - len(judged), "min_tokens": int(floor)}
 
 
 # ---------------------------------------------------------------------------------------------------------- converter
-def forget(work) -> None:
-    """A new conversion starts without the observations of an earlier one in the same work directory."""
-    shutil.rmtree(Path(work) / WORK_DIR, ignore_errors=True)
+def start(log, work, todo, recording: dict, *, resumed: bool, quiet: bool) -> dead_neurons.Report:
+    """The report of a conversion of the layers ``todo``. A new one starts without the counts of an earlier one in the
+    same work directory; ``recording``: the layer entries of a ``--round-from`` recording, which bring theirs."""
+    rep = dead_neurons.Report(log, work, resumed=resumed, quiet=quiet)
+    if not resumed:
+        shutil.rmtree(Path(work) / WORK_DIR, ignore_errors=True)
+    for l in todo if recording else ():
+        rep.restore(dead_neurons.label(l), recording.get(f"L{l:03d}", {}))
+    return rep
 
 
-def keep(work, rk: str, ex, ids, state: dict | None) -> None:
-    """Keep what a statistics pass saw of experts ``ids`` of the block with rotation key prefix ``rk`` (``"L<l>"`` /
-    ``"MTP"``). A pass over the same experts replaces the earlier one."""
+def keep(work, label: str, ex, ids, state: dict | None) -> None:
+    """Keep the counts of a statistics pass over experts ``ids`` of the block ``label`` (``dead_neurons.label``). A
+    later pass replaces the counts of the experts it covers."""
     gu, dn = getattr(ex, "gate_up_proj", None), getattr(ex, "down_proj", None)
     if work is None or state is None or not ids or not (torch.is_tensor(gu) and torch.is_tensor(dn)):
         return
     m = dead_neurons.masks(gu[list(ids)], dn[list(ids)])
-    if m is not None:
-        _write(Path(work) / WORK_DIR / f"{rk}.{int(ids[0]):04d}.safetensors", {
-            "ids": torch.tensor([int(e) for e in ids]), "experts": int(ex.down_proj.shape[0]), "fired": state["fired"],
-            "routed": state["routed"], "dead": m[0] | m[1], "min_tokens": int(state["floor"])})
+    if m is None:
+        return
+    path = Path(work) / WORK_DIR / f"{label.replace(' ', '.')}.from{int(ids[0]):04d}.json"
+    never = json.loads(path.read_text(encoding="utf-8"))["never_fired"] if path.is_file() else {}
+    never.update(zip((str(int(e)) for e in ids), never_fired(state, m[0] | m[1])))
+    atomic_write_json(path, {"block": label, "experts": int(dn.shape[0]), "min_tokens": int(state["floor"]),
+                             "never_fired": never})
 
 
-def kept(work) -> dict[str, dict]:
-    """``{"layer <l>" / "MTP": counts}`` of the blocks of which every expert was seen by a statistics pass."""
-    from safetensors.torch import load_file
-
-    by: dict[str, dict] = {}
-    for p in sorted((Path(work) / WORK_DIR).glob("*.safetensors")) if work is not None else ():
-        t = load_file(str(p))
-        got = by.setdefault(p.name.split(".")[0], {})
-        got.update({int(e): (int(t["experts"]), t["fired"][i], t["routed"][i], t["dead"][i], int(t["min_tokens"]))
-                    for i, e in enumerate(t["ids"])})
-    out = {}
-    for rk, got in by.items():
-        n, _, _, _, floor = next(iter(got.values()))
-        if len(got) == n:
-            fired, routed, dead = (torch.stack([v[i] for v in got.values()]) for i in (1, 2, 3))
-            out[f"layer {int(rk[1:])}" if rk[1:].isdigit() else rk] = counts(fired, routed, dead, floor)
-    return out
+def collect(work, rep: dead_neurons.Report) -> None:
+    """Move the kept counts of every block of which each expert was seen into ``rep``, which saves them in the work
+    directory, then delete their folder. A run that stops in between collects the same counts again."""
+    blocks: dict[str, tuple] = {}
+    for p in sorted((Path(work) / WORK_DIR).glob("*.json")):
+        d = json.loads(p.read_text(encoding="utf-8"))
+        blocks.setdefault(d["block"], (d["experts"], d["min_tokens"], {}))[2].update(d["never_fired"])
+    for label, (experts, floor, never) in blocks.items():
+        if len(never) == experts:
+            rep.fired(label, counts(list(never.values()), floor))
+    shutil.rmtree(Path(work) / WORK_DIR, ignore_errors=True)
 
 
 # -------------------------------------------------------------------------------------------------- sensitivity stage
-def _save(path: Path, layers: dict, seen: dict, log) -> None:
-    """Write ``{l: (fired, routed, dead, min_tokens)}`` and the weight counts ``seen`` of ``dead_neurons.Report``
-    to ``path`` (no layers: no file); ``log`` (a run over every calibration row): report them."""
-    tensors = {f"{k}.{ls}": v for ls, vs in layers.items() for k, v in zip(("fired", "routed", "dead", "min_tokens"), vs)}
-    _write(path, tensors, {"layers": json.dumps(seen, sort_keys=True)})
-    if log is not None:
-        rep = dead_neurons.Report(log, quiet=True)
-        rep.seen, rep.fired = seen, {f"layer {ls}": counts(*vs) for ls, vs in layers.items()}
-        for line in rep.lines():
-            log(line)
-
-
 def checkpoint(accs: dict | None, rep) -> dict | None:
     """What a chunk checkpoint keeps of the accumulators ``accs`` and the ``dead_neurons.Report`` ``rep``."""
-    return None if accs is None else {"accs": {ls: a.state() for ls, a in accs.items()}, "seen": dict(rep.seen),
-                                      "masks": dict(rep.masks)}
+    return None if accs is None else {"accs": {ls: a.state() for ls, a in accs.items()}, "seen": dict(rep.seen)}
 
 
 def resume(saved, rep) -> dict | None:
@@ -176,34 +166,60 @@ def resume(saved, rep) -> dict | None:
     if not isinstance(saved, dict):
         return None
     rep.seen.update(saved["seen"])
-    rep.masks.update(saved["masks"])
     return {ls: FiredAccum(0, 0, 0).load(st) for ls, st in saved["accs"].items()}
 
 
+def side_file(result) -> Path:
+    """The flags of a shard, beside its result ``shard_<i>_of_<n>.json``. A directory stands for its result as in
+    ``merge_fisher_shards``."""
+    p = Path(result)
+    if p.is_dir():
+        p = next(iter(sorted(p.glob("shard_*_of_*.json")) or sorted(p.glob("*.json"))), p / "shard.json")
+    return p.with_name(f"{p.stem}.expert_fired.safetensors")
+
+
 def finish(result, accs: dict | None, rep, log) -> None:
-    """End of a sensitivity run that writes ``result``, with the accumulators ``accs`` (layer ->
-    :class:`FiredAccum`; None: lost on a resume) and its ``dead_neurons.Report`` ``rep``. ``log`` is None for a
-    shard: the merge reports."""
-    layers = {ls: (a.fired, a.routed, rep.masks[f"layer {ls}"], a.floor)
-              for ls, a in sorted((accs or {}).items()) if a.fired is not None and f"layer {ls}" in rep.masks}
-    _save(side_file(result), layers, rep.seen, log)
+    """End of a sensitivity run that writes ``result``, with the accumulators ``accs`` (layer -> :class:`FiredAccum`,
+    made with the layer's dead neurons; None: lost on a resume) and its ``dead_neurons.Report`` ``rep``. A run over
+    every row reports to ``log``. A shard (``log`` None) writes its flags for the merge: ``fired.<l>`` packed,
+    ``routed.<l>`` int64 ``[E]``, and in the metadata the weight counts and each layer's width and token floor."""
+    from safetensors.torch import save
+
+    states = {ls: a.state() for ls, a in sorted((accs or {}).items()) if a.fired is not None and bool(a.routed.any())}
+    if log is not None:
+        return _report(rep, states, log)
+    path = side_file(result)
+    if not states:   # an earlier run's file would look current
+        return path.unlink(missing_ok=True)
+    atomic_write_bytes(path, save({f"{k}.{ls}": st[k] for ls, st in states.items() for k in ("fired", "routed")}, {
+        "seen": json.dumps(rep.seen, sort_keys=True),
+        "layers": json.dumps({ls: {k: st[k] for k in ("width", "floor")} for ls, st in states.items()}, sort_keys=True)}))
 
 
-def merge(shards, out_dir, log) -> None:
-    """Union of the side files of a sharded sensitivity run (flags OR-ed, routed tokens added), written beside the
-    merged result in ``out_dir`` and reported. Unless every shard has its file there is none, and no report."""
+def merge(shards, log) -> None:
+    """Report the union of the side files of a sharded sensitivity run (flags OR-ed, routed tokens added). Unless
+    every shard has its file there is no report."""
     from safetensors import safe_open
 
-    paths, dest = [side_file(s) for s in shards], side_file(Path(out_dir) / "sensitivity.json")
+    paths = [side_file(s) for s in shards]
     if not paths or not all(p.is_file() for p in paths):
-        return _write(dest, {})
-    layers: dict[str, tuple] = {}
+        return
+    states: dict[str, dict] = {}
+    rep = dead_neurons.Report(log, quiet=True)
     for p in paths:
         with safe_open(str(p), framework="pt") as f:
-            seen = json.loads(f.metadata()["layers"])
-            for ls in sorted(k[len("fired."):] for k in f.keys() if k.startswith("fired.")):
-                fired, routed, dead, floor = (f.get_tensor(f"{k}.{ls}") for k in ("fired", "routed", "dead", "min_tokens"))
-                if ls in layers:
-                    fired, routed = fired | layers[ls][0], routed + layers[ls][1]
-                layers[ls] = (fired, routed, dead, floor)
-    _save(dest, layers, seen, log)
+            rep.seen.update(json.loads(f.metadata()["seen"]))
+            for ls, dims in json.loads(f.metadata()["layers"]).items():
+                st = {**dims, **{k: f.get_tensor(f"{k}.{ls}") for k in ("fired", "routed")}}
+                if ls in states:
+                    st["fired"] |= states[ls]["fired"]
+                    st["routed"] += states[ls]["routed"]
+                states[ls] = st
+    _report(rep, states, log)
+
+
+def _report(rep, states: dict, log) -> None:
+    for ls, st in states.items():
+        rep.fired(dead_neurons.label(int(ls)), counts(never_fired(st), st["floor"]))
+    for line in rep.lines():
+        log(line)
