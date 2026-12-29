@@ -328,7 +328,7 @@ class Names:
         self.layer_re = re.compile("^" + p + r"(\d+)\.")
         self.lin_re = re.compile("^" + p + r"(\d+)\.(.+)\.weight$")
         self.expert_re = re.compile("^" + p + r"(\d+)\." + x + r"\.(\d+)\." + _ex_proj + "$")
-        self.mtp_expert_re = re.compile(r"^mtp\.layers\.(\d+)\." + x + r"\.(\d+)\." + _ex_proj + "$")
+        self.mtp_expert_re = re.compile(r"^mtp[._]layers\.(\d+)\." + x + r"\.(\d+)\." + _ex_proj + "$")
         self.short_expert_re = re.compile(x + r"\.(\d+)\." + _ex_proj)
 
     def as_dict(self) -> dict:

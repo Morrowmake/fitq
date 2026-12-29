@@ -514,10 +514,11 @@ def test_unlisted_layer_must_be_at_exactly_the_config_width(packages, tmp_path):
 
 
 def _write_two_layer_file(out_dir: Path, tmp_path: Path, monkeypatch, *, unlisted_rows: int, check: bool = True,
-                          last_rows: int | None = None) -> Path:
+                          last_rows: int | None = None, draft: str | None = None) -> Path:
     """A file with the feature: layer 0 is listed (2 experts of 2 and 1 blocks), layer 1 is not (2 experts of
     128 neurons whose gate_up records have ``unlisted_rows`` rows; ``last_rows`` for its last expert).
-    ``check=False`` writes what the writer would refuse."""
+    ``check=False`` writes what the writer would refuse. ``draft`` (a name prefix such as ``"mtp.layers."``): the
+    listed experts belong to drafting layer 0 under that prefix instead of decoder layer 0."""
     g = torch.Generator().manual_seed(3)
     d = 16
     pre = "model.language_model.layers."
@@ -531,18 +532,19 @@ def _write_two_layer_file(out_dir: Path, tmp_path: Path, monkeypatch, *, unliste
 
     recs = []
     for layer, widths, rows, rot_out in ((0, [256, 128], None, 128), (1, [128, 128], unlisted_rows, 64)):
-        recs.append(SignVector(key=f"L{layer}.in.mlp.experts.gate_up", neg=torch.rand(d, generator=g) < 0.5, block=16))
+        sk, field, at = (f"L{layer}", layer, f"{pre}{layer}") if layer or draft is None else ("MTP", -1, f"{draft}0")
+        recs.append(SignVector(key=f"{sk}.in.mlp.experts.gate_up", neg=torch.rand(d, generator=g) < 0.5, block=16))
         for e, w in enumerate(widths):
-            recs.append(SignVector(key=f"L{layer}.in.mlp.experts.{e}.down", neg=torch.rand(w, generator=g) < 0.5, block=128))
-            recs.append(plain(f"{pre}{layer}.mlp.experts.{e}.gate_up", layer,
+            recs.append(SignVector(key=f"{sk}.in.mlp.experts.{e}.down", neg=torch.rand(w, generator=g) < 0.5, block=128))
+            recs.append(plain(f"{at}.mlp.experts.{e}.gate_up", field,
                               (last_rows if (rows and last_rows and e == len(widths) - 1) else rows) or 2 * w, d,
-                              f"L{layer}.in.mlp.experts.gate_up", 16, rot_out))
-            recs.append(plain(f"{pre}{layer}.mlp.experts.{e}.down", layer, d, w,
-                              f"L{layer}.in.mlp.experts.{e}.down", 128, 1))
+                              f"{sk}.in.mlp.experts.gate_up", 16, rot_out))
+            recs.append(plain(f"{at}.mlp.experts.{e}.down", field, d, w,
+                              f"{sk}.in.mlp.experts.{e}.down", 128, 1))
     meta = {
         "snapshot": "2.0-dev", "names": NAMES_01.as_dict(), "partial": None, "a8_block_size": 128,
         "required_features": [F],
-        F: {"align_blocks": 1, "block": 128, "layers": {"0": {"blocks": [2, 1], "full_blocks": 2}}},
+        F: {"align_blocks": 1, "block": 128, "layers": {"0" if draft is None else "mtp.0": {"blocks": [2, 1], "full_blocks": 2}}},
     }
     with monkeypatch.context() as mp:
         if not check:
@@ -552,6 +554,42 @@ def _write_two_layer_file(out_dir: Path, tmp_path: Path, monkeypatch, *, unliste
             w.add(r)
         w.close(meta)
     return out_dir
+
+
+@pytest.mark.parametrize("draft", ["mtp.layers.", "mtp_layers."])
+def test_ragged_drafting_layer_reads_under_both_name_spellings(tmp_path, monkeypatch, draft):
+    """A drafting layer with a narrower expert is listed as ``mtp.<i>``, however the checkpoint spells its prefix."""
+    out = _write_two_layer_file(tmp_path / "draft", tmp_path, monkeypatch, unlisted_rows=256, draft=draft)
+    assert f"{draft}0.mlp.experts.1.down" in _manifest(out)["tensors"]
+    receipt = verify_target(out, require_folder_files=False)
+    assert receipt["ok"] is True
+    f, r2 = fitq_read(out), r2_read.FitqFile(str(out))
+    try:
+        assert f.expert_width("mtp") == f.expert_width("mtp.0") == r2.expert_width("mtp.0") == 256
+        ex = f.experts("mtp")
+        assert tuple(ex["gate_up_proj"].shape) == (2, 512, 16) and tuple(ex["down_proj"].shape) == (2, 16, 256)
+        gu, dn = (f.weight(f"{draft}0.mlp.experts.1.{p}") for p in ("gate_up", "down"))
+        want_gu, want_dn = _expand(gu, dn, 256, gated=True)
+        assert torch.equal(ex["gate_up_proj"][1], want_gu) and torch.equal(ex["down_proj"][1], want_dn)
+        for e in range(2):
+            gu2, dn2 = r2.expert("mtp.0", e)
+            np.testing.assert_allclose(gu2, ex["gate_up_proj"][e].numpy(), rtol=0, atol=1e-6)
+            np.testing.assert_allclose(dn2, ex["down_proj"][e].numpy(), rtol=0, atol=1e-6)
+        with pytest.raises(HxFormatError, match="layer mtp.0 has routed experts of different widths"):
+            refuse_ragged_experts(f, "mtp", "this test")
+    finally:
+        f.close()
+
+    # The summary is held against the drafting layer's records too: a wrong width is refused by every reader.
+    bad = v2t._rewrite_v2_manifest(out, tmp_path / "bad", _set([F, "layers", "mtp.0", "blocks"], [2, 2]))
+    text = "layer mtp.0"
+    with pytest.raises(VerifyError) as ev:
+        verify_target(bad, require_folder_files=False)
+    assert text in str(ev.value), str(ev.value)
+    with pytest.raises(HxFormatError, match=text):
+        fitq_read(bad).close()
+    with pytest.raises(r2_read.Refused, match="mtp.0"):
+        r2_read.FitqFile(str(bad))
 
 
 def test_unlisted_layer_projections_must_match_and_unknown_config_is_said_plainly(tmp_path, monkeypatch):

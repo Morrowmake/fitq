@@ -545,7 +545,7 @@ class FitqFile:
         x = re.escape(mn["experts"])
         pats = (
             ("", re.compile("^" + re.escape(mn["layers"]) + r"(\d+)\." + x + r"\.(\d+)\." + proj)),
-            ("mtp.", re.compile(r"^mtp\.layers\.(\d+)\." + x + r"\.(\d+)\." + proj)),
+            ("mtp.", re.compile(r"^mtp[._]layers\.(\d+)\." + x + r"\.(\d+)\." + proj)),
         )
         out = {}
         for name in sorted(self.tensors):
