@@ -98,7 +98,7 @@ class NemoChonkRouter(nn.Module):
 
     def forward(self, x):
         logits = F.linear(x.flatten(0, -2).float(), self.weight.float())
-        ids = (logits + self.router_biases.float()).topk(self.top_k).indices
+        ids = topk_lowest(logits + self.router_biases.float(), self.top_k)[1]
         scores = logits.gather(1, ids).sigmoid()
         return logits, scores * (self.routed_scaling_factor / scores.sum(-1, keepdim=True)), ids
 

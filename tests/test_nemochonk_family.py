@@ -418,3 +418,22 @@ def test_draft_block_experts_are_found_by_name(tiny, tmp_path, block):
         assert r.experts("mtp")["down_proj"].shape == r.experts(3)["down_proj"].shape == (2, 64, 256)
         tensors = {k: v for k, v in r.tensors.items() if k != f"{block}experts.1.down"}
     assert [e.split(":")[0] for e in _check_expert_completeness(tensors, names)] == ["layer mtp.0"]
+
+
+def test_router_forward_matches_registered_router_on_ties():
+    """NemoChonkRouter.forward and @register_router must break exact score ties identically via topk_lowest."""
+    from types import SimpleNamespace
+    from fitq.convert.families.nemochonk import NemoChonkRouter, _route
+
+    tc = SimpleNamespace(num_experts=6, hidden_size=4, num_experts_per_tok=2, routed_scaling_factor=3.16)
+    router = NemoChonkRouter(tc)
+    with torch.no_grad():
+        router.weight.zero_()
+        router.router_biases.copy_(torch.tensor([0.5, 0.5, 0.5, 0.5, 0.1, 0.1]))
+    x = torch.ones(2, 3, 4)
+    l_fwd, w_fwd, idx_fwd = router(x)
+    l_reg, w_reg, idx_reg = _route(router, x)
+    assert torch.equal(idx_fwd, idx_reg)
+    assert torch.equal(idx_fwd, torch.tensor([[0, 1]] * 6))
+    torch.testing.assert_close(l_fwd, l_reg, rtol=0, atol=0)
+    torch.testing.assert_close(w_fwd, w_reg, rtol=1e-6, atol=1e-6)
