@@ -16,6 +16,18 @@ def _q2(values: np.ndarray) -> np.ndarray:
     return values - _U32(15) * ((values >> _U32(4)) & _U32(0x0F0F0F0F))
 
 
+def _byte_states(ring: np.ndarray, coarse_words: int) -> np.ndarray:
+    # In stream order each step advances one byte. Prefix the last coarse
+    # word so the first four-byte window starts three bytes before the seam.
+    padded = np.empty((len(ring), coarse_words + 1), dtype=">u4")
+    padded[:, 0] = ring[:, coarse_words - 1]
+    padded[:, 1:] = ring[:, :coarse_words]
+    # One-byte steps overlap. The last window ends at the row boundary.
+    windows = np.ndarray((len(ring), coarse_words * 4), dtype=">u4",
+                         buffer=padded, offset=1, strides=(padded.strides[0], 1))
+    return windows.astype(_U32)
+
+
 def decode_full_tiles(words: np.ndarray, cc, name: str) -> np.ndarray:
     """Decode little-endian tile words to uint8 [tiles, 256] with bounded scratch."""
     pm = cc.pm
@@ -28,11 +40,13 @@ def decode_full_tiles(words: np.ndarray, cc, name: str) -> np.ndarray:
         raise HxFormatError(f"{name}: expected complete word-aligned FITQ tiles")
     rings = np.asarray(words, dtype=_U32).reshape(-1, stride)
     out = np.empty((len(rings), steps, cc.V), dtype=np.uint8)
-    end = np.arange(1, steps + 1, dtype=np.int64) * bits
-    # The last coarse word precedes the first in a tail-biting ring.
-    word = (end - 1) // 32
-    shift = (-end % 32).astype(_U64)
-    prev = (word - 1) % coarse_words
+    byte_steps = bits == 8 and cc.L == 32
+    if not byte_steps:
+        end = np.arange(1, steps + 1, dtype=np.int64) * bits
+        # The last coarse word precedes the first in a tail-biting ring.
+        word = (end - 1) // 32
+        shift = (-end % 32).astype(_U64)
+        prev = (word - 1) % coarse_words
     phase = np.arange(steps) % 4
     k0 = np.asarray(cfg["K0"], dtype=_U32)[phase]
     k1 = np.asarray(cfg["K1"], dtype=_U32)[phase]
@@ -42,9 +56,12 @@ def decode_full_tiles(words: np.ndarray, cc, name: str) -> np.ndarray:
 
     for start in range(0, len(rings), _CHUNK_TILES):
         ring = rings[start:start + _CHUNK_TILES]
-        windows = ring[:, prev].astype(_U64) << _U64(32)
-        windows |= ring[:, word]
-        state = ((windows >> shift) & state_mask).astype(_U32)
+        if byte_steps:
+            state = _byte_states(ring, coarse_words)
+        else:
+            windows = ring[:, prev].astype(_U64) << _U64(32)
+            windows |= ring[:, word]
+            state = ((windows >> shift) & state_mask).astype(_U32)
         a = state * k0
         packed = out[start:start + len(ring)].view("<u4")
         if mode == 1:
