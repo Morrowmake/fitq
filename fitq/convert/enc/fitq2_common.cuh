@@ -112,14 +112,19 @@ __device__ __forceinline__ uint32_t fitq2_coarse_eval_q(uint32_t x, int ph, int 
 // Portable Low-Level PTX / Wave32 HIP Warp & SMEM Primitives
 // ============================================================================
 
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
 #ifdef __HIP_PLATFORM_AMD__
-__device__ __forceinline__ int fitq2_hip_reduce_add_sync(unsigned long long mask, int val) {
+using fitq2_warp_mask_t = unsigned long long;
+#else
+using fitq2_warp_mask_t = unsigned;
+#endif
+__device__ __forceinline__ int fitq2_shfl_reduce_add_sync(fitq2_warp_mask_t mask, int val) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) val += __shfl_xor_sync(mask, val, off);
     return val;
 }
 
-__device__ __forceinline__ uint32_t fitq2_hip_reduce_min_sync(unsigned long long mask, uint32_t val) {
+__device__ __forceinline__ uint32_t fitq2_shfl_reduce_min_sync(fitq2_warp_mask_t mask, uint32_t val) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const uint32_t o = __shfl_xor_sync(mask, val, off);
@@ -128,7 +133,7 @@ __device__ __forceinline__ uint32_t fitq2_hip_reduce_min_sync(unsigned long long
     return val;
 }
 
-__device__ __forceinline__ uint32_t fitq2_hip_reduce_max_sync(unsigned long long mask, uint32_t val) {
+__device__ __forceinline__ uint32_t fitq2_shfl_reduce_max_sync(fitq2_warp_mask_t mask, uint32_t val) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const uint32_t o = __shfl_xor_sync(mask, val, off);
@@ -138,13 +143,13 @@ __device__ __forceinline__ uint32_t fitq2_hip_reduce_max_sync(unsigned long long
 }
 
 #ifndef __reduce_add_sync
-#define __reduce_add_sync(m, v) fitq2_hip_reduce_add_sync((m), (v))
+#define __reduce_add_sync(m, v) fitq2_shfl_reduce_add_sync((m), (v))
 #endif
 #ifndef __reduce_min_sync
-#define __reduce_min_sync(m, v) fitq2_hip_reduce_min_sync((m), (v))
+#define __reduce_min_sync(m, v) fitq2_shfl_reduce_min_sync((m), (v))
 #endif
 #ifndef __reduce_max_sync
-#define __reduce_max_sync(m, v) fitq2_hip_reduce_max_sync((m), (v))
+#define __reduce_max_sync(m, v) fitq2_shfl_reduce_max_sync((m), (v))
 #endif
 #endif
 

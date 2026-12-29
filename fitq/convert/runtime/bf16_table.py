@@ -101,5 +101,6 @@ class Bf16Table:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if x.dtype != torch.bfloat16 or not x.is_cuda or x.requires_grad or x.numel() == 0:
             return self.fn(x)
+        from fitq.convert.runtime.compat import triton_cuda_arch_ok
         tab = self.table(x.device)
-        return lookup_triton(x, tab) if _TRITON_OK else lookup_torch(x, tab)
+        return lookup_triton(x, tab) if (_TRITON_OK and triton_cuda_arch_ok(x.device)) else lookup_torch(x, tab)

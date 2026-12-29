@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FITQ 2.0 NVIDIA CUDA sm_80+ fast-path dispatch and bitwise parity with reference encoders."""
+"""FITQ 2.0 NVIDIA CUDA fast-path dispatch and bitwise parity with reference encoders (sm_70 and sm_80+)."""
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -10,27 +10,27 @@ from fitq.convert.runtime import build
 from fitq.format.codes import CODES_20, CodeChoice
 
 
-@pytest.mark.parametrize("arch", [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)])
-def test_cuda_fast_ops_dispatch_sm80_plus(monkeypatch, arch):
+@pytest.mark.parametrize("arch", [(6, 1), (7, 0), (7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)])
+def test_cuda_fast_ops_dispatch_supported_arches(monkeypatch, arch):
     device = torch.device("cuda:1")
     monkeypatch.setattr(build, "is_hip", lambda: False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: arch if dev == device else (8, 0))
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
     monkeypatch.setattr(build, "load", lambda name: name)
-    expected = "fitq2_fast_cuda" if arch[0] >= 8 else None
+    expected = "fitq2_fast_cuda" if (arch == (7, 0) or arch[0] >= 8) else None
     assert build.cuda_fast_ops(device) == expected
     assert build.cuda_fast_ops(torch.device("cpu")) is None
     monkeypatch.setattr(build, "is_hip", lambda: True)
     assert build.cuda_fast_ops(device) is None
 
 
-requires_nvidia_sm80 = pytest.mark.skipif(
+requires_nvidia_cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or build.is_hip() or not build.is_supported_arch(torch.cuda.get_device_capability()),
-    reason="NVIDIA CUDA sm_80+ required",
+    reason="NVIDIA CUDA sm_70 or sm_80+ required",
 )
 
 
-@requires_nvidia_sm80
+@requires_nvidia_cuda
 @pytest.mark.parametrize("name", CODES_20)
 def test_decode_matches_qbytes(monkeypatch, name):
     code = CodeChoice(name, effort="keep256", snapshot="2.0-dev").pm
@@ -47,7 +47,7 @@ def test_decode_matches_qbytes(monkeypatch, name):
         assert decode.call_count == phase + 1
 
 
-@requires_nvidia_sm80
+@requires_nvidia_cuda
 @pytest.mark.parametrize(("lazy", "n"), [(1, 17), (33, 99), (128, 256)])
 def test_plain8_matches_triton(monkeypatch, lazy, n):
     from fitq.convert.quantizers import Plain8Quantizer
@@ -136,7 +136,7 @@ def test_plain8_autocast_refit_uses_reference(monkeypatch, device, dtype):
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
-@requires_nvidia_sm80
+@requires_nvidia_cuda
 @pytest.mark.parametrize("code_name", ["fq1", "fq2", "fq3", "fq4"])
 def test_trellis_refit_matches_reference_single_2d_3d_and_ambiguous_fallback(monkeypatch, code_name):
     """Fused trellis_refit + batch_dot_abs_fp64 match PyTorch FP64 reference 0-bit exact across 1-sided, 2D H_out, and 3D block H_out."""
@@ -207,7 +207,7 @@ def test_trellis_refit_matches_reference_single_2d_3d_and_ambiguous_fallback(mon
     assert torch.equal(Q_amb.view(torch.int32), Q_ref0.view(torch.int32))
 
 
-@requires_nvidia_sm80
+@requires_nvidia_cuda
 def test_batched_moe_trellis_refit_matches_reference(monkeypatch):
     """Both expert_batch.batch_refit_twosided_scales and rounding_fast.ldlq_multi_batched match reference 0-bit exact."""
     from types import SimpleNamespace
@@ -271,7 +271,7 @@ def test_batched_moe_trellis_refit_matches_reference(monkeypatch):
         assert torch.equal(out_fast[i][0].view(torch.int32), out_ref[i][0].view(torch.int32))
 
 
-@requires_nvidia_sm80
+@requires_nvidia_cuda
 @pytest.mark.parametrize("code_name", list(CODES_20))
 @pytest.mark.parametrize("input_major", [True, False])
 def test_decode_tiles_u8_bit_exact_all_codes_and_planted_fault(code_name, input_major):
@@ -349,3 +349,39 @@ def test_can_fast_decode_tiles_guards():
         assert not can_fast_decode_tiles(cc, 64, 60)
     bad = SimpleNamespace(L=32, V=8, kS=12, pm=SimpleNamespace(mode=9, f_bits=1, fitq2={"mode_id": 1}))
     assert not can_fast_decode_tiles(bad, 64, 64)  # V != 4 with f_bits > 0 rejected
+
+
+def test_sm70_arch_support_and_smem_fallback(monkeypatch):
+    """Volta (sm_70) is accepted while Turing (sm_75, 64 KiB SMEM) and pre-Volta (< 7.0) are refused."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from fitq.convert.runtime import compat
+
+    monkeypatch.setattr(build, "is_hip", lambda: False)
+    assert build.is_supported_arch((7, 0))
+    assert not build.is_supported_arch((7, 5))
+    assert not build.is_supported_arch((6, 1))
+    assert (7, 0) not in build.ARCHS  # keeps `--arch all` compatible with CUDA 13+
+    assert build.parse_arch("sm_70") == (7, 0)
+    assert build.arch_suffix((7, 0)) == "sm70"
+    for bad in ("sm_61", "sm_75"):
+        with pytest.raises(ValueError, match="sm_70"):
+            build.parse_arch(bad)
+
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=0: SimpleNamespace(major=7, minor=0, shared_memory_per_block=49152),
+    )
+    assert compat.max_smem_optin(0) == 98304
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (7, 0))
+    assert not compat.triton_cuda_arch_ok(0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (8, 0))
+    assert compat.triton_cuda_arch_ok(0)
+
+    common_hdr = (Path(__file__).resolve().parents[1] / "fitq" / "convert" / "enc" / "fitq2_common.cuh").read_text(
+        encoding="utf-8"
+    )
+    assert "defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800" in common_hdr

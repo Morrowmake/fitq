@@ -108,6 +108,9 @@ def can_use_plain_triton(W: torch.Tensor, q, lazy: int) -> bool:
     """True when ``ldlq`` can execute ``Plain8Quantizer`` via Triton."""
     if not (_ENABLE_PLAIN_TRITON and _HAS_TRITON and W.is_cuda and W.dim() == 2):
         return False
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
+    if not triton_cuda_arch_ok(W.device):
+        return False
     from fitq.convert.quantizers import Plain8Quantizer
 
     if not isinstance(q, Plain8Quantizer):

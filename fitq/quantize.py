@@ -448,10 +448,10 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         selected = [g for g in gpus if g in smi] if gpus else sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
         for gid in selected:
             _, (maj, minr) = smi[gid]
-            if maj < 8:
+            if (maj, minr) != (7, 0) and maj < 8:
                 raise QuantizeError(
                     f"preflight failed: GPU {gid} has compute capability sm_{maj}{minr}; "
-                    f"FITQ CUDA trellis encoders require NVIDIA Ampere or newer (sm_80+)"
+                    f"FITQ CUDA trellis encoders require NVIDIA Volta (sm_70) or Ampere+ (sm_80+)"
                 )
         if selected:
             selected_arch = smi[selected[0]][1]
