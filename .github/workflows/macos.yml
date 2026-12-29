@@ -1,0 +1,41 @@
+name: FITQ macOS Metal Smoke
+
+# Not run on pull requests: hosted Mac runners are often unavailable.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  metal-smoke:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install FITQ with the MPS extra
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest -e ".[mps]"
+
+      - name: Require MPS (the Metal tests skip without it)
+        run: |
+          python -c "import sys, torch; ok = torch.backends.mps.is_available(); print('torch', torch.__version__, 'MPS available:', ok); sys.exit(0 if ok else 'ERROR: MPS is not available, so the Metal tests would be skipped')"
+
+      - name: Build the Metal encoder
+        run: python -m fitq.convert.enc.metal.build
+
+      - name: Run Metal encoder and MPS conversion tests
+        run: pytest -v -rs tests/test_metal_viterbi.py tests/test_fitq2_dev_codes.py tests/test_b4_backend_parity.py tests/test_mps_convert.py
