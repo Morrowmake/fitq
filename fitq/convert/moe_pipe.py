@@ -34,6 +34,8 @@ from fitq.format.records import SignVector
 DEFAULT_MOE_PIPE_RAM_RESERVE_BYTES = 2 << 30    # >= 2 GiB free host RAM headroom
 DEFAULT_MOE_PIPE_DISK_RESERVE_BYTES = 2 << 30   # >= 2 GiB free scratch disk headroom
 DEFAULT_PART_SAVE_RAM_RESERVE_BYTES = 2 << 30   # >= 2 GiB free host RAM for 1-slot async part save
+DEFAULT_MOE_PIPE_SPILL_RAM_CAP_BYTES = 1 << 30  # <= 1 GiB RAM buffer overhead per spilled layer on discrete GPUs
+DEFAULT_UMA_PIPE_RESERVE_MIN_BYTES = 24 << 30   # matches expert_batch.unified_safe_avail_bytes minimum reserve
 _MIN_LAYER_CALLS_EST_BYTES = 64 << 20           # 64 MiB floor for guard arithmetic on tiny fixtures
 
 
@@ -54,6 +56,86 @@ def _default_free_disk_bytes(path: Path) -> int | None:
         return None
 
 
+def _detect_unified_memory(device: str | torch.device | None) -> tuple[bool, int | None]:
+    """Return ``(is_unified_cuda, total_bytes_or_None)`` for ``device`` without touching CUDA when ``device is None``."""
+    if device is None:
+        return False, None
+    try:
+        dev_obj = torch.device(device)
+    except Exception:
+        return False, None
+    if dev_obj.type != "cuda":
+        return False, None
+    try:
+        from fitq.convert.runtime.compat import is_unified_memory_device, mem_get_info
+
+        if not is_unified_memory_device(dev_obj):
+            return False, None
+        try:
+            _free, total = mem_get_info(dev_obj)
+            return True, int(total)
+        except Exception:
+            return True, None
+    except Exception:
+        return False, None
+
+
+def _resolve_uma_ram_budget(
+    *,
+    per_disk_bytes: int,
+    est_layer_raw_bytes: int,
+    capture_spill: bool,
+    unified_memory: bool,
+    unified_total_bytes: int | None,
+    avail_ram_bytes: int | None,
+    ram_reserve_bytes: int,
+) -> tuple[int, int, str]:
+    """Return ``(per_layer_ram_bytes, effective_ram_reserve_bytes, ram_guard_reason)``.
+
+    Distinguishes on-disk ``--capture-spill`` bytes from resident host RAM while reserving GPU
+    working-set headroom on unified-memory CUDA devices so huge MoE layers clamp cleanly at startup.
+    """
+    per_disk = max(_MIN_LAYER_CALLS_EST_BYTES, int(per_disk_bytes))
+    raw_b = max(0, int(est_layer_raw_bytes))
+    if capture_spill:
+        if unified_memory:
+            calls_ram = min(per_disk, max(DEFAULT_MOE_PIPE_SPILL_RAM_CAP_BYTES, per_disk // 4))
+        else:
+            calls_ram = min(per_disk, DEFAULT_MOE_PIPE_SPILL_RAM_CAP_BYTES)
+        per_ram = calls_ram + raw_b
+    else:
+        per_ram = per_disk + raw_b
+    if unified_memory:
+        tot_b = (
+            int(unified_total_bytes)
+            if (unified_total_bytes is not None and int(unified_total_bytes) > 0)
+            else int(avail_ram_bytes or 0)
+        )
+        uma_base = max(DEFAULT_UMA_PIPE_RESERVE_MIN_BYTES, int(0.20 * tot_b))
+        # Unified pool simultaneously holds OS/CUDA reserve + active layer weights & capture/rounding workspace.
+        eff_reserve = max(int(ram_reserve_bytes), uma_base + 2 * raw_b)
+        return per_ram, eff_reserve, "unified_memory_guard"
+    return per_ram, int(ram_reserve_bytes), "host_ram_guard"
+
+
+class MoePipeClampLogger:
+    """Deduplicates consecutive identical MoE pipeline clamp messages across layers."""
+
+    def __init__(self) -> None:
+        self._last_clamped_reason: str | None = None
+
+    def update(self, layer: int, window: int, plan_window: int, reason: str) -> str | None:
+        if int(window) == 1 and int(plan_window) > 1:
+            if self._last_clamped_reason == reason:
+                return None
+            self._last_clamped_reason = reason
+            return f"moe cross-layer pipeline: clamping to sync K=0 before layer {layer} ({reason})"
+        if int(window) > 1 and self._last_clamped_reason is not None:
+            self._last_clamped_reason = None
+            return f"moe cross-layer pipeline: resumed window={window} before layer {layer} ({reason})"
+        return None
+
+
 @dataclass(frozen=True)
 class MoePipePlan:
     """Resolved cross-layer MoE pipeline configuration and headroom diagnostics."""
@@ -66,6 +148,9 @@ class MoePipePlan:
     free_disk_bytes: int | None
     per_layer_ram_bytes: int
     per_layer_disk_bytes: int
+    capture_spill: bool = False
+    unified_memory: bool = False
+    unified_total_bytes: int | None = None
 
 
 def estimate_moe_layer_calls_bytes(streams: dict, arch, st) -> int:
@@ -116,6 +201,7 @@ def _max_extra_slots_by_headroom(
     ram_reserve_bytes: int,
     disk_reserve_bytes: int,
     cap_extra: int,
+    ram_guard_reason: str = "host_ram_guard",
 ) -> tuple[int, str]:
     """Return ``(max_extra_slots, limiting_reason)`` bounded by host RAM and scratch disk headroom."""
     extra = max(0, int(cap_extra))
@@ -125,11 +211,11 @@ def _max_extra_slots_by_headroom(
     if avail_ram_bytes is not None:
         ram_headroom = int(avail_ram_bytes) - int(ram_reserve_bytes)
         if ram_headroom < ram_unit:
-            return 0, "host_ram_guard"
+            return 0, ram_guard_reason
         ram_slots = ram_headroom // ram_unit
         if ram_slots < extra:
             extra = int(ram_slots)
-            reason = "host_ram_clamped"
+            reason = "unified_memory_clamped" if ram_guard_reason == "unified_memory_guard" else "host_ram_clamped"
     if free_disk_bytes is not None:
         # Reserve disk for the active rounding layer + extra in-flight layers + disk_reserve_bytes
         disk_headroom = int(free_disk_bytes) - int(disk_reserve_bytes) - disk_unit
@@ -157,6 +243,10 @@ def resolve_moe_pipeline_plan(
     est_calls_bytes: int,
     est_layer_raw_bytes: int,
     capd: Path,
+    capture_spill: bool = False,
+    device: str | torch.device | None = None,
+    unified_memory: bool | None = None,
+    unified_total_bytes: int | None = None,
     avail_ram_fn: Callable[[], int | None] | None = None,
     free_disk_fn: Callable[[Path], int | None] | None = None,
     ram_reserve_bytes: int = DEFAULT_MOE_PIPE_RAM_RESERVE_BYTES,
@@ -170,11 +260,22 @@ def resolve_moe_pipeline_plan(
         ``layer_diag_on`` is active.
       - ``up_on=True`` (upstream correction needs quantized layer ``L`` activations before capturing ``L+1``).
       - ``FITQ_MOE_PIPE=0|off`` (when ``explicit_pipeline == 0``).
-      - Host RAM (honoring ``--max-host-ram`` / ``FITQ_MAX_HOST_RAM_BYTES`` & cgroup caps) or ``capd`` free disk
-        is below the safety threshold for 1 extra in-flight layer.
+      - Host RAM (honoring ``--max-host-ram`` / ``FITQ_MAX_HOST_RAM_BYTES``, cgroup caps, and unified-memory
+        GPU working-set reserve) or ``capd`` free disk is below the safety threshold for 1 extra in-flight layer.
     """
+    det_uma, det_tot = _detect_unified_memory(device) if unified_memory is None else (bool(unified_memory), None)
+    uma_on = bool(det_uma)
+    uma_tot = unified_total_bytes if unified_total_bytes is not None else det_tot
     per_disk = max(_MIN_LAYER_CALLS_EST_BYTES, int(est_calls_bytes))
-    per_ram = per_disk + max(0, int(est_layer_raw_bytes))
+    per_ram, _, _ = _resolve_uma_ram_budget(
+        per_disk_bytes=per_disk,
+        est_layer_raw_bytes=est_layer_raw_bytes,
+        capture_spill=bool(capture_spill),
+        unified_memory=uma_on,
+        unified_total_bytes=uma_tot,
+        avail_ram_bytes=None,
+        ram_reserve_bytes=ram_reserve_bytes,
+    )
 
     def _off(why: str, aram: int | None = None, fdisk: int | None = None) -> MoePipePlan:
         return MoePipePlan(
@@ -186,6 +287,9 @@ def resolve_moe_pipeline_plan(
             free_disk_bytes=fdisk,
             per_layer_ram_bytes=per_ram,
             per_layer_disk_bytes=per_disk,
+            capture_spill=bool(capture_spill),
+            unified_memory=uma_on,
+            unified_total_bytes=uma_tot,
         )
 
     if not is_moe:
@@ -220,6 +324,16 @@ def resolve_moe_pipeline_plan(
     avail_ram = get_ram()
     free_disk = get_disk(capd)
 
+    per_ram, eff_ram_reserve, ram_guard_why = _resolve_uma_ram_budget(
+        per_disk_bytes=per_disk,
+        est_layer_raw_bytes=est_layer_raw_bytes,
+        capture_spill=bool(capture_spill),
+        unified_memory=uma_on,
+        unified_total_bytes=uma_tot,
+        avail_ram_bytes=avail_ram,
+        ram_reserve_bytes=ram_reserve_bytes,
+    )
+
     target_extra = 1 if int(explicit_pipeline) <= 0 else max(0, int(explicit_pipeline) - 1)
     if target_extra == 0:
         return _off("explicit_k0", avail_ram, free_disk)
@@ -229,9 +343,10 @@ def resolve_moe_pipeline_plan(
         per_layer_disk_bytes=per_disk,
         avail_ram_bytes=avail_ram,
         free_disk_bytes=free_disk,
-        ram_reserve_bytes=ram_reserve_bytes,
+        ram_reserve_bytes=eff_ram_reserve,
         disk_reserve_bytes=disk_reserve_bytes,
         cap_extra=target_extra,
+        ram_guard_reason=ram_guard_why,
     )
     if allowed_extra <= 0:
         return _off(lim_reason, avail_ram, free_disk)
@@ -248,6 +363,9 @@ def resolve_moe_pipeline_plan(
         free_disk_bytes=free_disk,
         per_layer_ram_bytes=per_ram,
         per_layer_disk_bytes=per_disk,
+        capture_spill=bool(capture_spill),
+        unified_memory=uma_on,
+        unified_total_bytes=uma_tot,
     )
 
 
@@ -257,6 +375,9 @@ def moe_pipe_effective_window(
     measured_calls_bytes: int,
     est_layer_raw_bytes: int,
     capd: Path,
+    capture_spill: bool | None = None,
+    unified_memory: bool | None = None,
+    unified_total_bytes: int | None = None,
     avail_ram_fn: Callable[[], int | None] | None = None,
     free_disk_fn: Callable[[Path], int | None] | None = None,
     ram_reserve_bytes: int = DEFAULT_MOE_PIPE_RAM_RESERVE_BYTES,
@@ -275,24 +396,39 @@ def moe_pipe_effective_window(
         )
     )
     get_disk = free_disk_fn or _default_free_disk_bytes
+    avail_ram = get_ram()
+    free_disk = get_disk(capd)
+    spill_on = plan.capture_spill if capture_spill is None else bool(capture_spill)
+    uma_on = plan.unified_memory if unified_memory is None else bool(unified_memory)
+    uma_tot = plan.unified_total_bytes if unified_total_bytes is None else unified_total_bytes
     per_disk = (
         max(_MIN_LAYER_CALLS_EST_BYTES, int(int(measured_calls_bytes) * 5 // 4))
         if int(measured_calls_bytes) > 0
         else int(plan.per_layer_disk_bytes)
     )
+    per_ram_calc, eff_ram_reserve, ram_guard_why = _resolve_uma_ram_budget(
+        per_disk_bytes=per_disk,
+        est_layer_raw_bytes=est_layer_raw_bytes,
+        capture_spill=spill_on,
+        unified_memory=uma_on,
+        unified_total_bytes=uma_tot,
+        avail_ram_bytes=avail_ram,
+        ram_reserve_bytes=ram_reserve_bytes,
+    )
     per_ram = (
-        per_disk + max(0, int(est_layer_raw_bytes))
+        per_ram_calc
         if int(measured_calls_bytes) > 0
-        else max(plan.per_layer_ram_bytes, per_disk + max(0, int(est_layer_raw_bytes)))
+        else max(plan.per_layer_ram_bytes, per_ram_calc)
     )
     allowed_extra, lim_reason = _max_extra_slots_by_headroom(
         per_layer_ram_bytes=per_ram,
         per_layer_disk_bytes=per_disk,
-        avail_ram_bytes=get_ram(),
-        free_disk_bytes=get_disk(capd),
-        ram_reserve_bytes=ram_reserve_bytes,
+        avail_ram_bytes=avail_ram,
+        free_disk_bytes=free_disk,
+        ram_reserve_bytes=eff_ram_reserve,
         disk_reserve_bytes=disk_reserve_bytes,
         cap_extra=plan.extra_inflight,
+        ram_guard_reason=ram_guard_why,
     )
     return 1 + allowed_extra, lim_reason
 

@@ -65,6 +65,7 @@ from fitq.convert.capture_accel import (
 from fitq.convert.elastic_sched import ElasticScheduler
 from fitq.convert.moe_pipe import (
     AsyncPartSaver,
+    MoePipeClampLogger,
     drop_loop_state,
     estimate_moe_layer_calls_bytes,
     merge_loop_applications,
@@ -1335,10 +1336,11 @@ def main(argv=None):
         is_moe=bool(arch.moe), expert_workers=bool(a.expert_workers), mode="streamed", up_on=up_on,
         layer_diag_on=False, looped=looped, record_to=a.record_to, dense_only=bool(a.dense_only),
         n_todo=len(todo), explicit_pipeline=int(a.pipeline), est_calls_bytes=_est_moe_calls_b,
-        est_layer_raw_bytes=_est_layer_raw_b, capd=capd,
+        est_layer_raw_bytes=_est_layer_raw_b, capd=capd, capture_spill=bool(a.capture_spill), device=dev,
         n_gpus=_dense_shard_n_gpus(), auto_shm_active=(auto_shm_dir is not None),
         shared_expert_shm_bytes=_shx_shm_per_layer,
     )
+    _moe_clamp_log = MoePipeClampLogger()
     moe_cross_pipe = bool(moe_pipe_plan.enabled and not a.worker)
     cross_pipe = bool(a.pipeline or dense_cross_pipe or moe_cross_pipe)
     if arch.moe and a.expert_workers and not a.worker:
@@ -1554,8 +1556,8 @@ def main(argv=None):
                     capd=capd, auto_shm_active=(auto_shm_dir is not None),
                     shared_expert_shm_bytes=_shx_shm_per_layer,
                 )
-                if _pw == 1 and moe_pipe_plan.window > 1:
-                    log(f"moe cross-layer pipeline: clamping to sync K=0 before layer {l} ({_pw_why})")
+                if (_clamp_msg := _moe_clamp_log.update(l, _pw, moe_pipe_plan.window, _pw_why)):
+                    log(_clamp_msg)
             else:
                 _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
             _cur_pw[0] = max(1, int(_pw))

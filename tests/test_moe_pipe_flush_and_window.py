@@ -12,11 +12,13 @@ import torch
 
 from fitq.convert.moe_pipe import (
     AsyncPartSaver,
+    MoePipeClampLogger,
     MoePipePlan,
     estimate_moe_layer_calls_bytes,
     moe_pipe_effective_window,
+    resolve_moe_pipeline_plan,
 )
-from fitq.convert.pipe_accel import effective_moe_window
+from fitq.convert.pipe_accel import effective_moe_window, resolve_moe_window_plan
 from fitq.convert.runtime.workers import pipeline_wait
 
 
@@ -146,3 +148,135 @@ def test_async_part_saver_flush_dir_eliminates_ready_layer_miss_and_propagates_f
             saver.flush_dir(d1)
     finally:
         saver.close()
+
+
+def test_uma_startup_guard_clamps_huge_moe_layers_and_keeps_small_moe_enabled(tmp_path: Path):
+    """Issue #132: 121.6 GiB UMA GPU reserves working-set headroom at startup so huge MoE layers disable
+    cross-layer pipelining cleanly once (unified_memory_guard), while small MoE models stay enabled."""
+    gb10_tot = int(121.6 * (1 << 30))
+    common = dict(
+        is_moe=True,
+        expert_workers=True,
+        mode="streamed",
+        up_on=False,
+        layer_diag_on=False,
+        looped=False,
+        record_to=None,
+        dense_only=False,
+        n_todo=40,
+        explicit_pipeline=0,
+        capd=tmp_path,
+        capture_spill=True,
+        unified_memory=True,
+        unified_total_bytes=gb10_tot,
+        avail_ram_fn=lambda: 100 << 30,
+        free_disk_fn=lambda _p: 500 << 30,
+    )
+    # Huge layer (DeepSeek-V4.1: 25.3 GiB raw weights, 38 GiB spilled calls) must clamp cleanly at startup.
+    p_huge = resolve_moe_pipeline_plan(
+        est_calls_bytes=38 << 30,
+        est_layer_raw_bytes=int(25.3 * (1 << 30)),
+        **common,
+    )
+    assert p_huge.enabled is False
+    assert p_huge.window == 1
+    assert p_huge.reason == "unified_memory_guard"
+
+    # Small MoE layer (1.5 GiB raw weights, 4 GiB spilled calls) still fits comfortably on 121.6 GiB UMA.
+    p_small = resolve_moe_pipeline_plan(
+        est_calls_bytes=4 << 30,
+        est_layer_raw_bytes=int(1.5 * (1 << 30)),
+        **common,
+    )
+    assert p_small.enabled is True
+    assert p_small.window == 2
+    assert p_small.reason == "auto_k1"
+
+    # Runtime re-check on UMA clamps with unified_memory_guard when live unified RAM tightens.
+    w_tight, why_tight = effective_moe_window(
+        p_small,
+        measured_calls_bytes=4 << 30,
+        est_layer_raw_bytes=int(1.5 * (1 << 30)),
+        capd=tmp_path,
+        avail_ram_fn=lambda: 20 << 30,
+        free_disk_fn=lambda _p: 500 << 30,
+    )
+    assert w_tight == 1 and why_tight == "unified_memory_guard"
+
+
+def test_capture_spill_distinguishes_disk_bytes_from_host_ram_on_discrete_gpu(tmp_path: Path):
+    """Issue #132: under --capture-spill on discrete GPUs, spilled call bytes guard disk space rather than host RAM."""
+    plan = resolve_moe_window_plan(
+        is_moe=True,
+        expert_workers=True,
+        mode="streamed",
+        up_on=False,
+        layer_diag_on=False,
+        looped=False,
+        record_to=None,
+        dense_only=False,
+        n_todo=16,
+        explicit_pipeline=0,
+        est_calls_bytes=38 << 30,
+        est_layer_raw_bytes=25 << 30,
+        capd=tmp_path,
+        capture_spill=True,
+        unified_memory=False,
+        avail_ram_fn=lambda: 48 << 30,
+        free_disk_fn=lambda _p: 200 << 30,
+    )
+    assert plan.enabled is True and plan.window == 2 and plan.capture_spill is True
+
+    # With 38 GiB measured spilled calls on disk and 48 GiB free host RAM, discrete GPU must NOT falsely clamp.
+    w_ok, why_ok = effective_moe_window(
+        plan,
+        measured_calls_bytes=38 << 30,
+        est_layer_raw_bytes=25 << 30,
+        capd=tmp_path,
+        avail_ram_fn=lambda: 48 << 30,
+        free_disk_fn=lambda _p: 200 << 30,
+    )
+    assert w_ok == 2 and why_ok == "ok"
+
+    # Tight disk STILL guards against spilled-call exhaustion.
+    w_disk, why_disk = effective_moe_window(
+        plan,
+        measured_calls_bytes=38 << 30,
+        est_layer_raw_bytes=25 << 30,
+        capd=tmp_path,
+        avail_ram_fn=lambda: 48 << 30,
+        free_disk_fn=lambda _p: 60 << 30,
+    )
+    assert w_disk == 1 and why_disk == "disk_guard"
+
+    # Without capture_spill, 38 GiB in-RAM calls + 25 GiB raw weights MUST clamp on 48 GiB host RAM.
+    w_nospill, why_nospill = moe_pipe_effective_window(
+        plan,
+        measured_calls_bytes=38 << 30,
+        est_layer_raw_bytes=25 << 30,
+        capd=tmp_path,
+        capture_spill=False,
+        avail_ram_fn=lambda: 48 << 30,
+        free_disk_fn=lambda _p: 200 << 30,
+    )
+    assert w_nospill == 1 and why_nospill == "host_ram_guard"
+
+
+def test_moe_pipe_clamp_logger_deduplicates_consecutive_clamps_and_logs_resume():
+    """Issue #132: repeated identical clamp states log once; reason changes and resumes log transitions."""
+    cl = MoePipeClampLogger()
+    assert cl.update(1, 1, 2, "host_ram_guard") == (
+        "moe cross-layer pipeline: clamping to sync K=0 before layer 1 (host_ram_guard)"
+    )
+    assert cl.update(2, 1, 2, "host_ram_guard") is None
+    assert cl.update(3, 1, 2, "host_ram_guard") is None
+    assert cl.update(4, 1, 2, "disk_guard") == (
+        "moe cross-layer pipeline: clamping to sync K=0 before layer 4 (disk_guard)"
+    )
+    assert cl.update(5, 2, 2, "ok") == (
+        "moe cross-layer pipeline: resumed window=2 before layer 5 (ok)"
+    )
+    assert cl.update(6, 2, 2, "ok") is None
+    assert cl.update(7, 1, 2, "host_ram_guard") == (
+        "moe cross-layer pipeline: clamping to sync K=0 before layer 7 (host_ram_guard)"
+    )
