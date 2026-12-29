@@ -239,9 +239,9 @@ def _sparse_attn_pytorch(
         else _sparse_attn_q_chunk(bsz, seqlen, n_heads, head_dim, k_sel, device=q.device)
     )
     if torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad or attn_sink.requires_grad):
-        if qc < seqlen:
-            return _ChunkedSparseAttnFn.apply(q, kv, attn_sink, topk_idxs, float(softmax_scale), qc)
-        return _sparse_attn_chunk(q, kv, attn_sink, topk_idxs, float(softmax_scale))
+        # Always route autograd through _ChunkedSparseAttnFn (even when qc == seqlen) so saved-tensor count
+        # stays invariant across gradient-checkpoint forward vs recomputation when live free VRAM fluctuates.
+        return _ChunkedSparseAttnFn.apply(q, kv, attn_sink, topk_idxs, float(softmax_scale), qc)
     if qc >= seqlen:
         return _sparse_attn_chunk(q, kv, attn_sink, topk_idxs, float(softmax_scale))
     out = torch.empty_like(q)
