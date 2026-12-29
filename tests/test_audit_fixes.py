@@ -1046,6 +1046,21 @@ def test_qwen4_moe_settings_and_automap_source_files(tmp_path):
     assert "encoding_qwen4.py" in sf
 
 
+def test_qwen4_mtp_final_mixer_matches_trunk_exact():
+    """MTP final hyper_connection_mixer read gates match trunk mixer_final (exact, not packed)."""
+    from fitq.convert.roles import PACKED_ROLES
+    from fitq.convert.settings import load
+
+    st = load(Path(__file__).resolve().parent.parent / "fitq" / "format" / "models" / "qwen4_exp.json")
+    for part in ("hc_norm", "input_mix_weight_down", "input_mix_weight_up"):
+        assert st.classify(f"model.language_model.hyper_connection_mixer.{part}.weight") == ("mixer_final", "exact")
+        assert st.classify(f"mtp.hyper_connection_mixer.{part}.weight") == ("mtp", "exact")
+    for part in ("input_mix_weight_down", "input_mix_weight_up"):
+        role = st.linear_role(f"hyper_connection_mixer.{part}", -1)
+        assert role == "mixer_final"
+        assert role not in PACKED_ROLES
+
+
 def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
     """Bug 1: fitq quantize passes --moe-cover-cap and --moe-cover-n so >128-row coverage pools are never
     truncated by driver.py's default cap 2.0, and stop_at aligns with d_in / --moe-cover-n."""
@@ -1389,7 +1404,9 @@ def test_pytorch_compat_mm_f32_and_bmm_f32_fallback(monkeypatch):
     assert torch.equal(y_cpu, orig_mm(a_cpu.float(), b_cpu.float()))
     g_cpu = syrk.syrk_gram(a_cpu, mode="torch")
     assert g_cpu.dtype == torch.float32
-    assert torch.allclose(g_cpu, a_cpu.float().T @ a_cpu.float(), atol=0, rtol=0)
+    # Same operand layout as syrk_gram: BLAS may round the last bit differently for another layout
+    at_cpu = a_cpu.T.contiguous()
+    assert torch.equal(g_cpu, orig_mm(at_cpu.float(), at_cpu.T.float()))
 
     # CUDA path (when GPU available): triggers TypeError once, caches _MM/_BMM_OUT_DTYPE_OK=False, never retries out_dtype
     if torch.cuda.is_available():

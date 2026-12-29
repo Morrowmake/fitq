@@ -12,6 +12,7 @@ import torch
 
 from fitq.convert.capture import (
     CompactTail,
+    ExpertRouteCache,
     ExpertTap,
     expert_hessians,
     load_loop_etap_chunk,
@@ -980,7 +981,7 @@ def round_experts_multi(
     outs_per_out: list[dict[int, list]] = [{} for _ in range(n_out)]
 
     cached_hall = None
-    route_cache: dict = {}
+    route_cache = ExpertRouteCache()
     n_unique = 0
     n_reused = 0
 
@@ -996,7 +997,7 @@ def round_experts_multi(
                 tap = ExpertTap(ex, es_tap, cached_hall=cached_hall, device=dev, route_cache=route_cache, ad_cap=ctx0.ad_cap)
                 if isinstance(rec_calls, PrecomputedExpertGrams) and prior_etap is None:
                     rec_calls.load_into_tap(tap)
-                    stream_src = route_cache.setdefault("tail", CompactTail(rec_calls)) if rec_calls.topup_quota is not None else rec_calls.tail_calls
+                    stream_src = route_cache.scratch.setdefault("tail", CompactTail(rec_calls)) if rec_calls.topup_quota is not None else rec_calls.tail_calls
                 else:
                     if prior_etap is not None:
                         chunk_st, hall_st = load_loop_etap_chunk(
@@ -1006,10 +1007,10 @@ def round_experts_multi(
                         tap.load_state(chunk_st, hall_state=hall_st)
                         del chunk_st, hall_st
                     stream_src = rec_calls
-                call_cache = route_cache.get("__call_cache__")
+                call_cache = route_cache.scratch.get("__call_cache__")
                 if call_cache is None:
                     call_cache = DeviceCallCache(dev, enabled=(len(tap_plans) > 1))
-                    route_cache["__call_cache__"] = call_cache
+                    route_cache.scratch["__call_cache__"] = call_cache
                 t_quota = getattr(rec_calls, "topup_quota", None)
                 t_start = 0 if isinstance(rec_calls, PrecomputedExpertGrams) else getattr(rec_calls, "topup_start", None)
                 for ci, (x, idx, w, *pw) in enumerate(call_cache.iter_calls(stream_src)):

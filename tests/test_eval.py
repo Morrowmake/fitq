@@ -12,6 +12,31 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("vocab,tied", [(1, False), (4, True), (16384, False), (16384, True)])
+def test_cpu_logit_ranking_matches_argmax_and_topk(vocab, tied):
+    from fitq.eval import _compute_logit_tensors
+
+    orig = torch.zeros(4, vocab)
+    orig[:, 0] = 20
+    quant = orig.clone()
+    quant[1, -1] = 25
+    if tied:
+        quant[2].zero_()  # More tied winners than top-k slots for the large vocabulary.
+        quant[3, -1] = 20
+    targets = torch.zeros(4, dtype=torch.long)
+    log_q = quant.log_softmax(dim=-1)
+    expected_top1 = log_q.argmax(dim=-1) == 0
+    expected_top5 = (log_q.topk(min(5, vocab), dim=-1).indices == 0).any(dim=-1)
+    for mask in (None, torch.tensor([True, False, True, True])):
+        result = _compute_logit_tensors(orig, quant, targets, mask=mask, return_top1_prob=True)
+        active = torch.ones(4, dtype=torch.bool) if mask is None else mask
+        assert torch.equal(result[2], expected_top1 & active)
+        assert torch.equal(result[3], expected_top5 & active)
+        assert torch.equal(result[5], ~expected_top1 & active)
+        assert result[8].item()
+        assert torch.equal(result[9], orig.log_softmax(dim=-1).exp()[:, 0] * active)
+
+
 def test_compute_logit_metrics_identity_perturbation_and_faults():
     from fitq.eval import EvalError, compute_logit_metrics
 
@@ -54,6 +79,31 @@ def test_compute_logit_metrics_identity_perturbation_and_faults():
 
     with pytest.raises(EvalError, match="shape mismatch"):
         compute_logit_metrics(orig, orig[:, :64], targets)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_cpu_logit_finiteness_keeps_masked_faults_local(dtype):
+    from fitq.eval import _compute_logit_tensors, _finite_logits
+
+    logits = torch.linspace(-5, 5, 4 * 4096, dtype=dtype).reshape(4, 4096)
+    faulty = logits.clone()
+    faulty[0, 123] = float("nan")
+    faulty[1, 456] = float("inf")
+    faulty[2, 789] = -float("inf")
+    for row in range(3):
+        single_fault = logits.clone()
+        single_fault[row] = faulty[row]
+        assert not _finite_logits(single_fault).item()
+    for view in (logits, faulty, faulty.T, faulty[:2]):
+        assert torch.equal(_finite_logits(view), torch.isfinite(view).all())
+        assert torch.equal(_finite_logits(view, dim=-1), torch.isfinite(view).all(dim=-1))
+
+    targets = torch.arange(logits.shape[0])
+    valid = torch.tensor([False, False, False, True])
+    masked = _compute_logit_tensors(logits, faulty, targets, mask=valid, return_top1_prob=True)
+    expected = _compute_logit_tensors(logits, logits, targets, mask=valid, return_top1_prob=True)
+    assert all(torch.equal(actual, reference) for actual, reference in zip(masked, expected, strict=True))
+    assert not _compute_logit_tensors(logits, faulty, targets)[-1].item()
 
 
 def _write_tiny_qwen3_ckpt(model_dir: Path, *, seed: int = 42) -> tuple[dict[str, torch.Tensor], dict]:

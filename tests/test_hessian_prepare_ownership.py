@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from fitq.convert.rounding import HessianError, prepare_hessian
+from fitq.convert.runtime.compat import all_finite
 from fitq.convert.twosided import precompute_twosided_in, prepare_hout
 
 
@@ -47,3 +48,15 @@ def test_hessian_preparation_refuses_nonfinite_input(value):
     ):
         with pytest.raises(HessianError, match="contains NaN or Inf"):
             prepare()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_cpu_finite_scan_checks_the_final_partial_strip(dtype):
+    n = 1025
+    h = torch.eye(n, dtype=dtype)
+    assert torch.equal(all_finite(h), torch.isfinite(h).all())
+    for value in (float("nan"), float("inf"), float("-inf")):
+        h[-1, -1] = value
+        assert torch.equal(all_finite(h), torch.isfinite(h).all())
+        with pytest.raises(HessianError, match="input Hessian contains NaN or Inf"):
+            prepare_hessian(h, torch.ones(1, n), 0.01)

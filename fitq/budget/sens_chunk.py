@@ -693,6 +693,7 @@ def choose_spill_chunk_rows(
     unified_override: bool | None = None,
     max_layer_bytes: int = 0,
     explicit_act_spill: bool | None = None,
+    stream_expert_standins: bool = False,
 ) -> tuple[bool, int]:
     """Decide whether spilling ``app_in_cpu`` to NVMe unlocks larger ``chunk_rows`` (up to ``min(B, 64)``).
 
@@ -772,8 +773,9 @@ def choose_spill_chunk_rows(
                 if huge_layer_vram:
                     base_uni = int(raw_avail_ram) if (raw_avail_ram is not None and raw_avail_ram > 0) else int(avail_ram)
                     phys_uni = min(base_uni, int(vram_tot)) if (vram_tot is not None and vram_tot > 0) else base_uni
-                    # Unified pool holds both clean offloaded experts and stand-in experts simultaneously (2x layer).
-                    usable_uni = max(0, phys_uni - 2 * int(max_layer_bytes))
+                    # Chunked stand-in streaming keeps only 1x clean layer resident (vs 2x clean + full stand-in copy).
+                    layer_mult = 1 if stream_expert_standins else 2
+                    usable_uni = max(0, phys_uni - layer_mult * int(max_layer_bytes))
                     g_ram_budget = int(usable_uni * 0.10)
                     if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
                         cap_budget = int(max(0, int(max_host_ram_bytes) - int(max_layer_bytes)) * 0.25)
@@ -1350,4 +1352,57 @@ def warn_if_huge_layer_on_fuse(
         f"prefer local NVMe (or --scratch-dir) or kernel NFSv4 (nconnect=8)"
     )
     print(msg, flush=True)
+    return msg
+
+
+def warn_if_convert_paths_on_fuse(
+    *,
+    model: Path | str | None,
+    out: Path | str | None,
+    work: Path | str | None,
+    transient: Path | str | None = None,
+    log_fn=None,
+    mounts_path: Path | str | None = "/proc/mounts",
+    mounts_text: str | None = None,
+) -> str | None:
+    """Emit a one-line startup warning in ``fitq.convert.driver`` if model/output/work/transient sits on FUSE.
+
+    Distinguishes ``--model`` weight reads from workspace/output paths (``--out``, ``--work``, ``--transient``)
+    so operators know which I/O stream sits on FUSE/SSHFS. Skips non-existent relative HF repo IDs for ``--model``.
+    """
+    model_p: Path | str | None = None
+    if model is not None:
+        mp = Path(model)
+        if mp.is_absolute() or mp.exists():
+            model_p = mp
+    paths: dict[str, Path | str | None] = {
+        "--model": model_p,
+        "--out": out,
+        "--work": work,
+    }
+    if transient is not None:
+        try:
+            same_as_work = work is not None and Path(transient).resolve() == Path(work).resolve()
+        except OSError:
+            same_as_work = str(transient) == str(work)
+        if not same_as_work:
+            paths["--transient"] = transient
+    hits = detect_fuse_mounts(paths, mounts_path=mounts_path, mounts_text=mounts_text)
+    if not hits:
+        return None
+    model_hits = [f"{lbl}={p} ({fs})" for lbl, p, _mp, fs in hits if lbl == "--model"]
+    work_hits = [f"{lbl}={p} ({fs})" for lbl, p, _mp, fs in hits if lbl != "--model"]
+    sections: list[str] = []
+    if model_hits:
+        sections.append(f"weight reads: {', '.join(model_hits)}")
+    if work_hits:
+        sections.append(f"workspace/output: {', '.join(work_hits)}")
+    msg = (
+        f"WARNING: conversion path(s) on FUSE ({'; '.join(sections)}); "
+        f"sequential I/O may degrade severely — prefer local NVMe or kernel NFSv4 (nconnect=8)"
+    )
+    if log_fn is not None:
+        log_fn(msg)
+    else:
+        print(f"[fitq convert] {msg}", flush=True)
     return msg

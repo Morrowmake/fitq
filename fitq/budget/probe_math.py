@@ -299,6 +299,7 @@ def _rotated_standin_3d_multi(
     destination: torch.Tensor | None = None,
     weights_only: bool = False,
     out_dev: torch.device | None = None,
+    strict_batch: bool = False,
 ) -> list[tuple[torch.Tensor, float, float, list[float]]] | list[torch.Tensor]:
     """Fused multi-spec batched 3D MoE rotated stand-in: runs sign RNG, forward RHT, and norm ONCE.
 
@@ -352,6 +353,11 @@ def _rotated_standin_3d_multi(
         err_mat = torch.empty((M, E), dtype=torch.float64, device=dev)
         norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
     step = _resolve_standin_expert_batch(N, K, expert_batch, dev)
+    if strict_batch and step < (req := min(E, max(1, int(expert_batch)))):
+        raise RuntimeError(
+            f"stand-in batch shrank from {req} to {step} under memory pressure; "
+            f"set FITQ_STANDIN_EXPERT_BATCH={step} or FITQ_FISHER_STREAM_EXPERT_STANDINS=0"
+        )
     bulk = weights_only and 0 < E and E * (N + K) * 4 <= (32 << 20)
     if weights_only:
         transfers = _ExpertTransfers(W3, dev, step, M == 1)

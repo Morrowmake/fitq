@@ -1156,3 +1156,243 @@ def test_multi_output_cuda_real_encoder_4bpw_2bpw_srow_and_twosided(
                 assert not torch.equal(r4.packed(tname)["s_row"], r2.packed(tname)["s_row"])
     finally:
         ck.close()
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 9. Shared MTP with recon_guard protected:exact & default write_procs=None resume regressions
+# ----------------------------------------------------------------------------------------------------------------------
+def _make_tiny_moe_ling3_with_mtp(root: Path, *, seed: int = 13) -> Path:
+    """Extend ``_make_tiny_moe_ling3`` with a layer-2 MTP block whose ``eh_proj.weight`` trips recon_guard."""
+    from safetensors.torch import load_file
+
+    from fitq.convert.layer import unrotate_weight
+    from fitq.format.hadamard import Rotations
+
+    _make_tiny_moe_ling3(root, seed=seed)
+    cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    tc = cfg["text_config"]
+    tc["num_nextn_predict_layers"] = 1
+    tc["expert_swiglu_limit_list"] = [0, 0.25, 0.25]
+    tc["share_expert_swiglu_limit_list"] = [0, 0.25, 0.25]
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    c = SimpleNamespace(**tc)
+    rng = torch.Generator().manual_seed(seed + 101)
+    tensors = load_file(str(root / "model.safetensors"))
+    prefix = "model.layers.2."
+    with torch.device("meta"):
+        layer = LingLayer(c, 2)
+    for name, p in layer.named_parameters():
+        w = torch.randn(p.shape, generator=rng) / 10.0
+        if "norm" in name:
+            w = torch.ones(p.shape, dtype=torch.float32)
+        elif name == "eh_proj.weight":
+            # Adversarial joining weight whose RHT-rotated representation has a single spike per row
+            # (high crest factor), organically triggering recon_guard (> 1% wmse at fq6) -> exact.
+            d = int(c.hidden_size)
+            rots = Rotations(0, "cpu", 1024, 128)
+            u_rot = rots.get("MTP.in.eh_proj", 2 * d)
+            v_rot = rots.get("MTP.out.eh_proj", d)
+            w_rot = 0.05 * torch.randn(d, 2 * d, generator=rng)
+            w_rot[:, 0] = 3.0
+            w = unrotate_weight(w_rot, u_rot, v_rot).float()
+        is_fp32 = name in ("attention.A_log", "attention.dt_bias", "mlp.gate.expert_bias")
+        w_out = w.to(torch.float32 if is_fp32 else torch.bfloat16).contiguous()
+        if name.startswith("mlp.experts."):
+            for e, expert in enumerate(w_out):
+                if name.endswith("gate_up_proj"):
+                    gate, up = expert.chunk(2)
+                    tensors[prefix + f"mlp.experts.{e}.gate_proj.weight"] = gate.clone().contiguous()
+                    tensors[prefix + f"mlp.experts.{e}.up_proj.weight"] = up.clone().contiguous()
+                else:
+                    tensors[prefix + f"mlp.experts.{e}.down_proj.weight"] = expert.clone().contiguous()
+        else:
+            tensors[prefix + name] = w_out
+    save_file(tensors, str(root / "model.safetensors"))
+    return root
+
+
+def _make_ling3_mtp2_settings(root: Path) -> Path:
+    """Copy ling3.json with drafting rules moved from layer 72 to layer 2 for the 2-layer synthetic model."""
+    src = Path(__file__).resolve().parents[1] / "fitq" / "format" / "models" / "ling3.json"
+    doc = json.loads(src.read_text(encoding="utf-8"))
+    for r in doc["roles"]:
+        r["match"] = r["match"].replace("layers\\.72\\.", "layers\\.2\\.")
+    doc["architecture"]["drafting"]["prefix"] = "model.layers.2."
+    doc["architecture"]["drafting"]["marker"] = "model.layers.2.eh_proj.weight"
+    out = root / "ling3_mtp2.json"
+    out.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    return out
+
+
+def test_multi_output_shared_mtp_recon_guard_exact_and_stats_propagation(
+    tmp_path: Path, cpu_trellis
+) -> None:
+    """Shared MTP.pt with a recon_guard protected:exact tensor (e.g. eh_proj) must propagate MTP stats
+    into secondary assembly so secondary writes the exact tensor cleanly and matches standalone 0-bit."""
+    from fitq.convert.settings import for_model
+
+    model_dir = _make_tiny_moe_ling3_with_mtp(tmp_path / "model_mtp")
+    settings_path = _make_ling3_mtp2_settings(tmp_path)
+    for_model(model_dir, str(settings_path))
+    calib_dir = _make_calib_dir(tmp_path / "calib_mtp", rows=4, seq_len=16)
+    map4, map2 = _write_4bpw_and_2bpw_maps(tmp_path, model_dir)
+
+    mtp_extra = [
+        "--model-settings", str(settings_path),
+        "--mtp", "fq6",
+    ]
+    solo4, solo2 = tmp_path / "solo4_mtp", tmp_path / "solo2_mtp"
+    _run_driver(_base_driver_argv(model_dir, calib_dir, solo4, tmp_path / "w_s4", width_map=map4, extra=mtp_extra))
+    _run_driver(_base_driver_argv(model_dir, calib_dir, solo2, tmp_path / "w_s2", width_map=map2, extra=mtp_extra))
+
+    # Sanity: standalone genuinely triggered recon_guard -> protected:exact on model.layers.2.eh_proj
+    eh_unit = "model.layers.2.eh_proj"
+    eh_key = eh_unit + ".weight"
+    solo4_stats = json.loads((solo4 / "fitq_stats.json").read_text(encoding="utf-8"))["stats"]
+    assert solo4_stats[eh_unit]["protected"] == "exact"
+    assert solo4_stats[eh_unit]["protect_why"] == "recon_guard"
+
+    # Multi-output single pass sharing MTP.pt across primary + secondary
+    mo4, mo2, mo_work = tmp_path / "mo4_mtp", tmp_path / "mo2_mtp", tmp_path / "w_mo_mtp"
+    _run_driver(
+        _base_driver_argv(
+            model_dir, calib_dir, mo4, mo_work, width_map=map4,
+            extra=[*mtp_extra, "--also-out", f"{mo2}={map2}"],
+        )
+    )
+
+    _assert_checkpoints_0bit_identical(solo4, mo4)
+    _assert_checkpoints_0bit_identical(solo2, mo2)
+    verify_target(mo4, check_payloads=True)
+    verify_target(mo2, check_payloads=True)
+
+    with fitq_read(mo4) as r4, fitq_read(mo2) as r2:
+        assert r4.tensors[eh_key]["kind"] == "exact"
+        assert r2.tensors[eh_key]["kind"] == "exact"
+        assert torch.equal(r4.weight(eh_key), r2.weight(eh_key))
+
+    mo4_stats = json.loads((mo4 / "fitq_stats.json").read_text(encoding="utf-8"))["stats"]
+    mo2_stats = json.loads((mo2 / "fitq_stats.json").read_text(encoding="utf-8"))["stats"]
+    mtp_keys_primary = {k for k in mo4_stats if k.startswith("model.layers.2.")}
+    mtp_keys_secondary = {k for k in mo2_stats if k.startswith("model.layers.2.")}
+    assert mtp_keys_primary and mtp_keys_secondary == mtp_keys_primary
+    assert mo2_stats[eh_unit]["protected"] == "exact"
+    assert mo2_stats[eh_unit]["protect_why"] == "recon_guard"
+
+    # Direct helper check: prefers primary state['stats'] without touching disk, falls back to MTP.pt
+    # when state['stats'] lacks MTP entries, and returns {} when shared_mtp is empty.
+    st_stub = SimpleNamespace(drafting={"prefix": "model.layers.2."})
+    mtp_path = mo_work / "layers" / "MTP.pt"
+    assert mo._shared_mtp_stats({"stats": {eh_unit: {"protected": "exact"}}}, st_stub, []) == {}
+    from_state = mo._shared_mtp_stats(
+        {"stats": {eh_unit: {"protected": "exact"}, "model.layers.0.mlp.down_proj": {"wmse": 0.001}}},
+        st_stub,
+        [tmp_path / "nonexistent_MTP.pt"],
+    )
+    assert list(from_state.keys()) == [eh_unit]
+    from_disk = mo._shared_mtp_stats({"stats": {}}, st_stub, [mtp_path])
+    assert set(from_disk.keys()) == mtp_keys_primary
+    assert from_disk[eh_unit]["protected"] == "exact"
+
+    # Resume fallback check: even if state.json lost MTP keys in state['stats'] (or primary is already
+    # done), secondary recovers MTP stats from MTP.pt and still assembles cleanly.
+    import shutil
+
+    shutil.rmtree(mo2)
+    st_doc = json.loads((mo_work / "state.json").read_text(encoding="utf-8"))
+    st_doc["outputs_done"] = [0]
+    st_doc["stats"] = {k: v for k, v in st_doc["stats"].items() if not k.startswith("model.layers.2.")}
+    st_doc["also"][0]["stats"] = {k: v for k, v in st_doc["also"][0]["stats"].items() if not k.startswith("model.layers.2.")}
+    (mo_work / "state.json").write_text(json.dumps(st_doc), encoding="utf-8")
+
+    _run_driver(
+        _base_driver_argv(
+            model_dir, calib_dir, mo4, mo_work, width_map=map4,
+            extra=[*mtp_extra, "--also-out", f"{mo2}={map2}"],
+        )
+    )
+    _assert_checkpoints_0bit_identical(solo2, mo2)
+    verify_target(mo2, check_payloads=True)
+
+    # Planted-fault negative control: stripping protected:exact from BOTH state['stats'] and MTP.pt['stats']
+    # must still fail closed with RuntimeError(... was not written).
+    shutil.rmtree(mo2)
+    saved_mtp = torch.load(mtp_path, map_location="cpu", weights_only=False)
+    saved_mtp["stats"].pop(eh_unit, None)
+    torch.save(saved_mtp, mtp_path)
+    st_doc = json.loads((mo_work / "state.json").read_text(encoding="utf-8"))
+    st_doc["outputs_done"] = [0]
+    st_doc["stats"].pop(eh_unit, None)
+    st_doc["also"][0]["stats"].pop(eh_unit, None)
+    (mo_work / "state.json").write_text(json.dumps(st_doc), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match=r"eh_proj\.weight.*was not written"):
+        _run_driver(
+            _base_driver_argv(
+                model_dir, calib_dir, mo4, mo_work, width_map=map4,
+                extra=[*mtp_extra, "--also-out", f"{mo2}={map2}"],
+            )
+        )
+
+
+def test_multi_output_default_write_procs_none_writes_run_json_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpu_trellis
+) -> None:
+    """Omitting --write-procs (default None) must not raise TypeError writing work/run.json when
+    resuming after primary is already done (a.write_procs stays None) or when all outputs are done."""
+    model_dir = _make_tiny_moe_ling3(tmp_path / "model_wp")
+    calib_dir = _make_calib_dir(tmp_path / "calib_wp", rows=4, seq_len=16)
+    map4, map2 = _write_4bpw_and_2bpw_maps(tmp_path, model_dir)
+
+    out4, out2, work = tmp_path / "wp_out4", tmp_path / "wp_out2", tmp_path / "w_wp"
+
+    def _argv_default_write_procs() -> list[str]:
+        raw = _base_driver_argv(
+            model_dir, calib_dir, out4, work, width_map=map4,
+            extra=["--also-out", f"{out2}={map2}"],
+        )
+        # Drop explicit --write-procs 1 so argparse leaves a.write_procs == None (default).
+        idx = raw.index("--write-procs")
+        return raw[:idx] + raw[idx + 2 :]
+
+    from fitq.convert import assembly as fq_asm
+
+    orig_asm = fq_asm.assemble_and_write
+    crashed_sec = {"once": False}
+
+    def _crash_before_sec(**kw):
+        if Path(kw["folder"]).resolve() == out2.resolve() and not crashed_sec["once"]:
+            crashed_sec["once"] = True
+            raise RuntimeError("injected crash before secondary assembly")
+        return orig_asm(**kw)
+
+    monkeypatch.setattr(fitq_driver, "assemble_and_write", _crash_before_sec)
+    with pytest.raises(RuntimeError, match="injected crash before secondary assembly"):
+        _run_driver(_argv_default_write_procs())
+    monkeypatch.setattr(fitq_driver, "assemble_and_write", orig_asm)
+
+    assert (out4 / MANIFEST_NAME).is_file()
+    assert not (out2 / MANIFEST_NAME).is_file()
+    assert json.loads((work / "state.json").read_text(encoding="utf-8"))["outputs_done"] == [0]
+
+    # Case 1: Resume with default write_procs=None while primary (0) is already done and secondary (1) runs.
+    # Primary assemble_fn is skipped so a.write_procs remains None; sec.args.write_procs resolves cleanly.
+    _run_driver(_argv_default_write_procs())
+
+    run_doc = json.loads((work / "run.json").read_text(encoding="utf-8"))
+    assert isinstance(run_doc["write_procs"], int) and run_doc["write_procs"] >= 1
+    if run_doc["write_procs"] > 1:
+        assert isinstance(run_doc["write_threads"], int) and run_doc["write_threads"] >= 1
+    else:
+        assert run_doc["write_threads"] is None
+    verify_target(out4, check_payloads=True)
+    verify_target(out2, check_payloads=True)
+
+    # Case 2: Resume when ALL outputs [0, 1] are already done with default write_procs=None so
+    # neither primary nor secondary runs assemble_fn (all write_procs remain None).
+    (work / "run.json").unlink()
+    _run_driver(_argv_default_write_procs())
+    run_doc_all_done = json.loads((work / "run.json").read_text(encoding="utf-8"))
+    assert run_doc_all_done["write_procs"] is None
+    assert run_doc_all_done["write_threads"] is None

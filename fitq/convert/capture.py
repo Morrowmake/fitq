@@ -1078,6 +1078,12 @@ def _gram(X: torch.Tensor) -> torch.Tensor:
     return syrk_gram(X, psd_tol=None)
 
 
+def _gram_add_lower(H: torch.Tensor, X: torch.Tensor) -> bool:
+    from fitq.convert.syrk import gram_lower_add_
+
+    return gram_lower_add_(H, X)
+
+
 def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None) -> torch.Tensor:
     """a = act(gate_e x, up_e x) in the input's dtype (as the HF forward computes it; Qwen3.5 experts: no bias,
     gate rows first in gate_up_proj)."""
@@ -1150,6 +1156,43 @@ class CompactTail:
                 yield x[used], idx, weights, position[0] if position else None, mapping
 
 
+_ROUTE_CACHE_DEVICE_BYTES = 128 << 20
+
+
+def _stage_route(groups, device_bytes: int, route_bytes: int):
+    # Spill indices and weights to the host when the device cache is full.
+    if device_bytes + route_bytes <= _ROUTE_CACHE_DEVICE_BYTES:
+        return groups
+    tok, weights, counts, offsets = groups
+    return tok.cpu(), weights.cpu(), counts, offsets
+
+
+class ExpertRouteCache:
+    """Layer-local routes and replay metadata shared by expert tap chunks."""
+
+    def __init__(self):
+        self.scratch: dict = {}
+        self._routes: dict = {}
+        self._device_bytes: dict[torch.device, int] = {}
+
+    def get(self, call_idx: int):
+        return self._routes.get(call_idx)
+
+    def store_new(self, call_idx: int, groups, device: torch.device) -> None:
+        route_bytes = groups[0].nbytes + groups[1].nbytes
+        src_device = groups[0].device
+        stored = _stage_route(groups, self._device_bytes.get(src_device, 0), route_bytes)
+        self._routes[call_idx] = stored
+        # Count the tensors on their storage device, including CPU spill.
+        storage_device = stored[0].device
+        self._device_bytes[storage_device] = self._device_bytes.get(storage_device, 0) + route_bytes
+
+    def clear(self) -> None:
+        self.scratch.clear()
+        self._routes.clear()
+        self._device_bytes.clear()
+
+
 class ExpertTap:
     """Expert Hessian ingredients over the recorded calls:
     Hall = E_t[x x^T], R_e = (1/N) sum_t g_te x x^T, Ad_e = E_t[a_e a_e^T], Rd_e = (1/N) sum_t g_te a_e a_e^T, gbar_e,
@@ -1159,7 +1202,7 @@ class ExpertTap:
     stays the routed-token count. Calls without weights take the unchanged arithmetic; a mix is refused."""
 
     def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None, device=None,
-                 route_cache: dict | None = None, ad_cap: int = 0):
+                 route_cache: ExpertRouteCache | dict | None = None, ad_cap: int = 0):
         ad_cap_i = int(ad_cap)
         if ad_cap_i < 0:
             raise ValueError(f"ExpertTap: ad_cap must be >= 0, got {ad_cap!r}")
@@ -1227,25 +1270,26 @@ class ExpertTap:
         return tok_all, w_all, counts, offs
 
     def _route_groups_cached(self, top_k_index: torch.Tensor, top_k_weights: torch.Tensor, call_idx: int | None):
-        if self._route_cache is None or call_idx is None:
+        cache = self._route_cache
+        if cache is None or call_idx is None:
             return self._route_groups(top_k_index, top_k_weights)
-        cached = self._route_cache.get(call_idx)
+        cached = cache.get(call_idx)
         if cached is not None:
             tok_all, w_all, counts, offs = cached
             if tok_all.device != self.dev:
                 tok_all = tok_all.to(self.dev, non_blocking=True)
                 w_all = w_all.to(self.dev, non_blocking=True)
             return tok_all, w_all, counts, offs
-        tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
-        # Keep routing indices on device while cache stays small (<= 128 MiB), else stage on CPU (still 0 GPU->CPU syncs on reuse).
-        cur_bytes = sum(t[0].numel() * t[0].element_size() + t[1].numel() * t[1].element_size()
-                        for t in self._route_cache.values() if isinstance(t, tuple) and t[0].device == self.dev)
-        item_bytes = tok_all.numel() * tok_all.element_size() + w_all.numel() * w_all.element_size()
-        if cur_bytes + item_bytes <= (128 << 20):
-            self._route_cache[call_idx] = (tok_all, w_all, counts, offs)
+        groups = self._route_groups(top_k_index, top_k_weights)
+        if isinstance(cache, ExpertRouteCache):
+            cache.store_new(call_idx, groups, self.dev)
         else:
-            self._route_cache[call_idx] = (tok_all.cpu(), w_all.cpu(), counts, offs)
-        return tok_all, w_all, counts, offs
+            # A caller-owned dict may have been prefilled or modified between taps.
+            src_device = groups[0].device
+            cur_bytes = sum(t[0].nbytes + t[1].nbytes for t in cache.values()
+                            if isinstance(t, tuple) and t[0].device == src_device)
+            cache[call_idx] = _stage_route(groups, cur_bytes, groups[0].nbytes + groups[1].nbytes)
+        return groups
 
     def _feed_group(self, x, tok_all, w_all, counts, offs, j0: int, j1: int, gu_src, *, pw=None, sp=None, pw_sum: float | None = None, topup_quota: int | None = None):
         """Process experts ``j0..j1`` using batched ``down_input`` and buffered FP32 Gram updates when on CUDA."""
@@ -1311,7 +1355,8 @@ class ExpertTap:
                         a = a_grp[k_loc] if a_grp is not None else down_input(
                             self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
                         )
-                        self.Ad[j].add_(_gram(a if sp is None else (a.float() * sp)))
+                        if _gram_add_lower(self._ad[j], a if sp is None else (a.float() * sp)) is not False:
+                            self._ad_stale = True
                         if self._has_ad_counts:
                             self.ad_tok[j] += n_tok_x
                             if pw_sum is not None:
@@ -1471,6 +1516,22 @@ class ExpertTap:
             self.Hall.copy_(
                 unpack_sym_f64(hsrc["Hall"], D, device=self.dev) if h_packed else hsrc["Hall"].to(self.dev, torch.float64)
             )
+
+    @property
+    def Ad(self) -> torch.Tensor | None:
+        """Activation Gram sums [E, I, I] in FP64. A call adds to the lower triangle only; reading completes the upper one.
+        A tensor or view kept from an earlier read is stale above the diagonal after the next feed: read ``tap.Ad`` again."""
+        if self._ad_stale:
+            from fitq.convert.syrk import mirror_lower_
+
+            for a in self._ad:
+                mirror_lower_(a)
+            self._ad_stale = False
+        return self._ad
+
+    @Ad.setter
+    def Ad(self, value: torch.Tensor | None) -> None:
+        self._ad, self._ad_stale = value, False
 
     def save_state(self, *, packed_triu: bool = True, include_hall: bool = True, meta: dict | None = None) -> dict:
         """Snapshot exact FP64 accumulators to CPU (upper-triangle packed by default for 2x smaller storage)."""
@@ -1693,7 +1754,7 @@ def accumulate_loop_etap(
     if cur_grp:
         groups.append(cur_grp)
 
-    route_cache: dict = {}
+    route_cache = ExpertRouteCache()
     dummy_hall = torch.empty(0, device=device)
     meta = {"sig": sig, "apps": want_apps}
     _t_quota = getattr(rec_calls, "topup_quota", None)

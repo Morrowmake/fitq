@@ -3,8 +3,33 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import pytest
 
-from fitq.convert.hout_fast import hout_batch_rows, run_batched_hout_bwd, run_batched_hout_fwd
+from fitq.convert.hout_fast import (
+    hout_batch_rows, pack_sym_triu_fast, run_batched_hout_bwd, run_batched_hout_fwd, unpack_sym_triu_fast,
+)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "bits_dtype"),
+    [(torch.float32, torch.int32), (torch.float64, torch.int64),
+     (torch.bfloat16, torch.int16), (torch.float16, torch.int16)],
+)
+def test_cpu_hout_triangle_copies_preserve_raw_bits(dtype, bits_dtype):
+    n = 1025  # Includes a partial tile in the lower triangle.
+    rng = torch.Generator().manual_seed(96)
+    source = torch.randn(n, n, generator=rng).to(dtype).T
+    source[0, 1] = -0.0
+    source[1, 0] = 1.0
+    source[3, 5] = float("nan")
+    r, c = torch.triu_indices(n, n)
+    expected_packed = source[r, c].view(bits_dtype)
+    packed = pack_sym_triu_fast(source)
+    assert torch.equal(packed.view(bits_dtype), expected_packed)
+    expected = torch.empty((n, n), dtype=bits_dtype)
+    expected[r, c] = expected_packed
+    expected[c, r] = expected_packed
+    assert torch.equal(unpack_sym_triu_fast(packed, n).view(bits_dtype), expected)
 
 
 class _ToyLayer(nn.Module):

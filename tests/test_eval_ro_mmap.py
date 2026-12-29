@@ -184,7 +184,7 @@ def test_apply_hx_layer_partial_experts_preserves_untouched_slices(tmp_path: Pat
 
 @pytest.mark.skipif(os.name != "posix", reason="PROT_READ SIGSEGV planted-fault check requires POSIX mmap")
 def test_readonly_mmap_inplace_copy_faults_without_detach(tmp_path: Path):
-    """Planted-fault control: writing directly into a PROT_READ np.memmap tensor triggers SIGSEGV."""
+    """Planted-fault control: writing directly into a PROT_READ np.memmap tensor triggers SIGSEGV (SIGBUS on macOS)."""
     bin_path = tmp_path / "ro_fault.bin"
     np.zeros((2, 16, 16), dtype=np.uint16).tofile(bin_path)
     code = (
@@ -196,4 +196,5 @@ def test_readonly_mmap_inplace_copy_faults_without_detach(tmp_path: Path):
         "t[0].copy_(torch.ones(16, 16, dtype=torch.bfloat16))\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=30)
-    assert proc.returncode == -signal.SIGSEGV, f"expected SIGSEGV (-11), got {proc.returncode}"
+    expected = signal.SIGBUS if sys.platform == "darwin" else signal.SIGSEGV
+    assert proc.returncode == -expected, f"expected {expected.name} ({-expected}), got {proc.returncode}"

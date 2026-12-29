@@ -36,6 +36,7 @@ SUPPORTED_GPU_KINDS = frozenset({"mxfp4", "fp4_e8m0", "nvfp4", "mxfp8", "fp8_e8m
 DEFAULT_EXPERT_CHUNK = 16
 DEFAULT_ROW_CHUNK = 4096
 MAX_CHUNK_ELEMS = 256 << 20  # cap temporary FP32 chunk buffer (~1 GiB) for 1T-class layers
+_PARTIAL_BLOCK_MIN_ELEMS = 1 << 20
 
 _LUT_LOCK = threading.Lock()
 _LUT_CACHE: dict[torch.device, dict[str, torch.Tensor]] = {}
@@ -135,13 +136,35 @@ def _mul_2d_block_torch(
     br: int,
     bc: int,
 ) -> torch.Tensor:
+    """Apply block scales to freshly decoded FP32 values."""
     lead = ev.shape[:-2]
     sr, sc = sf.shape[-2], sf.shape[-1]
     if N == sr * br and K == sc * bc:
         out = ev.reshape(*lead, sr, br, sc, bc) * sf.unsqueeze(-2).unsqueeze(-1)
         return out.reshape(*lead, N, K)
-    s_exp = sf.repeat_interleave(br, dim=-2)[..., :N, :].repeat_interleave(bc, dim=-1)[..., :, :K]
-    return ev * s_exp
+    if ev.numel() < _PARTIAL_BLOCK_MIN_ELEMS or (
+        torch.is_grad_enabled() and (ev.requires_grad or sf.requires_grad)
+    ):
+        s_exp = sf.repeat_interleave(br, dim=-2)[..., :N, :].repeat_interleave(bc, dim=-1)[..., :, :K]
+        return ev * s_exp
+
+    # Each region has a uniform block shape. Broadcast into views of the
+    # decoded buffer so each value is multiplied once, in place.
+    full_rows = N - N % br
+    full_cols = K - K % bc
+    row_ranges = ((0, full_rows, br), (full_rows, N, N - full_rows))
+    col_ranges = ((0, full_cols, bc), (full_cols, K, K - full_cols))
+    for r0, r1, height in row_ranges:
+        if r0 == r1:
+            continue
+        for c0, c1, width in col_ranges:
+            if c0 == c1:
+                continue
+            shape = (*lead, (r1 - r0) // height, height, (c1 - c0) // width, width)
+            scales = sf[..., r0 // br : (r1 + br - 1) // br, c0 // bc : (c1 + bc - 1) // bc]
+            values = ev[..., r0:r1, c0:c1].view(shape)
+            values.mul_(scales.unsqueeze(-2).unsqueeze(-1))
+    return ev
 
 
 # ---------------------------------------------------------------------------------------------------- Direct Dequant
@@ -245,7 +268,7 @@ def dequant_nvfp4(
     """Bit-exact device dequantization of NVFP4 ``[*lead, N, K/2]`` + E4M3 ``[*lead, N, K/16]`` + FP32 tensor_scale."""
     dev = _resolve_device(device)
     luts = get_luts(dev)
-    u = _as_u8_tensor(data, dev).long()
+    u = _as_u8_tensor(data, dev)
     s = _as_u8_tensor(scale, dev).long()
     if u.ndim < 2:
         raise BlockFPError(f"nvfp4 expects >=2D packed tensor, got shape {tuple(u.shape)}")
@@ -276,11 +299,11 @@ def dequant_nvfp4(
         )
     if bool(((s & 0x7F) == 0x7F).any()):
         raise BlockFPError("nvfp4 scale byte is 0x7F/0xFF (E4M3 NaN)")
-    e2m1, e4m3 = luts["e2m1"], luts["E4M3"]
+    pairs = luts["e2m1_pair"].index_select(0, u.reshape(-1).int())
+    v = pairs.reshape(*lead, K // 16, 16)
     # Exact two-step FP32 product order matching blockfp.nvfp4_values
-    v = torch.stack((e2m1[u & 15], e2m1[u >> 4]), dim=-1).reshape(*lead, K // 16, 16)
-    v = v * e4m3[s].unsqueeze(-1)
-    v = v * ts_b
+    v.mul_(luts["E4M3"][s].unsqueeze(-1))
+    v.mul_(ts_b)
     if not bool(torch.isfinite(v).all()):
         raise BlockFPError(f"nvfp4 dequantized weight contains non-finite values for shape {(*lead, K)}")
     out = v.reshape(*lead, K)

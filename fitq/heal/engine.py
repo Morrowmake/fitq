@@ -71,6 +71,7 @@ from fitq.heal.teacher import (
 )
 
 VALID_WEIGHT_MODES: tuple[str, ...] = ("auto", "resident", "offload", "stream")
+DEFAULT_ALPHA_CANDIDATES: tuple[float, ...] = (1.0, 0.75, 0.5)
 
 
 @dataclass
@@ -88,7 +89,8 @@ class HealConfig:
     val_rows: int = 42
     eval_every: int = 20
     early_stop_patience: int = 0
-    alpha_candidates: tuple[float, ...] = (1.0, 0.75, 0.5)
+    alpha_candidates: tuple[float, ...] = DEFAULT_ALPHA_CANDIDATES
+    alpha_candidates_explicit: bool = False
     seed: int = 123
     weight_mode: str = "auto"
     offload_q: bool | None = None
@@ -106,6 +108,8 @@ class HealConfig:
         if wm not in VALID_WEIGHT_MODES:
             raise ValueError(f"HealConfig.weight_mode must be one of {VALID_WEIGHT_MODES}, got {self.weight_mode!r}")
         self.weight_mode = wm
+        if tuple(self.alpha_candidates) != DEFAULT_ALPHA_CANDIDATES:
+            self.alpha_candidates_explicit = True
         if self.offload_q is not None and wm != "auto":
             if (wm == "resident" and self.offload_q) or (wm == "offload" and not self.offload_q) or (wm == "stream" and self.offload_q):
                 raise ValueError(
@@ -423,6 +427,11 @@ class Fitq2SRowHealer:
         self._layer_has_hx_tables: set[int] = set()
         self._layer_sync_barrier: Any = None
         self._layer_sync_active: bool = False
+        self._drop_read_cache: bool = bool(
+            self.stream_packed
+            and os.environ.get("FITQ_HEAL_DROP_READ_CACHE", "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        self._touched_stream_layers: set[int] = set()
         if device.type == "cuda":
             torch.cuda.set_device(device)
             torch.cuda.reset_peak_memory_stats(device)
@@ -891,6 +900,19 @@ class Fitq2SRowHealer:
         """Attach a multi-GPU barrier so stream-mode ranks step through layers in lockstep (shared page cache)."""
         self._layer_sync_barrier = barrier
 
+    def drop_all_stream_read_cache(self) -> int:
+        """Advise ``MADV_DONTNEED`` + ``POSIX_FADV_DONTNEED`` on all previously streamed layer shards."""
+        touched = getattr(self, "_touched_stream_layers", None)
+        if not getattr(self, "_drop_read_cache", False) or self._hx is None or not hasattr(self._hx, "drop_layer_streams_cache") or not touched:
+            if touched is not None:
+                touched.clear()
+            return 0
+        total = 0
+        for old_l in sorted(touched):
+            total += int(self._hx.drop_layer_streams_cache(old_l))
+        touched.clear()
+        return total
+
     def _run_layer_forward(
         self,
         l: int,
@@ -901,6 +923,18 @@ class Fitq2SRowHealer:
     ) -> torch.Tensor:
         if self._layer_sync_active and self._layer_sync_barrier is not None:
             self._layer_sync_barrier.wait()
+        if getattr(self, "_drop_read_cache", False) and self._hx is not None and hasattr(self._hx, "drop_layer_streams_cache"):
+            touched = getattr(self, "_touched_stream_layers", None)
+            if touched is None:
+                touched = set()
+                self._touched_stream_layers = touched
+            # Keep a +/-1 layer window hot for checkpoint recompute + uncheckpointed backward neighbors,
+            # while evicting older layers (after peer barrier when synced) so UMA page cache stays bounded.
+            evict = [old_l for old_l in touched if abs(old_l - int(l)) > 1]
+            for old_l in evict:
+                self._hx.drop_layer_streams_cache(old_l)
+                touched.discard(old_l)
+            touched.add(int(l))
         layer = self.layers[l]
         if l in self._layer_has_hx_tables and self._hx is not None:
             with _hx_host_tables_ctx(
@@ -1235,6 +1269,7 @@ def train_srow_healing(
     guard_val_cache: dict[str, Any] | None = None,
     guard_val_eval_fn: Callable[[], dict[str, Any]] | None = None,
     guard_max_regress_pct: float = 0.5,
+    eval_ckpt_dir: Path | str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Unified 1-GPU / Multi-GPU FP32 ``s_row`` training loop with smart early-stop and fast alpha sweep."""
     t0 = time.time()
@@ -1279,6 +1314,10 @@ def train_srow_healing(
     best_step = 0
     best_snap = healer.snapshot_state()
     best_val = dict(b0_val)
+    best_unguarded_kl = b0_kl
+    best_unguarded_step = 0
+    best_unguarded_snap: dict[str, Any] | None = None
+    eval_ckpt_p = Path(eval_ckpt_dir) if eval_ckpt_dir is not None else None
     trace: list[dict[str, Any]] = []
     no_improve_evals = 0
     steps_run = 0
@@ -1326,6 +1365,8 @@ def train_srow_healing(
 
         if grad_sync_fn is not None:
             grad_sync_fn(ps)
+        if hasattr(healer, "drop_all_stream_read_cache"):
+            healer.drop_all_stream_read_cache()
 
         for idx_p, p in enumerate(ps):
             if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):
@@ -1395,6 +1436,35 @@ def train_srow_healing(
                     f"avg_step={rec['avg_step_s']:.2f}s t={rec['elapsed_s']:.1f}s",
                     flush=True,
                 )
+            if rank == 0 and eval_ckpt_p is not None and hasattr(healer, "export_all_scales_fp32"):
+                try:
+                    from safetensors.torch import save_file as _save_st_file
+
+                    eval_ckpt_p.mkdir(parents=True, exist_ok=True)
+                    scales_out = healer.export_all_scales_fp32()
+                    if scales_out:
+                        ck_p = eval_ckpt_p / f"eval_step_{step:03d}.safetensors"
+                        tmp_ck = ck_p.with_name(ck_p.name + ".tmp")
+                        ck_meta = {
+                            "format": "fitq2-srow-eval-ckpt/1",
+                            "step": str(step),
+                            "lr": f"{cur_lr:.8g}",
+                            "val_kl": f"{v_kl:.8f}",
+                            "val_kl_delta_pct": f"{d_pct:.4f}",
+                            "guard_ok": "1" if g_ok else "0",
+                        }
+                        if g_kl is not None:
+                            ck_meta["guard_val_kl"] = f"{g_kl:.8f}"
+                        _save_st_file(scales_out, str(tmp_ck), metadata=ck_meta)
+                        os.replace(tmp_ck, ck_p)
+                        del scales_out
+                        print(f"  [fitq heal s={step:03d}/{cfg.steps}] saved eval snapshot -> {ck_p}", flush=True)
+                except Exception as exc:
+                    print(f"  [fitq heal s={step:03d}/{cfg.steps}] warn: failed to save eval snapshot: {exc}", flush=True)
+            if v_kl < best_unguarded_kl - 1e-6:
+                best_unguarded_kl = v_kl
+                best_unguarded_step = step
+                best_unguarded_snap = healer.snapshot_state()
             if v_kl < best_kl - 1e-6 and g_ok:
                 best_kl = v_kl
                 best_step = step
@@ -1414,10 +1484,23 @@ def train_srow_healing(
                         )
                     break
 
-    # Fast alpha damping sweep: skip re-evaluating alpha=1.0 (already measured at best_step!)
-    best_alpha = 1.0 if best_step > 0 else 0.0
+    # Fast alpha damping sweep:
+    # - Normal path (best_step > 0): skip re-evaluating alpha=1.0 when 1.0 is in cfg.alpha_candidates.
+    #   If 1.0 is explicitly omitted (e.g. --alpha 0.75), select strictly among cfg.alpha_candidates.
+    # - Guard fallback path (best_step == 0 but best_unguarded_step > 0): sweep damped alphas (< 1.0,
+    #   including 0.5 and 0.25) on best_unguarded_snap to find a damped blend that satisfies the guard.
+    allow_full_alpha = any(abs(float(a) - 1.0) < 1e-9 for a in cfg.alpha_candidates)
+    best_alpha = 1.0 if (best_step > 0 and allow_full_alpha) else 0.0
     alpha_sweep: dict[str, dict[str, Any]] = {}
     if best_step > 0:
+        cand_step = best_step
+        cand_snap = best_snap
+        if not allow_full_alpha:
+            best_kl = b0_kl
+            best_step = 0
+            best_alpha = 0.0
+            best_val = dict(b0_val)
+            best_guard_kl = b0_guard_kl
         for alpha in cfg.alpha_candidates:
             if abs(float(alpha) - 1.0) < 1e-9:
                 d_pct = 100.0 * (float(best_val["overall_kl"]) - b0_kl) / max(1e-12, b0_kl)
@@ -1431,7 +1514,7 @@ def train_srow_healing(
                     a_entry["guard_ok"] = True
                 alpha_sweep["1.0"] = a_entry
                 continue
-            healer.load_snapshot(best_snap, alpha=float(alpha))
+            healer.load_snapshot(cand_snap, alpha=float(alpha))
             ev_a = _do_val()
             a_kl = float(ev_a["overall_kl"])
             d_pct = 100.0 * (a_kl - b0_kl) / max(1e-12, b0_kl)
@@ -1443,9 +1526,66 @@ def train_srow_healing(
                 a_entry["guard_val_kl"] = round(g_a_kl, 6)
                 a_entry["guard_ok"] = bool(g_a_ok)
             alpha_sweep[str(alpha)] = a_entry
-            if a_kl < best_kl and g_a_ok:
+            if rank == 0:
+                g_txt = ""
+                if g_a_kl is not None and b0_guard_kl is not None:
+                    gd = 100.0 * (g_a_kl - b0_guard_kl) / max(1e-12, b0_guard_kl)
+                    g_txt = f" guard={g_a_kl:.5f} ({gd:+.2f}%, {'OK' if g_a_ok else 'REJECT'})"
+                print(
+                    f"  [fitq heal alpha={alpha}] val_kl={a_kl:.5f} ({d_pct:+.2f}%){g_txt}",
+                    flush=True,
+                )
+            if a_kl < best_kl - 1e-6 and g_a_ok:
                 best_kl = a_kl
+                best_step = cand_step
                 best_alpha = float(alpha)
+                best_snap = cand_snap
+                best_val = ev_a
+                best_guard_kl = g_a_kl
+    if best_step == 0 and best_unguarded_step > 0 and best_unguarded_snap is not None and has_guard:
+        fallback_alphas = [float(a) for a in cfg.alpha_candidates if abs(float(a) - 1.0) >= 1e-9]
+        if not getattr(cfg, "alpha_candidates_explicit", False):
+            for extra_a in (0.5, 0.25):
+                if all(abs(a - extra_a) >= 1e-9 for a in fallback_alphas):
+                    fallback_alphas.append(extra_a)
+        fallback_alphas = [a for a in fallback_alphas if str(a) not in alpha_sweep]
+        if rank == 0 and fallback_alphas:
+            print(
+                f"  [fitq heal] Guard rejected primary candidates; running damped fallback sweep "
+                f"(step={best_unguarded_step}, alphas={fallback_alphas})...",
+                flush=True,
+            )
+        for alpha in fallback_alphas:
+            healer.load_snapshot(best_unguarded_snap, alpha=float(alpha))
+            ev_a = _do_val()
+            a_kl = float(ev_a["overall_kl"])
+            d_pct = 100.0 * (a_kl - b0_kl) / max(1e-12, b0_kl)
+            g_a_ev = _do_guard_val()
+            g_a_kl = float(g_a_ev["overall_kl"]) if g_a_ev is not None else None
+            g_a_ok = True if (g_a_kl is None or guard_limit is None) else (g_a_kl <= guard_limit + 1e-12)
+            a_entry = {
+                "val_kl": round(a_kl, 6),
+                "val_kl_delta_pct": round(d_pct, 3),
+                "fallback_from_step": int(best_unguarded_step),
+            }
+            if g_a_kl is not None:
+                a_entry["guard_val_kl"] = round(g_a_kl, 6)
+                a_entry["guard_ok"] = bool(g_a_ok)
+            alpha_sweep[str(alpha)] = a_entry
+            if rank == 0:
+                g_txt = ""
+                if g_a_kl is not None and b0_guard_kl is not None:
+                    gd = 100.0 * (g_a_kl - b0_guard_kl) / max(1e-12, b0_guard_kl)
+                    g_txt = f" guard={g_a_kl:.5f} ({gd:+.2f}%, {'OK' if g_a_ok else 'REJECT'})"
+                print(
+                    f"  [fitq heal fallback alpha={alpha}] val_kl={a_kl:.5f} ({d_pct:+.2f}%){g_txt}",
+                    flush=True,
+                )
+            if a_kl < best_kl - 1e-6 and g_a_ok:
+                best_kl = a_kl
+                best_step = best_unguarded_step
+                best_alpha = float(alpha)
+                best_snap = best_unguarded_snap
                 best_val = ev_a
                 best_guard_kl = g_a_kl
 
@@ -1626,6 +1766,7 @@ def heal_checkpoint(
             logit_chunk=vplan["logit_chunk"],
             guard_val_cache=tcache.get("guard_val"),
             guard_max_regress_pct=eff_cfg.guard_max_regress_pct,
+            eval_ckpt_dir=work_p / "eval_ckpts",
         )
         healer.load_snapshot(best_snap, alpha=1.0)
         healed_scales = healer.export_all_scales_fp32()

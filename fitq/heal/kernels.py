@@ -559,9 +559,15 @@ def fast_decode_packed_u8_into(
     words_per_mat = bytes_per_mat // 4
     chunk_n = max(1, min(32, (64 << 20) // max(1, bytes_per_mat)))
     cur_stream = torch.cuda.current_stream(device)
+    copy_into = getattr(hx, "_copy_part_into", None)
+    prefetch_parts = getattr(hx, "_prefetch_parts", None)
+    if prefetch_parts is not None and items:
+        prefetch_parts([tn for _, tn in items[:chunk_n]], "streams")
 
     for s in range(0, len(items), chunk_n):
         sub = items[s : s + chunk_n]
+        if prefetch_parts is not None and (s + chunk_n) < len(items):
+            prefetch_parts([tn for _, tn in items[s + chunk_n : s + 2 * chunk_n]], "streams")
         M_sub = len(sub)
         tot_words = M_sub * words_per_mat
         pin = _get_fast_tile_pin_buf(tot_words)
@@ -573,13 +579,19 @@ def fast_decode_packed_u8_into(
                 buf_t = pin[:tot_words]
                 buf_np = buf_t.numpy().reshape(M_sub, words_per_mat)
                 for bi, (li, tn) in enumerate(sub):
-                    buf_np[bi] = hx._raw(tn, "streams").view("<i4")
+                    if copy_into is not None:
+                        copy_into(tn, "streams", buf_np[bi])
+                    else:
+                        buf_np[bi] = hx._raw(tn, "streams").view("<i4")
                     dst_list.append(li)
                 raw_gpu = buf_t.to(device=device, non_blocking=True)
             else:
                 buf_np = np.empty((M_sub, words_per_mat), dtype=np.int32)
                 for bi, (li, tn) in enumerate(sub):
-                    buf_np[bi] = hx._raw(tn, "streams").view("<i4")
+                    if copy_into is not None:
+                        copy_into(tn, "streams", buf_np[bi])
+                    else:
+                        buf_np[bi] = hx._raw(tn, "streams").view("<i4")
                     dst_list.append(li)
                 raw_gpu = torch.from_numpy(buf_np).to(device=device, non_blocking=False)
             dst_gpu = torch.tensor(dst_list, dtype=torch.int64, device=device)

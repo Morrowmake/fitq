@@ -132,6 +132,10 @@ def test_cgroup_v2_memory_max_bounds_shm_stream_budget(tmp_path: Path, monkeypat
     fake_shm.mkdir()
     mi = _mk_meminfo(tmp_path / "meminfo", avail_bytes=380 << 30, total_bytes=500 << 30)
     cg_root = tmp_path / "cgroup"
+    # Direct root limits are checked in addition to the synthetic scopes below.
+    monkeypatch.setattr("fitq.convert.runner._CGROUP_V2_MAX_PATH", cg_root / "memory.max")
+    monkeypatch.setattr("fitq.convert.runner._CGROUP_V2_CUR_PATH", cg_root / "memory.current")
+    monkeypatch.setattr("fitq.convert.runner._CGROUP_V1_LIM_PATH", tmp_path / "missing")
 
     # Case 1: 154 GiB cgroup (145 GiB headroom after discounting clean inactive_file), 207 GiB /dev/shm free,
     # 109 GiB 2-parity streams -> MUST refuse /dev/shm and fall back to disk (preventing 134/154 GiB near-OOM!).
@@ -249,6 +253,12 @@ def test_cgroup_v2_memory_max_bounds_shm_stream_budget(tmp_path: Path, monkeypat
         meminfo_path=mi,
     )
     assert shm_ld is not None and roots_ld == {0: shm_ld, 1: shm_ld}
+
+    # A tighter synthetic parent must still cap the ample scope, just as a container would.
+    _mk_cgroup_v2(cg_root, "", lim=16 << 30, cur=1 << 30)
+    assert probe_cgroup_headroom_bytes(
+        proc_cgroup_path=pcg_ample, cgroup_v2_root=cg_root, cgroup_v1_mem_root=tmp_path / "nov1",
+    ) == 15 << 30
 
 
 def test_unified_memory_gb10_guard_and_capshard_shm_routing(tmp_path: Path, monkeypatch):

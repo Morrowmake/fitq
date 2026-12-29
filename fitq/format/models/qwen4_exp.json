@@ -143,7 +143,7 @@
     {
       "role": "mtp",
       "match": "^mtp\\.hyper_connection_mixer\\.input_mix_weight_(down|up)\\.weight$",
-      "kind": "packed"
+      "kind": "exact"
     },
     {
       "role": "mtp",
@@ -189,8 +189,8 @@
     "ple.value_proj": "ple_proj",
     "fc_embedding": "mtp_fc",
     "fc_hidden": "mtp_fc",
-    "hyper_connection_mixer.input_mix_weight_down": "mixer",
-    "hyper_connection_mixer.input_mix_weight_up": "mixer"
+    "hyper_connection_mixer.input_mix_weight_down": "mixer_final",
+    "hyper_connection_mixer.input_mix_weight_up": "mixer_final"
   },
   "rounding": {
     "onesided": [

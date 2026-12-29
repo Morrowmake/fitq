@@ -14,6 +14,7 @@ import torch.nn as nn
 from safetensors.torch import save_file
 
 from fitq.format import blockfp
+from fitq.format import blockfp_gpu
 from fitq.format.blockfp import BlockFPError
 from fitq.format.blockfp_gpu import (
     PackedBlockFP,
@@ -90,8 +91,13 @@ def test_shared_mxfp4_bit_exact_and_controls(device):
         dequant_mxfp4(data, np.zeros((E, N, K // 32 + 1), dtype=np.uint8), device=dev)
 
 
-def test_shared_nvfp4_bit_exact_and_controls():
-    dev = _dev()
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")),
+])
+def test_shared_nvfp4_bit_exact_and_controls(device):
+    dev = torch.device(device)
     rng = np.random.default_rng(102)
     E, N, K = 5, 32, 64
     finite_e4 = _all_finite_u8(blockfp.E4M3)
@@ -103,22 +109,26 @@ def test_shared_nvfp4_bit_exact_and_controls():
     ts_vec = np.array([0.0, 1.25e-3, 0.375, 2.5, 17.125], dtype=np.float32)
 
     ref_f32 = torch.stack([torch.from_numpy(blockfp.nvfp4_values(data[e], scale[e], float(ts_vec[e]))) for e in range(E)])
-    for target_dev in ({dev, torch.device("cpu")}):
-        got_3d = dequant_nvfp4(data, scale, ts_vec, device=target_dev)
-        got_batch = dequant_nvfp4_batch(
-            [data[e] for e in range(E)],
-            [scale[e] for e in range(E)],
-            ts_vec,
-            device=target_dev,
-        )
-        assert torch.equal(got_3d.cpu(), ref_f32)
-        assert torch.equal(got_batch.cpu(), ref_f32)
-        assert torch.equal(got_3d.cpu().view(torch.int32), ref_f32.view(torch.int32))
-        got_bf = dequant_nvfp4(data, scale, ts_vec, device=target_dev, dtype=torch.bfloat16)
-        assert torch.equal(got_bf.cpu(), ref_f32.to(torch.bfloat16))
-        # 2D scalar tensor_scale
-        got_2d = dequant_nvfp4(data[2], scale[2], float(ts_vec[2]), device=target_dev)
-        assert torch.equal(got_2d.cpu(), ref_f32[2])
+    got_3d = dequant_nvfp4(data, scale, ts_vec, device=dev)
+    got_batch = dequant_nvfp4_batch(
+        [data[e] for e in range(E)],
+        [scale[e] for e in range(E)],
+        ts_vec,
+        device=dev,
+    )
+    for got in (got_3d, got_batch):
+        assert torch.equal(got.cpu().view(torch.int32), ref_f32.view(torch.int32))
+    got_bf = dequant_nvfp4(data, scale, ts_vec, device=dev, dtype=torch.bfloat16)
+    assert torch.equal(got_bf.cpu().view(torch.int16), ref_f32.to(torch.bfloat16).view(torch.int16))
+    got_2d = dequant_nvfp4(data[2], scale[2], float(ts_vec[2]), device=dev)
+    assert torch.equal(got_2d.cpu().view(torch.int32), ref_f32[2].view(torch.int32))
+
+    tensor_scale = torch.tensor(ts_vec, device=dev, requires_grad=True)
+    unscaled = torch.from_numpy(np.stack([blockfp.nvfp4_values(d, s, 1.0) for d, s in zip(data, scale)])).to(dev)
+    ref = unscaled.reshape(E, N, K // 16, 16) * tensor_scale.reshape(E, 1, 1, 1)
+    want_grad = torch.autograd.grad(ref.sum(), tensor_scale)[0]
+    got_grad = torch.autograd.grad(dequant_nvfp4(data, scale, tensor_scale, device=dev).sum(), tensor_scale)[0]
+    assert torch.equal(got_grad, want_grad)
 
     # Planted-fault control: corrupting a single scale byte MUST break torch.equal
     bad_sc = scale.copy()
@@ -203,13 +213,20 @@ def test_shared_mxfp8_bit_exact_and_controls(elem: str):
         dequant_mxfp8(data, np.zeros((E, N, K // 32 + 1), dtype=np.uint8), elem=elem, device=dev)
 
 
-def test_shared_fp8_2d_and_f32_bit_exact_and_controls():
-    dev = _dev()
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")),
+])
+def test_shared_fp8_2d_and_f32_bit_exact_and_controls(device, monkeypatch):
+    dev = torch.device(device)
+    monkeypatch.setattr(blockfp_gpu, "_PARTIAL_BLOCK_MIN_ELEMS", 0)
     rng = np.random.default_rng(105)
     finite_e4 = _all_finite_u8(blockfp.E4M3)
 
-    # 1. fp8_e8m0_2d: exact-divisible (64x96, block 32x32) and partial-edge (50x80, block 32x32)
-    for shape, bs in (((64, 96), (32, 32)), ((50, 80), (32, 32))):
+    # Cover exact blocks, every combination of partial edges, and a single partial block.
+    bs = (32, 32)
+    for shape in ((64, 96), (50, 96), (64, 80), (50, 80), (19, 23)):
         N, K = shape
         br, bc = bs
         sr, sc = (N + br - 1) // br, (K + bc - 1) // bc
@@ -217,13 +234,16 @@ def test_shared_fp8_2d_and_f32_bit_exact_and_controls():
         s = rng.integers(120, 134, size=(sr, sc), dtype=np.uint8)
         ref = torch.from_numpy(blockfp.fp8_e8m0_2d_values(d, s, "E4M3", block_size=bs))
         got = dequant_fp8_e8m0_2d(d, s, "E4M3", block_size=bs, device=dev)
-        assert torch.equal(got.cpu(), ref)
+        assert torch.equal(got.cpu().view(torch.int32), ref.view(torch.int32))
         # 3D batched with per-expert 2D scales
         d3 = rng.choice(finite_e4, size=(3, N, K)).astype(np.uint8)
         s3 = rng.integers(120, 134, size=(3, sr, sc), dtype=np.uint8)
         ref3 = torch.stack([torch.from_numpy(blockfp.fp8_e8m0_2d_values(d3[e], s3[e], "E4M3", block_size=bs)) for e in range(3)])
         got3 = dequant_fp8_e8m0_2d(d3, s3, "E4M3", block_size=bs, device=dev)
-        assert torch.equal(got3.cpu(), ref3)
+        assert torch.equal(got3.cpu().view(torch.int32), ref3.view(torch.int32))
+        shared = dequant_fp8_e8m0_2d(d3, s, "E4M3", block_size=bs, device=dev)
+        shared_ref = torch.stack([torch.from_numpy(blockfp.fp8_e8m0_2d_values(x, s, "E4M3", block_size=bs)) for x in d3])
+        assert torch.equal(shared.cpu().view(torch.int32), shared_ref.view(torch.int32))
 
     # Planted-fault control for fp8_e8m0_2d
     d_ok = np.full((32, 32), 0x38, dtype=np.uint8)
@@ -250,11 +270,18 @@ def test_shared_fp8_2d_and_f32_bit_exact_and_controls():
         for sc_arr, bs in ((sc_2d, (32, 32)), (sc_row, None), (sc_sca, None)):
             ref = torch.from_numpy(blockfp.fp8_f32_values(d, sc_arr, "E4M3", scale_dtype=scale_dtype, block_size=bs))
             got = dequant_fp8_f32(d, sc_arr, "E4M3", scale_dtype=scale_dtype, block_size=bs, device=dev)
-            assert torch.equal(got.cpu(), ref)
+            assert torch.equal(got.cpu().view(torch.int32), ref.view(torch.int32))
 
     # Planted-fault control for fp8_f32: NaN scale MUST raise
     with pytest.raises(BlockFPError, match="non-finite"):
         dequant_fp8_f32(d, np.array([np.nan], dtype=np.float32), "E4M3", device=dev)
+
+    # Check scale gradients for both full and partial blocks.
+    scale_with_grad = torch.ones((2, 3), dtype=torch.float32, device=dev, requires_grad=True)
+    fp8_ones = np.full((50, 80), 0x38, dtype=np.uint8)
+    out = dequant_fp8_f32(fp8_ones, scale_with_grad, block_size=(32, 32), device=dev)
+    grad = torch.autograd.grad(out.sum(), scale_with_grad)[0]
+    assert torch.equal(grad.cpu(), torch.tensor([[1024., 1024., 512.], [576., 576., 288.]]))
 
 
 def test_packed_blockfp_offload_and_composition():

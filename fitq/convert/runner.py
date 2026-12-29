@@ -444,7 +444,8 @@ def free_cuda_mem(
     collect_gc: bool = True,
 ) -> None:
     """Release Python cyclic garbage (always when ``collect_gc=True``) and cached CUDA blocks
-    (optionally only when free VRAM falls below ``min_free_gib``)."""
+    (optionally only when free VRAM falls below ``min_free_gib`` on discrete GPUs; always on
+    unified-memory devices where cached GPU blocks directly compete with host allocations)."""
     if collect_gc:
         gc.collect()
     if dev is None or dev.type == "cuda":
@@ -452,7 +453,9 @@ def free_cuda_mem(
     if min_free_gib is not None:
         if dev is None or dev.type != "cuda":
             return
-        if free_vram_bytes(dev) >= int(min_free_gib * (1 << 30)):
+        from fitq.convert.runtime.compat import is_unified_memory_device
+
+        if not is_unified_memory_device(dev) and free_vram_bytes(dev) >= int(min_free_gib * (1 << 30)):
             return
     if torch.cuda.is_available() and (dev is None or dev.type == "cuda"):
         torch.cuda.empty_cache()

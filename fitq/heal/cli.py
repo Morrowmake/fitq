@@ -98,6 +98,13 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--eval-every", type=int, default=20, help=H("Validation cadence in steps (default: 20)"))
     g_adv.add_argument("--early-stop-patience", type=int, default=0, help=H("Stop after N non-improving validations (0 = disabled)"))
     g_adv.add_argument(
+        "--alpha",
+        "--alpha-candidates",
+        dest="alpha_candidates",
+        default=None,
+        help=H("Comma-separated scale damping alpha(s) in (0, 1], e.g. '0.75' or '0.75,0.5' (default: 1.0,0.75,0.5)"),
+    )
+    g_adv.add_argument(
         "--weight-mode",
         choices=("auto", "resident", "offload", "stream"),
         default="auto",
@@ -201,6 +208,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fitq heal: {exc}", file=sys.stderr)
         return 2
 
+    alpha_cands: tuple[float, ...] | None = None
+    if a.alpha_candidates is not None:
+        raw_parts = [s.strip() for s in str(a.alpha_candidates).split(",") if s.strip()]
+        if not raw_parts:
+            print("fitq heal: --alpha-candidates requires at least one float in (0, 1]", file=sys.stderr)
+            return 2
+        parsed_a: list[float] = []
+        for tok in raw_parts:
+            try:
+                val_a = float(tok)
+            except ValueError:
+                print(f"fitq heal: invalid --alpha-candidates value {tok!r}", file=sys.stderr)
+                return 2
+            if not (0.0 < val_a <= 1.0):
+                print(f"fitq heal: --alpha-candidates value {val_a} out of range (0, 1]", file=sys.stderr)
+                return 2
+            parsed_a.append(val_a)
+        alpha_cands = tuple(parsed_a)
+
     if a.dry_run:
         dry_rollback = a.rollback_out
         if dry_rollback is None and a.personalize:
@@ -220,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
             "steps": int(a.steps),
             "batch_rows": int(a.batch_rows),
             "lr_max": float(a.lr_max),
+            **({"alpha_candidates": list(alpha_cands)} if alpha_cands is not None else {}),
             **({"personalize": str(a.personalize)} if a.personalize else {}),
             **({"calib": str(a.text)} if a.text else {}),
             **({"guard_text": str(a.guard_text)} if a.guard_text else {}),
@@ -242,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         val_rows=int(a.val_rows),
         eval_every=int(a.eval_every),
         early_stop_patience=int(a.early_stop_patience),
+        **({"alpha_candidates": alpha_cands, "alpha_candidates_explicit": True} if alpha_cands is not None else {}),
         seed=int(a.seed),
         weight_mode=str(a.weight_mode),
         micro_bs=a.micro_bs,

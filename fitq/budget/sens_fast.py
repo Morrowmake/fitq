@@ -15,6 +15,76 @@ import torch.nn.functional as F
 _UNIFIED_TIGHT_RAM_BYTES = 140 << 30
 
 
+class _AlignedStandinCursor:
+    """Per-side streaming stand-in cursor aligned to ``_rotated_standin_3d_multi``'s expert batch."""
+
+    def __init__(
+        self, W_clean: torch.Tensor, specs: list[str], seed: int, rot_in_max: int | None,
+        dev: torch.device, offs_cpu: list[int] | None = None, *, base_batch: int = 32,
+    ) -> None:
+        from fitq.budget.probe_math import PROBE_SPECS_20, _resolve_standin_expert_batch
+        self._W, self._specs, self._seed, self._rot_in_max, self._dev, self._offs = (
+            W_clean, list(specs), int(seed), rot_in_max, dev, offs_cpu,
+        )
+        self._pair_specs = [PROBE_SPECS_20[sp] for sp in self._specs]
+        self._batch = max(1, int(_resolve_standin_expert_batch(int(W_clean.shape[1]), int(W_clean.shape[2]), base_batch, dev)))
+        self._cache: tuple[int, list[torch.Tensor]] | None = None
+
+    def can_reuse(self, e0: int, e1: int, w_c: torch.Tensor | None) -> bool:
+        b = self._batch
+        return (w_c is not None and e0 % b == 0 and e1 == min(len(self._W), e0 + b) and len(w_c) == e1 - e0
+                and (self._cache is None or self._cache[0] != e0 // b) and w_c.dtype == self._W.dtype and w_c.is_contiguous())
+
+    def _load(self, k: int, w_c: torch.Tensor | None = None) -> list[torch.Tensor]:
+        if self._cache is not None and self._cache[0] == k:
+            return self._cache[1]
+        self._cache = None
+        from fitq.budget.probe_math import _expert_weights
+        bs, be = k * self._batch, min(len(self._W), (k + 1) * self._batch)
+        q = _expert_weights(
+            w_c if self.can_reuse(bs, be, w_c) else self._W[bs:be], self._pair_specs, seed=self._seed + bs * 31,
+            rot_out=True, rot_in_max=self._rot_in_max, expert_batch=self._batch, compute_dev=self._dev,
+            out_dev=self._dev, strict_batch=True,
+        )
+        self._cache = (k, q)
+        return q
+
+    def iter_slice(self, e0: int, e1: int, dtype: torch.dtype, *, w_box: list | None = None):
+        w_c = w_box.pop() if w_box else None
+        if e1 <= e0 or not self._specs:
+            return
+        b, E, k0, k1 = self._batch, len(self._W), e0 // self._batch, (e1 - 1) // self._batch
+        if self._cache is not None and self._cache[0] != k0:
+            self._cache = None
+        if k0 == k1:
+            bs, be = k0 * b, min(E, (k0 + 1) * b)
+            items, w_c = self._load(k0, w_c if (e0 == bs and e1 == be) else None), None
+            lo, hi, pop_each = e0 - bs, e1 - bs, e1 >= be
+            if pop_each:
+                self._cache = None
+        else:
+            w_c, lo, hi, pop_each = None, 0, e1 - e0, True
+            items = [torch.empty((e1 - e0, *self._W.shape[1:]), dtype=dtype, device=self._dev) for _ in self._specs]
+            for k in range(k0, k1 + 1):
+                bs, be = k * b, min(E, (k + 1) * b)
+                s, e = max(e0, bs), min(e1, be)
+                if self._offs is not None and self._offs[e] == self._offs[s]:
+                    for out in items:
+                        out[s - e0 : e - e0].zero_()
+                else:
+                    q_list = self._load(k)
+                    for j, out in enumerate(items):
+                        out[s - e0 : e - e0].copy_(q_list[j][s - bs : e - bs])
+                    del q_list
+                if e >= be:
+                    self._cache = None
+        for j, sp in enumerate(self._specs):
+            q = items.pop(0) if pop_each else items[j]
+            sub = q if (lo == 0 and hi == len(q)) else q[lo:hi]
+            yield sp, (sub if (sub.device == self._dev and sub.dtype == dtype) else sub.to(self._dev, dtype))
+            del q, sub
+
+
 def _resolve_unified_pool_bytes(
     dev: torch.device | None,
     *,
@@ -180,12 +250,17 @@ def iter_expert_chunk_standins(
     *,
     stream_seed: int | None = None,
     rot_in_max: int | None = 128,
+    cursor: _AlignedStandinCursor | None = None,
 ):
     """Yield ``(spec, w_q_chunk_on_dev)`` by slicing ``wq_by_sp`` or streaming quantization on ``dev``."""
     if wq_by_sp:
         for sp in specs:
             wq = wq_by_sp[sp]
             yield sp, (wq[e0:e1] if (wq.device == dev and wq.dtype == dtype) else wq[e0:e1].to(dev, dtype))
+        return
+    if cursor is not None:
+        w_box, w_clean_c = [w_clean_c], None
+        yield from cursor.iter_slice(e0, e1, dtype, w_box=w_box)
         return
     assert w_clean_c is not None and stream_seed is not None
     from fitq.budget.probe_math import PROBE_SPECS_20, _expert_weights
@@ -267,6 +342,63 @@ def choose_fisher_bwd_bs(
     return 1 if int(S) >= 2048 else 2
 
 
+def resolve_stream_expert_standins(
+    *,
+    shared_expert_store_active: bool = False,
+    huge_layer_vram: bool = False,
+    offload_experts_mode: str = "auto",
+    layer_offloaded: bool = False,
+    env_val: str | None = None,
+    error_cls: type[Exception] = ValueError,
+) -> tuple[bool, str]:
+    """Decide whether Fisher sensitivity streams 3D expert stand-ins chunk-by-chunk on device.
+
+    Returns ``(enabled, reason)`` where ``reason`` is one of ``'shared_store'``, ``'env'``,
+    ``'default_deferred_or_offloaded'``, or ``'default_cached'``.
+
+    Defaults ON in the deferred / offloaded expert path (where stand-ins are rebuilt per chunk anyway,
+    saving a full-layer 20+ GiB stand-in copy at zero measured speed cost) and OFF in the small-model
+    cached path (where stand-ins are reused across chunks) or when ``SharedExpertStore`` shares one
+    striped stand-in blob across multi-GPU shards. Explicit ``FITQ_FISHER_STREAM_EXPERT_STANDINS=0|1``
+    overrides the default (except under ``SharedExpertStore``).
+    """
+    if shared_expert_store_active:
+        return False, "shared_store"
+    raw_orig = os.environ.get("FITQ_FISHER_STREAM_EXPERT_STANDINS") if env_val is None else env_val
+    raw = (raw_orig or "").strip().lower()
+    if raw in ("1", "on", "true", "yes"):
+        return True, "env"
+    if raw in ("0", "off", "false", "no"):
+        return False, "env"
+    if raw not in ("", "auto"):
+        raise error_cls(
+            f"invalid FITQ_FISHER_STREAM_EXPERT_STANDINS={raw_orig!r}: expected 'auto', '1'/'on', or '0'/'off'"
+        )
+    if huge_layer_vram or str(offload_experts_mode) == "always" or layer_offloaded:
+        return True, "default_deferred_or_offloaded"
+    return False, "default_cached"
+
+
+def format_stream_expert_standins_log(enabled: bool, reason: str, *, layer_idx: int | None = None) -> str:
+    """Format one concise log line describing the active expert stand-in strategy."""
+    if reason == "shared_store":
+        return "[fitq fisher_sens] expert stand-ins: shared multi-GPU store (chunked streaming off)"
+    if reason == "env":
+        if enabled:
+            return "[fitq fisher_sens] expert stand-ins: chunked streaming on (FITQ_FISHER_STREAM_EXPERT_STANDINS=1)"
+        return "[fitq fisher_sens] expert stand-ins: chunked streaming off (FITQ_FISHER_STREAM_EXPERT_STANDINS=0)"
+    if enabled:
+        scope = f" for offloaded layer {int(layer_idx)}" if layer_idx is not None else " (deferred/offloaded path)"
+        return (
+            f"[fitq fisher_sens] expert stand-ins: chunked streaming on{scope} "
+            f"(default; set FITQ_FISHER_STREAM_EXPERT_STANDINS=0 to disable)"
+        )
+    return (
+        "[fitq fisher_sens] expert stand-ins: cached/precomputed "
+        "(default; chunked streaming auto-enables on offloaded/huge layers, or set FITQ_FISHER_STREAM_EXPERT_STANDINS=1)"
+    )
+
+
 def choose_offload_expert_chunk(
     *,
     explicit_chunk: int | None = None,
@@ -278,13 +410,15 @@ def choose_offload_expert_chunk(
     vram_total_bytes: int | None = None,
     avail_host_ram_bytes: int | None = None,
     unified_override: bool | None = None,
+    stream_expert_standins: bool = False,
 ) -> int | None:
     """Choose a unified-memory-safe expert streaming chunk size for huge-layer MoE sensitivity.
 
     Returns ``explicit_chunk`` unchanged when provided, and ``None`` (preserving adapter/default 48-expert
     streaming) on discrete GPUs, non-huge models, or roomy (> 140 GiB) unified-memory hosts. On <= 140 GiB
-    unified-memory devices (e.g. 128 GiB GB10) with huge layers, accounts for clean + stand-in expert
-    residency in the shared pool and caps streamed chunks (e.g. 24 experts on 384-expert 25 GiB layers).
+    unified-memory devices (e.g. 128 GiB GB10) with huge layers, accounts for clean (+ stand-in when not
+    chunk-streamed) expert residency in the shared pool and caps streamed chunks (e.g. 24 experts on
+    384-expert 25 GiB layers).
     """
     if explicit_chunk is not None:
         return max(1, int(explicit_chunk))
@@ -304,7 +438,8 @@ def choose_offload_expert_chunk(
     E = int(n_experts)
     if uni_pool_b is None or int(max_layer_bytes) <= 0:
         return min(E, 24)
-    usable_uni = max(0, int(uni_pool_b) - 2 * int(max_layer_bytes))
+    layer_mult = 1 if stream_expert_standins else 2
+    usable_uni = max(0, int(uni_pool_b) - layer_mult * int(max_layer_bytes))
     per_exp_b = max(1, int(max_layer_bytes) // E)
     chunk_budget_b = min(2 << 30, int(usable_uni * 0.03))
     raw = max(1, min(E, 24, int(chunk_budget_b // per_exp_b)))
@@ -988,6 +1123,9 @@ def _score_fused_experts_chunked(
                 del inc_np
         del dots, a_er_np
 
+    gu_cursor = _AlignedStandinCursor(W_gu_clean, specs, int(gu_seed), rot_in_max, dev, offs_cpu) if stream_gu else None
+    dn_cursor = _AlignedStandinCursor(W_dn_clean, specs, int(dn_seed), rot_in_max, dev, offs_cpu) if stream_dn else None
+
     for e0 in range(0, n_experts, step):
         e1 = min(n_experts, e0 + step)
         s0, s1 = offs_cpu[e0], offs_cpu[e1]
@@ -1001,8 +1139,8 @@ def _score_fused_experts_chunked(
         w_gu_c = W_gu_clean[e0:e1] if W_gu_clean.device == dev else W_gu_clean[e0:e1].to(dev, x_c.dtype)
         w_dn_c = W_dn_clean[e0:e1] if W_dn_clean.device == dev else W_dn_clean[e0:e1].to(dev, x_c.dtype)
         h_clean, y_clean_unw = _eval_expert_chunk_parts(ex_mod, x_c, w_gu_c, w_dn_c, offs_loc, counts_loc, inter_dim)
-        if not stream_gu:
-            del w_gu_c
+        if gu_cursor is None or not gu_cursor.can_reuse(e0, e1, w_gu_c):
+            w_gu_c = None
         if fired_acc is not None:
             fired_acc.note_sorted(h_clean, counts_loc.tolist(), first=e0, valid=vm_sorted[s0:s1])
         y_clean = y_clean_unw * w_c[:, None]
@@ -1055,7 +1193,7 @@ def _score_fused_experts_chunked(
         if gu_uid is not None and (gu_wq_by_sp or stream_gu):
             gu_iter = iter_expert_chunk_standins(
                 w_gu_c if stream_gu else None, gu_wq_by_sp, specs, e0, e1, dev, x_c.dtype,
-                stream_seed=gu_seed, rot_in_max=rot_in_max,
+                stream_seed=gu_seed, rot_in_max=rot_in_max, cursor=gu_cursor,
             )
             if stream_gu:
                 del w_gu_c
@@ -1070,9 +1208,11 @@ def _score_fused_experts_chunked(
 
         # 2. down stand-in(s): reuses h_clean directly (0 W_gu_clean copy, 0 gate_up GEMM)!
         if dn_uid is not None and (dn_wq_by_sp or stream_dn):
+            if dn_cursor is None or not dn_cursor.can_reuse(e0, e1, w_dn_c):
+                w_dn_c = None
             dn_iter = iter_expert_chunk_standins(
                 w_dn_c if stream_dn else None, dn_wq_by_sp, specs, e0, e1, dev, x_c.dtype,
-                stream_seed=dn_seed, rot_in_max=rot_in_max,
+                stream_seed=dn_seed, rot_in_max=rot_in_max, cursor=dn_cursor,
             )
             del w_dn_c
             for sp, w_dn_qc in dn_iter:

@@ -466,6 +466,7 @@ def _dp_worker_main(
                 guard_val_cache=guard_val_cache,
                 guard_val_eval_fn=guard_val_eval_fn,
                 guard_max_regress_pct=cfg.guard_max_regress_pct,
+                eval_ckpt_dir=work_p / "eval_ckpts",
             )
         finally:
             healer._layer_sync_active = False

@@ -176,10 +176,89 @@ def test_twosided_ng1_batched_fit_and_precomputed_in_bit_exact():
         )
 
 
+def test_expert_route_cache_device_budget_and_reuse(monkeypatch):
+    from fitq.convert import capture
+
+    # Use a tiny cap so the second route spills. On CPU, .cpu() returns the
+    # original tensor, so also record staging calls to test the spill there.
+    device = torch.empty(0, device="cuda" if torch.cuda.is_available() else
+                         "mps" if torch.backends.mps.is_available() else "cpu").device
+    tok = torch.tensor([0, 1, 0], device=device)
+    weights = torch.tensor([0.25, 1.0, 0.75], device=device)
+    groups = tok, weights, [2, 1], [0, 2, 3]
+    route_bytes = tok.nbytes + weights.nbytes
+    monkeypatch.setattr(capture, "_ROUTE_CACHE_DEVICE_BYTES", route_bytes)
+    cpu_calls = []
+    original_cpu = torch.Tensor.cpu
+
+    def record_cpu(tensor):
+        cpu_calls.append(tensor)
+        return original_cpu(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", record_cpu)
+    cache = capture.ExpertRouteCache()
+    cache.scratch["tail"] = object()
+    tap = object.__new__(capture.ExpertTap)
+    tap._route_cache = cache
+    tap.dev = device
+    monkeypatch.setattr(tap, "_route_groups", lambda *_: groups)
+
+    assert tap._route_groups_cached(tok, weights, 0) is groups
+    assert cache.get(0) is groups
+    assert not cpu_calls
+    assert tap._route_groups_cached(tok, weights, 1) is groups
+    assert cache.get(1)[0].device.type == "cpu"
+    assert cache.get(1)[1].device.type == "cpu"
+    assert len(cpu_calls) == 2 and cpu_calls[0] is tok and cpu_calls[1] is weights
+
+    def unexpected_regroup(*_):
+        pytest.fail("a cache hit must reuse the previously grouped routes")
+
+    with monkeypatch.context() as hit:
+        hit.setattr(tap, "_route_groups", unexpected_regroup)
+        for call_idx in (0, 1):
+            actual = tap._route_groups_cached(tok, weights, call_idx)
+            assert torch.equal(actual[0], tok) and torch.equal(actual[1], weights)
+            assert actual[2:] == groups[2:]
+    assert len(cpu_calls) == 2
+
+    cache.clear()
+    assert not cache.scratch and cache.get(0) is None and cache.get(1) is None
+    assert tap._route_groups_cached(tok, weights, 0) is groups
+    assert cache.get(0) is groups and len(cpu_calls) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_expert_route_cache_unindexed_cuda_device_budget(monkeypatch):
+    """Unindexed torch.device('cuda') must still enforce the device VRAM spill cap."""
+    from fitq.convert import capture
+
+    tok = torch.tensor([0, 1, 0], device="cuda")
+    weights = torch.tensor([0.25, 1.0, 0.75], device="cuda")
+    groups = tok, weights, [2, 1], [0, 2, 3]
+    route_bytes = tok.nbytes + weights.nbytes
+    monkeypatch.setattr(capture, "_ROUTE_CACHE_DEVICE_BYTES", route_bytes)
+
+    unindexed_cuda = torch.device("cuda")
+    assert unindexed_cuda != tok.device  # sanity: unindexed cuda != cuda:0
+
+    for cache in (capture.ExpertRouteCache(), {}):
+        tap = object.__new__(capture.ExpertTap)
+        tap._route_cache = cache
+        tap.dev = unindexed_cuda
+        monkeypatch.setattr(tap, "_route_groups", lambda *_: groups)
+
+        assert tap._route_groups_cached(tok, weights, 0) is groups
+        assert cache.get(0)[0].device.type == "cuda"
+        assert tap._route_groups_cached(tok, weights, 1) is groups
+        assert cache.get(1)[0].device.type == "cpu"
+        assert cache.get(1)[1].device.type == "cpu"
+
+
 def test_round_experts_code_sorted_tap_chunks_and_route_cache_bit_exact():
     """Code-sorted tap chunks + cached _route_groups + .add_() + deduplicated shared_down Ho_shared rotation
     produce 100% bit-identical records, canonical 0..E-1 order, and exact proxy2 stats."""
-    from fitq.convert.capture import ExpertTap
+    from fitq.convert.capture import ExpertRouteCache, ExpertTap
     from fitq.convert.layer import LayerCtx, round_experts
     from fitq.format.codes import CodeChoice
     from fitq.format.hadamard import Rotations
@@ -201,7 +280,7 @@ def test_round_experts_code_sorted_tap_chunks_and_route_cache_bit_exact():
         rec_calls.append((x, idx, w))
 
     # (a) ExpertTap route_cache + .add_() parity vs uncached ExpertTap (unweighted & weighted)
-    rcache = {}
+    rcache = ExpertRouteCache()
     t_cached1 = ExpertTap(ex, [0, 3, 7], device=dev, route_cache=rcache)
     t_cached2 = ExpertTap(ex, [0, 3, 7], device=dev, route_cache=rcache)
     t_fresh = ExpertTap(ex, [0, 3, 7], device=dev)
@@ -216,7 +295,7 @@ def test_round_experts_code_sorted_tap_chunks_and_route_cache_bit_exact():
 
     # Weighted ExpertTap parity
     pw_calls = [(x, idx, w, torch.rand(x.shape[0], generator=g).to(dev) + 0.1) for x, idx, w in rec_calls]
-    rcache_w = {}
+    rcache_w = ExpertRouteCache()
     tw1 = ExpertTap(ex, [1, 4], device=dev, route_cache=rcache_w)
     tw2 = ExpertTap(ex, [1, 4], device=dev, route_cache=rcache_w)
     twf = ExpertTap(ex, [1, 4], device=dev)

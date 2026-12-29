@@ -336,6 +336,15 @@ def _run_batched_layer(
     return out
 
 
+def _finite_logits(logits: torch.Tensor, dim: int | None = None) -> torch.Tensor:
+    # CPU aminmax propagates NaNs and checks both infinities without a full-size mask.
+    if (logits.device.type == "cpu" and logits.is_contiguous() and logits.numel() >= 16384
+            and logits.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)):
+        low, high = torch.aminmax(logits.detach(), dim=dim)
+        return torch.isfinite(low) & torch.isfinite(high)
+    return torch.isfinite(logits).all(dim=dim)
+
+
 def _compute_logit_tensors(
     orig_logits: torch.Tensor,
     quant_logits: torch.Tensor,
@@ -365,10 +374,10 @@ def _compute_logit_tensors(
             raise EvalError(f"Mask length {m_dev.shape[0]} != logit rows {orig_logits.shape[0]}")
 
     if m_dev is not None:
-        fin_row = torch.isfinite(orig_logits).all(dim=-1) & torch.isfinite(quant_logits).all(dim=-1)
+        fin_row = _finite_logits(orig_logits, dim=-1) & _finite_logits(quant_logits, dim=-1)
         fin_ok = torch.where(m_dev, fin_row, torch.ones_like(fin_row)).all()
     else:
-        fin_ok = torch.isfinite(orig_logits).all() & torch.isfinite(quant_logits).all()
+        fin_ok = _finite_logits(orig_logits) & _finite_logits(quant_logits)
     log_p = F.log_softmax(orig_logits.float(), dim=-1)
     log_q = F.log_softmax(quant_logits.float(), dim=-1)
     p = log_p.exp()
@@ -399,11 +408,16 @@ def _compute_logit_tensors(
     kl_tok = kl_raw.clamp_min(0.0)
     rev_kl_tok = rev_kl_raw.clamp_min(0.0)
 
-    quant_top1_idx = log_q.argmax(dim=-1)
-    top1_hit_tok = orig_top1_idx == quant_top1_idx
-
     k5 = min(5, log_q.shape[-1])
-    quant_top5_idx = log_q.topk(k5, dim=-1).indices
+    top_values, quant_top5_idx = log_q.topk(k5, dim=-1)
+    # Only a unique winner preserves argmax's first-index tie rule.
+    # Keep the scalar check off accelerators and amortize it over large CPU chunks.
+    if (log_q.device.type == "cpu" and log_q.numel() >= 65536 and k5 >= 2
+            and (top_values[:, 0] > top_values[:, 1]).all()):
+        quant_top1_idx = quant_top5_idx[:, 0]
+    else:
+        quant_top1_idx = log_q.argmax(dim=-1)
+    top1_hit_tok = orig_top1_idx == quant_top1_idx
     top5_hit_tok = (quant_top5_idx == orig_top1_idx.unsqueeze(-1)).any(dim=-1)
 
     hc_mask = orig_top1_val >= hc_threshold
@@ -425,13 +439,9 @@ def _compute_logit_tensors(
         nll_quant_tok = torch.where(m_dev, nll_quant_tok, z_f)
         orig_top1_val = torch.where(m_dev, orig_top1_val, z_f)
 
-    ok = fin_ok & neg_ok
-    if return_top1_prob:
-        return (
-            kl_tok, rev_kl_tok, top1_hit_tok, top5_hit_tok,
-            hc_mask, hc_flip_tok, nll_orig_tok, nll_quant_tok, ok, orig_top1_val,
-        )
-    return kl_tok, rev_kl_tok, top1_hit_tok, top5_hit_tok, hc_mask, hc_flip_tok, nll_orig_tok, nll_quant_tok, ok
+    metrics = (kl_tok, rev_kl_tok, top1_hit_tok, top5_hit_tok, hc_mask, hc_flip_tok,
+               nll_orig_tok, nll_quant_tok, fin_ok & neg_ok)
+    return metrics + (orig_top1_val,) if return_top1_prob else metrics
 
 
 def compute_logit_metrics(
@@ -446,9 +456,9 @@ def compute_logit_metrics(
         raise EvalError(f"Logit shape mismatch: orig {tuple(orig_logits.shape)} != quant {tuple(quant_logits.shape)}")
     if orig_logits.dim() != 2 or orig_logits.shape[0] == 0:
         raise EvalError(f"Expected non-empty 2D logits [T, V], got {tuple(orig_logits.shape)}")
-    if not bool(torch.isfinite(orig_logits).all()):
+    if not bool(_finite_logits(orig_logits)):
         raise EvalError("Non-finite (NaN/Inf) logits produced by original model")
-    if not bool(torch.isfinite(quant_logits).all()):
+    if not bool(_finite_logits(quant_logits)):
         raise EvalError("Non-finite (NaN/Inf) logits produced by quantized model")
 
     kl_t, rkl_t, t1_t, t5_t, hcm_t, hcf_t, no_t, nq_t, ok = _compute_logit_tensors(

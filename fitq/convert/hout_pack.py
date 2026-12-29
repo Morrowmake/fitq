@@ -71,13 +71,25 @@ class HoutPackError(ValueError):
     """Hard refusal for non-finite, malformed, mismatched, or corrupted ``H_out`` payloads."""
 
 
+_FINITE_CHECK_CHUNK_ELEMS = 1 << 20
+
+
 def assert_finite_tensor(t: torch.Tensor, name: str = "tensor") -> None:
     """Reject any floating-point or complex tensor containing NaN or Inf."""
     if not isinstance(t, torch.Tensor):
         raise HoutPackError(f"{name}: expected torch.Tensor, got {type(t).__name__}")
-    if t.is_floating_point() or t.is_complex():
-        if not bool(torch.isfinite(t).all().item()):
-            raise HoutPackError(f"{name}: non-finite value (NaN or Inf) rejected")
+    if not (t.is_floating_point() or t.is_complex()):
+        return
+    if t.dtype == torch.float32 and t.device.type == "cpu" and t.is_contiguous() and not t.is_neg():
+        # H_out shards normally arrive as contiguous CPU FP32. Scan a view
+        # so temporary masks stay bounded regardless of the Hessian size.
+        values = t.detach().numpy().reshape(-1)
+        step = _FINITE_CHECK_CHUNK_ELEMS
+        finite = all(np.isfinite(values[a : a + step]).all() for a in range(0, values.size, step))
+    else:
+        finite = bool(torch.isfinite(t).all().item())
+    if not finite:
+        raise HoutPackError(f"{name}: non-finite value (NaN or Inf) rejected")
 
 
 def _tensor_to_le_uint8_view(t: torch.Tensor) -> np.ndarray:
@@ -201,14 +213,15 @@ def reconstructed_triu_sha256(packed: torch.Tensor, n: int, *, name: str = "tens
         src_u32 = np.ascontiguousarray(src_u32.astype("<u4"))
     h = hashlib.sha256()
     row_buf = np.empty((ni,), dtype="<u4")
-    for i in range(ni):
+    # For j <= i, the packed index of (j, i) is row_base[j] + i.
+    rows = np.arange(ni, dtype=np.int64)
+    row_base = rows * ni - rows * (rows + 1) // 2
+    for i, base in enumerate(row_base):
         if i > 0:
-            js = np.arange(i, dtype=np.int64)
-            idx = js * ni - (js * (js - 1)) // 2 + (i - js)
-            row_buf[:i] = src_u32[idx]
-        off = i * ni - (i * (i - 1)) // 2
+            row_buf[:i] = src_u32[row_base[:i] + i]
+        off = base + i
         row_buf[i:] = src_u32[off : off + (ni - i)]
-        h.update(row_buf.tobytes())
+        h.update(row_buf)
     return h.hexdigest()
 
 
