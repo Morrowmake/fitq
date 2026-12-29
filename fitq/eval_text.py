@@ -123,6 +123,24 @@ def _attach_tag_summaries(
             info["row_sub_langs"] = sls
 
 
+def _report_text_info(
+    text_info: dict[str, Any], score_mask: np.ndarray, row_lens: list[int],
+) -> dict[str, Any]:
+    """Keep public text metadata and identify the unpadded predictions scored in each row."""
+    strip_keys = {
+        "row_categories", "row_sub_domains", "row_sub_langs", "row_lengths", "kl_mask_summary", "row_doc_hashes",
+    }
+    info = {k: v for k, v in text_info.items() if k not in strip_keys}
+    # Equal token IDs and counts need not mean the same predictions were scored.
+    # Ignore right padding introduced when combining passes of different widths.
+    h = hashlib.sha256()
+    for mask, length in zip(score_mask, row_lens, strict=True):
+        h.update(int(length).to_bytes(8, "little"))
+        h.update(mask[:length - 1].tobytes())
+    info["score_mask_sha256"] = h.hexdigest()
+    return info
+
+
 def _combined_trimmed_sha256(
     passes: list[tuple[torch.Tensor, list[int]]],
 ) -> str:

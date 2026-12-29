@@ -93,6 +93,7 @@ from fitq.eval_text import (
     _check_calib_overlap,
     _combined_trimmed_sha256,
     _load_eval_tokens,
+    _report_text_info,
     _trim_tokens,
     build_eval_parser,
     build_kl_mask_summary,
@@ -1512,7 +1513,6 @@ def _build_eval_report(
             pm["pos_start"], pm["pos_end"] = lo, hi
             by_position[label] = pm
 
-    _STRIP_TEXT_KEYS = frozenset({"row_categories", "row_sub_domains", "row_sub_langs", "row_lengths", "kl_mask_summary", "row_doc_hashes"})
     doc_overlap_count, doc_overlap_domains = _check_calib_doc_overlap(
         quant_path, text_info.get("row_doc_hashes"), row_categories=row_cats if has_row_cats else None,
     )
@@ -1560,7 +1560,7 @@ def _build_eval_report(
                 parts_out.append(t)
         return ", ".join(parts_out)
 
-    clean_text_info = {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS}
+    clean_text_info = _report_text_info(text_info, score_mask_np, row_lens)
     if "source" in clean_text_info:
         clean_text_info["source"] = _redact_text_source(clean_text_info["source"])
 
