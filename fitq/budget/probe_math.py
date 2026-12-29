@@ -506,20 +506,22 @@ def _combine_domain_curves(
         for d in doms
     }
     global_scale = _median_pos(list(dom_scales.values()))
+    # Reuse the floored divisors across widths without changing division rounding.
+    scaled_domains = [(domain_curves[d], max(dom_scales[d], 1e-12)) for d in doms]
     combined: dict[str, dict[str, float]] = {}
     for uid in all_uids:
-        present = [d for d in doms if uid in domain_curves[d]]
+        present = [(rows[uid], scale) for rows, scale in scaled_domains if uid in rows]
         if not present:
             continue
-        w_keys = _sorted_width_keys(domain_curves[present[0]][uid].keys())
+        w_keys = _sorted_width_keys(present[0][0].keys())
         curve: dict[str, float] = {}
         for w in w_keys:
-            norm_vals = [float(domain_curves[d][uid][w]) / max(dom_scales[d], 1e-12) for d in present if w in domain_curves[d][uid]]
+            norm_vals = [float(row[w]) / scale for row, scale in present if w in row]
             if outlier_cap_mult > 0.0 and len(norm_vals) >= 3:
                 med_v = _median_pos(norm_vals)
                 if med_v > 0.0:
                     cap_v = float(outlier_cap_mult) * med_v
-                    norm_vals = [min(v, cap_v) for v in norm_vals]
+                    norm_vals = [cap_v if cap_v < v else v for v in norm_vals]
             mean_v = sum(norm_vals) / float(max(1, len(norm_vals)))
             max_v = max(norm_vals) if norm_vals else 0.0
             curve[w] = round((max_weight * max_v + (1.0 - max_weight) * mean_v) * global_scale, 10)
