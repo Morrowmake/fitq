@@ -377,6 +377,10 @@ def shrink_expert_fisher_eb(
         mu = max(0.0, float(layer_mean))
 
     denom = h_clean + k0_f
+    if k0_f > 0.0:
+        # Clamped hits make every denominator positive, even for cold experts.
+        return (h_clean * s_clean + k0_f * mu) / denom, mu
+
     out = np.zeros_like(s_clean)
     pos = denom > 0.0
     out[pos] = (h_clean[pos] * s_clean[pos] + k0_f * mu) / denom[pos]
