@@ -850,7 +850,7 @@ class HxFile:
         lay = self.ragged_experts.get(str(key))
         if lay is not None:
             return RAGGED_BLOCK * int(lay["full_blocks"])
-        return int(self.tensors[ex[0]["down"]]["shape"][1])
+        return uniform_expert_width(self.tensors, ex, f"{self.path}: layer {key}")
 
     def experts(self, layer):
         """{'gate_up_proj': [E, 2I, D], 'down_proj': [E, D, I]} fp32 original basis on self.device, or None.

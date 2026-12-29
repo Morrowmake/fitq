@@ -309,6 +309,62 @@ def test_tampered_summary_is_refused_by_every_reader(packages, tmp_path, case):
     _refused_everywhere(bad, text, text, text2)
 
 
+def test_whole_token_a8_is_accepted_with_ragged_experts(packages, tmp_path):
+    """``meta.a8_block_size`` may be 128, null (whole-token A8) or absent; only another block size is refused."""
+    for case, mutate in (("null", _set(["a8_block_size"], None)), ("absent", lambda h: h["meta"].pop("a8_block_size", None))):
+        ok = v2t._rewrite_v2_manifest(packages["ragged"], tmp_path / case, mutate)
+        man = _manifest(ok)
+        assert man["meta"].get("a8_block_size", "absent") in (None, "absent")
+        assert hdr_mod.check_ragged_experts(man["meta"], man["tensors"], "x", config_width=I) == man["meta"][F]["layers"]
+        with fitq_read(ok) as f:
+            assert f.ragged_experts == man["meta"][F]["layers"]
+        assert r2_read.FitqFile(str(ok)).ragged_layers == man["meta"][F]["layers"]
+
+
+def test_expert_record_sets_are_checked_on_open(packages, tmp_path):
+    """A width of zero, a missing projection, an expert missing from 0..E-1 and two records for one projection are
+    refused when the file is opened, by name, in listed and unlisted layers; none ends in a Python error later."""
+    man = _manifest(packages["stock"])
+    meta, tensors = man["meta"], copy.deepcopy(man["tensors"])
+    tensors[f"{P}3.down"]["shape"] = [D, 0]
+    tensors[f"{P}3.gate_up"]["shape"] = [0, D]
+    with pytest.raises(HxFormatError, match="layer 1 expert 3: .* has no \\[N, K\\] shape of positive integers"):
+        hdr_mod.check_ragged_experts(meta, tensors, "x", config_width=I)
+    with pytest.raises(HxFormatError, match="the key must be '<l>' or 'mtp.<i>'"):      # a trailing newline
+        rag = _manifest(packages["ragged"])
+        rag["meta"][F]["layers"]["1\n"] = rag["meta"][F]["layers"].pop("1")
+        hdr_mod.check_ragged_experts(rag["meta"], rag["tensors"], "x")
+
+    def zero_width(h):
+        h["tensors"][f"{P}3.down"]["shape"] = [D, 0]
+
+    def no_gate_up(h):
+        del h["tensors"][f"{P}2.gate_up"]
+
+    def no_last_but_one(h):
+        for p in ("gate_up", "down"):
+            del h["tensors"][f"{P}2.{p}"]
+
+    for kind in ("stock", "ragged"):
+        for case, mutate, text in (
+            ("zero_width", zero_width, "is not [N, K] with N, K positive"),
+            ("no_gate_up", no_gate_up, "layer 1: its routed experts must be 0..E-1, each with"),
+            ("hole", no_last_but_one, "layer 1: its routed experts must be 0..E-1, each with"),
+        ):
+            bad = v2t._rewrite_v2_manifest(packages[kind], tmp_path / f"{kind}_{case}", mutate)
+            with pytest.raises(r2_read.Refused) as e2:
+                r2_read.FitqFile(str(bad))
+            assert text in str(e2.value), (kind, case, str(e2.value))
+    # Two names for one projection (the payload names of a real file allow no such manifest, so on the records):
+    from types import SimpleNamespace
+
+    rec = man["tensors"][f"{P}1.gate_up"]
+    two = SimpleNamespace(meta=man["meta"], skipped=set(),
+                          tensors={**man["tensors"], f"{P}1.gate": rec, f"{P}1.gate_proj": rec})
+    with pytest.raises(r2_read.Refused, match="are both the gate record of expert 1 of layer 1"):
+        r2_read.FitqFile._expert_records(two)
+
+
 def test_file_without_the_feature_keeps_stock_behaviour(packages, tmp_path):
     """Flag and summary both removed from a ragged file: unequal widths in whole 128-neuron blocks cannot come
     from a writer without the feature, so every reader refuses on open. Anything else without the feature reads

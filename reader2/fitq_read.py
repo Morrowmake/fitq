@@ -59,6 +59,7 @@ RAGGED_BLOCK = 128
 KNOWN_REQUIRED_FEATURES_V2 = frozenset({RAGGED_FEATURE})
 EXPERT_PROJ = {"gate_up": "gate_up", "gate_proj": "gate", "gate": "gate", "up_proj": "up", "up": "up",
                "down_proj": "down", "down": "down"}
+EXPERT_RECORD_SETS = (frozenset({"gate_up", "down"}), frozenset({"gate", "up", "down"}), frozenset({"up", "down"}))
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -555,7 +556,11 @@ class FitqFile:
                 m = pat.match(name)
                 if m:
                     key = pre + str(int(m.group(1)))
-                    out.setdefault(key, {}).setdefault(int(m.group(2)), {})[EXPERT_PROJ[m.group(3)]] = name
+                    slot, proj = out.setdefault(key, {}).setdefault(int(m.group(2)), {}), EXPERT_PROJ[m.group(3)]
+                    if proj in slot:
+                        refuse(name, f"this and {slot[proj]!r} are both the {proj} record of expert {int(m.group(2))} "
+                                     f"of layer {key}")
+                    slot[proj] = name
                     break
         return out
 
@@ -570,9 +575,13 @@ class FitqFile:
         self._experts = recs = self._expert_records()
         widths = {}
         for key, ex in recs.items():
-            for e, pr in ex.items():
-                if "down" in pr:
-                    widths.setdefault(key, {})[e] = self.tensors[pr["down"]]["shape"][1]
+            # Every layer, listed or not: experts 0..E-1, each with the same complete set of records.
+            sets = {frozenset(pr) for pr in ex.values()}
+            if sorted(ex) != list(range(len(ex))) or len(sets) != 1 or next(iter(sets)) not in EXPERT_RECORD_SETS:
+                refuse(f"layer {key}", "its routed experts must be 0..E-1, each with gate_up (or gate and up, or up) "
+                                       "and down")
+            for e, pr in ex.items():      # record shapes are positive: checked when the records were read
+                widths.setdefault(key, {})[e] = self.tensors[pr["down"]]["shape"][1]
         layers = {}
         if flagged:
             s = self.meta[F]

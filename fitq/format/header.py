@@ -1451,7 +1451,7 @@ def check_required_features(meta: dict, what: str, *, version: int = FORMAT_VERS
 
 RAGGED_FEATURE = "ragged_expert_intermediate"
 RAGGED_BLOCK = 128
-_RAGGED_LAYER_KEY_RE = re.compile(r"^(?:mtp\.)?(?:0|[1-9]\d*)$")
+_RAGGED_LAYER_KEY_RE = re.compile(r"(?:mtp\.)?(?:0|[1-9]\d*)")
 
 
 def expert_records(tensors: dict, names: "Names") -> dict[str, dict[int, dict[str, str]]]:
@@ -1476,8 +1476,8 @@ def _expert_width(tensors: dict, ex: dict, where: str) -> int:
     if "down" not in ex:
         raise HxFormatError(f"{where}: no down record")
     shape = tensors[ex["down"]].get("shape")
-    if not (isinstance(shape, (list, tuple)) and len(shape) == 2 and all(_int(x) for x in shape)):
-        raise HxFormatError(f"{where}: {ex['down']} has no [N, K] shape")
+    if not (isinstance(shape, (list, tuple)) and len(shape) == 2 and all(_int(x) and x > 0 for x in shape)):
+        raise HxFormatError(f"{where}: {ex['down']} has no [N, K] shape of positive integers")
     return int(shape[1])
 
 
@@ -1540,7 +1540,7 @@ def check_ragged_experts(
             raise HxFormatError(f"{what}: meta.{F} needs meta.a8_block_size {B} (or null), got {a8!r}")
     for key, lay in listed.items():
         w = f"{what}: meta.{F}.layers[{key!r}]"
-        if not _RAGGED_LAYER_KEY_RE.match(key):
+        if not _RAGGED_LAYER_KEY_RE.fullmatch(key):
             raise HxFormatError(f"{w}: the key must be '<l>' or 'mtp.<i>' in decimal without padding")
         if not (isinstance(lay, dict) and set(lay) == {"blocks", "full_blocks"} and isinstance(lay["blocks"], list)):
             raise HxFormatError(f"{w}: must be an object with exactly blocks (a list) and full_blocks")
