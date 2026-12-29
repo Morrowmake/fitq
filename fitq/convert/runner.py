@@ -385,6 +385,16 @@ def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
     return max(0, avail - int(eff_reserve * (1 << 30)))
 
 
+def maths_device(device: str) -> str:
+    """``--device`` of a conversion stage: ``mps`` keeps the maths on the CPU, because MPS has no float64.
+    Only the trellis encoder runs on the Metal GPU (``fitq.convert.enc.pmvit``)."""
+    if device.split(":")[0] != "mps":
+        return device
+    print("[fitq] --device mps: MPS has no float64, so the maths runs on the CPU and only the trellis encoder "
+          "on the Metal GPU", file=sys.stderr, flush=True)
+    return "cpu"
+
+
 def wide_fp64_to_host(
     dev: torch.device | str | None,
     width: int,

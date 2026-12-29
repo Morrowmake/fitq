@@ -684,6 +684,9 @@ class PMCode:
             raise ValueError(f"{self.name}: keep must be positive, got {K_eff}")
         f2 = self.fitq2
         mode_id = int(f2["mode_id"])
+        on_cpu = X.device.type == "cpu" and _use_metal_backend()
+        if on_cpu:   # Mac conversion: float64 maths on the CPU, the encoder on Metal (see runner.maths_device)
+            X = X.to("mps")
         if X.is_mps:
             st, status = _load_enc("fitq2_enc", X.device).encode_tiles(
                 X.float().contiguous(),
@@ -734,6 +737,8 @@ class PMCode:
             )
         else:
             raise RuntimeError(f"{self.name}: FITQ 2.0 encoder requires a CUDA, ROCm, or Apple Silicon MPS device")
+        if on_cpu:
+            st, status = st.cpu(), status.cpu()
         if ctx is not None:
             ctx.record_enc(self.name, self.end, status, status)
         elif bool((status != 0).any()):

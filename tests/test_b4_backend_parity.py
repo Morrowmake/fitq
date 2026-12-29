@@ -311,7 +311,8 @@ def test_metal_fitq2_dispatch_routing_all_15_codes(monkeypatch):
         assert qb.shape == (2, nsteps, cc.V)
         assert calls[-1] == ("decode", cname, int(pm.fitq2["mode_id"]), cc.V)
 
-    # Planted CPU tensor refusal
+    # Planted CPU tensor refusal (without Metal: on a Mac, CPU tiles are encoded there)
+    monkeypatch.setattr(pmvit, "_use_metal_backend", lambda dev=None: False)
     pm_cpu = CodeChoice("fq4", effort="fast", snapshot="2.0-dev").pm
     with pytest.raises(RuntimeError, match="CUDA, ROCm, or Apple Silicon MPS"):
         pm_cpu._encode(torch.zeros(2, 64, 4, dtype=torch.float32), keep=None, info=None)

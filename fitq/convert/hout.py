@@ -84,7 +84,7 @@ from fitq.convert.runner import (
     available_host_ram_bytes,
     free_cuda_mem,
     has_history_arch as _has_history,
-    is_looped_arch as _is_looped,
+    is_looped_arch as _is_looped, maths_device,
 )
 from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, load_valid_mask, pathfree
 from fitq.convert.runtime.streamio import _read_threads
@@ -1910,7 +1910,7 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--work", default=None, help="work dir (default OUT/work)")
     p.add_argument("--max-minutes", type=float, default=45.0, help="job budget in minutes; 0 = unlimited; exit 3 at budget")
     p.add_argument("--mem-divisor", type=int, default=1, help="divide auto row-chunk memory budget by N (multi-GPU shards)")
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", default="cuda", type=maths_device)
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--row-threads", type=int, default=1, help="processor threads issuing a layer step's rows (default 1)")
     p.add_argument("--row-chunk", default="auto", help="rows per chunk: int >= 1, 'auto' (default), or 'off'")

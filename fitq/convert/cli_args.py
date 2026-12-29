@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from fitq import __version__ as fitq_version
+from fitq.convert.runner import maths_device
 from fitq.convert.runtime.compat import set_ieee_fp32
 from fitq.format.codes import canonical_value
 from fitq.format.hadamard import (
@@ -323,7 +324,7 @@ def parser():
     p.add_argument("--transient", default=None,
                    help="directory for transient layer data (hidden-state streams, expert-call files, in-run "
                         "statistics scratch; default: --work); keep fixed across resumes")
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", default="cuda", type=maths_device)
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--code", default=None,
                    help="FITQ 2.0 trellis code for --bits (default: fq0p5 .. fq6)")
