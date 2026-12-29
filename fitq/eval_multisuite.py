@@ -39,6 +39,7 @@ from fitq.eval_shards import (
     balance_cross_pass_ranges,
     compute_batch_aligned_ranges,
     load_shard_payload,
+    model_identity_digests,
     pack_pass_result,
     parse_eval_gpus,
     parse_shard_spec,
@@ -653,7 +654,9 @@ def merge_multisuite_shard_payloads(
 
     ordered = [by_idx[i] for i in range(expected_m)]
     ref_meta = ordered[0][0]
-    for key in ("plan_signature", "orig_model", "quant_model", "activation", "dtype", "layers_evaluated"):
+    is_multi_host = bool(plan_meta.get("multi_host", False))
+    id_keys = ("orig_config_sha256", "quant_weights_sha256") if is_multi_host else ("orig_model", "quant_model")
+    for key in ("plan_signature", *id_keys, "activation", "dtype", "layers_evaluated"):
         if key not in ref_meta:
             raise EvalError(f"Multi-suite eval shard 0 missing required metadata key {key!r}")
         for s_idx, (meta, _arrs) in enumerate(ordered[1:], start=1):
@@ -662,7 +665,7 @@ def merge_multisuite_shard_payloads(
                     f"Multi-suite shard metadata mismatch on {key!r}: shard 0 has {ref_meta.get(key)!r} "
                     f"!= shard {s_idx} {meta.get(key)!r}"
                 )
-    for key in ("plan_signature", "orig_model", "quant_model", "activation", "dtype"):
+    for key in ("plan_signature", *id_keys, "activation", "dtype"):
         if ref_meta.get(key) != plan_meta.get(key):
             raise EvalError(
                 f"Multi-suite shard {key!r} mismatch vs plan: got {ref_meta.get(key)!r} != expected {plan_meta.get(key)!r}"
@@ -710,54 +713,22 @@ def merge_multisuite_shard_payloads(
     return suite_results, int(ref_meta["layers_evaluated"])
 
 
-def run_sharded_multisuite_eval(
+def _build_multisuite_shard_plan(
     *,
-    gpu_ids: list[str],
     orig_dir: Path,
     quant_path: Path,
     prepared_suites: list[dict[str, Any]],
-    batch_size: int | None,
-    logit_chunk: int,
+    suite_row_lens: list[tuple[list[int], list[int]]],
+    num_shards: int,
+    eff_bs: int,
     activation: str,
-    sim_tp: int = 1,
+    sim_tp: int,
     dtype: str,
-    model_settings: str | Path | None,
-    trust_remote_code: bool,
-    extract_row_lens_fn: Callable[[torch.Tensor, dict], list[int]],
-    quiet: bool = False,
-    shard_tmp_dir: str | Path | None = None,
-    collect_flips: bool = False,
-    max_host_ram_bytes: int | None = None,
-    ref_cache: str | Path | Any | None = "auto",
-    worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
-) -> tuple[list[tuple[dict[str, Any], dict[str, Any] | None, list[str], bool]], int, int] | None:
-    """Orchestrate multi-GPU sharded multi-suite single-pass ``fitq eval`` across ``gpu_ids``."""
-    from fitq import eval_shards as fq_shards
-
-    stagger_s = parse_stagger_seconds()
-    eff_bs = int(batch_size) if batch_size is not None else 1
-    if eff_bs < 1:
-        raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
-
-    max_active = 0
-    suite_row_lens: list[tuple[list[int], list[int]]] = []
-    for s in prepared_suites:
-        rl1 = extract_row_lens_fn(s["ids_1"], s["text_info_1"])
-        raw1 = compute_batch_aligned_ranges(int(s["ids_1"].shape[0]), len(gpu_ids), eff_bs, row_lens=rl1)
-        max_active = max(max_active, sum(1 for a, b in raw1 if b > a))
-        rl2: list[int] = []
-        if s["dual_pass"] and s["ids_2"] is not None and s["text_info_2"] is not None:
-            rl2 = extract_row_lens_fn(s["ids_2"], s["text_info_2"])
-            raw2 = compute_batch_aligned_ranges(int(s["ids_2"].shape[0]), len(gpu_ids), eff_bs, row_lens=rl2)
-            max_active = max(max_active, sum(1 for a, b in raw2 if b > a))
-        suite_row_lens.append((rl1, rl2))
-
-    if max_active <= 1:
-        return None
-
-    m_spawn = max_active
-    use_gpus = list(gpu_ids[:m_spawn])
-
+    collect_flips: bool,
+    max_host_ram_bytes: int | None,
+    multi_host: bool = False,
+) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    """Build balanced cross-pass multi-suite shard plan metadata + packed token/mask tensors."""
     def _build_pass_plan(
         ids_p: torch.Tensor,
         ti_p: dict[str, Any],
@@ -784,21 +755,19 @@ def run_sharded_multisuite_eval(
             "unpacked_single_doc": bool(ti_p.get("unpacked_single_doc", False)),
         }
 
-    # Compute per-pass contiguous batch-aligned slices, then balance across GPUs via cross-pass LPT
-    # so heavy slices from different passes never stack on the same GPU (while keeping slice contents & ref-cache keys identical).
     raw_pass_ranges: list[list[tuple[int, int]]] = []
     raw_pass_costs: list[list[float]] = []
     suite_pass_slots: list[tuple[int, int | None]] = []
     for s, (rl1, rl2) in zip(prepared_suites, suite_row_lens):
         n1, s1 = int(s["ids_1"].shape[0]), int(s["ids_1"].shape[1])
-        r1 = compute_batch_aligned_ranges(n1, m_spawn, eff_bs, row_lens=rl1)
+        r1 = compute_batch_aligned_ranges(n1, num_shards, eff_bs, row_lens=rl1)
         idx1 = len(raw_pass_ranges)
         raw_pass_ranges.append(r1)
         raw_pass_costs.append([slice_compute_cost(a, b, eff_bs, rl1, s1) for a, b in r1])
         idx2: int | None = None
         if s["dual_pass"] and s["ids_2"] is not None and s["score_mask_2"] is not None and s["text_info_2"] is not None:
             n2, s2 = int(s["ids_2"].shape[0]), int(s["ids_2"].shape[1])
-            r2 = compute_batch_aligned_ranges(n2, m_spawn, eff_bs, row_lens=rl2)
+            r2 = compute_batch_aligned_ranges(n2, num_shards, eff_bs, row_lens=rl2)
             idx2 = len(raw_pass_ranges)
             raw_pass_ranges.append(r2)
             raw_pass_costs.append([slice_compute_cost(a, b, eff_bs, rl2, s2) for a, b in r2])
@@ -854,11 +823,81 @@ def run_sharded_multisuite_eval(
         "activation": activation,
         "sim_tp": int(sim_tp),
         "dtype": dtype,
-        "num_shards": m_spawn,
+        "num_shards": int(num_shards),
         "collect_flips": bool(collect_flips),
         **({"max_host_ram_bytes": int(max_host_ram_bytes)} if max_host_ram_bytes is not None else {}),
         "suites": suite_plans,
     }
+    if multi_host:
+        orig_cfg_sha, quant_w_sha = model_identity_digests(orig_dir, quant_path)
+        plan_meta["multi_host"] = True
+        plan_meta["orig_config_sha256"] = orig_cfg_sha
+        plan_meta["quant_weights_sha256"] = quant_w_sha
+    return plan_meta, tensor_dict
+
+
+def run_sharded_multisuite_eval(
+    *,
+    gpu_ids: list[str],
+    orig_dir: Path,
+    quant_path: Path,
+    prepared_suites: list[dict[str, Any]],
+    batch_size: int | None,
+    logit_chunk: int,
+    activation: str,
+    sim_tp: int = 1,
+    dtype: str,
+    model_settings: str | Path | None,
+    trust_remote_code: bool,
+    extract_row_lens_fn: Callable[[torch.Tensor, dict], list[int]],
+    quiet: bool = False,
+    shard_tmp_dir: str | Path | None = None,
+    collect_flips: bool = False,
+    max_host_ram_bytes: int | None = None,
+    ref_cache: str | Path | Any | None = "auto",
+    worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any] | None, list[str], bool]], int, int] | None:
+    """Orchestrate multi-GPU sharded multi-suite single-pass ``fitq eval`` across ``gpu_ids``."""
+    from fitq import eval_shards as fq_shards
+
+    stagger_s = parse_stagger_seconds()
+    eff_bs = int(batch_size) if batch_size is not None else 1
+    if eff_bs < 1:
+        raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
+
+    max_active = 0
+    suite_row_lens: list[tuple[list[int], list[int]]] = []
+    for s in prepared_suites:
+        rl1 = extract_row_lens_fn(s["ids_1"], s["text_info_1"])
+        raw1 = compute_batch_aligned_ranges(int(s["ids_1"].shape[0]), len(gpu_ids), eff_bs, row_lens=rl1)
+        max_active = max(max_active, sum(1 for a, b in raw1 if b > a))
+        rl2: list[int] = []
+        if s["dual_pass"] and s["ids_2"] is not None and s["text_info_2"] is not None:
+            rl2 = extract_row_lens_fn(s["ids_2"], s["text_info_2"])
+            raw2 = compute_batch_aligned_ranges(int(s["ids_2"].shape[0]), len(gpu_ids), eff_bs, row_lens=rl2)
+            max_active = max(max_active, sum(1 for a, b in raw2 if b > a))
+        suite_row_lens.append((rl1, rl2))
+
+    if max_active <= 1:
+        return None
+
+    m_spawn = max_active
+    use_gpus = list(gpu_ids[:m_spawn])
+    plan_meta, tensor_dict = _build_multisuite_shard_plan(
+        orig_dir=orig_dir,
+        quant_path=quant_path,
+        prepared_suites=prepared_suites,
+        suite_row_lens=suite_row_lens,
+        num_shards=m_spawn,
+        eff_bs=eff_bs,
+        activation=activation,
+        sim_tp=sim_tp,
+        dtype=dtype,
+        collect_flips=collect_flips,
+        max_host_ram_bytes=max_host_ram_bytes,
+        multi_host=False,
+    )
+    suite_plans = plan_meta["suites"]
 
     if not quiet:
         suite_desc = ", ".join(
@@ -989,13 +1028,25 @@ def run_multisuite_shard_worker(
     disable_matmul_tf32()
     k, m = parse_shard_spec(shard_spec)
     plan_meta, plan_tensors = _load_multisuite_shard_plan(shard_plan)
+    is_multi_host = bool(plan_meta.get("multi_host", False))
+    orig_cfg_sha, quant_w_sha = model_identity_digests(orig_dir, quant_path)
 
     if int(plan_meta.get("num_shards", -1)) != m:
         raise EvalError(f"Shard worker num_shards mismatch: --_shard {shard_spec!r} vs plan num_shards={plan_meta.get('num_shards')}")
-    if str(orig_dir.resolve()) != str(plan_meta.get("orig_model")):
-        raise EvalError(f"Shard worker orig_model mismatch: {orig_dir.resolve()} != {plan_meta.get('orig_model')}")
-    if str(quant_path.resolve()) != str(plan_meta.get("quant_model")):
-        raise EvalError(f"Shard worker quant_model mismatch: {quant_path.resolve()} != {plan_meta.get('quant_model')}")
+    if is_multi_host:
+        if orig_cfg_sha != plan_meta.get("orig_config_sha256"):
+            raise EvalError(
+                f"Multi-host shard orig config.json SHA-256 mismatch: {orig_cfg_sha!r} != {plan_meta.get('orig_config_sha256')!r}"
+            )
+        if quant_w_sha != plan_meta.get("quant_weights_sha256"):
+            raise EvalError(
+                f"Multi-host shard quant weights SHA-256 mismatch: {quant_w_sha!r} != {plan_meta.get('quant_weights_sha256')!r}"
+            )
+    else:
+        if str(orig_dir.resolve()) != str(plan_meta.get("orig_model")):
+            raise EvalError(f"Shard worker orig_model mismatch: {orig_dir.resolve()} != {plan_meta.get('orig_model')}")
+        if str(quant_path.resolve()) != str(plan_meta.get("quant_model")):
+            raise EvalError(f"Shard worker quant_model mismatch: {quant_path.resolve()} != {plan_meta.get('quant_model')}")
     if activation != str(plan_meta.get("activation")):
         raise EvalError(f"Shard worker activation mismatch: {activation!r} != {plan_meta.get('activation')!r}")
     if int(sim_tp) != int(plan_meta.get("sim_tp", 1)):
@@ -1008,7 +1059,8 @@ def run_multisuite_shard_worker(
     if quiet:
         arch.offload_log = lambda _m: None
     if (
-        os.name == "posix"
+        not is_multi_host
+        and os.name == "posix"
         and m >= 2
         and getattr(arch, "moe", False)
         and hasattr(arch, "configure_shared_experts")
@@ -1178,6 +1230,11 @@ def run_multisuite_shard_worker(
         "plan_signature": str(plan_meta["plan_signature"]),
         "orig_model": str(orig_dir.resolve()),
         "quant_model": str(quant_path.resolve()),
+        **(
+            {"orig_config_sha256": orig_cfg_sha, "quant_weights_sha256": quant_w_sha}
+            if is_multi_host
+            else {}
+        ),
         "activation": activation,
         "sim_tp": int(sim_tp),
         "dtype": dtype,
@@ -1316,54 +1373,12 @@ def evaluate_suites(
         if sharded is not None:
             suite_pass_res, layers_eval_s, eff_shards = sharded
             used_gpus = list(gpu_ids[:eff_shards])
-            dev_str = f"cuda:{','.join(used_gpus)}"
-            reports_by_name: dict[str, dict[str, Any]] = {}
-            for s, (r1_s, r2_s, merge_warns, in_sample_s) in zip(prepared_suites, suite_pass_res):
-                for w_m in merge_warns:
-                    s["warn_fn"](w_m)
-                if in_sample_s and not quiet:
-                    print(
-                        f"WARNING: [{s['name']}] evaluation text hash matches the checkpoint's calibration text "
-                        "(results are in-sample, not held-out).",
-                        file=sys.stderr,
-                    )
-                reports_by_name[s["name"]] = fq_eval._build_eval_report(
-                    r1=r1_s,
-                    r2=r2_s,
-                    ids_1=s["ids_1"],
-                    ids_2=s["ids_2"],
-                    text_info_1=s["text_info_1"],
-                    text_info_2=s["text_info_2"],
-                    orig_dir=orig_dir,
-                    quant_path=quant_path,
-                    dev_str=dev_str,
-                    dtype=dtype,
-                    activation=activation,
-                    sim_tp=sim_tp,
-                    preset_key=preset_key,
-                    in_sample_warning=in_sample_s,
-                    layers_evaluated=layers_eval_s,
-                    eval_warnings=s["eval_warnings"],
-                    warn_fn=s["warn_fn"],
-                    t0=t0,
-                    gpus=used_gpus,
-                    dump_flips=_resolve_suite_flip_path(dump_flips, s["name"]),
-                )
-            first_rep = next(iter(reports_by_name.values()))
-            return {
-                "format": MULTISUITE_REPORT_FORMAT,
-                "orig_model": first_rep["orig_model"],
-                "quant_model": first_rep["quant_model"],
-                "device": dev_str,
-                "dtype": dtype,
-                "activation_route": activation,
-                "gpus": used_gpus,
-                "suite_names": list(reports_by_name.keys()),
-                "suite_count": len(reports_by_name),
-                "layers_evaluated": int(layers_eval_s),
-                "elapsed_s": round(time.time() - t0, 2),
-                "suites": reports_by_name,
-            }
+            return _assemble_sharded_multisuite_report(
+                prepared_suites=prepared_suites, suite_pass_res=suite_pass_res, layers_eval=layers_eval_s,
+                orig_dir=orig_dir, quant_path=quant_path, dev_str=f"cuda:{','.join(used_gpus)}",
+                dtype=dtype, activation=activation, sim_tp=sim_tp, preset_key=preset_key,
+                t0=t0, dump_flips=dump_flips, quiet=quiet, gpus=used_gpus,
+            )
 
     # Single-device execution (ONE model load, ONE HxFile open, ONE _run_eval_passes layer walk)
     if gpu_ids:
@@ -1528,3 +1543,270 @@ def format_multisuite_report(ms_report: dict[str, Any]) -> str:
         )
     summary.append("=" * 92)
     return "\n\n".join(blocks) + "\n" + "\n".join(summary)
+
+
+def _assemble_sharded_multisuite_report(
+    *,
+    prepared_suites: list[dict[str, Any]],
+    suite_pass_res: list[tuple[dict[str, Any], dict[str, Any] | None, list[str], bool]],
+    layers_eval: int,
+    orig_dir: Path,
+    quant_path: Path,
+    dev_str: str,
+    dtype: str,
+    activation: str,
+    sim_tp: int,
+    preset_key: str | None,
+    t0: float,
+    dump_flips: str | Path | None,
+    quiet: bool,
+    gpus: list[str] | None = None,
+    extra_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from fitq import eval as fq_eval
+
+    reports_by_name: dict[str, dict[str, Any]] = {}
+    for s, (r1_s, r2_s, merge_warns, in_sample_s) in zip(prepared_suites, suite_pass_res):
+        for w_m in merge_warns:
+            s["warn_fn"](w_m)
+        if in_sample_s and not quiet:
+            print(
+                f"WARNING: [{s['name']}] evaluation text hash matches the checkpoint's calibration text "
+                "(results are in-sample, not held-out).",
+                file=sys.stderr,
+            )
+        reports_by_name[s["name"]] = fq_eval._build_eval_report(
+            r1=r1_s, r2=r2_s, ids_1=s["ids_1"], ids_2=s["ids_2"],
+            text_info_1=s["text_info_1"], text_info_2=s["text_info_2"],
+            orig_dir=orig_dir, quant_path=quant_path, dev_str=dev_str, dtype=dtype,
+            activation=activation, sim_tp=sim_tp, preset_key=preset_key,
+            in_sample_warning=in_sample_s, layers_evaluated=layers_eval,
+            eval_warnings=s["eval_warnings"], warn_fn=s["warn_fn"], t0=t0,
+            gpus=gpus, dump_flips=_resolve_suite_flip_path(dump_flips, s["name"]),
+        )
+    first_rep = next(iter(reports_by_name.values()))
+    out = {
+        "format": MULTISUITE_REPORT_FORMAT,
+        "orig_model": first_rep["orig_model"],
+        "quant_model": first_rep["quant_model"],
+        "device": dev_str,
+        "dtype": dtype,
+        "activation_route": activation,
+        "suite_names": list(reports_by_name.keys()),
+        "suite_count": len(reports_by_name),
+        "layers_evaluated": int(layers_eval),
+        "elapsed_s": round(time.time() - t0, 2),
+        "suites": reports_by_name,
+    }
+    if gpus is not None:
+        out["gpus"] = gpus
+    if extra_fields:
+        out.update(extra_fields)
+    return out
+
+
+@torch.no_grad()
+def evaluate_suites_multihost(
+    orig_model: str | Path,
+    quant_model: str | Path,
+    suites: Sequence[str] | Mapping[str, str | Sequence[str]] | None,
+    *,
+    shard_spec: str,
+    shard_dir: str | Path,
+    rows: int | None = None,
+    preset: str | None = None,
+    seq_len: int | None = None,
+    no_long: bool = False,
+    batch_size: int | None = None,
+    logit_chunk: int = 256,
+    domain_weights: str | dict[str, float] | None = None,
+    score_tokens: str = "auto",
+    kl_mask: str = "auto",
+    activation: str = "a8",
+    sim_tp: int = 1,
+    device: str = "auto",
+    dtype: str = "bf16",
+    model_settings: str | Path | None = None,
+    trust_remote_code: bool = False,
+    tokenizer: Any = None,
+    quiet: bool = False,
+    dump_flips: str | Path | None = None,
+    max_host_ram_bytes: int | None = None,
+    ref_cache: str | Path | Any | None = "auto",
+    poll_interval_s: float = 1.0,
+    timeout_s: float = 7200.0,
+) -> dict[str, Any] | None:
+    """Run deterministic multi-host sharded multi-suite ``fitq eval`` over a shared directory.
+
+    Shard ``0/M`` (lead) builds ``plan_meta.json`` + ``plan_tensors.pt``, evaluates its slice,
+    waits for peer ``shard_k_of_M.npz`` receipts, merges them via ``merge_multisuite_shard_payloads``,
+    and returns the standard ``fitq-eval-multisuite/1`` report. Peer shards ``k/M`` (``k > 0``)
+    wait for ``plan_meta.json``, verify model digests, write their shard receipt, and return ``None``.
+    """
+    from fitq import eval as fq_eval
+
+    disable_matmul_tf32()
+    t0 = time.time()
+    k, m = parse_shard_spec(shard_spec)
+    sdir = Path(shard_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    plan_meta_path = sdir / "plan_meta.json"
+    shard_out = sdir / f"shard_{k}_of_{m}.npz"
+
+    activation = str(activation).strip().lower()
+    if activation not in fq_eval.ACTIVATION_ROUTES:
+        raise EvalError(f"Unsupported activation route {activation!r}: expected one of {fq_eval.ACTIVATION_ROUTES}")
+    sim_tp = int(sim_tp)
+    if sim_tp < 1 or (sim_tp > 1 and activation != "a8"):
+        raise EvalError(f"Invalid --sim-tp {sim_tp} with --activation {activation!r}")
+    if trust_remote_code:
+        os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
+    try:
+        orig_dir = resolve_model_dir(orig_model)
+    except PlanError as e:
+        raise EvalError(str(e)) from None
+    quant_path = resolve_weights_path(quant_model)
+    if not quant_path.is_file():
+        raise EvalError(f"FITQ weights file not found: {quant_path}")
+
+    if device == "auto":
+        from fitq.probe import detect_best_device
+        dev_str = detect_best_device()
+    else:
+        dev_str = device
+    dev = torch.device(dev_str)
+    dt = torch.bfloat16 if dtype == "bf16" else torch.float32
+    poll_s = max(0.01, float(poll_interval_s))
+    deadline = t0 + max(0.05, float(timeout_s))
+
+    prepared_suites: list[dict[str, Any]] = []
+    preset_key = str(preset).strip().lower() if preset is not None else None
+    plan_meta: dict[str, Any] = {}
+
+    if k == 0:
+        if not suites:
+            raise EvalError("Multi-host eval shard 0 requires --suite NAME=SRC")
+        parsed_suites = parse_suite_specs(suites, default_source_fn=fq_eval.default_eval_source)
+        eff_rows = fq_eval.resolve_eval_rows(rows, preset)
+        score_mode, kl_mask_mode = resolve_eval_mask_modes(score_tokens, kl_mask)
+        eff_bs = int(batch_size) if batch_size is not None else 1
+        if eff_bs < 1:
+            raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
+        tokenizer_box: list[Any] = [tokenizer]
+        for suite_name, text_specs in parsed_suites:
+            prepared_suites.append(prepare_eval_suite(
+                text_specs, orig_dir, rows=rows, eff_rows=eff_rows, preset_key=preset_key,
+                seq_len=seq_len, no_long=no_long, domain_weights=domain_weights,
+                score_mode=score_mode, kl_mask_mode=kl_mask_mode,
+                trust_remote_code=trust_remote_code, tokenizer_box=tokenizer_box,
+                quiet=quiet, suite_label=suite_name,
+            ))
+        tokenizer_box[0] = None
+        suite_row_lens = [
+            (
+                fq_eval._extract_row_lens(s["ids_1"], s["text_info_1"]),
+                fq_eval._extract_row_lens(s["ids_2"], s["text_info_2"])
+                if (s["dual_pass"] and s["ids_2"] is not None and s["text_info_2"] is not None)
+                else [],
+            )
+            for s in prepared_suites
+        ]
+        plan_meta, tensor_dict = _build_multisuite_shard_plan(
+            orig_dir=orig_dir, quant_path=quant_path, prepared_suites=prepared_suites,
+            suite_row_lens=suite_row_lens, num_shards=m, eff_bs=eff_bs,
+            activation=activation, sim_tp=sim_tp, dtype=dtype,
+            collect_flips=(dump_flips is not None), max_host_ram_bytes=max_host_ram_bytes,
+            multi_host=True,
+        )
+        _save_multisuite_shard_plan(sdir, plan_meta=plan_meta, tensor_dict=tensor_dict)
+    else:
+        while not plan_meta_path.is_file():
+            if time.time() >= deadline:
+                raise EvalError(f"Multi-host eval shard {k}/{m} timed out waiting for {plan_meta_path}")
+            time.sleep(poll_s)
+
+    run_multisuite_shard_worker(
+        shard_spec=f"{k}/{m}", shard_out=shard_out, shard_plan=plan_meta_path,
+        orig_dir=orig_dir, quant_path=quant_path, activation=activation, sim_tp=sim_tp,
+        dtype=dtype, dev=dev, dt=dt, dev_str=dev_str, logit_chunk=logit_chunk,
+        model_settings=model_settings, trust_remote_code=trust_remote_code,
+        ref_cache=ref_cache, quiet=quiet,
+        run_passes_fn=fq_eval._run_eval_passes, check_overlap_fn=fq_eval._check_calib_overlap,
+    )
+    if k != 0:
+        return None
+
+    shard_paths = [sdir / f"shard_{i}_of_{m}.npz" for i in range(m)]
+    for p in shard_paths[1:]:
+        while not p.is_file():
+            if time.time() >= deadline:
+                raise EvalError(f"Multi-host eval lead timed out waiting for peer shard {p.name}")
+            time.sleep(poll_s)
+
+    suite_pass_res, layers_eval = merge_multisuite_shard_payloads(shard_paths, plan_meta=plan_meta)
+    return _assemble_sharded_multisuite_report(
+        prepared_suites=prepared_suites, suite_pass_res=suite_pass_res, layers_eval=layers_eval,
+        orig_dir=orig_dir, quant_path=quant_path, dev_str=f"{dev_str} (x{m} hosts)",
+        dtype=dtype, activation=activation, sim_tp=sim_tp, preset_key=preset_key,
+        t0=t0, dump_flips=dump_flips, quiet=quiet,
+        extra_fields={"multi_host": True, "num_shards": m},
+    )
+
+
+def run_multisuite_cli(a, *, max_host_ram_bytes: int | None, eff_gpus: str | None) -> int:
+    """Handle ``--suite`` and multi-host ``--shard K/M --shard-dir DIR`` CLI execution."""
+    mh_shard = getattr(a, "mh_shard", None)
+    shard_dir = getattr(a, "shard_dir", None)
+    if (mh_shard is None) != (shard_dir is None):
+        print("fitq eval: error: --shard and --shard-dir must be provided together", file=sys.stderr)
+        return 2
+    if a.text:
+        print(
+            "fitq eval: error: Cannot combine --suite with --eval-set/--text; pass all datasets via --suite NAME=SRC",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        if mh_shard is not None:
+            ms_report = evaluate_suites_multihost(
+                a.orig, a.quant, a.suites, shard_spec=mh_shard, shard_dir=shard_dir,
+                rows=a.rows, preset=("full" if a.full else None), seq_len=a.seq_len,
+                no_long=bool(a.no_long), batch_size=1, logit_chunk=a.logit_chunk,
+                domain_weights=a.domain_weights, score_tokens=a.score_tokens,
+                activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, dtype=a.dtype,
+                model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
+                quiet=a.json, dump_flips=a.dump_flips, max_host_ram_bytes=max_host_ram_bytes,
+                ref_cache=a.ref_cache, timeout_s=float(getattr(a, "shard_timeout", 7200.0)),
+            )
+            if ms_report is None:
+                return 0
+        else:
+            ms_report = evaluate_suites(
+                a.orig, a.quant, a.suites, rows=a.rows, preset=("full" if a.full else None), seq_len=a.seq_len,
+                no_long=bool(a.no_long), batch_size=1, logit_chunk=a.logit_chunk,
+                domain_weights=a.domain_weights, score_tokens=a.score_tokens,
+                activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=eff_gpus, dtype=a.dtype,
+                model_settings=a.model_settings, trust_remote_code=a.trust_remote_code, quiet=a.json,
+                shard_tmp_dir=(Path(a.out_dir) if a.out_dir else (Path(a.out).parent if a.out else None)),
+                dump_flips=a.dump_flips, max_host_ram_bytes=max_host_ram_bytes, ref_cache=a.ref_cache,
+            )
+    except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
+        print(f"fitq eval: error: {e}", file=sys.stderr)
+        return 2
+
+    if a.out_dir or a.out:
+        from fitq.convert.runtime.atomic import atomic_write_json
+
+        if a.out_dir:
+            out_dir_p = Path(a.out_dir)
+            out_dir_p.mkdir(parents=True, exist_ok=True)
+            for s_name, s_rep in ms_report["suites"].items():
+                atomic_write_json(out_dir_p / f"{s_name}.json", s_rep, indent=2, trailing_newline=True)
+        if a.out:
+            atomic_write_json(a.out, ms_report, indent=2, trailing_newline=True)
+
+    if a.json:
+        print(json.dumps(ms_report, indent=2))
+    else:
+        print(format_multisuite_report(ms_report))
+    return 0

@@ -64,6 +64,7 @@ from fitq.eval_multisuite import (
     format_multisuite_report,
     parse_suite_specs,
     prepare_eval_suite as _prepare_eval_suite,
+    run_multisuite_cli as _run_multisuite_cli,
     run_multisuite_shard_worker as _run_multisuite_shard_worker,
 )
 from fitq.format.container import HxFile, resolve_weights_path
@@ -1958,46 +1959,8 @@ def main(argv: list[str] | None = None) -> int:
             except EvalError:
                 eff_gpus = None
 
-    if getattr(a, "suites", None):
-        if a.text:
-            print(
-                "fitq eval: error: Cannot combine --suite with --eval-set/--text; pass all datasets via --suite NAME=SRC",
-                file=sys.stderr,
-            )
-            return 2
-        try:
-            ms_report = evaluate_suites(
-                a.orig, a.quant, a.suites, rows=a.rows, preset=("full" if a.full else None), seq_len=a.seq_len,
-                no_long=bool(a.no_long),
-                batch_size=1, logit_chunk=a.logit_chunk, domain_weights=a.domain_weights,
-                score_tokens=a.score_tokens, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=eff_gpus, dtype=a.dtype,
-                model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
-                quiet=a.json,
-                shard_tmp_dir=(Path(a.out_dir) if a.out_dir else (Path(a.out).parent if a.out else None)),
-                dump_flips=a.dump_flips,
-                max_host_ram_bytes=max_host_ram_bytes,
-                ref_cache=a.ref_cache,
-            )
-        except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
-            print(f"fitq eval: error: {e}", file=sys.stderr)
-            return 2
-
-        if a.out_dir or a.out:
-            from fitq.convert.runtime.atomic import atomic_write_json
-
-            if a.out_dir:
-                out_dir_p = Path(a.out_dir)
-                out_dir_p.mkdir(parents=True, exist_ok=True)
-                for s_name, s_rep in ms_report["suites"].items():
-                    atomic_write_json(out_dir_p / f"{s_name}.json", s_rep, indent=2, trailing_newline=True)
-            if a.out:
-                atomic_write_json(a.out, ms_report, indent=2, trailing_newline=True)
-
-        if a.json:
-            print(json.dumps(ms_report, indent=2))
-        else:
-            print(format_multisuite_report(ms_report))
-        return 0
+    if getattr(a, "suites", None) or getattr(a, "mh_shard", None) is not None or getattr(a, "shard_dir", None) is not None:
+        return _run_multisuite_cli(a, max_host_ram_bytes=max_host_ram_bytes, eff_gpus=eff_gpus)
 
     if getattr(a, "out_dir", None):
         print("fitq eval: error: --out-dir can only be used together with --suite NAME=SRC", file=sys.stderr)
