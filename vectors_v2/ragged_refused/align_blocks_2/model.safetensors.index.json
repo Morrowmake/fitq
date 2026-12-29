@@ -1,0 +1,26 @@
+{
+  "metadata": {
+    "total_size": 30208
+  },
+  "weight_map": {
+    "L0.in.mlp.experts.0.down.signs": "model.safetensors",
+    "L0.in.mlp.experts.1.down.signs": "model.safetensors",
+    "L0.in.mlp.experts.2.down.signs": "model.safetensors",
+    "L0.in.mlp.experts.gate_up.signs": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.0.down.s_row": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.0.down.streams": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.0.gate_up.out_signs": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.0.gate_up.s_row": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.0.gate_up.streams": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.1.down.s_row": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.1.down.streams": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.1.gate_up.out_signs": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.1.gate_up.s_row": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.1.gate_up.streams": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.2.down.s_row": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.2.down.streams": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.2.gate_up.out_signs": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.2.gate_up.s_row": "model.safetensors",
+    "model.language_model.layers.0.mlp.experts.2.gate_up.streams": "model.safetensors"
+  }
+}
