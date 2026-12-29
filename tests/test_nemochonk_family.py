@@ -437,3 +437,28 @@ def test_router_forward_matches_registered_router_on_ties():
     assert torch.equal(idx_fwd, torch.tensor([[0, 1]] * 6))
     torch.testing.assert_close(l_fwd, l_reg, rtol=0, atol=0)
     torch.testing.assert_close(w_fwd, w_reg, rtol=1e-6, atol=1e-6)
+
+
+def test_heal_runs_on_merged_layers(tmp_path, monkeypatch):
+    """The gate finds its clamp, and the layers whose experts belong to the mixer before them have no tensors of their own."""
+    import tests.test_multi_output_convert as moc
+    from fitq.heal.engine import HealConfig, heal_checkpoint
+    from fitq.heal.teacher import assemble_teacher_cache, compute_teacher_ref_activations_shard, save_teacher_cache
+
+    monkeypatch.setattr(moc.PMCode, "_encode", moc._cpu_fitq2_encode)
+    model = tmp_path / "model"
+    _checkpoint(model, _params("M-M*EME"))
+    (model / "tokenizer.json").write_text("{}")
+    calib = moc._make_calib_dir(tmp_path / "calib", rows=12, seq_len=24)
+    argv = moc._base_driver_argv(model, calib, tmp_path / "pkg", tmp_path / "work")
+    moc._run_driver([a for a in argv if a != "--allow-split-groups"])
+
+    ids, mask = torch.load(calib / "tokens.pt"), torch.ones((12, 23), dtype=torch.bool)
+    ref, ple, extra = compute_teacher_ref_activations_shard(model, ids, mask, device=torch.device("cpu"), eval_bs=4, rank_label="test")
+    save_teacher_cache(assemble_teacher_cache(
+        model, ids[:8], mask[:8], ["default"] * 8, ids[8:], mask[8:], ["default"] * 4, ref, ple, meta_extra=extra), tmp_path / "teacher.pt")
+    result = heal_checkpoint(
+        model, tmp_path / "pkg", out_dir=tmp_path / "healed", teacher_cache_path=tmp_path / "teacher.pt", work_dir=tmp_path / "heal", device="cpu",
+        cfg=HealConfig(steps=8, batch_rows=8, lr_max=3e-4, lr_min=3e-5, warmup_steps=1, eval_every=1, seq_len=24, micro_bs=2, eval_bs=4,
+                       logit_chunk=64, ckpt_every=0, train_rows=8, val_rows=4, weight_mode="resident"))
+    assert result.best_step > 0 and result.best_val_kl < result.b0_val_kl
