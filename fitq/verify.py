@@ -14,6 +14,8 @@ Verifies:
      for ``V=16`` & zero tail pad bits; refuses legacy FITQ 1.0 codes, retired kinds, and pre-2.0 snapshots).
   5. Finite non-zero normal FP32 linear ``s_row`` scales and finite non-zero FP16 table ``scale`` values.
   6. Native Tensor Parallelism (TP) compatibility computed from stored ``(K, rot_in)``, ``(N, rot_out)``, and ``a8_block_size``.
+     Ragged routed experts (``meta.ragged_expert_intermediate``) count with their layer's full width: ranks split
+     them in whole 128-neuron blocks. The summary is checked against the records and the config's expert width.
   7. Model folder completeness: ``config.json`` (including ``quantization_config`` when present) + tokenizer files
      + ``meta.source_files`` byte-exact hashes.
 
@@ -370,6 +372,25 @@ def _check_expert_completeness(tensors: dict, names: hx.Names) -> list[str]:
     return errs
 
 
+def _config_expert_width(folder: Path, halves: bool = False) -> int | None:
+    """Routed-expert intermediate width the model's ``config.json`` in ``folder`` declares, read through the
+    model settings file that matches the config; None when no settings file names it. ``halves``: instead, the
+    halves of a fused ``gate_up`` record in that family (2 gated, 1 ungated)."""
+    try:
+        from fitq.convert import settings
+
+        cfg = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        st = settings.for_config(cfg, folder)
+        if st.path is None or not st.moe:
+            return None
+        if halves:
+            return 2 if bool((st.arch.get("experts") or {}).get("gated", True)) else 1
+        v = st.value(st.text_config(cfg), "expert_width")
+    except Exception:
+        return None
+    return int(v) if hx._int(v) and v > 0 else None
+
+
 def _plan_shard_verify_schedule(
     active_shards: list[tuple[int, Path, int, int]],
     n_workers: int,
@@ -501,8 +522,31 @@ def verify_target(
         names_obj = hx.Names.of_meta(meta)
     except hx.HxFormatError as e:
         errors.append(str(e))
+    # Ragged routed experts: the summary in meta against the records and, when known, the config's width.
+    # TP compatibility of a ragged expert is that of its layer's full width (ranks split it in whole 128-blocks).
+    tp_full_width: dict[str, int] = {}
     if names_obj is not None:
         errors.extend(_check_expert_completeness(tensors, names_obj))
+        cfg_width = None if meta.get("drafter") else _config_expert_width(folder)
+        try:
+            ragged = hx.check_ragged_experts(
+                meta, tensors, str(fitq_path), names_obj, config_width=cfg_width,
+                fused_halves=None if cfg_width is None else _config_expert_width(folder, halves=True))
+        except (hx.HxFormatError, KeyError, TypeError, ValueError, AttributeError) as e:
+            errors.append(str(e) if isinstance(e, hx.HxFormatError) else f"meta.{hx.RAGGED_FEATURE}: malformed ({e!r})")
+            ragged = {}
+        if ragged:
+            if cfg_width is None:
+                warnings.append(
+                    f"meta.{hx.RAGGED_FEATURE}: FULL WIDTH NOT CHECKED. No config.json with a known model "
+                    f"settings file is beside the manifest, so this pass does not confirm that full_blocks is "
+                    f"the model's expert width, nor that the layers the summary does not list are at full width"
+                )
+            by_layer = hx.expert_records(tensors, names_obj)
+            for key, lay in ragged.items():
+                for pr in by_layer.get(key, {}).values():
+                    for tn in pr.values():
+                        tp_full_width[tn] = hx.RAGGED_BLOCK * int(lay["full_blocks"])
 
     shards_meta: list[dict] = []
     try:
@@ -636,12 +680,13 @@ def verify_target(
 
         shape = e.get("shape") or []
         if kind in ("packed", "plain8") and isinstance(shape, list) and len(shape) >= 2:
+            full = tp_full_width.get(name)
             if _is_col_sharded_tensor(name):
-                col_sharded.append((int(shape[-1]), int(e.get("rot_in") or 1)))
+                col_sharded.append((int(shape[-1]) if full is None else full, int(e.get("rot_in") or 1)))
             if _is_fused_gate_up_tensor(name, shape, tensors):
-                fused_gate_up.append((int(shape[-2]), int(e.get("rot_out") or 1)))
+                fused_gate_up.append((int(shape[-2]) if full is None else 2 * full, int(e.get("rot_out") or 1)))
             elif _is_row_sharded_tensor(name):
-                row_sharded.append((int(shape[-2]), int(e.get("rot_out") or 1)))
+                row_sharded.append((int(shape[-2]) if full is None else full, int(e.get("rot_out") or 1)))
 
         parts = e.get("parts") or {}
         role = str(e.get("role") or "other")

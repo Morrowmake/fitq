@@ -90,7 +90,7 @@ ROW_CHUNK_ABOVE = 1 << 26    # matrices with more elements than this are unrotat
 WRITER_META_KEYS_10 = ("signature", "tensor_sha256", "weights_sha256")
 READER_META_KEYS = ("file_bytes",)
 WRITE_SNAPSHOTS = ("2.0-dev", "2.0")
-KNOWN_REQUIRED_FEATURES_V2 = frozenset()
+KNOWN_REQUIRED_FEATURES_V2 = frozenset({"ragged_expert_intermediate"})
 OPTIONAL_COMMON_KEYS = ("shard",)
 PLAN_SIDECAR_FORMAT = "fitq-plan-sidecar/1"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1427,6 +1427,7 @@ def _close_checks(entries: dict, meta, what: str, names: Names) -> None:
         )
     _check_refs(entries)
     _check_snapshot(entries, meta, what)
+    check_ragged_experts(meta, entries, what, names)
     check_partial(meta, entries, what)
     check_source_files(meta, what)
 
@@ -1446,6 +1447,210 @@ def check_required_features(meta: dict, what: str, *, version: int = FORMAT_VERS
             f"{what}: unsupported required_features {unknown} for FITQ 2.0 (supports {sorted(KNOWN_REQUIRED_FEATURES_V2)})"
         )
     return rf
+
+
+RAGGED_FEATURE = "ragged_expert_intermediate"
+RAGGED_BLOCK = 128
+_RAGGED_LAYER_KEY_RE = re.compile(r"^(?:mtp\.)?(?:0|[1-9]\d*)$")
+
+
+def expert_records(tensors: dict, names: "Names") -> dict[str, dict[int, dict[str, str]]]:
+    """``{layer key: {expert: {projection: record name}}}`` of the routed-expert matrices; the layer key is
+    ``"<l>"`` for a decoder layer and ``"mtp.<i>"`` for a drafting layer (the keys of the ragged summary)."""
+    out: dict[str, dict[int, dict[str, str]]] = {}
+    for name, e in tensors.items():
+        if not isinstance(e, dict) or e.get("kind") not in MATRIX_KINDS:
+            continue
+        m = names.expert_re.match(name)
+        mt = None if m else names.mtp_expert_re.match(name)
+        g = m or mt
+        if g is None:
+            continue
+        key = str(int(g.group(1))) if m else f"mtp.{int(g.group(1))}"
+        out.setdefault(key, {}).setdefault(int(g.group(2)), {})[names.canon_expert_proj(g.group(3))] = name
+    return out
+
+
+def _expert_width(tensors: dict, ex: dict, where: str) -> int:
+    """Intermediate width of one expert: the column count of its ``down`` record."""
+    if "down" not in ex:
+        raise HxFormatError(f"{where}: no down record")
+    shape = tensors[ex["down"]].get("shape")
+    if not (isinstance(shape, (list, tuple)) and len(shape) == 2 and all(_int(x) for x in shape)):
+        raise HxFormatError(f"{where}: {ex['down']} has no [N, K] shape")
+    return int(shape[1])
+
+
+def uniform_expert_width(tensors: dict, ex: dict, what: str) -> int:
+    """The one intermediate width of a layer's experts ``{expert: {projection: record name}}`` that the ragged
+    summary does not list; raises when they differ."""
+    widths = {e: _expert_width(tensors, pr, f"{what} expert {e}") for e, pr in sorted(ex.items())}
+    first = widths[min(widths)]
+    e = next((e for e, v in widths.items() if v != first), None)
+    if e is not None:
+        raise HxFormatError(
+            f"{what}: expert {min(widths)} has {first} intermediate neurons and expert {e} has {widths[e]}; a "
+            f"file whose experts have different widths needs the {RAGGED_FEATURE} feature "
+            f"(meta.required_features and the meta.{RAGGED_FEATURE} summary)"
+        )
+    return first
+
+
+def check_ragged_experts(
+    meta: dict, tensors: dict, what: str, names: "Names | None" = None, *, config_width: int | None = None,
+    fused_halves: int | None = None,
+) -> dict:
+    """Validate ``meta.ragged_expert_intermediate`` against the routed-expert records.
+
+    Returns the summary's ``layers`` (``{}`` without the feature). The feature flag and the summary go together,
+    and are present exactly when some expert is narrower than its layer's full width. A listed layer has one
+    ``blocks`` entry per expert, each expert's records have ``128 * blocks[e]`` intermediate neurons with
+    128-wide rotations, and at least one expert is narrower than ``full_blocks``. In a file with the feature, a
+    layer that is not listed has one width for all its experts, and each expert's gate / up rows equal its down
+    columns. A layer's ``gate_up`` records are all fused (two halves) or all single; ``fused_halves`` (2 for a
+    gated family, 1 for an ungated one, when the caller knows the family) says which. ``config_width`` (the routed-expert intermediate width of the model config, when the caller knows
+    it) must equal every listed layer's ``128 * full_blocks`` and the width of every expert of an unlisted
+    layer, with or without the feature. Without ``config_width`` a file without the feature is not checked:
+    nothing in its manifest says what the full width is.
+    """
+    F, B = RAGGED_FEATURE, RAGGED_BLOCK
+    rf = meta.get("required_features")
+    flagged = isinstance(rf, list) and F in rf
+    if flagged != (F in meta):
+        raise HxFormatError(
+            f"{what}: meta.required_features lists {F!r} but meta.{F} is missing" if flagged
+            else f"{what}: meta.{F} is present but meta.required_features does not list {F!r}"
+        )
+    names = Names.of_meta(meta) if names is None else names
+    recs = expert_records(tensors, names)
+    listed: dict = {}
+    if flagged:
+        summ = meta[F]
+        if not (isinstance(summ, dict) and set(summ) == {"align_blocks", "block", "layers"}):
+            raise HxFormatError(f"{what}: meta.{F} must be an object with exactly align_blocks, block and layers")
+        if not (_int(summ["block"]) and summ["block"] == B):
+            raise HxFormatError(f"{what}: meta.{F}.block must be {B}, got {summ['block']!r}")
+        if not (_int(summ["align_blocks"]) and summ["align_blocks"] == 1):
+            raise HxFormatError(f"{what}: meta.{F}.align_blocks must be 1, got {summ['align_blocks']!r}")
+        listed = summ["layers"]
+        if not (isinstance(listed, dict) and listed):
+            raise HxFormatError(f"{what}: meta.{F}.layers must be a non-empty object")
+        a8 = meta.get("a8_block_size", B)
+        if a8 is not None and a8 != B:
+            raise HxFormatError(f"{what}: meta.{F} needs meta.a8_block_size {B} (or null), got {a8!r}")
+    for key, lay in listed.items():
+        w = f"{what}: meta.{F}.layers[{key!r}]"
+        if not _RAGGED_LAYER_KEY_RE.match(key):
+            raise HxFormatError(f"{w}: the key must be '<l>' or 'mtp.<i>' in decimal without padding")
+        if not (isinstance(lay, dict) and set(lay) == {"blocks", "full_blocks"} and isinstance(lay["blocks"], list)):
+            raise HxFormatError(f"{w}: must be an object with exactly blocks (a list) and full_blocks")
+        full, blocks = lay["full_blocks"], lay["blocks"]
+        if not (_int(full) and full >= 1):
+            raise HxFormatError(f"{w}: full_blocks must be an integer >= 1, got {full!r}")
+        if config_width is not None and B * full != config_width:
+            raise HxFormatError(
+                f"{w}: full_blocks {full} is {B * full} neurons, the model config has {config_width}"
+            )
+        ex = recs.get(key)
+        if ex is None:
+            raise HxFormatError(f"{w}: the file holds no routed-expert records of this layer")
+        if sorted(ex) != list(range(len(ex))) or len(blocks) != len(ex):
+            raise HxFormatError(
+                f"{w}: blocks has {len(blocks)} entries, the layer's records hold experts {sorted(ex)[:4]}"
+                f"{'...' if len(ex) > 4 else ''} ({len(ex)} in all; need exactly one entry per expert 0..E-1)"
+            )
+        halves = None
+        for e, n in enumerate(blocks):
+            we = f"{what}: layer {key} expert {e}"
+            if not (_int(n) and 1 <= n <= full):
+                raise HxFormatError(f"{we}: meta.{F} blocks entry {n!r} must be an integer in 1..{full} (full_blocks)")
+            width = B * n
+            pr = ex[e]
+            if _expert_width(tensors, pr, we) != width:
+                raise HxFormatError(
+                    f"{we}: {pr['down']} has {tensors[pr['down']]['shape'][1]} columns, meta.{F} says "
+                    f"{n} blocks = {width}"
+                )
+            dn = tensors[pr["down"]]
+            if dn.get("rot_in") != B:
+                raise HxFormatError(f"{we}: {pr['down']} has rot_in {dn.get('rot_in')!r}, a ragged layer needs {B}")
+            sg = tensors.get(dn.get("sign_in"))
+            if not (isinstance(sg, dict) and sg.get("kind") == "signs" and sg.get("n") == width and sg.get("block") == B):
+                raise HxFormatError(
+                    f"{we}: {pr['down']} sign_in {dn.get('sign_in')!r} must be a signs record with n {width} "
+                    f"and block {B}"
+                )
+            rows = [p for p in ("gate_up", "gate", "up") if p in pr]
+            if not rows:
+                raise HxFormatError(f"{we}: no gate_up / gate / up record")
+            for p in rows:
+                r = tensors[pr[p]]
+                shape = r.get("shape")
+                got = shape[0] if isinstance(shape, (list, tuple)) and len(shape) == 2 else None
+                # A fused gate_up holds a gate half and an up half; one of an ungated expert holds up rows only.
+                h = 1 if p != "gate_up" else 2 if got == 2 * width else 1
+                if got != h * width or (p == "gate_up" and halves not in (None, h)):
+                    raise HxFormatError(
+                        f"{we}: {pr[p]} has {got} rows, meta.{F} says {n} blocks = {width} neurons"
+                        f"{' (twice that for a fused gate and up)' if p == 'gate_up' else ''}"
+                    )
+                if p == "gate_up":
+                    halves = h
+                    if fused_halves not in (None, h):
+                        raise HxFormatError(
+                            f"{we}: {pr[p]} has {got} rows for {width} neurons, the model's experts need "
+                            f"{fused_halves * width}"
+                        )
+                if r.get("rot_out") != B:
+                    raise HxFormatError(f"{we}: {pr[p]} has rot_out {r.get('rot_out')!r}, a ragged layer needs {B}")
+        if all(n == full for n in blocks):
+            raise HxFormatError(f"{w}: no expert is narrower than full_blocks {full}; the layer must not be listed")
+    for key, ex in recs.items():
+        if key in listed:
+            continue
+        widths = {e: _expert_width(tensors, pr, f"{what}: layer {key} expert {e}") for e, pr in sorted(ex.items()) if "down" in pr}
+        if flagged and len(set(widths.values())) > 1:
+            top = max(widths.values())
+            e = next(e for e, v in widths.items() if v != top)
+            raise HxFormatError(
+                f"{what}: layer {key} expert {e} has {widths[e]} intermediate neurons, others have {top}, but "
+                f"meta.{F} does not list the layer"
+            )
+        if not flagged and len(set(widths.values())) > 1 and all(v > 0 and v % B == 0 for v in widths.values()):
+            lo, hi = min(widths.values()), max(widths.values())
+            raise HxFormatError(
+                f"{what}: layer {key}: its experts have between {lo} and {hi} intermediate neurons in whole "
+                f"{B}-neuron blocks, which needs the {F} feature and its summary in meta"
+            )
+        if flagged or config_width is not None:
+            ratio = None   # rows of a gate_up record per neuron: the same for every expert of the layer
+            for e, pr in sorted(ex.items()):
+                for p in ("gate_up", "gate", "up"):
+                    shape = tensors[pr[p]].get("shape") if p in pr and e in widths else None
+                    if shape is None:
+                        continue
+                    got = shape[0] if isinstance(shape, (list, tuple)) and len(shape) == 2 else None
+                    if got != widths[e] and not (p == "gate_up" and got == 2 * widths[e]):
+                        raise HxFormatError(
+                            f"{what}: layer {key} expert {e}: {pr[p]} has {got} rows, {pr['down']} has "
+                            f"{widths[e]} columns (the rows must equal the columns"
+                            f"{', or twice that for a fused gate and up' if p == 'gate_up' else ''})"
+                        )
+                    if p == "gate_up":
+                        h, w = got // widths[e], f"{what}: layer {key} expert {e}: {pr[p]} has {got} rows for {widths[e]} neurons"
+                        if ratio not in (None, h):
+                            raise HxFormatError(f"{w}, other experts of the layer have {ratio} rows per neuron")
+                        if fused_halves not in (None, h):
+                            raise HxFormatError(f"{w}, the model's experts need {fused_halves * widths[e]}")
+                        ratio = h
+        if config_width is not None:
+            e = next((e for e, v in widths.items() if v != config_width), None)
+            if e is not None:
+                raise HxFormatError(
+                    f"{what}: layer {key} expert {e} has {widths[e]} intermediate neurons, the model config has "
+                    f"{config_width}, but meta.{F} does not list the layer"
+                )
+    return listed
 
 
 def _check_snapshot(entries: dict, meta: dict, what: str) -> None:

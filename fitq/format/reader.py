@@ -24,6 +24,8 @@ from fitq.format.header import (
     KIND_KEYS_V2,
     MANIFEST_NAME,
     MATRIX_KINDS,
+    RAGGED_BLOCK,
+    RAGGED_FEATURE,
     RETIRED_10,
     ROW_CHUNK,
     ROW_CHUNK_ABOVE,
@@ -39,6 +41,7 @@ from fitq.format.header import (
     _int,
     _pow2,
     check_partial,
+    check_ragged_experts,
     check_required_features,
     check_safetensors_index,
     check_shards_meta,
@@ -58,6 +61,7 @@ from fitq.format.header import (
     resolve_weights_path,
     rht_from_signs,
     rows_to_states,
+    uniform_expert_width,
     safetensors_part_map_for_entry,
     safetensors_part_spec,
     split_rows_to_states,
@@ -462,6 +466,8 @@ class HxFile:
         self.meta = dict(meta, file_bytes=size, total_bytes=size + sum(int(s["bytes"]) for s in self.shards))
         self.names = Names.of_meta(meta)
         self._index()
+        self.ragged_experts = check_ragged_experts(meta, {n: e for n, e in tensors.items() if n not in self.skipped},
+                                                   what, self.names)
         for (path, saved), f in zip(files.items(), [self._f, *self._shard_fs], strict=True):
             if identity(path, f) != saved or identity(path) != saved:
                 raise HxFormatError(f"{path}: file changed during read")
@@ -834,8 +840,23 @@ class HxFile:
         """{(layer, short name): tensor name} of every linear linears() yields."""
         return dict(self._lin)
 
+    def expert_width(self, layer) -> int | None:
+        """Full intermediate width ``I`` of a layer's routed experts (decoder layer int, ``'mtp'`` or
+        ``'mtp.<i>'``), or None when the layer has none. Ragged experts store fewer neurons than this."""
+        key = "mtp.0" if layer == "mtp" else layer
+        ex = self._experts.get(key)
+        if ex is None:
+            return None
+        lay = self.ragged_experts.get(str(key))
+        if lay is not None:
+            return RAGGED_BLOCK * int(lay["full_blocks"])
+        return int(self.tensors[ex[0]["down"]]["shape"][1])
+
     def experts(self, layer):
-        """{'gate_up_proj': [E, 2I, D], 'down_proj': [E, D, I]} fp32 original basis on self.device, or None."""
+        """{'gate_up_proj': [E, 2I, D], 'down_proj': [E, D, I]} fp32 original basis on self.device, or None.
+
+        Ragged experts are padded to the layer's full width ``I`` with zero neurons: zero columns of ``down``
+        and zero rows at the end of the gate half and of the up half."""
         key = "mtp.0" if layer == "mtp" else layer
         if not (_int(key) or (isinstance(key, str) and re.fullmatch(r"mtp\.\d+", key))):
             raise KeyError(f"experts({layer!r}): a decoder layer int, 'mtp' or 'mtp.<i>'")
@@ -843,17 +864,46 @@ class HxFile:
         if ex is None:
             return None
         E = len(ex)
-        if "gate_up" in ex[0]:
-            gu = torch.stack([self.weight(ex[e]["gate_up"]) for e in range(E)])
-        elif "gate" in ex[0]:
-            gu = torch.stack(
-                [torch.cat([self.weight(ex[e]["gate"]), self.weight(ex[e]["up"])], dim=0) for e in range(E)]
-            )
-        else:
-            gu = torch.stack([self.weight(ex[e]["up"]) for e in range(E)])
+        if str(key) not in self.ragged_experts:
+            uniform_expert_width(self.tensors, ex, f"{self.path}: layer {key}")
+            if "gate_up" in ex[0]:
+                gu = torch.stack([self.weight(ex[e]["gate_up"]) for e in range(E)])
+            elif "gate" in ex[0]:
+                gu = torch.stack(
+                    [torch.cat([self.weight(ex[e]["gate"]), self.weight(ex[e]["up"])], dim=0) for e in range(E)]
+                )
+            else:
+                gu = torch.stack([self.weight(ex[e]["up"]) for e in range(E)])
+            return {
+                "gate_up_proj": gu,
+                "down_proj": torch.stack([self.weight(ex[e]["down"]) for e in range(E)]),
+            }
+        I = self.expert_width(layer)
+
+        def rows(e: int) -> torch.Tensor:
+            pr = ex[e]
+            if "gate_up" in pr:
+                W = self.weight(pr["gate_up"])
+                k = int(self.tensors[pr["down"]]["shape"][1])
+                halves = [W[:k], W[k:]] if W.shape[0] == 2 * k else [W]
+            elif "gate" in pr:
+                halves = [self.weight(pr["gate"]), self.weight(pr["up"])]
+            else:
+                halves = [self.weight(pr["up"])]
+            out = halves[0].new_zeros((len(halves) * I, halves[0].shape[1]))
+            for i, h in enumerate(halves):
+                out[i * I : i * I + h.shape[0]] = h
+            return out
+
+        def cols(e: int) -> torch.Tensor:
+            W = self.weight(ex[e]["down"])
+            out = W.new_zeros((W.shape[0], I))
+            out[:, : W.shape[1]] = W
+            return out
+
         return {
-            "gate_up_proj": gu,
-            "down_proj": torch.stack([self.weight(ex[e]["down"]) for e in range(E)]),
+            "gate_up_proj": torch.stack([rows(e) for e in range(E)]),
+            "down_proj": torch.stack([cols(e) for e in range(E)]),
         }
 
     def input_rotation(self, layer, name: str):
@@ -890,6 +940,16 @@ class HxFile:
             for n in sorted(self.tensors)
             if self.tensors[n]["kind"] == "exact" and n not in self.skipped
         }
+
+
+def refuse_ragged_experts(f, layer, what: str) -> None:
+    """Raise for a consumer that needs every routed expert of ``layer`` stored at the layer's full width."""
+    key = "mtp.0" if layer == "mtp" else layer
+    if str(key) in (getattr(f, "ragged_experts", None) or {}):
+        raise HxFormatError(
+            f"{getattr(f, 'path', '?')}: layer {key} has routed experts of different widths "
+            f"(meta.{RAGGED_FEATURE}); {what} needs equal widths (HxFile.experts() gives padded tensors)"
+        )
 
 
 def read(path, device="cpu", need=None) -> HxFile:

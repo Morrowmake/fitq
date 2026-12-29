@@ -36,6 +36,7 @@ from fitq.convert.runner import (
 )
 from fitq.eval_text import EvalError
 from fitq.format.container import HxFile
+from fitq.format.reader import refuse_ragged_experts
 from fitq.format.hadamard import RHT, hadamard_matrix, is_tp_col_sharded, unrotate_weight
 from fitq.format.header import (
     MATRIX_KINDS,
@@ -618,6 +619,7 @@ def _apply_hx_layer(
 
     ex_map = hx._experts.get(layer_idx)
     if ex_map is not None:
+        refuse_ragged_experts(hx, layer_idx, "loading quantized experts into a model layer")
         ex_mod = arch.experts(layer)
         if ex_mod is None:
             raise EvalError(f"Layer {layer_idx}: FITQ file contains routed experts but model layer has none")
