@@ -228,6 +228,33 @@ def test_expert_route_cache_device_budget_and_reuse(monkeypatch):
     assert cache.get(0) is groups and len(cpu_calls) == 2
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_expert_route_cache_unindexed_cuda_device_budget(monkeypatch):
+    """Unindexed torch.device('cuda') must still enforce the device VRAM spill cap."""
+    from fitq.convert import capture
+
+    tok = torch.tensor([0, 1, 0], device="cuda")
+    weights = torch.tensor([0.25, 1.0, 0.75], device="cuda")
+    groups = tok, weights, [2, 1], [0, 2, 3]
+    route_bytes = tok.nbytes + weights.nbytes
+    monkeypatch.setattr(capture, "_ROUTE_CACHE_DEVICE_BYTES", route_bytes)
+
+    unindexed_cuda = torch.device("cuda")
+    assert unindexed_cuda != tok.device  # sanity: unindexed cuda != cuda:0
+
+    for cache in (capture.ExpertRouteCache(), {}):
+        tap = object.__new__(capture.ExpertTap)
+        tap._route_cache = cache
+        tap.dev = unindexed_cuda
+        monkeypatch.setattr(tap, "_route_groups", lambda *_: groups)
+
+        assert tap._route_groups_cached(tok, weights, 0) is groups
+        assert cache.get(0)[0].device.type == "cuda"
+        assert tap._route_groups_cached(tok, weights, 1) is groups
+        assert cache.get(1)[0].device.type == "cpu"
+        assert cache.get(1)[1].device.type == "cpu"
+
+
 def test_round_experts_code_sorted_tap_chunks_and_route_cache_bit_exact():
     """Code-sorted tap chunks + cached _route_groups + .add_() + deduplicated shared_down Ho_shared rotation
     produce 100% bit-identical records, canonical 0..E-1 order, and exact proxy2 stats."""

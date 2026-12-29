@@ -1173,7 +1173,8 @@ class ExpertRouteCache:
 
     def store_new(self, call_idx: int, groups, device: torch.device) -> None:
         route_bytes = groups[0].nbytes + groups[1].nbytes
-        stored = _stage_route(groups, self._device_bytes.get(device, 0), route_bytes)
+        src_device = groups[0].device
+        stored = _stage_route(groups, self._device_bytes.get(src_device, 0), route_bytes)
         self._routes[call_idx] = stored
         # Count the tensors on their storage device, including CPU spill.
         storage_device = stored[0].device
@@ -1276,8 +1277,9 @@ class ExpertTap:
             cache.store_new(call_idx, groups, self.dev)
         else:
             # A caller-owned dict may have been prefilled or modified between taps.
+            src_device = groups[0].device
             cur_bytes = sum(t[0].nbytes + t[1].nbytes for t in cache.values()
-                            if isinstance(t, tuple) and t[0].device == self.dev)
+                            if isinstance(t, tuple) and t[0].device == src_device)
             cache[call_idx] = _stage_route(groups, cur_bytes, groups[0].nbytes + groups[1].nbytes)
         return groups
 
