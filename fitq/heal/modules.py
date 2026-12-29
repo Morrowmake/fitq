@@ -3,6 +3,7 @@
 """Trainable FITQ 2.0 packed linear and grouped MoE expert modules for FP32 ``s_row`` healing."""
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import numpy as np
@@ -171,6 +172,16 @@ class Fitq2PackedLinear(nn.Module):
         return clamp_fp32_scale(s_cur.detach().cpu().float()).contiguous()
 
 
+def _gate_without_weights(experts: nn.Module):
+    """The family's ``_apply_gate`` (or None), bound to a copy of ``experts`` that keeps every setting but no weights."""
+    if not hasattr(experts, "_apply_gate"):
+        return None
+    owner = copy.copy(experts)
+    owner._parameters = {}
+    owner.__dict__.pop("forward", None)   # a patched forward is bound to the module with the weights
+    return owner._apply_gate
+
+
 class GroupedFitq2PackedExperts(nn.Module):
     """Vectorized all-experts FITQ 2.0 MoE module supporting ``resident``, ``offload``, and mmap ``stream`` modes."""
 
@@ -201,11 +212,8 @@ class GroupedFitq2PackedExperts(nn.Module):
         self._hx: HxFile | None = hx if self.stream_packed else None
         self._stream_chunk_bytes = int(stream_chunk_bytes)
         self.act_fn = getattr(orig_ex_mod, "act_fn", F.silu)
-        self._apply_gate_unbound = getattr(type(orig_ex_mod), "_apply_gate", None)
+        self._apply_gate = _gate_without_weights(orig_ex_mod)
         self.post_expert_norm = getattr(orig_ex_mod, "post_expert_norm", None)
-        for _gattr in ("swiglu_limit", "alpha", "limit"):
-            if hasattr(orig_ex_mod, _gattr):
-                setattr(self, _gattr, getattr(orig_ex_mod, _gattr))
 
         if "gate_up" in ex_map[0]:
             gu_key = "gate_up"
@@ -462,8 +470,8 @@ class GroupedFitq2PackedExperts(nn.Module):
         else:
             gu = z_gu.to(hidden_states.dtype)
 
-        if self._apply_gate_unbound is not None:
-            h = self._apply_gate_unbound(self, gu)
+        if self._apply_gate is not None:
+            h = self._apply_gate(gu)
         elif not self.is_gated:
             h = self.act_fn(gu)
         else:
