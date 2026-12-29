@@ -1077,10 +1077,10 @@ def _gram(X: torch.Tensor) -> torch.Tensor:
     return syrk_gram(X, psd_tol=None)
 
 
-def _gram_add_lower(H: torch.Tensor, X: torch.Tensor) -> None:
+def _gram_add_lower(H: torch.Tensor, X: torch.Tensor) -> bool:
     from fitq.convert.syrk import gram_lower_add_
 
-    gram_lower_add_(H, X)
+    return gram_lower_add_(H, X)
 
 
 def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None) -> torch.Tensor:
@@ -1313,8 +1313,8 @@ class ExpertTap:
                         a = a_grp[k_loc] if a_grp is not None else down_input(
                             self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
                         )
-                        _gram_add_lower(self._ad[j], a if sp is None else (a.float() * sp))
-                        self._ad_stale = True
+                        if _gram_add_lower(self._ad[j], a if sp is None else (a.float() * sp)) is not False:
+                            self._ad_stale = True
                         if self._has_ad_counts:
                             self.ad_tok[j] += n_tok_x
                             if pw_sum is not None:

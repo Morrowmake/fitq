@@ -437,25 +437,34 @@ def is_gram_psd(H: torch.Tensor, tol: float = 1e-3, *, symmetric: bool = False) 
 
 
 _LOWER_ROWS = 512   # row block of the lower-triangle update
+_LOWER_MIN_D = 4096 # below this width, full H.add_(syrk_gram(...)) is faster than tiled lower-only add
 
 
-def gram_lower_add_(H: torch.Tensor, X: torch.Tensor, *, mode: str | None = None) -> None:
-    """Add ``syrk_gram(X, psd_tol=None)`` to the lower triangle (with the diagonal) of the FP64 accumulator ``H``.
+def gram_lower_add_(H: torch.Tensor, X: torch.Tensor, *, mode: str | None = None) -> bool:
+    """Add ``syrk_gram(X, psd_tol=None)`` to the FP64 accumulator ``H``, updating only the lower triangle for wide matrices.
 
-    A Gram is symmetric, so the sums above the diagonal are those below it. They get no update here and are
-    stale until ``mirror_lower_`` writes them, once, before ``H`` is read. The Triton kernel then only has to
-    write its lower triangle too.
+    For ``D < _LOWER_MIN_D`` (default ``4096``), performs a single full ``H.add_(syrk_gram(...))`` so small and medium
+    widths avoid per-block ``.tril()`` overhead and have zero CUDA regression; returns ``False`` (upper triangle is
+    already up to date).
+
+    For ``D >= _LOWER_MIN_D``, updates only the lower triangle (with diagonal) and uses Triton ``layout="lower"`` when
+    selected, leaving entries above the diagonal stale until ``mirror_lower_`` writes them once before ``H`` is read;
+    returns ``True``.
     """
     m = syrk_mode() if mode is None else mode
+    D = H.shape[-1]
+    if D < _LOWER_MIN_D:
+        H.add_(syrk_gram(X, mode=m, psd_tol=None))
+        return False
     if X.dtype != torch.float64 and _use_triton_for(X, m):
         G = triton_syrk(X, layout="lower")   # nothing written above the diagonal
     else:
         G = syrk_gram(X, mode=m, psd_tol=None)
-    D = H.shape[-1]
     for r0 in range(0, D, _LOWER_ROWS):
         r1 = min(D, r0 + _LOWER_ROWS)
         H[r0:r1, :r0].add_(G[r0:r1, :r0])
         H[r0:r1, r0:r1].add_(G[r0:r1, r0:r1].tril())
+    return True
 
 
 def mirror_lower_(H: torch.Tensor) -> torch.Tensor:

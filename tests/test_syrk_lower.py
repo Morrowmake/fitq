@@ -23,6 +23,7 @@ def _rows(n, d, seed, dtype, device):
 @pytest.mark.parametrize("d", [7, 512, 1100, 4160])
 def test_lower_updates_then_mirror_equal_full_updates(device, dtype, d, monkeypatch):
     monkeypatch.setattr(syrk, "_LOWER_ROWS", 192)
+    monkeypatch.setattr(syrk, "_LOWER_MIN_D", 0)
     full = torch.zeros(d, d, dtype=torch.float64, device=device)
     low = torch.full_like(full, 3.0).triu_(1)   # stale values above the diagonal must not matter
     sizes = (3, 70, 600, 2100) if (device == "cuda" and d > 512) else (3, 70)   # 2100 rows: the Triton kernel for wide inputs
@@ -88,6 +89,7 @@ def test_expert_tap_sums_are_those_of_full_updates(symmetric, monkeypatch):
     """Grams with equal halves (the kernel's): the bits of full updates. Small CPU products can differ between
     the halves in the last bit; then the lower triangle has the bits of full updates and the upper one mirrors it."""
     monkeypatch.setattr(syrk, "_LOWER_ROWS", 16)
+    monkeypatch.setattr(syrk, "_LOWER_MIN_D", 0)
     real = syrk.syrk_gram
     if symmetric:
         monkeypatch.setattr(syrk, "syrk_gram", lambda X, **k: (lambda G: torch.tril(G) + torch.tril(G, -1).T)(real(X, **k)))
@@ -125,3 +127,42 @@ def test_feed_builds_no_graph_over_parameters_that_require_grad():
     for acc in (tap.Ad, tap.R, tap.Rd, tap.Hall):
         assert acc.grad_fn is None and not acc.requires_grad
     assert all(t.grad_fn is None for t in tap.result().values() if torch.is_tensor(t))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_gram_lower_add_width_threshold(device, monkeypatch):
+    """D <= 2048 uses full H.add_(syrk_gram(...)) with zero lower-triangle overhead; D >= 4096 uses lower-only parity."""
+    assert syrk._LOWER_MIN_D == 4096
+
+    triton_layouts = []
+    real_triton_syrk = syrk.triton_syrk
+
+    def spy_triton_syrk(X, *, out=None, layout="sym"):
+        triton_layouts.append((int(X.shape[-1]), layout))
+        return real_triton_syrk(X, out=out, layout=layout)
+
+    monkeypatch.setattr(syrk, "triton_syrk", spy_triton_syrk)
+
+    # Small / medium expert widths (D <= 2048): full update, returns False, never calls layout="lower"
+    for d in (768, 2048):
+        X = _rows(64, d, 100 + d, torch.bfloat16, device)
+        want = torch.zeros(d, d, dtype=torch.float64, device=device)
+        got = torch.zeros(d, d, dtype=torch.float64, device=device)
+        want.add_(syrk.syrk_gram(X, psd_tol=None))
+        stale = syrk.gram_lower_add_(got, X)
+        assert stale is False
+        assert torch.equal(got, want)
+    assert all(layout != "lower" for d_val, layout in triton_layouts if d_val <= 2048)
+
+    # Wide matrices (D >= 4096): lower-triangle path, returns True, upper sentinel untouched until mirror_lower_
+    d = 4096
+    X = _rows(64, d, 500, torch.bfloat16, device)
+    full = torch.zeros(d, d, dtype=torch.float64, device=device)
+    low = torch.full_like(full, 3.0).triu_(1)
+    full.add_(syrk.syrk_gram(X, psd_tol=None))
+    stale = syrk.gram_lower_add_(low, X)
+    assert stale is True
+    assert float(low[0, d - 1].item()) == 3.0  # upper triangle untouched before mirror
+    assert torch.equal(torch.tril(low), torch.tril(full))
+    want_sym = torch.tril(full) + torch.tril(full, -1).T
+    assert torch.equal(syrk.mirror_lower_(low), want_sym)
