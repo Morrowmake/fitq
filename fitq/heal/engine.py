@@ -423,6 +423,11 @@ class Fitq2SRowHealer:
         self._layer_has_hx_tables: set[int] = set()
         self._layer_sync_barrier: Any = None
         self._layer_sync_active: bool = False
+        self._drop_read_cache: bool = bool(
+            self.stream_packed
+            and os.environ.get("FITQ_HEAL_DROP_READ_CACHE", "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        self._touched_stream_layers: set[int] = set()
         if device.type == "cuda":
             torch.cuda.set_device(device)
             torch.cuda.reset_peak_memory_stats(device)
@@ -891,6 +896,19 @@ class Fitq2SRowHealer:
         """Attach a multi-GPU barrier so stream-mode ranks step through layers in lockstep (shared page cache)."""
         self._layer_sync_barrier = barrier
 
+    def drop_all_stream_read_cache(self) -> int:
+        """Advise ``MADV_DONTNEED`` + ``POSIX_FADV_DONTNEED`` on all previously streamed layer shards."""
+        touched = getattr(self, "_touched_stream_layers", None)
+        if not getattr(self, "_drop_read_cache", False) or self._hx is None or not hasattr(self._hx, "drop_layer_streams_cache") or not touched:
+            if touched is not None:
+                touched.clear()
+            return 0
+        total = 0
+        for old_l in sorted(touched):
+            total += int(self._hx.drop_layer_streams_cache(old_l))
+        touched.clear()
+        return total
+
     def _run_layer_forward(
         self,
         l: int,
@@ -901,6 +919,18 @@ class Fitq2SRowHealer:
     ) -> torch.Tensor:
         if self._layer_sync_active and self._layer_sync_barrier is not None:
             self._layer_sync_barrier.wait()
+        if getattr(self, "_drop_read_cache", False) and self._hx is not None and hasattr(self._hx, "drop_layer_streams_cache"):
+            touched = getattr(self, "_touched_stream_layers", None)
+            if touched is None:
+                touched = set()
+                self._touched_stream_layers = touched
+            # Keep a +/-1 layer window hot for checkpoint recompute + uncheckpointed backward neighbors,
+            # while evicting older layers (after peer barrier when synced) so UMA page cache stays bounded.
+            evict = [old_l for old_l in touched if abs(old_l - int(l)) > 1]
+            for old_l in evict:
+                self._hx.drop_layer_streams_cache(old_l)
+                touched.discard(old_l)
+            touched.add(int(l))
         layer = self.layers[l]
         if l in self._layer_has_hx_tables and self._hx is not None:
             with _hx_host_tables_ctx(
@@ -1326,6 +1356,8 @@ def train_srow_healing(
 
         if grad_sync_fn is not None:
             grad_sync_fn(ps)
+        if hasattr(healer, "drop_all_stream_read_cache"):
+            healer.drop_all_stream_read_cache()
 
         for idx_p, p in enumerate(ps):
             if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):

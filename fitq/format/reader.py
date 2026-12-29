@@ -482,6 +482,20 @@ class HxFile:
         if f is not None and not f.closed:
             f.close()
 
+    def _part_fd(self, name: str) -> int | None:
+        e = self.entry(name)
+        si = int(e["shard"])
+        sfs = getattr(self, "_shard_fs", None)
+        if not sfs or si < 0 or si >= len(sfs):
+            return None
+        sf = sfs[si]
+        if sf is None or getattr(sf, "closed", True):
+            return None
+        try:
+            return int(sf.fileno())
+        except (OSError, ValueError):
+            return None
+
     def _part_buf(self, name: str):
         e = self.entry(name)
         si = int(e["shard"])
@@ -523,6 +537,127 @@ class HxFile:
         mm, base = self._part_buf(name)
         off, nb = self._part_loc(name, part)
         return np.frombuffer(mm, np.uint8, nb, base + off).copy()
+
+    def _copy_part_into(self, name: str, part: str, dst: np.ndarray) -> None:
+        """Copy ``name.part`` directly from mmap into ``dst`` (zero intermediate copy, releases mmap view immediately)."""
+        mm, base = self._part_buf(name)
+        off, nb = self._part_loc(name, part)
+        dst_u8 = dst.view(np.uint8).reshape(-1)
+        if dst_u8.size != nb:
+            raise ValueError(f"{name}.{part}: dst size {dst_u8.size} != part size {nb}")
+        with memoryview(mm) as mv:
+            with mv[base + off : base + off + nb] as sl:
+                dst_u8[:] = np.frombuffer(sl, dtype=np.uint8)
+
+    def _prefetch_parts(self, names: list[str], part: str) -> None:
+        """Best-effort ``MADV_WILLNEED`` prefetch for upcoming mmap tensor parts (overlaps NVMe I/O with GPU decode)."""
+        if not names or not hasattr(mmap, "MADV_WILLNEED") or not getattr(self, "_shard_mms", None):
+            return
+        page = mmap.PAGESIZE
+        by_shard: dict[int, list[tuple[int, int]]] = {}
+        for tn in names:
+            ent = self.tensors.get(tn)
+            if ent is None:
+                continue
+            parts = self._v2_part_offsets.get(tn)
+            if not parts or part not in parts:
+                continue
+            si = int(ent["shard"])
+            off, nb = parts[part]
+            if nb > 0:
+                by_shard.setdefault(si, []).append((off, off + nb))
+        for si, spans in by_shard.items():
+            if si < 0 or si >= len(self._shard_mms):
+                continue
+            mm = self._shard_mms[si]
+            if not hasattr(mm, "madvise"):
+                continue
+            mm_len = len(mm)
+            spans.sort()
+            merged: list[list[int]] = []
+            for s, e in spans:
+                if merged and s <= merged[-1][1] + 4 * page:
+                    if e > merged[-1][1]:
+                        merged[-1][1] = e
+                else:
+                    merged.append([s, e])
+            for s, e in merged:
+                ps = (s // page) * page
+                pe = min(mm_len, ((e + page - 1) // page) * page)
+                if pe > ps:
+                    try:
+                        mm.madvise(mmap.MADV_WILLNEED, ps, pe - ps)
+                    except OSError:
+                        pass
+
+    def drop_layer_streams_cache(self, layer_idx: int) -> int:
+        """Best-effort ``MADV_DONTNEED`` on interior pages of layer ``layer_idx`` packed/plain8 weight streams.
+
+        Only advises complete interior OS pages so neighboring tensors, headers, and ``s_row`` scales sharing
+        boundary pages are never evicted. Returns total bytes advised.
+        """
+        if not hasattr(mmap, "MADV_DONTNEED"):
+            return 0
+        if not getattr(self, "_shard_mms", None):
+            return 0
+        page = mmap.PAGESIZE
+        by_shard: dict[int, list[tuple[int, int]]] = {}
+        li_target = int(layer_idx)
+        for tn, ent in self.tensors.items():
+            if int(ent.get("layer", -1)) != li_target:
+                continue
+            kind = ent.get("kind")
+            part = "streams" if kind == "packed" else ("u8" if kind == "plain8" else None)
+            if part is None:
+                continue
+            parts = self._v2_part_offsets.get(tn)
+            if not parts or part not in parts:
+                continue
+            si = int(ent["shard"])
+            off, nb = parts[part]
+            if nb >= 2 * page:
+                by_shard.setdefault(si, []).append((off, off + nb))
+        advised = 0
+        has_fadvise = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+        sfs = getattr(self, "_shard_fs", None) or ()
+        for si, spans in by_shard.items():
+            if si < 0 or si >= len(self._shard_mms):
+                continue
+            mm = self._shard_mms[si]
+            if not hasattr(mm, "madvise"):
+                continue
+            mm_len = len(mm)
+            fd: int | None = None
+            if has_fadvise and si < len(sfs) and sfs[si] is not None and not getattr(sfs[si], "closed", True):
+                try:
+                    fd = int(sfs[si].fileno())
+                except (OSError, ValueError):
+                    fd = None
+            spans.sort()
+            # Merge adjacent/contiguous spans before rounding strictly inward to page boundaries.
+            merged: list[list[int]] = []
+            for s, e in spans:
+                if merged and s <= merged[-1][1]:
+                    if e > merged[-1][1]:
+                        merged[-1][1] = e
+                else:
+                    merged.append([s, e])
+            for s, e in merged:
+                ps = ((s + page - 1) // page) * page
+                pe = (min(e, mm_len) // page) * page
+                if pe > ps:
+                    length = pe - ps
+                    try:
+                        mm.madvise(mmap.MADV_DONTNEED, ps, length)
+                        advised += length
+                    except OSError:
+                        pass
+                    if fd is not None:
+                        try:
+                            os.posix_fadvise(fd, ps, length, os.POSIX_FADV_DONTNEED)
+                        except OSError:
+                            pass
+        return advised
 
     def _streams_u32_rowmajor(self, name: str) -> np.ndarray:
         """Packed matrix streams as flat little-endian uint32 in row-major tile order ``[N/16, K/16, W]``."""
@@ -645,7 +780,7 @@ class HxFile:
             mm, buf_base = self._part_buf(name)
             off, nb = self._part_loc(name, "data")
             rb_ex = nb // R
-            rows = gather_mmap_rows_raw(mm, buf_base + off, R, rb_ex, ix.cpu().numpy())
+            rows = gather_mmap_rows_raw(mm, buf_base + off, R, rb_ex, ix.cpu().numpy(), fd=self._part_fd(name))
             return torch.from_numpy(rows).view(_dtypes()[e["dtype"]]).reshape(-1, d).float()
         if e["kind"] in PACKED_ROW_KINDS:
             params = self.code_params(e)
@@ -660,7 +795,7 @@ class HxFile:
         soff, _ = self._part_loc(name, "scale")
         from fitq.convert.mapped_rows import gather_mmap_rows_raw
         n = ix.cpu().numpy()
-        raw = gather_mmap_rows_raw(mm, buf_base + off, R, rb, n)
+        raw = gather_mmap_rows_raw(mm, buf_base + off, R, rb, n, fd=self._part_fd(name))
         sc = np.frombuffer(mm, "<f2", R, buf_base + soff)
         scale = torch.from_numpy(sc[n].copy())
         del sc

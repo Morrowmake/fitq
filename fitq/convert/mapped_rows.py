@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import mmap
+import os
 
 import numpy as np
 
@@ -81,12 +82,51 @@ def gather_mapped_rows(mm: np.memmap, rows: np.ndarray) -> np.ndarray:
     return out[inv] if inv is not None else out
 
 
+def _drop_rows_raw(
+    mm_obj: mmap.mmap,
+    at: int,
+    row_b: int,
+    rows: np.ndarray,
+    *,
+    fd: int | None = None,
+) -> None:
+    """Best-effort ``MADV_DONTNEED`` + ``POSIX_FADV_DONTNEED`` on pages just gathered from huge sparse tables.
+
+    On Linux, ``MADV_DONTNEED`` on a file-backed mmap only unmaps process PTEs and leaves clean pages in
+    the kernel page cache; following it with ``posix_fadvise(POSIX_FADV_DONTNEED)`` actually evicts them.
+    """
+    if not rows.size or row_b <= 0 or not hasattr(mmap, "MADV_DONTNEED") or not hasattr(mm_obj, "madvise"):
+        return
+    page = mmap.PAGESIZE
+    first = (at + rows * row_b) // page
+    last = (at + (rows + 1) * row_b - 1) // page
+    cut = np.flatnonzero(first[1:] > last[:-1] + 1 + _ROW_PAGE_GAP) + 1
+    starts, ends = first[np.r_[0, cut]], last[np.r_[cut, rows.size] - 1] + 1
+    size = len(mm_obj)
+    has_fadvise = fd is not None and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+    for s, e in zip((starts * page).tolist(), (ends * page).tolist()):
+        e_cap = min(e, size)
+        if e_cap > s:
+            length = e_cap - s
+            try:
+                mm_obj.madvise(mmap.MADV_DONTNEED, s, length)
+            except OSError:
+                pass
+            if has_fadvise:
+                try:
+                    os.posix_fadvise(int(fd), s, length, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+
+
 def gather_mmap_rows_raw(
     mm_obj,
     byte_offset: int,
     n_rows: int,
     row_bytes: int,
     rows: np.ndarray,
+    *,
+    fd: int | None = None,
 ) -> np.ndarray:
     """Gather ``rows`` from raw ``mmap.mmap`` slice ``[byte_offset, byte_offset + n_rows * row_bytes)`` as uint8 [M, row_bytes]."""
     rows_i64 = np.asarray(rows, dtype=np.int64).reshape(-1)
@@ -108,9 +148,13 @@ def gather_mmap_rows_raw(
     total_b = int(n_rows) * int(row_bytes)
     if rows_sorted.size * int(row_bytes) * 4 < total_b:
         _madvise_random_range(mm_obj, int(byte_offset), total_b)
+    drop_after = os.environ.get("FITQ_HEAL_DROP_READ_CACHE", "").strip().lower() in ("1", "true", "yes", "on")
     out = np.empty((rows_sorted.size, int(row_bytes)), dtype=np.uint8)
     _request_rows_raw(mm_obj, int(byte_offset), int(row_bytes), rows_sorted[:_ROW_WINDOW])
     for k in range(0, rows_sorted.size, _ROW_WINDOW):
         _request_rows_raw(mm_obj, int(byte_offset), int(row_bytes), rows_sorted[k + _ROW_WINDOW:k + 2 * _ROW_WINDOW])
-        out[k:k + _ROW_WINDOW] = base[rows_sorted[k:k + _ROW_WINDOW]]
+        win = rows_sorted[k:k + _ROW_WINDOW]
+        out[k:k + _ROW_WINDOW] = base[win]
+        if drop_after:
+            _drop_rows_raw(mm_obj, int(byte_offset), int(row_bytes), win, fd=fd)
     return np.ascontiguousarray(out[inv]) if inv is not None else out
