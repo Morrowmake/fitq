@@ -40,7 +40,7 @@ FITQ 2.0 stores quantized weights exclusively in **standard Hugging Face sharded
 3. **`meta.partial` (REQUIRED):** Must be `null` for a complete model, or `{"layers": [l, ...]}` (sorted distinct non-negative integers, optionally with `"ends": true`) for a layer-set checkpoint. Readers MUST validate `meta.partial` on open; `load()` refuses non-`null` `meta.partial` by default (unless `allow_partial=True`), and drafter pairing refuses partial checkpoints.
 4. **`meta.trim` (optional, non-complete marker):** Optional object marking a cut/trimmed engine-check checkpoint (e.g., `{"layers": k, "of": L, ...}`). A checkpoint carrying non-`null` `meta.trim` is NOT a complete model and MUST be refused by `load()` (unless explicitly opted in via `allow_trim=True` / `allow_partial=True`), drafter pairing, `fitq verify` (default), and independent reference readers (`reader2`).
 5. **`meta.a8_block_size` (optional, default `128`):** Valid values when present are `null` (whole-token `A8`) or a power-of-2 integer `>= 16`. When absent, engines MUST default to `128` for FITQ 2.0 checkpoints. Readers MUST refuse malformed values.
-6. **`meta.required_features` (hard-fail if unknown):** A sorted list of distinct non-empty feature strings required to decode this checkpoint. In FITQ 2.0, safetensors sharding and FP32 linear `s_row` are native, so `meta.required_features` is omitted by default. The known features (`KNOWN_REQUIRED_FEATURES_V2`) are `"exact_block_float"` (§1.3.1). Every reader MUST refuse the checkpoint with a clear error if `meta.required_features` contains any feature it does not implement.
+6. **`meta.required_features` (hard-fail if unknown):** A sorted list of distinct non-empty feature strings required to decode this checkpoint. In FITQ 2.0, safetensors sharding and FP32 linear `s_row` are native, so `meta.required_features` is omitted by default. The known features (`KNOWN_REQUIRED_FEATURES_V2`) are `"exact_block_float"` (section 1.3.1) and `"ragged_expert_intermediate"` (section 1.4). Every reader MUST refuse the checkpoint with a clear error if `meta.required_features` contains any feature it does not implement.
 7. **`meta.optional_extensions` (safe to ignore):** Optional JSON object holding strictly non-semantic metadata (provenance, hints, stats pointers) that readers may safely ignore without altering decoded weights.
 8. **Forbidden `meta` keys & `meta.source_files`:** `meta.sizes` and `meta.stats` are forbidden in `fitq_manifest.json`; per-tensor stats live in the `fitq_stats.json` sidecar listed in `meta.source_files`. Every entry in `meta.source_files` maps a plain filename (`[A-Za-z0-9_.-]+`, never `.`, `..`, `fitq_manifest.json`, `*.safetensors`, `*.safetensors.index.json`, or legacy `*.fitq` / `*.fitq.shard`) to `{"bytes": int, "sha256": hex64}` and is verified byte-exact beside `fitq_manifest.json`. Specifically for `config.json`, `meta.model.config_sha256` hashes the base model's pre-annotation `config.json` so every FITQ bit-width of the same base model shares one identical hash for generic drafter pairing (§5), whereas `meta.source_files["config.json"].sha256` hashes the published annotated `config.json` on disk (with `quantization_config`). Serving loaders verifying the folder's on-disk `config.json` integrity MUST check `meta.source_files["config.json"].sha256` rather than comparing raw `config.json` bytes against `meta.model.config_sha256`.
 9. **Unconditional FP32 linear scales:** In container version `2`, every `packed` and `plain8` linear weight matrix stores `s_row` as IEEE-754 little-endian **FP32** (`4 * N` bytes, finite normal values `|s| >= 2^-126`). Lookup tables (`int8row`, `packedrow`) store `scale` as IEEE-754 little-endian **FP16** (`2 * R` bytes, finite non-zero) to avoid multi-hundred-MB overhead on large n-gram / PLE tables.
@@ -109,6 +109,44 @@ A weight that the source checkpoint ships as FP8 or FP4 elements with one scale 
 ```
 
 **Original-basis unrotation (`packed` and `plain8`):** With normalized Sylvester Hadamard blocks `H_b / sqrt(b)` and diagonal `±1` sign vectors (`bit 1 = -1`), `U = blockdiag(H_{rot_in} / sqrt(rot_in)) diag(s_in)` and `V = blockdiag(H_{rot_out} / sqrt(rot_out)) diag(s_out)`. Decoders recover `W = V^T W_tilde U = diag(s_out) blockdiag(H_{rot_out} / sqrt(rot_out)) W_tilde blockdiag(H_{rot_in} / sqrt(rot_in)) diag(s_in)` in FP64, rounded once to FP32.
+
+### 1.4 Optional Feature: Routed Experts of Different Widths (`ragged_expert_intermediate`)
+
+A routed expert may store fewer intermediate neurons than its layer's width `I` in `config.json` (which stays as it is), in whole blocks of 128: expert `e` stores `I_e = 128 * n_e` neurons, `1 <= n_e <= I / 128`. The kept neurons keep their original order and are neurons `0 .. I_e-1` of every record of the expert; **neurons `I_e .. I-1` are zero by definition**. An expert with nothing left keeps one block, so no tensor is empty.
+
+| Per expert | Shape at full width | Stored shape | What shrinks |
+|---|---|---|---|
+| `gate_up` (gated, fused) | `[2 * I, D]` | `[2 * I_e, D]`: rows `0 .. I_e-1` gate, `I_e .. 2 * I_e - 1` up | rows: `streams`, `s_row`, `out_signs` |
+| `gate`, `up` (`up` alone or `gate_up` without a gate half when ungated) | `[I, D]` | `[I_e, D]` | rows: `streams`, `s_row`, `out_signs` |
+| `down` | `[D, I]` | `[D, I_e]` | columns: `streams` |
+| `signs` record in `down`'s `sign_in` | `n = I` | `n = I_e` | `bits` |
+
+Everything else stays at full width: the `D` side of these records (`down`'s `s_row` and `out_signs`, the input signs of gate/up), router, norms, shared experts, dense MLPs. Kinds, codes, tile order, alignment and hashes follow sections 1.1-1.3. In a layer with a narrower expert, `rot_out` of every expert's gate/up and `rot_in` of its `down` are 128, and `meta.a8_block_size` is 128, `null` or absent.
+
+**Manifest.** Some expert is narrower than `I` **if and only if** `meta.required_features` lists `"ragged_expert_intermediate"` and `meta` has the summary:
+
+```json
+"ragged_expert_intermediate": {"align_blocks": 1, "block": 128,
+                               "layers": {"5": {"blocks": [19, 56, 13], "full_blocks": 56}}}
+```
+
+- `layers` lists exactly the layers with a narrower expert; `full_blocks = I / 128`; `blocks[e] = n_e`, one entry per expert `0 .. E-1`.
+- The key is `"<l>"` for records named `<meta.names.layers><l>.<meta.names.experts>.<e>.<proj>`, and `"mtp.<i>"` for `mtp.layers.<i>...` or `mtp_layers.<i>...`; decimal without padding.
+- `align_blocks` is the step of `n_e` in blocks. Only `1` is defined.
+
+**Readers without this feature** MUST refuse the checkpoint by name (section 1.2, rule 6). **Readers with it** MUST refuse:
+
+- the feature without the summary or the reverse; another `block` or `align_blocks`; `n_e` outside `1 .. full_blocks`; a listed layer in which no expert is narrower;
+- a summary that disagrees with the record shapes (rows of gate/up, columns of `down`), and a layer that is not listed but has experts of different widths;
+- when the model's expert width is known: `128 * full_blocks != I`, or an unlisted layer whose width is not `I`.
+
+In a checkpoint without the feature, a layer whose experts have different widths that are all multiples of 128 MUST be refused; it lost its feature entry. Everything else reads as before.
+
+**Loading.** An engine may zero-pad at load to the usual `[E, 2 * I, D]` and `[E, D, I]`: zero rows at the end of the gate half and of the up half, zero columns at the end of `down`. Or it keeps the stored widths and stops after `n_e` blocks; the result is the same up to the order of additions.
+
+**Tensor parallelism.** Split the `n_e` kept blocks of each expert over the ranks, not the range `0 .. I-1`: the kept neurons are at the front, so equal parts of the original width would leave the last ranks without work. A rank takes whole blocks: their rows from the gate half and from the up half, their columns of `down` and their part of its input signs. Shares may differ and may be zero. Which rank takes which block is up to the engine.
+
+**All-zero rows.** `s_row` must be a normal FP32 number (section 1.2, rule 9). A row that is zero in the rotated basis is stored with `s_row = 2^-126` and any valid stream; it decodes to magnitudes below `1e-35`.
 
 ---
 
@@ -242,13 +280,14 @@ An independent C99 reference decoder (`-std=c99 -O2 -Wall -Wextra -Werror`) and 
 ```bash
 # Verify all 19 deterministic vectors (15 full tiles + 4 short rings), pad-bit & V=16 refusals,
 # signed-i8 factored-centre dot equivalence, block-128 A8 ties-to-even + 1e-8 floor,
-# normative float-free v2 weights_sha256 vector, and container v2 sharded invariance + overwrite guard
+# normative float-free v2 weights_sha256 vector, routed experts of different widths (section 1.4, decoded and refused),
+# and container v2 sharded invariance + overwrite guard
 python3 check_spec_20.py
 
 # Planted 1-bit corruption control (MUST fail loudly with non-zero exit code)
 python3 check_spec_20.py --plant-fault
 
-# Independent Python + NumPy reader2 verification (v2 weights_sha256 vector + vectors_v2 single & sharded)
+# Independent Python + NumPy reader2 verification (v2 weights_sha256 vector + vectors_v2 single, sharded & ragged)
 python3 reader2/fitq_read.py --vectors-v2 FORMAT.md
 python3 reader2/fitq_read.py --check vectors_v2/EXPECTED.json
 ```

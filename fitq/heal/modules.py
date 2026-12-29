@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fitq.format.container import HxFile
+from fitq.format.reader import refuse_ragged_experts
 from fitq.format.hadamard import RHT
 from fitq.format.header import (
     rht_from_signs,
@@ -209,6 +210,7 @@ class GroupedFitq2PackedExperts(nn.Module):
         super().__init__()
         if offload_q and stream_packed:
             raise ValueError("GroupedFitq2PackedExperts: offload_q and stream_packed are mutually exclusive")
+        refuse_ragged_experts(hx, layer_idx, "the grouped packed-experts module")
         ex_map = hx._experts[layer_idx]
         E = len(ex_map)
         self.layer_idx = int(layer_idx)

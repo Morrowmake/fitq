@@ -55,7 +55,10 @@ SHARD_ALIGN_V2 = 16384
 PAD_TENSOR_PREFIX = "__fitq_pad_"
 SHARD_PAD_TENSOR = "__fitq_shard_pad"
 _ALIGNED_PART_SUFFIXES = (".streams", ".q", ".s_row", ".scales")
-KNOWN_REQUIRED_FEATURES_V2 = frozenset({"exact_block_float"})
+RAGGED_FEATURE = "ragged_expert_intermediate"
+RAGGED_BLOCK = 128
+KNOWN_REQUIRED_FEATURES_V2 = frozenset({"exact_block_float", RAGGED_FEATURE})
+EXPERT_RECORD_SETS = {frozenset({"gate_up", "down"}), frozenset({"gate", "up", "down"}), frozenset({"up", "down"})}
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -299,6 +302,7 @@ class FitqFile:
         self._check_block_float_use()
         for name, why in sorted(self.skipped.items()):
             print(f"skipped record {name!r} (not needed; unknown to this reader: {why})", file=sys.stderr)
+        self._check_ragged_experts()
         self._check_v2_safetensors_layout()
         self._check_integrity(verify_hashes)
         self._check_source_files()
@@ -536,6 +540,106 @@ class FitqFile:
         if empty:
             refuse("meta.shards", f"empty shard(s) with zero assigned tensors: {empty}")
         self.shards = list(shards)
+
+    # ---- routed experts (FORMAT.md §1.4) ----
+    def _expert_records(self) -> dict:
+        """{layer key: {expert: {projection: record name}}}; layer key '<l>' or 'mtp.<i>' (meta.names patterns)."""
+        mn = self.meta["names"]
+        tail = re.escape(mn["experts"]) + r"\.(\d+)\.(gate_up(?!_)|gate|up|down)(?:_proj)?(?:\.weight)?"
+        pats = (("", re.compile(re.escape(mn["layers"]) + r"(\d+)\." + tail)),
+                ("mtp.", re.compile(r"mtp[._]layers\.(\d+)\." + tail)))
+        out = {}
+        for name in sorted(self.tensors):
+            if name in self.skipped or self.tensors[name].get("kind") not in MATRIX_KINDS:
+                continue
+            for pre, pat in pats:
+                m = pat.fullmatch(name)
+                if m:
+                    slot = out.setdefault(pre + str(int(m.group(1))), {}).setdefault(int(m.group(2)), {})
+                    if m.group(3) in slot:
+                        refuse(name, f"this and {slot[m.group(3)]!r} are the same projection of one expert")
+                    slot[m.group(3)] = name
+                    break
+        return out
+
+    def _ragged_layers(self) -> dict:
+        """The `layers` object of a well-formed meta.ragged_expert_intermediate; {} without the feature."""
+        f = "meta." + RAGGED_FEATURE
+        flagged, s = RAGGED_FEATURE in self.required_features, self.meta.get(RAGGED_FEATURE)
+        if flagged != (RAGGED_FEATURE in self.meta):
+            refuse(f, "required_features lists the feature but the summary is missing" if flagged
+                   else "summary present but required_features does not list the feature")
+        if not flagged:
+            return {}
+        if type(s) is not dict or set(s) != {"align_blocks", "block", "layers"}:
+            refuse(f, "must be an object with exactly align_blocks, block and layers")
+        if not _is_int(s["block"]) or s["block"] != RAGGED_BLOCK:
+            refuse(f + ".block", f"{s['block']!r} != {RAGGED_BLOCK}")
+        if not _is_int(s["align_blocks"]) or s["align_blocks"] != 1:
+            refuse(f + ".align_blocks", f"{s['align_blocks']!r} != 1")
+        if self.meta.get("a8_block_size") not in (None, RAGGED_BLOCK):
+            refuse("meta.a8_block_size", f"{self.meta['a8_block_size']!r}: {RAGGED_FEATURE} needs {RAGGED_BLOCK} or null")
+        if type(s["layers"]) is not dict or not s["layers"]:
+            refuse(f + ".layers", "must be a non-empty object")
+        for key, lay in sorted(s["layers"].items()):
+            fk = f"{f}.layers[{key!r}]"
+            if not re.fullmatch(r"(mtp\.)?(0|[1-9]\d*)", key):
+                refuse(fk, "key must be '<l>' or 'mtp.<i>' in decimal without padding")
+            if type(lay) is not dict or set(lay) != {"blocks", "full_blocks"} or type(lay["blocks"]) is not list:
+                refuse(fk, "must be an object with exactly blocks (a list) and full_blocks")
+            full = lay["full_blocks"]
+            if not _is_int(full) or not all(_is_int(n) and 1 <= n <= full for n in lay["blocks"]):
+                refuse(fk, f"blocks must hold integers in 1..full_blocks ({full!r})")
+            if min(lay["blocks"], default=full) == full:
+                refuse(fk, f"no expert is narrower than full_blocks {full}: the layer must not be listed")
+        return s["layers"]
+
+    def _check_ragged_experts(self):
+        """The routed-expert records against each other and against the summary in meta."""
+        self.ragged_layers = layers = self._ragged_layers()
+        self._experts = recs = self._expert_records()
+        gone = sorted(set(layers) - set(recs))
+        if gone:
+            refuse(f"meta.{RAGGED_FEATURE}.layers", f"no routed-expert records of layers {gone}")
+        for key, ex in recs.items():
+            f = f"layer {key}"
+            sets = {frozenset(pr) for pr in ex.values()}
+            if sorted(ex) != list(range(len(ex))) or len(sets) != 1 or not sets <= EXPERT_RECORD_SETS:
+                refuse(f, "its routed experts must be 0..E-1, each with gate_up (or gate and up, or up) and down")
+            shape = {n: self.tensors[n]["shape"] for pr in ex.values() for n in pr.values()}
+            widths = [shape[ex[e]["down"]][1] for e in range(len(ex))]
+            if key in layers:
+                blocks = layers[key]["blocks"]
+                if len(blocks) != len(ex):
+                    refuse(f, f"it has {len(ex)} experts, meta.{RAGGED_FEATURE} has {len(blocks)} entries for it")
+                for e, n in enumerate(blocks):
+                    if widths[e] != RAGGED_BLOCK * n:
+                        refuse(ex[e]["down"], f"{widths[e]} columns, meta.{RAGGED_FEATURE} says {RAGGED_BLOCK} * {n}")
+                for pr in ex.values():
+                    for p, n in pr.items():
+                        side = "rot_in" if p == "down" else "rot_out"      # the intermediate side
+                        if self.tensors[n][side] != RAGGED_BLOCK:
+                            refuse(n, f"{side} {self.tensors[n][side]}, a layer with narrower experts needs {RAGGED_BLOCK}")
+            elif len(set(widths)) > 1 and (layers or all(w % RAGGED_BLOCK == 0 for w in widths)):
+                refuse(f, f"its experts have {min(widths)} to {max(widths)} intermediate neurons, which needs the "
+                          f"{RAGGED_FEATURE} feature and an entry for the layer in its summary")
+            if layers:
+                for p in sorted(set(ex[0]) - {"down"}):
+                    rows = [shape[ex[e][p]][0] for e in range(len(ex))]
+                    if rows != widths and not (p == "gate_up" and rows == [2 * w for w in widths]):
+                        refuse(f, f"its {p} records need one row per neuron (every fused gate_up: two)")
+
+    def expert(self, key, e):
+        """Original-basis fp32 (gate_up [h*I, D], down [D, I]) of expert `e` of layer `key` ('<l>' / int, or 'mtp.<i>');
+        h = 2 for a gated expert (gate rows, then up rows), 1 for an ungated one. An expert stored narrower than the
+        layer's full width I gets zero rows at the end of each half and zero columns."""
+        pr, key = self._experts[str(key)][e], str(key)
+        dn = self.decode(pr["down"])[2]
+        w = dn.shape[1]
+        gu = np.concatenate([self.decode(pr[p])[2] for p in ("gate_up", "gate", "up") if p in pr])
+        pad = RAGGED_BLOCK * self.ragged_layers[key]["full_blocks"] - w if key in self.ragged_layers else 0
+        halves = [np.pad(gu[i:i + w], ((0, pad), (0, 0))) for i in range(0, len(gu), w)]
+        return np.concatenate(halves), np.pad(dn, ((0, 0), (0, pad)))
 
     # ---- record checks ----
     def _check_record(self, name, rec):
