@@ -269,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         val_rows=int(a.val_rows),
         eval_every=int(a.eval_every),
         early_stop_patience=int(a.early_stop_patience),
-        **({"alpha_candidates": alpha_cands} if alpha_cands is not None else {}),
+        **({"alpha_candidates": alpha_cands, "alpha_candidates_explicit": True} if alpha_cands is not None else {}),
         seed=int(a.seed),
         weight_mode=str(a.weight_mode),
         micro_bs=a.micro_bs,

@@ -71,6 +71,7 @@ from fitq.heal.teacher import (
 )
 
 VALID_WEIGHT_MODES: tuple[str, ...] = ("auto", "resident", "offload", "stream")
+DEFAULT_ALPHA_CANDIDATES: tuple[float, ...] = (1.0, 0.75, 0.5)
 
 
 @dataclass
@@ -88,7 +89,8 @@ class HealConfig:
     val_rows: int = 42
     eval_every: int = 20
     early_stop_patience: int = 0
-    alpha_candidates: tuple[float, ...] = (1.0, 0.75, 0.5)
+    alpha_candidates: tuple[float, ...] = DEFAULT_ALPHA_CANDIDATES
+    alpha_candidates_explicit: bool = False
     seed: int = 123
     weight_mode: str = "auto"
     offload_q: bool | None = None
@@ -106,6 +108,8 @@ class HealConfig:
         if wm not in VALID_WEIGHT_MODES:
             raise ValueError(f"HealConfig.weight_mode must be one of {VALID_WEIGHT_MODES}, got {self.weight_mode!r}")
         self.weight_mode = wm
+        if tuple(self.alpha_candidates) != DEFAULT_ALPHA_CANDIDATES:
+            self.alpha_candidates_explicit = True
         if self.offload_q is not None and wm != "auto":
             if (wm == "resident" and self.offload_q) or (wm == "offload" and not self.offload_q) or (wm == "stream" and self.offload_q):
                 raise ValueError(
@@ -1508,9 +1512,10 @@ def train_srow_healing(
                 best_guard_kl = g_a_kl
     if best_step == 0 and best_unguarded_step > 0 and best_unguarded_snap is not None and has_guard:
         fallback_alphas = [float(a) for a in cfg.alpha_candidates if abs(float(a) - 1.0) >= 1e-9]
-        for extra_a in (0.5, 0.25):
-            if all(abs(a - extra_a) >= 1e-9 for a in fallback_alphas):
-                fallback_alphas.append(extra_a)
+        if not getattr(cfg, "alpha_candidates_explicit", False):
+            for extra_a in (0.5, 0.25):
+                if all(abs(a - extra_a) >= 1e-9 for a in fallback_alphas):
+                    fallback_alphas.append(extra_a)
         fallback_alphas = [a for a in fallback_alphas if str(a) not in alpha_sweep]
         if rank == 0 and fallback_alphas:
             print(
