@@ -1757,8 +1757,9 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
         if a.merge:
-            expert_contrib.merge(a.merge, a.out, required=bool(a.record_shares))
-            res = merge_fisher_shards(a.merge, a.out)
+            shares = expert_contrib.merged(a.merge, required=bool(a.record_shares))   # read; written once the
+            res = merge_fisher_shards(a.merge, a.out)                                 # shards are accepted
+            expert_contrib.publish(a.out, shares)
             expert_fired.merge(a.merge, a.out, _say)
             doc = res["document"]
             if a.emit_hout:

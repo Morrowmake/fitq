@@ -111,19 +111,33 @@ def finish(result, layers: Mapping[str, ContribAccum] | None) -> None:
     save_file(expert_fired.side_file(result, NAME), layers or {})
 
 
-def merge(shards, out_dir, *, required: bool = False) -> None:
-    """Merge the side files of a sharded sensitivity run (largest share, mean squares weighted by tokens) into the
-    one beside the merged result in ``out_dir``. Unless every shard has its file there is none: an error when
-    ``required``, otherwise a file an earlier merge left there is removed."""
-    paths, dest = [expert_fired.side_file(s, NAME) for s in shards], Path(out_dir) / FILE_NAME
+def merged(shards, *, required: bool = False) -> dict[str, ContribAccum]:
+    """The side files of a sharded sensitivity run, merged in memory (largest share, mean squares weighted by
+    tokens); nothing is written. Unless every shard has its file the result is empty: an error when ``required``.
+
+    A merge reads with this before the shards' result is validated and merged, and calls :func:`publish` only
+    afterwards: a merge that is refused (a shard given twice, rows missing) must leave the shares an earlier merge
+    wrote as they are, beside the result they belong to."""
+    paths = [expert_fired.side_file(s, NAME) for s in shards]
     missing = [str(p) for p in paths if not p.is_file()]
     if required and (missing or not paths):
         raise FileNotFoundError(f"output shares are missing for shards {missing}: they were not run with --record-shares")
-    merged: dict[str, ContribAccum] = {}
+    out: dict[str, ContribAccum] = {}
     for p in paths if not missing else ():
         for ls, acc in load_file(p).items():
-            if ls in merged:
-                merged[ls].add(acc.state())
+            if ls in out:
+                out[ls].add(acc.state())
             else:
-                merged[ls] = acc
-    save_file(dest, merged)
+                out[ls] = acc
+    return out
+
+
+def publish(out_dir, layers: Mapping[str, ContribAccum]) -> None:
+    """Write merged shares beside the merged result in ``out_dir``; without layers, a file an earlier merge left
+    there is removed (it would not belong to the new result)."""
+    save_file(Path(out_dir) / FILE_NAME, layers)
+
+
+def merge(shards, out_dir, *, required: bool = False) -> None:
+    """:func:`merged`, then :func:`publish`: for a caller with nothing to validate in between."""
+    publish(out_dir, merged(shards, required=required))

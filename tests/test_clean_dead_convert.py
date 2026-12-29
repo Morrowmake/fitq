@@ -249,7 +249,7 @@ def test_bad_option_values_stop_the_conversion_before_it_writes(tmp_path: Path, 
     with pytest.raises(SystemExit) as stop:
         _convert(tmp_path, model_dir, calib_dir, "bad", [paths.get(x, x) for x in extra])
     assert said in str(stop.value)
-    assert not (tmp_path / "out_bad" / MANIFEST_NAME).exists()
+    assert not (tmp_path / "out_bad").exists() and not (tmp_path / "work_bad").exists()      # nothing was begun
 
 
 def test_a_weight_limit_of_off_is_not_an_option_value(tmp_path: Path, tiny, cpu_trellis, capsys):

@@ -258,6 +258,7 @@ def main(argv=None):
     out = folder / MANIFEST_NAME
     from fitq.convert.runtime import low_disk
     work = Path(a.work) if a.work else folder.with_name(folder.name + ".work")
+    clean_dead_shares.check_options(a)   # bad --clean-dead* values, a share file that is none: before the work folder
     also_specs = _mo.init_multi_output_startup(a, folder, out, work)
     work.mkdir(parents=True, exist_ok=True)
     a.work_dir = str(work)

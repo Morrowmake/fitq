@@ -379,7 +379,12 @@ def _plant_gate(t: dict, e: int, neurons: torch.Tensor, X: torch.Tensor, targets
     Xd = X.double()
     w = torch.linalg.lstsq(Xd, targets.double().T).solution.T       # minimum-norm rows [len(neurons), D]
     assert float((w @ Xd.T - targets.double()).abs().max()) < 1e-3
-    t[P + f"{e}.gate_proj.weight"][neurons] = w.to(t[P + f"{e}.gate_proj.weight"].dtype)
+    stored = w.to(t[P + f"{e}.gate_proj.weight"].dtype)
+    # ... and the rows as they are stored (BF16) still give them: a target of -200 must stay far below the point
+    # where the gate is exactly zero in FP32, and a target of 50 must stay a firing one
+    got = (stored.double() @ Xd.T - targets.double()).abs().max()
+    assert float(got) < 20.0, f"expert {e}: the stored gate rows miss their pre-activations by {float(got):.1f}"
+    t[P + f"{e}.gate_proj.weight"][neurons] = stored
 
 
 def _shares_file(path: Path, share: torch.Tensor, tokens, key: str = "1") -> Path:
@@ -427,7 +432,8 @@ def planted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpu_trellis):
     counts = [int(spy.routed_inputs(e).shape[0]) for e in range(4)]
     big = [e for e in range(4) if counts[e] == max(counts)]
     small = [e for e in range(4) if counts[e] < max(counts)]
-    assert len(big) >= 2 and small and 0 < min(counts) and max(counts) < 64, counts
+    # exactly two experts at the floor: the tests count on a and b being the only ones judged
+    assert len(big) == 2 and small and 0 < min(counts) and max(counts) < 64, counts
     a, b, c = big[0], big[1], small[0]
     f = model_dir / "model.safetensors"
     t = load_file(str(f))
@@ -605,3 +611,25 @@ def test_a_share_file_that_is_no_safetensors_file_is_named_as_such(tmp_path: Pat
     save_file({"x": torch.zeros(2)}, str(other / cds.SHARES_FILE), metadata={"format": "something-else/1"})
     with pytest.raises(cds.CleanDeadSharesError, match="not a fitq.clean_dead_contrib/1 file"):
         cds.load_shares(other)
+    # the check a run makes before it loads a model reads the header alone and says the same
+    for bad in (tmp_path / "text", other, tmp_path / "nowhere"):
+        with pytest.raises(cds.CleanDeadSharesError):
+            cds.check_file(bad)
+    good = _shares_file(tmp_path / "good.safetensors", torch.ones((2, 128)), 5)
+    assert cds.check_file(good) is None
+
+
+def test_a_replaced_share_file_is_read_again(tmp_path: Path):
+    """The digest and the shares are cached per file; a file put in its place with the same size and the same
+    modification time is another file."""
+    import os
+
+    path = _shares_file(tmp_path / cds.SHARES_FILE, torch.zeros((2, 128)), 5)
+    first, st = cds.file_digest(path), path.stat()
+    assert float(cds.load_phase1(path)["1"][0].max()) == 0.0
+    new = _shares_file(tmp_path / "new.safetensors", torch.ones((2, 128)), 5)
+    assert new.stat().st_size == st.st_size
+    os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(new, path)
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+    assert cds.file_digest(path) != first and float(cds.load_phase1(path)["1"][0].max()) == 1.0

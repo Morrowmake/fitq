@@ -107,7 +107,7 @@ def _hashes(folder: Path, skip=()) -> dict[str, str]:
             if p.is_file() and p.name not in skip}
 
 
-def test_sensitivity_stage_records_shares_and_changes_nothing_else(tmp_path: Path, monkeypatch):
+def test_sensitivity_stage_records_shares_and_changes_nothing_else(tmp_path: Path, monkeypatch, capsys):
     from fitq.budget import fisher_sens
 
     W = 128
@@ -173,6 +173,14 @@ def test_sensitivity_stage_records_shares_and_changes_nothing_else(tmp_path: Pat
     assert fisher_sens.main(["--merge", *jsons, "--out", str(tmp_path / "both"), "--record-shares"]) == 0
     assert (tmp_path / "both" / ctb.FILE_NAME).read_bytes() == (tmp_path / "merged" / ctb.FILE_NAME).read_bytes()
 
+    # A merge that is refused changes nothing: the same shard twice is refused by the stage, and
+    # the shares and the result of the earlier merge stay as they were (with and without the option).
+    kept = {n: (tmp_path / "merged" / n).read_bytes() for n in (ctb.FILE_NAME, "sensitivity.json")}
+    twice = ["--merge", str(tmp_path / "sh0"), str(tmp_path / "sh0"), "--out", str(tmp_path / "merged")]
+    for extra in (["--record-shares"], []):
+        assert fisher_sens.main([*twice, *extra]) == 2
+        assert "merge_fisher_shards: expected shard IDs" in capsys.readouterr().err
+        assert {n: (tmp_path / "merged" / n).read_bytes() for n in kept} == kept
     # A shard run without the option has no shares. A merge that was asked for them refuses; one that was not works
     # as before, and the shares an earlier merge left beside the merged result are removed, not kept as its own.
     fisher_sens.run_fisher_sensitivity(model_dir, calib_dir, tmp_path / "bare1", shard="1/2", **kw)

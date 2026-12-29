@@ -1070,7 +1070,7 @@ def merge_looped_hybrid_shards(
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    expert_contrib.merge([d["fisher_shard_path"] for d in docs], out_path, required=record_shares)
+    shares = expert_contrib.merged([d["fisher_shard_path"] for d in docs], required=record_shares)   # written at the end
     fisher_merged = merge_fisher_shards([d["fisher_shard_path"] for d in docs], out_path / "fisher")
     from fitq.convert import expert_fired
     expert_fired.merge([d["fisher_shard_path"] for d in docs], out_path / "fisher",
@@ -1092,6 +1092,7 @@ def merge_looped_hybrid_shards(
         pert_spec=ref["qbg"]["pert_spec"], bg_spec=ref["qbg"]["bg_spec"],
     )
     target_p = out_path / "sensitivity.json"
+    expert_contrib.publish(out_path, shares)    # nothing above refused: the shares, then the result they belong to
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
     return {"path": str(target_p), "document": doc}
 

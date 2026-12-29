@@ -32,6 +32,8 @@ from typing import Iterable, Mapping
 
 import torch
 
+from fitq.format.verified import identity
+
 SHARES_FILE = "clean_dead_contrib.safetensors"      # written by the sensitivity stage (fitq.budget.expert_contrib)
 SHARES_FORMAT = "fitq.clean_dead_contrib/1"
 SINK_ATTR = "_clean_dead_shares"    # on an experts module: the ShareSink of the layer being converted
@@ -380,6 +382,10 @@ def check_options(a) -> None:
         min_tokens_of(a)
         if not getattr(a, "clean_dead_shares", None):
             raise SystemExit(NEEDS_SHARES)
+        try:
+            check_file(a.clean_dead_shares)
+        except (CleanDeadSharesError, OSError) as e:
+            raise SystemExit(f"--clean-dead {MODE}: --clean-dead-shares: {e}") from None
     if apply and int(getattr(a, "capture_shards", 1) or 1) > 1:
         raise SystemExit(f"--capture-shards {a.capture_shards} with --clean-dead {MODE}: the expert statistics merged "
                          "from capture slices do not carry the output shares; capture in one process "
@@ -407,8 +413,7 @@ def file_digest(path: Path | str | None) -> str | None:
     from fitq.format.header import file_sha256
 
     p = _phase1_file(path)
-    st = p.stat()
-    ident = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    ident = identity(p)
     if ident not in _DIGEST_CACHE:
         _DIGEST_CACHE.clear()
         _DIGEST_CACHE[ident] = file_sha256(p)
@@ -429,20 +434,35 @@ def recipe_entry(a) -> dict:
             "shares_sha256": digest}
 
 
-def load_shares(path: Path | str) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
-    """``{key: (share_max float32 [E, I], tokens int64 [E])}`` of the sensitivity stage's share file (``path``: the
-    file or the directory that holds it)."""
+def _open_shares(path: Path | str):
+    """The share file at ``path`` (the file or its directory), opened and with its format checked: reads its header
+    only."""
     from safetensors import safe_open
 
     p = _phase1_file(path)
-    out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     try:
         opened = safe_open(str(p), framework="pt")
     except Exception as e:      # safetensors raises its own error type for a file that is none
         raise CleanDeadSharesError(f"{p}: not a {SHARES_FORMAT} file ({type(e).__name__}: {e})") from None
+    if (opened.metadata() or {}).get("format") != SHARES_FORMAT:
+        opened.__exit__(None, None, None)
+        raise CleanDeadSharesError(f"{p}: not a {SHARES_FORMAT} file")
+    return p, opened
+
+
+def check_file(path: Path | str) -> None:
+    """Refuse a path that holds no share file of this format, from the file's header: what a run checks before it
+    loads a model or writes anything."""
+    with _open_shares(path)[1]:
+        pass
+
+
+def load_shares(path: Path | str) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """``{key: (share_max float32 [E, I], tokens int64 [E])}`` of the sensitivity stage's share file (``path``: the
+    file or the directory that holds it)."""
+    p, opened = _open_shares(path)
+    out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     with opened as f:
-        if (f.metadata() or {}).get("format") != SHARES_FORMAT:
-            raise CleanDeadSharesError(f"{p}: not a {SHARES_FORMAT} file")
         names = set(f.keys())
         for name in sorted(n for n in names if n.startswith("share_max.")):
             key = name[len("share_max."):]
@@ -462,8 +482,7 @@ def load_phase1(path: Path | str | None) -> dict[str, tuple[torch.Tensor, torch.
     if path is None or str(path) == "":
         return {}
     p = _phase1_file(path)
-    st = p.stat()
-    ident = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    ident = identity(p)
     if ident not in _PHASE1_CACHE:
         _PHASE1_CACHE.clear()
         _PHASE1_CACHE[ident] = load_shares(p)
