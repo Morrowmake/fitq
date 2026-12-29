@@ -288,6 +288,11 @@ __device__ __forceinline__ void fitq2_smem_red_max_u32(uint32_t* p, uint32_t v) 
 
 __device__ __forceinline__ int fitq2_dp4a_s8(uint32_t a, uint32_t b, int c) {
 #ifdef __HIP_PLATFORM_AMD__
+#if defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sudot4(true, (int)a, true, (int)b, c, false);
+#elif defined(__GFX10__) && !defined(__gfx1010__) && !defined(__gfx1013__) && !defined(__gfx10_1_generic__)
+    return __builtin_amdgcn_sdot4((int)a, (int)b, c, false);
+#else
     const int a0 = (int)(int8_t)(a & 0xFFu);
     const int a1 = (int)(int8_t)((a >> 8) & 0xFFu);
     const int a2 = (int)(int8_t)((a >> 16) & 0xFFu);
@@ -297,6 +302,7 @@ __device__ __forceinline__ int fitq2_dp4a_s8(uint32_t a, uint32_t b, int c) {
     const int b2 = (int)(int8_t)((b >> 16) & 0xFFu);
     const int b3 = (int)(int8_t)((b >> 24) & 0xFFu);
     return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+#endif
 #else
     int r;
     asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));

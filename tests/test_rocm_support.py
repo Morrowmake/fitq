@@ -173,3 +173,14 @@ def test_build_rocm_refuses_wave64_cdna_gpu(monkeypatch):
         cuda_build.check_hip_wave32()
     with pytest.raises(RuntimeError, match="Wave32"):
         cuda_build.load("fitq2_v4_fused", (9, 4))
+
+
+def test_hip_dp4a_uses_rdna_dot4_intrinsics_with_gfx1010_fallback():
+    common_hdr = (Path(__file__).resolve().parents[1] / "fitq" / "convert" / "enc" / "fitq2_common.cuh").read_text(
+        encoding="utf-8"
+    )
+    assert "__builtin_amdgcn_sudot4(true, (int)a, true, (int)b, c, false)" in common_hdr
+    assert "__builtin_amdgcn_sdot4((int)a, (int)b, c, false)" in common_hdr
+    assert "!defined(__gfx1010__)" in common_hdr
+    assert "!defined(__gfx1013__)" in common_hdr
+    assert "!defined(__gfx10_1_generic__)" in common_hdr
