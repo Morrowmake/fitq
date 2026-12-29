@@ -96,6 +96,31 @@ def add_targeting_arguments(
                        help=H("Explicit model settings JSON path"))
     g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
                        help=H("Restrict or pin widths per role (e.g. core=6,experts=4 or experts=fq3,fq4)"))
+    g_adv.add_argument("--record-shares", action="store_true",
+                       help=H("the sensitivity stage also records each routed-expert neuron's share of its expert's "
+                              "output (clean_dead_contrib.safetensors, what --clean-dead empirical reads; on by "
+                              "itself with that mode); nothing else that is written changes"))
+    g_adv.add_argument("--clean-dead", choices=["none", "zero", "empirical"], default="none",
+                       help=H("Remove dead intermediate neurons of routed experts: none (default) | zero (exactly "
+                              "inert by their weights) | empirical (also neurons with a small down column and the "
+                              "smallest output shares on the calibration tokens; nothing is known about those "
+                              "neurons on other text). An expert keeps whole 128-neuron blocks, at least one. Needs "
+                              "the model weights. The target then applies to what is stored: --bpw is bits per "
+                              "remaining weight (the output gets smaller by the removed weights), --size is the size "
+                              "on disk (the freed bytes go to the remaining weights)"))
+    g_adv.add_argument("--clean-dead-min-tokens", type=int, default=None, metavar="N",
+                       help=H("--clean-dead empirical: routed tokens an expert needs before neurons are removed "
+                              "from it by their output shares; an integer >= 1 (default 1)"))
+    g_adv.add_argument("--clean-dead-weight-limit", type=float, default=None, metavar="T",
+                       help=H("--clean-dead empirical: only neurons whose down column has a norm below T times the "
+                              "90th percentile of their expert's down-column norms can be removed by their shares; "
+                              "a finite number above 0 (default 0.1). It cannot be switched off: the shares alone "
+                              "would remove neurons that never fired on the calibration tokens"))
+    g_adv.add_argument("--clean-dead-epsilon", type=float, default=None, metavar="EPS",
+                       help=H("--clean-dead empirical: per expert, remove the neurons with the smallest output shares "
+                              "while they sum to at most EPS; 0 = only neurons that contributed exactly 0 in FP32 on "
+                              "every calibration token; EPS bounds the output change on the calibration tokens only; "
+                              "a finite number >= 0 (default 1e-3)"))
 
 
 def _resolve_plan_n_gpus(gpus_spec: str | None) -> int:
@@ -150,6 +175,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     vision_mode = normalize_vision_mode(getattr(a, "vision", automap.rules.VISION_DEFAULT))
     embedding_mode = normalize_embedding_mode(getattr(a, "embedding", "int8"))
     table_mode = normalize_table_mode(getattr(a, "table", None))
+    clean_dead_opts = _parse_clean_dead_options(a)
 
     return {
         "target_gb": target_gb_val,
@@ -175,7 +201,65 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "n_gpus": _resolve_plan_n_gpus(getattr(a, "gpus", None)),
         "model_settings": a.model_settings,
         "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
+        **clean_dead_opts,
+        **({"record_shares": True} if getattr(a, "record_shares", False) else {}),
     }
+
+
+def _parse_clean_dead_options(a: argparse.Namespace) -> dict:
+    """``--clean-dead*`` as option keys; empty when cleaning is off, so nothing downstream changes."""
+    mode = str(getattr(a, "clean_dead", None) or "none")
+    given = {f"--clean-dead-{k.replace('_', '-')}": getattr(a, f"clean_dead_{k}", None)
+             for k in ("min_tokens", "epsilon", "weight_limit")}
+    if mode != "empirical":
+        named = [f for f, v in given.items() if v is not None]
+        if named:
+            raise PlanError(f"{', '.join(named)}: only with --clean-dead empirical")
+        return {} if mode == "none" else {"clean_dead": mode}
+    from fitq.convert.clean_dead import CleanDeadError, min_tokens, weight_limit   # needs torch: only when cleaning
+
+    min_tok, eps, limit = given.values()
+    for flag, check in (("--clean-dead-min-tokens", min_tokens), ("--clean-dead-weight-limit", weight_limit)):
+        try:
+            if given[flag] is not None:
+                check(given[flag])
+        except CleanDeadError as e:
+            raise PlanError(f"{flag}: {e}") from None
+    if eps is not None and not 0.0 <= float(eps) < float("inf"):
+        raise PlanError(f"--clean-dead-epsilon {eps}: a finite number >= 0")
+    return {
+        "clean_dead": mode,
+        **({"clean_dead_min_tokens": int(min_tok)} if min_tok is not None else {}),
+        **({"clean_dead_epsilon": float(eps)} if eps is not None else {}),
+        **({"clean_dead_weight_limit": limit} if limit is not None else {}),
+    }
+
+
+def attach_clean_dead_plan(model_dir: Path, opts: dict) -> None:
+    """Put the kept expert widths of ``--clean-dead`` into ``opts`` for the allocator, from a scan of the weights.
+    Does nothing when cleaning is off."""
+    if not opts.get("clean_dead") or opts.get("clean_dead_plan") is not None:
+        return
+    from fitq.budget import clean_dead_plan as cd_plan
+    from fitq.convert.clean_dead import CleanDeadError
+
+    try:
+        if not cd_plan.weights_present(model_dir):
+            raise PlanError(
+                "--clean-dead reads the routed-expert weights to find dead neurons, and only the headers of "
+                f"{model_dir} are here; pass a local model directory with weights")
+        plan = cd_plan.scan(
+            model_dir, opts.get("model_settings"),
+            log=lambda m: print(f"[fitq plan] {m}", file=sys.stderr, flush=True),
+        )
+        if opts["clean_dead"] == "empirical" and opts.get("sensitivity") is None:
+            print("[fitq plan] --clean-dead empirical: sized from the weights alone; what the output shares remove "
+                  "is known only after a sensitivity stage (--sensitivity DIR)", file=sys.stderr, flush=True)
+    except (cd_plan.CleanDeadPlanError, CleanDeadError) as e:
+        raise PlanError(f"--clean-dead: {e}") from None
+    # The output shares of a sensitivity directory are applied to the per-neuron masks; without one the counts do.
+    tighten = opts["clean_dead"] == "empirical" and opts.get("sensitivity") is not None
+    opts["clean_dead_plan"] = plan if tighten else cd_plan.json_part(plan)
 
 
 def _validate_plan_options(opts: dict) -> None:
@@ -292,7 +376,27 @@ def format_plan_table(plan: dict) -> str:
             if host_tbl_gb > 0.0
             else []
         ),
-        f"  {'Average width:':30s} {disp_bpw:7.2f} bpw",
+        f"  {'Average width:':30s} {disp_bpw:7.2f} bpw"
+        + (" over stored weights" if s.get("clean_dead") else ""),
+        *(
+            [
+                f"  {'  over original weights:':30s} {float(s['clean_dead']['bpw_original_weights']):7.2f} bpw  "
+                f"(--clean-dead {s['clean_dead']['mode']}: {100.0 * float(s['clean_dead']['removed_expert_fraction']):.2f}% "
+                f"of routed-expert weights removed"
+                + {"structural_bound": "; sized from the weights alone, the most a conversion keeps",
+                   "phase1_estimate": "; an estimate from the sensitivity stage's output shares, the package can be "
+                                      "larger or smaller",
+                   }.get(s["clean_dead"].get("priced_from"), "") + ")",
+                f"  {'  routed experts:':30s} {float(s['clean_dead']['expert_bpw_stored_weights']):7.2f} bpw stored / "
+                f"{float(s['clean_dead']['expert_bpw_original_weights']):.2f} bpw over original weights",
+                f"  {'  routed-expert weights:':30s} {int(s['clean_dead']['expert_params_stored']):,d} stored of "
+                f"{int(s['clean_dead']['expert_params_original']):,d} original "
+                f"({int(s['clean_dead']['removed_params']):,d} removed; all mapped weights: "
+                f"{int(s['clean_dead']['mapped_params_stored']):,d} of {int(s['clean_dead']['mapped_params_original']):,d})",
+            ]
+            if s.get("clean_dead")
+            else []
+        ),
         f"  {'Width breakdown:':30s} {codes_str}",
         *(
             [
@@ -551,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
         _validate_plan_options(opts)
         model_dir = resolve_model_dir(a.model, headers_only=not bool(getattr(a, "time_probe", False)))
         _validate_model_dir(model_dir)
+        attach_clean_dead_plan(model_dir, opts)
         no_target = all(opts.get(k) is None for k in ("target_gb", "bpw", "bits"))
         all_pinned = False
         if no_target and opts.get("role_widths"):

@@ -316,6 +316,36 @@ python -m fitq.budget.fisher_sens --merge s0 s1 --out WORK/sensitivity
 - **Slow model storage + fast local scratch** (e.g., network/remote checkpoint with local NVMe scratch): pass `--act-spill on` and a larger `--chunk-rows` (such as `64` or `128`) so fewer chunks re-read the checkpoint, keeping peak spill size (`chunk_rows * per_row_spill`) well below free scratch space while leaving host RAM for active layer weights, stand-in cache, and `G_cur`.
 - **Fast local model storage + slow or tight scratch** (e.g., local NVMe model with HDD scratch or limited free disk): pass `--act-spill off` and choose `--chunk-rows` to keep per-chunk activations inside available host RAM (on multi-machine shards, pass identical `--chunk-rows` and `--act-spill` on every host).
 
+### Removing dead routed-expert neurons (`--clean-dead`)
+
+Some MoE checkpoints carry routed-expert neurons that add nothing to their expert's output. `--clean-dead` removes them before rounding. It is off by default, and without it a conversion writes what it wrote before the option existed.
+
+- **`--clean-dead zero`** removes the neurons that are exactly inert by their source weights: an all-zero `down` column, or an all-zero `up` or `gate` row where the family's gate function makes that row's term zero. The expert's output is unchanged for every input.
+- **`--clean-dead empirical`** also removes neurons by what they did on the calibration text. A neuron's *share* in a token's expert output `y` is `|h_j| * ||down_j|| / ||y||`; kept per neuron is the largest share over the calibration tokens routed to its expert, in the sensitivity stage and in the conversion's own pass, whichever is larger. A neuron can go only if **both** hold: the norm of its `down` column is below `--clean-dead-weight-limit` times the 90th percentile of its expert's `down`-column norms, and it is among the neurons with the smallest shares whose shares sum to at most `--clean-dead-epsilon`. Epsilon bounds the change of the expert's output on the calibration tokens only. Nothing is known about a removed neuron on other text; the weight limit is there because of that.
+
+An expert keeps a whole number of 128-neuron blocks, at least one, and the kept neurons stay in their order. A neuron is dropped only when that frees a whole block; the free slots of the last kept block take marked neurons back, largest share first. A checkpoint in which some expert is narrower needs a reader that knows the feature `ragged_expert_intermediate` ([`FORMAT.md`](../FORMAT.md) §1.4); older readers refuse it by name. Requires one-sided routed experts (`--moe-experts onesided`) and an expert width that is a multiple of 128 (other layers are left as they are).
+
+```bash
+fitq plan    ./model --bpw 3.0 --clean-dead zero          # shows stored and original weight counts
+fitq convert ./model ./out --bpw 3.0 --clean-dead zero
+fitq convert ./model ./out --bpw 3.0 --clean-dead empirical   # the sensitivity stage records the shares
+```
+
+**What the target means when neurons are removed.** `--bpw B` is bits per *remaining* weight, so the output is smaller than without cleaning by the removed weights. `--size S` is the size on disk, so the freed bytes go to the remaining weights. `fitq plan` prints both averages (over stored and over original weights) and the stored and original weight counts. With `empirical`, the plan is made from the sensitivity stage's shares alone and the conversion decides by the larger share of two measurements, so the package can end slightly above or below the plan; it is never larger than with `zero`.
+
+| Option | Default | Why this default | A bad value |
+|---|---|---|---|
+| `--clean-dead {none,zero,empirical}` | `none` | The output is unchanged unless asked for | Refused by the parser |
+| `--clean-dead-epsilon EPS` *(empirical)* | `1e-3` | On the one model measured, the kept width was the same at `0`, `1e-3` and `1e-2`, and `1e-2` raised the worst held-out error about fivefold | Not a finite number `>= 0`: refused |
+| `--clean-dead-weight-limit T` *(empirical)* | `0.1` | On the one model measured, `1/3` lost 14 % of one expert output on held-out text and `1/5` passed partly by chance; `1/10` did not | Not a finite number `> 0`: refused. There is no "off": by the shares alone, neurons that never fired in calibration go, and held-out text then lost whole expert outputs |
+| `--clean-dead-min-tokens N` *(empirical)* | `1` | An expert that no calibration token reached has no shares to judge it by; a larger floor was not needed on the model measured | Not an integer `>= 1`: refused |
+| `--record-shares` *(sensitivity stage)* | off; on by itself with `empirical` | Recording costs one extra product per expert chunk | — |
+| `--clean-dead-shares PATH` *(low-level converter only)* | set by `fitq convert` | The share file of the sensitivity stage; its SHA-256 is part of the resume identity, so a resume with another file is refused | Missing, unreadable or not a share file: refused before anything runs |
+
+The empirical options given without `--clean-dead empirical` are refused. The block size (128) and the width step (one block) are fixed by the format and are not options.
+
+**Limits of `empirical`.** The defaults were measured on one model family. Another model can have a different safe weight limit; check a held-out evaluation before relying on it. `empirical` needs the conversion's capture in one process (`--capture-shards 1`, one GPU): expert statistics merged from capture slices do not carry the shares, and the run is refused. `fitq eval` and `fitq heal` refuse a checkpoint with narrower experts for now.
+
 ---
 
 ## 5. Calibration Text — Formats & Best Practices
