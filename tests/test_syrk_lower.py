@@ -80,6 +80,8 @@ def _same(a: dict, b: dict):
     for k in a:
         if torch.is_tensor(a[k]):
             assert a[k].dtype == b[k].dtype and torch.equal(a[k], b[k]), k
+        elif isinstance(a[k], dict):   # the firing flags
+            _same(a[k], b[k])
         else:
             assert a[k] == b[k], k
 
