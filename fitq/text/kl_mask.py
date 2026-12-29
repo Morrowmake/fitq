@@ -1278,6 +1278,7 @@ def find_assistant_token_spans(
             _render_chat_messages(
                 norm_msgs[:i], tok, enable_thinking=want_thinking, tools=tools,
                 reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+                strict_template=False,
             )
             if i > 0
             else ""
@@ -1285,6 +1286,7 @@ def find_assistant_token_spans(
         after_str = _render_chat_messages(
             norm_msgs[: i + 1], tok, enable_thinking=want_thinking, tools=tools,
             reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+            strict_template=False,
         )
 
         c_start: int | None = None
@@ -1295,6 +1297,7 @@ def find_assistant_token_spans(
                 _apply_chat_template_safe(
                     tok, norm_msgs[:i], add_generation_prompt=True, enable_thinking=want_thinking, tools=tools,
                     reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+                    strict_template=False,
                 )
                 if i > 0
                 else None

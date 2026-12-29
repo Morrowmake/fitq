@@ -59,6 +59,8 @@ def extract_thinking_controls(obj: dict) -> tuple[str | None, bool | None, bool 
     raw_re = obj.get("reasoning_effort")
     re_val = str(raw_re).strip() if isinstance(raw_re, str) and raw_re.strip() else None
     raw_pt = obj.get("preserve_thinking")
+    if raw_pt is None:
+        raw_pt = obj.get("preserved_thinking")
     pt_val = bool(raw_pt) if isinstance(raw_pt, bool) else None
     raw_et = obj.get("enable_thinking")
     et_val = bool(raw_et) if isinstance(raw_et, bool) else None

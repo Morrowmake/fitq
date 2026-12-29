@@ -32,15 +32,25 @@ from typing import Any
 
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
 from fitq.text.chat import (
+    _ChatRenderStats,
+    _EFFORT_HIGH_ALIASES,
+    _EFFORT_OFF_ALIASES,
+    _EFFORT_OFF_CANDIDATES,
     _SHAREGPT_ROLE_MAP,
+    _apply_chat_template_impl,
+    _effort_alias_candidates,
+    _effort_only_off_kwarg,
     _extract_message_content,
     _extract_reasoning_text,
     _extract_record_chat_or_text,
     _extract_record_tools,
+    _format_plain_chat_fallback,
     _has_reasoning_trace,
     _merge_leading_system_messages,
     _message_char_len,
     _normalize_tool_calls,
+    _preserve_thinking_kwarg,
+    _tokenizer_has_chat_template,
 )
 from fitq.text.hf_calib import (
     HFDatasetSpec,
@@ -166,33 +176,6 @@ def parse_text_specs(specs: str | list[str] | tuple[str, ...]) -> list[tuple[str
 _CHAT_TEMPLATE_TOOLS_FALLBACKS: int = 0
 
 
-_EFFORT_OFF_ALIASES = frozenset({"off", "none", "disabled", "no_think"})
-_EFFORT_OFF_CANDIDATES = ("no_think", "none", "off", "disabled", "minimal", "low")
-
-
-def _effort_only_off_kwarg(tok: Any) -> tuple[str, str] | None:
-    """Return ``(kwarg_name, off_or_min_value)`` for templates that ignore ``enable_thinking`` and
-    control reasoning only via ``reasoning_effort`` or ``reasoning_strength`` (e.g. Hy4 ``no_think``,
-    Inkling-2 ``none``, GLM / Mistral-Large-4 / Muse ``low``).
-
-    Returns ``None`` when the template already handles ``enable_thinking`` or ``thinking_mode``, or
-    when no recognized off / lowest-effort literal appears in the template source.
-    """
-    t = getattr(tok, "chat_template", None)
-    if not isinstance(t, str) or "enable_thinking" in t or "thinking_mode" in t:
-        return None
-    if "reasoning_effort" in t:
-        kw = "reasoning_effort"
-    elif "reasoning_strength" in t:
-        kw = "reasoning_strength"
-    else:
-        return None
-    for val in _EFFORT_OFF_CANDIDATES:
-        if f"'{val}'" in t or f'"{val}"' in t:
-            return kw, val
-    return None
-
-
 def _apply_chat_template_safe(
     tok: Any,
     msgs: list[dict[str, Any]],
@@ -202,98 +185,31 @@ def _apply_chat_template_safe(
     tools: list[dict[str, Any]] | None = None,
     reasoning_effort: str | None = None,
     preserve_thinking: bool | None = None,
+    strict_template: bool = True,
 ) -> str | None:
     """Call ``tok.apply_chat_template`` passing ``enable_thinking`` and optional ``tools`` / ``reasoning_effort`` /
     ``preserve_thinking`` when accepted.
 
-    Strict ``ValueError``s raised on explicit ``reasoning_effort`` / ``preserve_thinking`` controls are
-    propagated rather than silently swallowed; ``TypeError`` falls back cleanly on tokenizers that do not accept them.
+    Translates unsupported canonical effort aliases (e.g. ``off`` -> ``no_think``/``none``, ``max`` -> ``xhigh``/``high``)
+    and ``preserve_thinking`` -> ``preserved_thinking`` when the template declares those literals/names. When ``tok``
+    defines a non-empty ``chat_template`` and ``strict_template`` is True, rendering failures raise ``IngestError``
+    rather than silently degrading to plain ``user: / assistant:`` text.
     """
     global _CHAT_TEMPLATE_TOOLS_FALLBACKS
-    if not hasattr(tok, "apply_chat_template"):
-        return None
-    norm = _merge_leading_system_messages(msgs)
-    has_tools = isinstance(tools, list) and len(tools) > 0
-    explicit_rc: dict[str, Any] = {}
-    inferred_rc: dict[str, Any] = {}
-    if reasoning_effort is not None:
-        re_str = str(reasoning_effort)
-        tmpl_s = str(getattr(tok, "chat_template", "") or "")
-        if (
-            re_str.strip().lower() in _EFFORT_OFF_ALIASES
-            and f"'{re_str}'" not in tmpl_s
-            and f'"{re_str}"' not in tmpl_s
-        ):
-            inferred = _effort_only_off_kwarg(tok)
-            if inferred is not None:
-                inferred_rc[inferred[0]] = inferred[1]
-            else:
-                explicit_rc["reasoning_effort"] = re_str
-        else:
-            explicit_rc["reasoning_effort"] = re_str
-    elif not enable_thinking:
-        inferred = _effort_only_off_kwarg(tok)
-        if inferred is not None:
-            inferred_rc[inferred[0]] = inferred[1]
-    if preserve_thinking is not None:
-        explicit_rc["preserve_thinking"] = bool(preserve_thinking)
-
-    def _try_call(*, strict_value_err: bool = False, **kwargs: Any) -> tuple[bool, str | None, BaseException | None]:
-        try:
-            rendered = tok.apply_chat_template(
-                norm, tokenize=False, add_generation_prompt=add_generation_prompt, **kwargs,
-            )
-            if isinstance(rendered, str) and rendered.strip():
-                return True, rendered, None
-            return True, None, None
-        except ValueError as exc:
-            if strict_value_err:
-                raise
-            return False, None, exc
-        except Exception as exc:
-            return False, None, exc
-
-    def _call_with_rc(base_kw: dict[str, Any]) -> tuple[bool, str | None, BaseException | None]:
-        if inferred_rc:
-            ok, rendered, exc = _try_call(strict_value_err=False, **base_kw, **explicit_rc, **inferred_rc)
-            if ok:
-                return True, rendered, None
-            if not isinstance(exc, (TypeError, ValueError)):
-                return False, None, exc
-        if explicit_rc:
-            ok, rendered, exc = _try_call(strict_value_err=True, **base_kw, **explicit_rc)
-            if ok:
-                return True, rendered, None
-            if not isinstance(exc, TypeError):
-                return False, None, exc
-        return _try_call(strict_value_err=False, **base_kw)
-
-    if has_tools:
-        ok, rendered, exc = _call_with_rc({"enable_thinking": enable_thinking, "tools": tools})
-        if ok:
-            return rendered
-        if isinstance(exc, TypeError):
-            ok2, rendered2, _ = _call_with_rc({"tools": tools})
-            if ok2:
-                return rendered2
+    rendered, used_tools_fallback = _apply_chat_template_impl(
+        tok,
+        msgs,
+        add_generation_prompt=add_generation_prompt,
+        enable_thinking=enable_thinking,
+        tools=tools,
+        reasoning_effort=reasoning_effort,
+        preserve_thinking=preserve_thinking,
+        strict_template=strict_template,
+        error_cls=IngestError,
+    )
+    if used_tools_fallback:
         _CHAT_TEMPLATE_TOOLS_FALLBACKS += 1
-        ok3, rendered3, exc3 = _call_with_rc({"enable_thinking": enable_thinking})
-        if ok3:
-            return rendered3
-        if isinstance(exc3, TypeError):
-            ok4, rendered4, _ = _call_with_rc({})
-            if ok4:
-                return rendered4
-        return None
-
-    ok, rendered, exc = _call_with_rc({"enable_thinking": enable_thinking})
-    if ok:
-        return rendered
-    if isinstance(exc, TypeError):
-        ok2, rendered2, _ = _call_with_rc({})
-        if ok2:
-            return rendered2
-    return None
+    return rendered
 
 
 def _render_chat_messages(
@@ -306,34 +222,38 @@ def _render_chat_messages(
     st: Any = None,
     reasoning_effort: str | None = None,
     preserve_thinking: bool | None = None,
+    strict_template: bool = True,
+    stats: _ChatRenderStats | None = None,
 ) -> str:
     """Format normalized chat messages using the model's chat template when available."""
     if not msgs:
         return ""
     norm = _merge_leading_system_messages(msgs)
-    want_thinking = _has_reasoning_trace(norm, st=st) if enable_thinking is None else bool(enable_thinking)
+    if enable_thinking is not None:
+        want_thinking = bool(enable_thinking)
+    elif reasoning_effort is not None and str(reasoning_effort).strip().lower() in _EFFORT_OFF_ALIASES:
+        want_thinking = False
+    else:
+        want_thinking = _has_reasoning_trace(norm, st=st)
+    fb_before = _CHAT_TEMPLATE_TOOLS_FALLBACKS
     rendered = _apply_chat_template_safe(
         tok, norm, add_generation_prompt=add_generation_prompt, enable_thinking=want_thinking,
         tools=tools, reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+        strict_template=strict_template,
     )
-    if rendered is not None:
-        return rendered
-    t_start, t_end = reasoning_tag_pairs(st)[0]
-    lines: list[str] = []
-    if isinstance(tools, list) and tools:
-        lines.append(f"tools: {json.dumps(tools, ensure_ascii=False, sort_keys=True)}")
-    for m in norm:
-        body = str(m.get("content", ""))
-        rc = m.get("reasoning_content")
-        if isinstance(rc, str) and rc.strip():
-            body = f"{t_start}\n{rc.strip()}\n{t_end}\n{body}" if body.strip() else f"{t_start}\n{rc.strip()}\n{t_end}"
-        tc = m.get("tool_calls") or m.get("function_call")
-        if tc and not body.strip():
-            body = json.dumps(tc, ensure_ascii=False, sort_keys=True)
-        elif tc:
-            body = f"{body}\n{json.dumps(tc, ensure_ascii=False, sort_keys=True)}"
-        lines.append(f"{m['role']}: {body}")
-    return "\n".join(lines)
+    used_template = rendered is not None
+    out = rendered if rendered is not None else _format_plain_chat_fallback(norm, tools=tools, st=st)
+    if stats is not None:
+        stats.record(
+            norm,
+            out,
+            used_template=used_template,
+            want_thinking=want_thinking,
+            has_tools=isinstance(tools, list) and len(tools) > 0,
+            tools_fallback_delta=_CHAT_TEMPLATE_TOOLS_FALLBACKS - fb_before,
+            preserve_thinking=preserve_thinking,
+        )
+    return out
 
 
 def _render_record_text(obj: dict, tok: Any) -> str:
@@ -552,12 +472,13 @@ from fitq.text.stratify import (
 )
 
 
-def _render_structured_doc(doc: StructuredDoc, tok: Any) -> str:
+def _render_structured_doc(doc: StructuredDoc, tok: Any, *, stats: _ChatRenderStats | None = None) -> str:
     """Render a ``StructuredDoc`` into text using the model's chat template for chat records."""
     if doc.messages is not None:
         return _render_chat_messages(
             doc.messages, tok, enable_thinking=doc.enable_thinking, tools=doc.tools,
             reasoning_effort=doc.reasoning_effort, preserve_thinking=doc.preserve_thinking,
+            stats=stats,
         )
     return doc.text
 
@@ -1011,6 +932,7 @@ def _ingest_streamed_documents(
     # Cache full rendered tokenizations so multiple windows over the same source document tokenize once.
     render_cache: dict[str, tuple[str, list[int], list[bool], str]] = {}
     calib_doc_hashes_set: set[str] = set()
+    chat_stats = _ChatRenderStats(has_chat_template=_tokenizer_has_chat_template(tok))
 
     def _tokenize_doc(d: StructuredDoc) -> tuple[str, list[int], list[bool], str]:
         ck = _streamed_doc_cache_key(d)
@@ -1018,7 +940,7 @@ def _ingest_streamed_documents(
         if cached is not None:
             return cached
         dh = structured_doc_hash(d)
-        txt = _render_structured_doc(d, tok)
+        txt = _render_structured_doc(d, tok, stats=chat_stats)
         if not txt.strip():
             raise IngestError(f"streamed record {d.record_id or d.ordinal!r} rendered to empty text")
         full_ids = _encode_tokens(tok, txt)
@@ -1181,6 +1103,7 @@ def _ingest_streamed_documents(
             long_t, lvm_t, long_kl_t, row_lengths=long_row_lens,
             effective_vocab=eff_vocab, pad_id=pad_id, error_cls=IngestError,
         )
+    chat_stats.validate(tok, error_cls=IngestError)
 
     out_path.mkdir(parents=True, exist_ok=True)
     tok_path = out_path / "tokens.pt"
@@ -1271,6 +1194,8 @@ def _ingest_streamed_documents(
         manifest["row_sub_domains"] = row_sub_domains
     if any(sl is not None for sl in row_sub_langs):
         manifest["row_sub_langs"] = row_sub_langs
+    if chat_stats.chat_docs > 0:
+        manifest["chat_template_stats"] = chat_stats.to_manifest_dict()
 
     _write_long_calib_files(
         out_path,
@@ -1381,7 +1306,7 @@ def ingest_calibration_text(
     tok_identity = _tokenizer_identity(model_path, tok)
     sig_payload: dict[str, Any] = {
         "format": INGEST_FORMAT,
-        "packing_v": 8,
+        "packing_v": 9,
         "coverage_endings": bool(coverage_endings),
         "pack_mode": pack_mode_s,
         "sources": src_meta,
@@ -1490,13 +1415,14 @@ def ingest_calibration_text(
     by_cat_sub_langs: dict[str, list[str | None]] = {}
     by_cat_doc_ids: dict[str, list[str]] = {}
     calib_doc_hashes_set: set[str] = set()
+    chat_stats = _ChatRenderStats(has_chat_template=_tokenizer_has_chat_template(tok))
     for d in itertools.chain((first_doc,), doc_iter):
         if d.stream is not None:
             raise IngestError("mixed streamed and un-streamed calibration records in the same input")
         dh = structured_doc_hash(d)
         if dh:
             calib_doc_hashes_set.add(dh)
-        txt = _render_structured_doc(d, tok)
+        txt = _render_structured_doc(d, tok, stats=chat_stats)
         if not txt.strip():
             continue
         row_dh = d.session_id or dh or hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
@@ -1507,6 +1433,7 @@ def ingest_calibration_text(
         by_cat_doc_ids.setdefault(d.category, []).append(row_dh)
     if not by_cat:
         raise IngestError("calibration text sources contained 0 non-empty documents")
+    chat_stats.validate(tok, error_cls=IngestError)
 
     # Resolve locked canonical calibration domain weights or refuse malformed canonical schemas loudly.
     try:
@@ -1915,6 +1842,8 @@ def ingest_calibration_text(
         manifest["row_sub_domains"] = row_sub_domains
     if any(sl is not None for sl in row_sub_langs):
         manifest["row_sub_langs"] = row_sub_langs
+    if chat_stats.chat_docs > 0:
+        manifest["chat_template_stats"] = chat_stats.to_manifest_dict()
     # Persist true root document/session IDs per emitted row (shared across multi-window chunks & marathon slices)
     manifest["row_doc_ids"] = row_doc_ids
     manifest["distinct_sessions"] = int(total_distinct_sessions)

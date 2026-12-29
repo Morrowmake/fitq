@@ -1143,3 +1143,330 @@ def test_effort_only_generalizes_to_none_low_strength_and_off_alias():
 
     # 6. stream.extract_thinking_controls recognizes no_think as enable_thinking=False.
     assert extract_thinking_controls({"reasoning_effort": "no_think"}) == ("no_think", None, False)
+
+
+def _make_jinja_tok(template_src: str, *, vocab_size: int = 256):
+    """Build a lightweight offline tokenizer executing a real Jinja2 chat template (raising real TemplateError)."""
+    import jinja2
+
+    env = jinja2.Environment()
+
+    def _raise_exception(msg: str):
+        raise jinja2.TemplateError(str(msg))
+
+    env.globals["raise_exception"] = _raise_exception
+    compiled = env.from_string(template_src)
+
+    class _RealJinjaTok:
+        eos_token_id = 2
+        pad_token_id = 0
+
+        def __init__(self) -> None:
+            self.vocab_size = vocab_size
+            self.chat_template = template_src
+            self.calls: list[dict] = []
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, **kwargs) -> str:
+            assert tokenize is False
+            self.calls.append({"add_generation_prompt": add_generation_prompt, "kwargs": dict(kwargs)})
+            return compiled.render(messages=msgs, add_generation_prompt=add_generation_prompt, **kwargs)
+
+        def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+            return [10 + (ord(c) % (self.vocab_size - 16)) for c in s]
+
+        def __call__(self, text, add_special_tokens: bool = False, **kwargs):
+            if isinstance(text, list):
+                return {"input_ids": [self.encode(t) for t in text]}
+            return {"input_ids": self.encode(text), "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+        def decode(self, ids, skip_special_tokens: bool = False) -> str:
+            return "".join(chr(max(32, min(126, (i - 10) % 95 + 32))) for i in ids)
+
+    return _RealJinjaTok()
+
+
+_HY4_STRICT_JINJA = """\
+{%- if not preserved_thinking is defined -%}
+  {%- set preserved_thinking = true if tools else false -%}
+{%- endif -%}
+{%- if not reasoning_effort is defined -%}
+  {%- set reasoning_effort = 'high' -%}
+{%- elif reasoning_effort not in ['no_think', 'high'] -%}
+  {{- raise_exception('reasoning_effort error : ' ~ reasoning_effort ~ ', should be no_think/high') -}}
+{%- endif -%}
+{%- set ns = namespace(last_user_index=-1) -%}
+{%- for m in messages -%}{%- if m['role'] == 'user' -%}{%- set ns.last_user_index = loop.index0 -%}{%- endif -%}{%- endfor -%}
+<|sys|>effort:{{ reasoning_effort }}<|end|>
+{%- for m in messages -%}
+  {%- if m['role'] == 'assistant' -%}
+    {%- set rc = m.get('reasoning_content', '') -%}
+    {%- if reasoning_effort != 'no_think' and (preserved_thinking or loop.index0 > ns.last_user_index) and rc -%}
+      <|asst|><think>{{ rc }}</think>{{ m['content'] }}<|end|>
+    {%- else -%}
+      <|asst|><think></think>{{ m['content'] }}<|end|>
+    {%- endif -%}
+  {%- else -%}
+    <|{{ m['role'] }}|>{{ m['content'] }}<|end|>
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {%- if reasoning_effort == 'no_think' -%}<|asst|><think></think>{%- else -%}<|asst|><think>{%- endif -%}
+{%- endif -%}
+"""
+
+
+def test_strict_jinja_high_effort_alias_and_preserved_thinking_end_to_end(tmp_path: Path):
+    """High-effort alias translation (max -> high/xhigh) and preserved_thinking detection work cleanly
+    against real Jinja2 templates raising TemplateError, while bogus values still fail closed."""
+    import torch
+
+    tok = _make_jinja_tok(_HY4_STRICT_JINJA)
+    multiturn_rec = {
+        "id": "mt-reason-1",
+        "category": "chat",
+        "reasoning_effort": "max",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "user", "content": "Compute 6*7."},
+            {"role": "assistant", "reasoning_content": "HISTORY_THINK_6x7", "content": "42"},
+            {"role": "user", "content": "Now add 8."},
+            {"role": "assistant", "reasoning_content": "FINAL_THINK_42p8", "content": "50"},
+        ],
+    }
+
+    # 1. Direct rendering maps 'max' -> 'high' and 'preserve_thinking' -> 'preserved_thinking'
+    rendered = ingest._render_record_text(multiturn_rec, tok)
+    assert rendered.startswith("<|sys|>effort:high<|end|>")
+    assert "<think>HISTORY_THINK_6x7</think>42" in rendered
+    assert "<think>FINAL_THINK_42p8</think>50" in rendered
+    assert "user: " not in rendered
+    assert tok.calls[-1]["kwargs"].get("reasoning_effort") == "high"
+    assert tok.calls[-1]["kwargs"].get("preserved_thinking") is True
+    assert "preserve_thinking" not in tok.calls[-1]["kwargs"]
+
+    # Record-level "preserved_thinking" alias is also parsed by extract_thinking_controls
+    rec_d_alias = {k: v for k, v in multiturn_rec.items() if k != "preserve_thinking"}
+    rec_d_alias["preserved_thinking"] = True
+    assert "<think>HISTORY_THINK_6x7</think>42" in ingest._render_record_text(rec_d_alias, tok)
+
+    # 2. Full ingest_calibration_text (unstreamed AND explicit stream='base') preserves thinking & KL-scores it
+    for mode_name, extra_fields in (("unstreamed", {}), ("streamed", {"stream": "base", "ordinal": 0})):
+        p = tmp_path / f"hy4_{mode_name}.jsonl"
+        rec_m = {**multiturn_rec, **extra_fields}
+        p.write_text(json.dumps(rec_m) + "\n", encoding="utf-8")
+        out_dir = tmp_path / f"out_{mode_name}"
+        res = ingest.ingest_calibration_text(
+            [str(p)], tmp_path, out_dir, rows=1, seq_len=256, target_tokens=0, tokenizer=tok,
+        )
+        man = res["manifest"]
+        km = torch.load(out_dir / "kl_mask.pt", weights_only=True)
+        rl = int(man["row_lengths"][0])
+        assert int(km[0, :rl].sum().item()) > len("HISTORY_THINK_6x7") + len("FINAL_THINK_42p8")
+        stats = man["chat_template_stats"]
+        assert stats["has_chat_template"] is True
+        assert stats["chat_docs"] == 1
+        assert stats["template_rendered"] == 1
+        assert stats["plain_fallbacks"] == 0
+        assert stats["reasoning_expected_docs"] == 1
+        assert stats["reasoning_rendered_docs"] == 1
+        assert stats["preserved_reasoning_expected_docs"] == 1
+        assert stats["preserved_reasoning_rendered_docs"] == 1
+
+    # 3. Generalization: Qwen-style (max -> xhigh, medium -> high), reasoning_strength (max -> xhigh),
+    #    enable_thinking + effort explicit off -> none, and candidate retry past non-comment error literal
+    qwen_tok = _make_jinja_tok(
+        "{%- if enable_thinking is defined %}{%- endif -%}"
+        "{%- if reasoning_effort is defined and reasoning_effort not in ['xhigh', 'high', 'low'] -%}"
+        "{{- raise_exception('bad effort: ' ~ reasoning_effort) -}}{%- endif -%}"
+        "eff={{ reasoning_effort | default('xhigh') }}:{{ messages[-1]['content'] }}"
+    )
+    plain_msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
+    assert ingest._render_chat_messages(plain_msgs, qwen_tok, reasoning_effort="max") == "eff=xhigh:ok"
+    assert ingest._render_chat_messages(plain_msgs, qwen_tok, reasoning_effort="medium") == "eff=high:ok"
+
+    strength_tok = _make_jinja_tok(
+        "{%- if reasoning_strength is defined and reasoning_strength not in ['low', 'medium', 'high', 'xhigh'] -%}"
+        "{{- raise_exception('bad strength') -}}{%- endif -%}"
+        "str={{ reasoning_strength | default('high') }}:{{ messages[-1]['content'] }}"
+    )
+    assert ingest._render_chat_messages(plain_msgs, strength_tok, reasoning_effort="max") == "str=xhigh:ok"
+    assert ingest._render_chat_messages(plain_msgs, strength_tok, reasoning_effort="high") == "str=high:ok"
+
+    both_tok = _make_jinja_tok(
+        "{%- if enable_thinking is defined %}{%- endif -%}"
+        "{%- if reasoning_effort is defined and reasoning_effort not in ['none', 'low', 'high'] -%}"
+        "{{- raise_exception('bad effort: ' ~ reasoning_effort) -}}{%- endif -%}"
+        "eff={{ reasoning_effort | default('high') }}:{{ messages[-1]['content'] }}"
+    )
+    assert ingest._render_chat_messages(plain_msgs, both_tok, reasoning_effort="off") == "eff=none:ok"
+
+    retry_tok = _make_jinja_tok(
+        "{%- if reasoning_effort is defined and reasoning_effort not in ['medium'] -%}"
+        "{{- raise_exception(\"only 'medium' supported, not 'high'\") -}}{%- endif -%}"
+        "eff={{ reasoning_effort }}:{{ messages[-1]['content'] }}"
+    )
+    assert ingest._render_chat_messages(plain_msgs, retry_tok, reasoning_effort="max") == "eff=medium:ok"
+
+    # 4. Genuinely bogus reasoning_effort MUST still fail closed (even with tools present, without falsely bumping tools fallbacks)
+    fb_before = ingest._CHAT_TEMPLATE_TOOLS_FALLBACKS
+    bogus_rec = {
+        **multiturn_rec,
+        "reasoning_effort": "bogus_effort",
+        "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+    }
+    with pytest.raises(ingest.IngestError, match=r"TemplateError.*bogus_effort"):
+        ingest._render_record_text(bogus_rec, tok)
+    assert ingest._CHAT_TEMPLATE_TOOLS_FALLBACKS == fb_before
+
+
+def test_chat_template_silent_fallback_guard_and_base_model_compat(tmp_path: Path, capsys):
+    """Tokenizers with a chat_template fail closed on template errors or 100%-dropped reasoning traces,
+    while template-less base models and non-reasoning instruct models continue rendering cleanly."""
+    from fitq import quantize
+
+    plain_rec = {
+        "category": "chat",
+        "reasoning_effort": "max",
+        "preserve_thinking": True,
+        "messages": [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "reasoning_content": "THINK_TRACE_ALPHA", "content": "World"},
+        ],
+    }
+
+    # 1. Planted-fault RED: template raising TemplateError refuses silent plain-text fallback
+    broken_tok = _make_jinja_tok("{{- raise_exception('template boom: unsupported schema') -}}")
+    with pytest.raises(ingest.IngestError, match=r"TemplateError.*template boom.*refusing silent plain-text fallback"):
+        ingest._render_record_text(plain_rec, broken_tok)
+
+    p_bad = tmp_path / "bad_tmpl.jsonl"
+    p_bad.write_text(json.dumps(plain_rec) + "\n", encoding="utf-8")
+    with pytest.raises(ingest.IngestError, match=r"TemplateError.*template boom"):
+        ingest.ingest_calibration_text([str(p_bad)], tmp_path, tmp_path / "out_bad", rows=1, seq_len=64, tokenizer=broken_tok)
+
+    # quantize._run_ingest_stage catches IngestError cleanly and exits with code 2
+    orig_load = ingest._load_tokenizer
+    ingest._load_tokenizer = lambda *a, **kw: broken_tok  # type: ignore[assignment]
+    try:
+        rc = quantize._run_ingest_stage({
+            "config": {
+                "specs": [str(p_bad)], "model": str(tmp_path), "out": str(tmp_path / "q_bad"),
+                "rows": 1, "extra_coverage_rows": 0, "seq_len": 64, "domain_weights": None,
+                "trust_remote_code": False,
+            }
+        })
+        assert rc == 2
+        assert "template boom" in capsys.readouterr().err
+    finally:
+        ingest._load_tokenizer = orig_load  # type: ignore[assignment]
+
+    # 2. Planted-fault RED: non-empty template rendering whitespace/empty for non-empty messages refuses silent fallback
+    empty_tok = _make_jinja_tok("{%- if false -%}never{%- endif -%}   ")
+    with pytest.raises(ingest.IngestError, match=r"rendered empty output.*refusing silent plain-text fallback"):
+        ingest._render_record_text(plain_rec, empty_tok)
+
+    # 3. Planted-fault RED: dict-valued chat_template raising TemplateError also fails closed
+    dict_broken = _make_jinja_tok("{{- raise_exception('dict template broken') -}}")
+    dict_broken.chat_template = {"default": "{{- raise_exception('dict template broken') -}}"}
+    with pytest.raises(ingest.IngestError, match=r"dict template broken"):
+        ingest._render_record_text(plain_rec, dict_broken)
+
+    # 4. Planted-fault RED: reasoning-capable template that drops 100% of reasoning_content fails loudly
+    drop_think_tok = _make_jinja_tok(
+        "{%- for m in messages -%}"
+        "{%- if m['role'] == 'assistant' -%}"
+        "{%- if custom_unknown_flag is defined and custom_unknown_flag and m.get('reasoning_content') -%}"
+        "<think>{{ m['reasoning_content'] }}</think>"
+        "{%- endif -%}"
+        "<asst>{{ m['content'] }}</asst>"
+        "{%- else -%}<{{ m['role'] }}>{{ m['content'] }}</{{ m['role'] }}>{%- endif -%}"
+        "{%- endfor -%}"
+    )
+    with pytest.raises(ingest.IngestError, match=r"dropped reasoning_content on all 1/1"):
+        ingest.ingest_calibration_text([str(p_bad)], tmp_path, tmp_path / "out_drop_rc", rows=1, seq_len=64, tokenizer=drop_think_tok)
+
+    # 5. Planted-fault RED: preserve_thinking-aware template that drops 100% of historical reasoning fails loudly
+    drop_hist_tok = _make_jinja_tok(
+        "{%- set ns = namespace(last_u=-1) -%}"
+        "{%- for m in messages -%}{%- if m['role'] == 'user' -%}{%- set ns.last_u = loop.index0 -%}{%- endif -%}{%- endfor -%}"
+        "{%- for m in messages -%}"
+        "{%- if m['role'] == 'assistant' -%}"
+        "{%- if (wrong_preserve_var is defined and wrong_preserve_var or loop.index0 > ns.last_u) and m.get('reasoning_content') -%}"
+        "<think>{{ m['reasoning_content'] }}</think>"
+        "{%- endif -%}"
+        "<asst>{{ m['content'] }}</asst>{%- if preserve_thinking is defined %}{%- endif -%}"
+        "{%- else -%}<{{ m['role'] }}>{{ m['content'] }}</{{ m['role'] }}>{%- endif -%}"
+        "{%- endfor -%}"
+    )
+    mt_hist_p = tmp_path / "mt_hist.jsonl"
+    mt_hist_p.write_text(
+        json.dumps({
+            "category": "chat",
+            "preserve_thinking": True,
+            "messages": [
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "reasoning_content": "HIST_DROPPED_TRACE", "content": "a1"},
+                {"role": "user", "content": "q2"},
+                {"role": "assistant", "reasoning_content": "FINAL_KEPT_TRACE", "content": "a2"},
+            ],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ingest.IngestError, match=r"stripped historical reasoning_content on all 1/1"):
+        ingest.ingest_calibration_text([str(mt_hist_p)], tmp_path, tmp_path / "out_drop_hist", rows=1, seq_len=128, tokenizer=drop_hist_tok)
+
+    # 6. Positive control: plain non-reasoning instruct template (does not reference reasoning_content) succeeds cleanly
+    plain_instruct_tok = _make_jinja_tok(
+        "{%- for m in messages -%}<|{{ m['role'] }}|>{{ m['content'] }}<|end|>{%- endfor -%}"
+    )
+    res_inst = ingest.ingest_calibration_text(
+        [str(p_bad)], tmp_path, tmp_path / "out_plain_inst", rows=1, seq_len=64, target_tokens=0, tokenizer=plain_instruct_tok,
+    )
+    assert res_inst["manifest"]["chat_template_stats"]["template_rendered"] == 1
+    assert res_inst["manifest"]["chat_template_stats"]["plain_fallbacks"] == 0
+    assert res_inst["manifest"]["chat_template_stats"]["reasoning_rendered_docs"] == 0
+
+    # 7. Positive control: template-less base model (chat_template=None, apply_chat_template raises ValueError) works cleanly
+    class _BaseModelTok:
+        eos_token_id = 2
+        vocab_size = 256
+        chat_template = None
+
+        def apply_chat_template(self, msgs, **kwargs):
+            raise ValueError("Cannot use chat template functions because tokenizer.chat_template is not set!")
+
+        def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+            return [10 + (ord(c) % 200) for c in s]
+
+    res_base = ingest.ingest_calibration_text(
+        [str(p_bad)], tmp_path, tmp_path / "out_base", rows=1, seq_len=128, target_tokens=0, tokenizer=_BaseModelTok(),
+    )
+    base_stats = res_base["manifest"]["chat_template_stats"]
+    assert base_stats["has_chat_template"] is False
+    assert base_stats["template_rendered"] == 0
+    assert base_stats["plain_fallbacks"] == 1
+
+    # 8. Prefix-probe safety: template rejecting a system-only prefix still aligns assistant spans without crashing
+    sys_prefix_strict_tok = _make_jinja_tok(
+        "{%- if messages | selectattr('role', 'equalto', 'user') | list | length == 0 -%}"
+        "{{- raise_exception('must contain a user turn') -}}{%- endif -%}"
+        "{%- for m in messages -%}<|{{ m['role'] }}|>{{ m['content'] }}<|end|>{%- endfor -%}"
+    )
+    sys_asst_p = tmp_path / "sys_asst.jsonl"
+    sys_asst_p.write_text(
+        json.dumps({
+            "category": "chat",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "assistant", "content": "Greeting."},
+                {"role": "user", "content": "Ping"},
+                {"role": "assistant", "content": "Pong"},
+            ],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    res_sp = ingest.ingest_calibration_text(
+        [str(sys_asst_p)], tmp_path, tmp_path / "out_sp", rows=1, seq_len=128, target_tokens=0, tokenizer=sys_prefix_strict_tok,
+    )
+    assert res_sp["manifest"]["kl_scored_tokens"] > 0
+    assert res_sp["manifest"]["chat_template_stats"]["plain_fallbacks"] == 0
