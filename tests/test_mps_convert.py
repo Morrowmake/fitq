@@ -19,11 +19,21 @@ needs_metal = pytest.mark.skipif(
     torch.cuda.is_available() or not is_mps_available(), reason="Apple Silicon MPS host without CUDA required")
 
 
+@pytest.fixture(autouse=True)
+def _restore_opt_in(monkeypatch):
+    monkeypatch.setattr(pmvit, "_cpu_tiles_on_metal", False)
+
+
+def _start_driver(device: str) -> None:
+    """Run the driver's entry point up to its first option check."""
+    from fitq.convert import driver
+    with pytest.raises(SystemExit, match="mutually exclusive"):
+        driver.main(["--model", "m", "--text", "t", "--bits", "4", "--out", "o", "--device", device,
+                     "--low-disk-noresume", "--keep-work"])
+
+
 def _stage_device(stage: str, device: str, monkeypatch) -> str:
     """The device that ``stage`` works on when started with ``--device device``."""
-    if stage == "driver":
-        from fitq.convert.cli_args import parser
-        return parser().parse_args(["--model", "m", "--text", "t", "--bits", "4", "--out", "o", "--device", device]).device
     if stage in ("fisher_sens", "looped_hybrid_sens"):
         import importlib
         mod = importlib.import_module(f"fitq.budget.{stage}")
@@ -52,20 +62,32 @@ def _stage_device(stage: str, device: str, monkeypatch) -> str:
     return seen["device"]
 
 
-@pytest.mark.parametrize("stage", ["driver", "fisher_sens", "looped_hybrid_sens", "hout", "hout_run"])
+@pytest.mark.parametrize("stage", ["fisher_sens", "looped_hybrid_sens", "hout", "hout_run"])
 def test_stages_run_mps_maths_on_cpu_and_say_so(stage, monkeypatch, capsys):
     assert _stage_device(stage, "mps", monkeypatch) == "cpu"
     assert "float64" in capsys.readouterr().err
+    assert not pmvit._cpu_tiles_on_metal
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "cuda:1"])
-def test_other_devices_are_unchanged_and_silent(device, monkeypatch, capsys):
-    assert _stage_device("driver", device, monkeypatch) == device
+def test_other_devices_are_unchanged_and_silent(device, capsys):
+    from fitq.convert.runner import driver_device
+    assert driver_device(device) == device
     assert capsys.readouterr().err == ""
 
 
-def test_cpu_tiles_without_metal_are_refused(monkeypatch):
-    monkeypatch.setattr(pmvit, "_use_metal_backend", lambda dev=None: False)
+def test_only_device_mps_opts_the_driver_in(capsys):
+    _start_driver("mps")
+    assert pmvit._cpu_tiles_on_metal
+    assert "float64" in capsys.readouterr().err
+    _start_driver("cpu")   # a later run in the same process must not inherit the opt-in
+    assert not pmvit._cpu_tiles_on_metal
+
+
+@pytest.mark.parametrize("opted_in, metal", [(False, True), (False, False), (True, False)])
+def test_cpu_tiles_are_refused_without_opt_in_or_metal(opted_in, metal, monkeypatch):
+    monkeypatch.setattr(pmvit, "_cpu_tiles_on_metal", opted_in)
+    monkeypatch.setattr(pmvit, "_use_metal_backend", lambda dev=None: metal)
     pm = CodeChoice("fq4").pm
     with pytest.raises(RuntimeError, match="requires a CUDA, ROCm, or Apple Silicon MPS device"):
         pm.encode(torch.zeros(1, 256 // pm.V, pm.V))
@@ -73,7 +95,8 @@ def test_cpu_tiles_without_metal_are_refused(monkeypatch):
 
 @needs_metal
 @pytest.mark.parametrize("name", CODES_20)
-def test_cpu_tiles_encode_bit_identically_to_mps_tiles(name):
+def test_cpu_tiles_encode_bit_identically_to_mps_tiles(name, monkeypatch):
+    monkeypatch.setattr(pmvit, "_cpu_tiles_on_metal", True)
     pm = CodeChoice(name).pm
     x = torch.randn(8, 256 // pm.V, pm.V, generator=torch.Generator().manual_seed(7))
     states, decoded = pm.encode_and_decode(x)
@@ -87,7 +110,8 @@ def test_cpu_tiles_encode_bit_identically_to_mps_tiles(name):
 
 @needs_metal
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
-def test_non_finite_cpu_tiles_are_refused(bad):
+def test_non_finite_cpu_tiles_are_refused(bad, monkeypatch):
+    monkeypatch.setattr(pmvit, "_cpu_tiles_on_metal", True)
     pm = CodeChoice("fq4").pm
     x = torch.randn(4, 256 // pm.V, pm.V)
     x[2, 5, 0] = bad

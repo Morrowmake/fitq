@@ -64,6 +64,15 @@ def _use_metal_backend(dev: torch.device | None = None) -> bool:
     return (not torch.cuda.is_available()) and _metal.is_mps_available()
 
 
+_cpu_tiles_on_metal = False
+
+
+def encode_cpu_tiles_on_metal(enabled: bool) -> None:
+    """Opt this process in to (or out of) encoding CPU tiles on Metal. Off by default: CPU tiles are refused."""
+    global _cpu_tiles_on_metal
+    _cpu_tiles_on_metal = bool(enabled)
+
+
 def _load_enc(name: str, dev: torch.device | None = None):
     """Load encoder extension ``name`` for CUDA/ROCm or Apple Silicon Metal based on tensor/host device."""
     if _use_metal_backend(dev):
@@ -684,8 +693,8 @@ class PMCode:
             raise ValueError(f"{self.name}: keep must be positive, got {K_eff}")
         f2 = self.fitq2
         mode_id = int(f2["mode_id"])
-        on_cpu = X.device.type == "cpu" and _use_metal_backend()
-        if on_cpu:   # Mac conversion: float64 maths on the CPU, the encoder on Metal (see runner.maths_device)
+        on_cpu = _cpu_tiles_on_metal and X.device.type == "cpu" and _use_metal_backend()
+        if on_cpu:   # convert --device mps: float64 maths on the CPU, the encoder on Metal (runner.driver_device)
             X = X.to("mps")
         if X.is_mps:
             st, status = _load_enc("fitq2_enc", X.device).encode_tiles(

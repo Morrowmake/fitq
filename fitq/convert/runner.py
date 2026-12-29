@@ -395,6 +395,14 @@ def maths_device(device: str) -> str:
     return "cpu"
 
 
+def driver_device(device: str) -> str:
+    """:func:`maths_device` for the convert driver, the stage that encodes: only ``mps`` opts in to CPU tiles on Metal."""
+    from fitq.convert.enc.pmvit import encode_cpu_tiles_on_metal
+    out = maths_device(device)
+    encode_cpu_tiles_on_metal(out != device)
+    return out
+
+
 def wide_fp64_to_host(
     dev: torch.device | str | None,
     width: int,

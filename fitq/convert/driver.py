@@ -84,7 +84,7 @@ from fitq.convert.pipe_accel import (
     run_bg_sharded_capture_and_publish,
     should_use_bg_capture_merge,
 )
-from fitq.convert.runner import arch_schedule_info, free_cuda_mem
+from fitq.convert.runner import arch_schedule_info, driver_device, free_cuda_mem
 from fitq.convert.runtime import capshard
 from fitq.convert.runtime import prof
 from fitq.convert.runtime.subprocess_orch import run_stage as _run_stage_subprocess
@@ -200,6 +200,7 @@ def _resolve_default_tap_chunk(a, st, argv, *, total_vram_bytes: int | None = No
 def main(argv=None):
     """CLI entry for the low-level FITQ converter driver."""
     a = parser().parse_args(argv)
+    a.device = driver_device(a.device)
     if getattr(a, "low_disk", False) and a.keep_work:
         raise SystemExit(
             "--low-disk-noresume and --keep-work are mutually exclusive: --low-disk-noresume deletes layer checkpoints during final assembly"
