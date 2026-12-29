@@ -20,6 +20,7 @@ from typing import Sequence
 import torch
 import torch.nn.functional as F
 
+from fitq.convert import clean_dead_shares as _cds
 from fitq.convert import expert_fired
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.syrk import _TRITON_OK, syrk_gram, syrk_mode, triton_syrk, _use_triton_for
@@ -681,7 +682,7 @@ class OnlineExpertTap:
     multi-GPU partitioning.
     """
 
-    def __init__(self, ex, *, device=None, ad_cap: int = 0):
+    def __init__(self, ex, *, device=None, ad_cap: int = 0, shares: bool = False):
         ad_cap_i = int(ad_cap)
         if ad_cap_i < 0:
             raise ValueError(f"OnlineExpertTap: ad_cap must be >= 0, got {ad_cap!r}")
@@ -708,6 +709,8 @@ class OnlineExpertTap:
         self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
         self._ad_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
         self.fired = expert_fired.FiredAccum(E, I, D)   # which neurons were non-zero on a token of their expert
+        # --clean-dead empirical: each neuron's largest share of its expert's output on its routed tokens
+        self._shares = _cds.ShareAccum(E, I, dev, down=lambda e: ex.down_proj[e]) if shares else None
 
     def _accum_ad_all(self, hs_use: torch.Tensor, *, sp: torch.Tensor | None = None) -> None:
         from fitq.convert.capture import down_input
@@ -1000,6 +1003,7 @@ class OnlineExpertTap:
             self.gsum.add_(gsum_delta)
 
         r_buf, rd_buf = self._r_buf, self._rd_buf
+        shares = self._shares
         total_routed = int(sw_all.shape[0])
         if total_routed > 0:
             active_rows = (
@@ -1020,6 +1024,8 @@ class OnlineExpertTap:
                             sw_e = sw_all[s0:s1]
                             xr = x_routed[s0:s1].float() * sw_e
                             self.fired.note(e, h_routed[s0:s1], routed=not is_topup)
+                            if shares is not None and not is_topup:
+                                shares.note(e, h_routed[s0:s1])
                             hr = h_routed[s0:s1].float() * sw_e
                             if r_buf is not None:
                                 r_buf.add(e, xr, self.R)
@@ -1066,6 +1072,8 @@ class OnlineExpertTap:
                                 xr_e = xr_sl[loc:loc1]
                                 hr_e = hr_sl[loc:loc1]   # the flags: the forward's own activations, before cast and weights
                                 self.fired.note(e, h_routed[sl_s0 + loc:sl_s0 + loc1], routed=not is_topup)
+                                if shares is not None and not is_topup:
+                                    shares.note(e, h_routed[sl_s0 + loc:sl_s0 + loc1])
                                 if r_buf is not None:
                                     # Detach buffered slice from whole-slab storage so BufferedGramAccum never pins slabs.
                                     r_buf.add(e, xr_e.clone() if (c_eff < r_buf.flush_rows and xr_e.is_cuda) else xr_e, self.R)
@@ -1147,6 +1155,7 @@ class OnlineExpertTap:
             acc += c
             offs[e + 1] = acc
         r_buf, rd_buf, ad_buf = self._r_buf, self._rd_buf, self._ad_buf
+        shares = self._shares
         g_step = down_group_size(int(x.shape[0]), int(self.ex.gate_up_proj.shape[1]), self.E) if (self._can_batch_dn and self.E >= 2 and not is_topup) else 1
         for b0 in range(0, self.E, g_step):
             b1 = min(self.E, b0 + g_step)
@@ -1186,6 +1195,8 @@ class OnlineExpertTap:
                         if c:
                             a_routed = a[tk]
                             self.fired.note(e, a_routed)
+                            if shares is not None:
+                                shares.note(e, a_routed)
                             ar = a_routed.float() * sw
                             if rd_buf is not None:
                                 rd_buf.add(e, ar, self.Rd)
@@ -1194,6 +1205,8 @@ class OnlineExpertTap:
                     elif c:
                         a_routed = down_input(self.ex, x[tk], e)
                         self.fired.note(e, a_routed)
+                        if shares is not None:
+                            shares.note(e, a_routed)
                         ar = a_routed.float() * sw
                         if rd_buf is not None:
                             rd_buf.add(e, ar, self.Rd)
@@ -1233,6 +1246,8 @@ class OnlineExpertTap:
         self.N = 0
         self.Wsum = None
         self.fired = expert_fired.FiredAccum(self.E, self.I, self.D)
+        if self._shares is not None:
+            self._shares.reset()
 
     def release_gpu(self) -> None:
         """Release all GPU accumulator buffers immediately."""
@@ -1552,6 +1567,8 @@ class OnlineExpertTap:
         N_tot = int(self.N)
         Wsum_tot = self.Wsum
         E, D, I = self.E, self.D, self.I
+        shares_state = self._shares.state() if self._shares is not None else None
+        self._shares = None
         # Keep packed-triu FP32 (~2.26 GiB on Qwen4) resident on GPU when ample VRAM headroom exists
         # so 1-GPU round_experts unpacks GPU->GPU in ~3 ms with zero PCIe roundtrip.
         flat_gpu = None
@@ -1578,6 +1595,7 @@ class OnlineExpertTap:
             ad_tok=ad_tok_cpu,
             ad_wsum=ad_wsum_cpu,
             fired=self.fired.state(),
+            shares=shares_state,
         )
 
 
@@ -1613,9 +1631,14 @@ class PrecomputedExpertGrams:
         ad_tok: torch.Tensor | None = None,
         ad_wsum: torch.Tensor | None = None,
         fired: dict | None = None,
+        shares: dict | None = None,
     ):
         self.E, self.D, self.I = int(E), int(D), int(I)
         self.fired = fired   # whole-layer expert_fired.FiredAccum.state() measured with the sums (None: without)
+        # whole-layer output shares measured with the sums when a sink asked for them (clean_dead_shares.ShareAccum
+        # .state()), and the sink that takes them when a subset is extracted
+        self.shares = shares
+        self.share_sink = None
         self.N = int(N)
         self.Wsum = None if Wsum is None else float(Wsum)
         self.gvec = gvec.detach().cpu()   # gbar (f32) when finalized_f32 else gsum (f64)
@@ -1697,6 +1720,11 @@ class PrecomputedExpertGrams:
             else:
                 Ad = unpack_sym_triu(ad_v[idx_t], self.I, device=dev, dtype=torch.float64).div_(denom).float()
             gbar = (self.gvec[idx_cpu].to(device=dev, dtype=torch.float64) / denom).float()
+        if self.share_sink is not None:
+            if self.shares is None:
+                self.share_sink.no_shares("precomputed expert sums")
+            _cds.check_state(self.shares, (self.E, self.I), what="precomputed expert sums")
+            self.share_sink.deposit(ids, _cds.select_state(self.shares, ids))
         return {
             "Hall": hall,
             "R": R,
@@ -1738,6 +1766,11 @@ class PrecomputedExpertGrams:
         tap.Wsum = self.Wsum
         if hasattr(tap, "fired"):
             tap.fired.load(expert_fired.rows(self.fired, tap.ids))
+        if getattr(tap, "_shares", None) is not None:
+            if self.shares is None:
+                tap._share_sink.no_shares("precomputed expert sums")
+            _cds.check_state(self.shares, (self.E, self.I), what="precomputed expert sums")
+            tap._shares.load(_cds.select_state(self.shares, tap.ids), what="precomputed expert sums")
         if tap.Hall is not None:
             tap.Hall.copy_(unpack_sym_triu(h_v, self.D, device=tap.dev, dtype=torch.float64))
 
@@ -1806,6 +1839,7 @@ class PrecomputedExpertGrams:
             **({"ad_tok": self.ad_tok} if self.ad_tok is not None else {}),
             **({"ad_wsum": self.ad_wsum} if self.ad_wsum is not None else {}),
             **({"fired": self.fired} if self.fired is not None else {}),
+            **({"shares": self.shares} if self.shares is not None else {}),
         }
         tmp = cp.with_name(f"{cp.name}.{os.getpid()}.tmp")
         try:
@@ -1852,4 +1886,5 @@ class PrecomputedExpertGrams:
             ad_tok=idx.get("ad_tok"),
             ad_wsum=idx.get("ad_wsum"),
             fired=idx.get("fired"),
+            shares=idx.get("shares"),
         )

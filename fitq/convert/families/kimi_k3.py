@@ -51,6 +51,9 @@ class KimiGate(nn.Module):
 
 
 class KimiExperts(nn.Module):
+    # --clean-dead: h = beta * tanh(g / beta) * sigmoid(g) * (lb * tanh(u / lb) or u)
+    dead_neuron_gate_rules = ("up", "gate")
+
     def __init__(self, tc):
         super().__init__()
         self.tc = tc

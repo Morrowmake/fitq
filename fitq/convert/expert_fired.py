@@ -103,7 +103,7 @@ def side_file(result, name: str = "expert_fired") -> Path:
     return p.with_name(f"{name}.safetensors" if p.stem == "sensitivity" else f"{p.stem}.{name}.safetensors")
 
 
-def _write(path: Path, tensors: dict, metadata: dict | None = None) -> None:
+def write(path: Path, tensors: dict, metadata: dict | None = None) -> None:
     """Write ``path`` atomically; with nothing to write, remove it (an earlier run's file would look current)."""
     from safetensors.torch import save
 
@@ -127,7 +127,7 @@ def keep(work, rk: str, ex, ids, state: dict | None) -> None:
         return
     m = dead_neurons.masks(gu[list(ids)], dn[list(ids)])
     if m is not None:
-        _write(Path(work) / WORK_DIR / f"{rk}.{int(ids[0]):04d}.safetensors", {
+        write(Path(work) / WORK_DIR / f"{rk}.{int(ids[0]):04d}.safetensors", {
             "ids": torch.tensor([int(e) for e in ids]), "experts": int(ex.down_proj.shape[0]), "fired": state["fired"],
             "routed": state["routed"], "dead": m[0] | m[1], "min_tokens": int(state["floor"])})
 
@@ -156,7 +156,7 @@ def _save(path: Path, layers: dict, seen: dict, log) -> None:
     """Write ``{l: (fired, routed, dead, min_tokens)}`` and the weight counts ``seen`` of ``dead_neurons.Report``
     to ``path`` (no layers: no file); ``log`` (a run over every calibration row): report them."""
     tensors = {f"{k}.{ls}": v for ls, vs in layers.items() for k, v in zip(("fired", "routed", "dead", "min_tokens"), vs)}
-    _write(path, tensors, {"layers": json.dumps(seen, sort_keys=True)})
+    write(path, tensors, {"layers": json.dumps(seen, sort_keys=True)})
     if log is not None:
         rep = dead_neurons.Report(log, quiet=True)
         rep.seen, rep.fired = seen, {f"layer {ls}": counts(*vs) for ls, vs in layers.items()}
@@ -196,7 +196,7 @@ def merge(shards, out_dir, log) -> None:
 
     paths, dest = [side_file(s) for s in shards], side_file(Path(out_dir) / "sensitivity.json")
     if not paths or not all(p.is_file() for p in paths):
-        return _write(dest, {})
+        return write(dest, {})
     layers: dict[str, tuple] = {}
     for p in paths:
         with safe_open(str(p), framework="pt") as f:

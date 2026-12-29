@@ -34,6 +34,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from fitq.budget import expert_contrib
 from fitq.budget.fisher_math import shrink_kl_pricing_enabled
 from fitq.budget.fisher_sens import (
     DEFAULT_EB_K0,
@@ -911,8 +912,12 @@ def run_looped_hybrid_sensitivity(
     expert_source: str = "auto",
     max_host_ram_bytes: int | None = None,
     single_node: bool = False,
+    record_shares: bool = False,
 ) -> dict[str, Any]:
-    """Run looped-architecture QBG-16 direct + 1-Bwd Fisher hybrid sensitivity (1-GPU or shard ``I/N``)."""
+    """Run looped-architecture QBG-16 direct + 1-Bwd Fisher hybrid sensitivity (1-GPU or shard ``I/N``).
+
+    ``record_shares``: the Fisher part records output shares (``fitq.budget.expert_contrib``); a single run puts
+    their file into ``out_dir``, a shard leaves it beside its Fisher shard for the merge."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     sh_idx, sh_num = parse_shard_spec(shard)
@@ -939,8 +944,10 @@ def run_looped_hybrid_sensitivity(
         within_layer_mode=within_layer_mode, eb_k0=eb_k0, seed=seed, shard=shard, shards_here=shards_here,
         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
         expert_source=expert_source, max_host_ram_bytes=max_host_ram_bytes, single_node=single_node,
-        shared_expert_root=out_path.parent,
+        shared_expert_root=out_path.parent, record_shares=record_shares,
     )
+    if sh_num == 1:
+        expert_contrib.merge([fisher_res["path"]], out_path, required=record_shares)
 
     if sh_num > 1:
         shard_doc = {
@@ -986,7 +993,8 @@ def run_looped_hybrid_sensitivity(
 
 
 def merge_looped_hybrid_shards(
-    shard_inputs: list[str | Path], out_dir: Path | str, *, model_dir: Path | str | None = None
+    shard_inputs: list[str | Path], out_dir: Path | str, *, model_dir: Path | str | None = None,
+    record_shares: bool = False,
 ) -> dict[str, Any]:
     """Merge multi-GPU looped-hybrid shards (exact QBG row merge + Fisher shard merge + fusion).
 
@@ -1062,6 +1070,7 @@ def merge_looped_hybrid_shards(
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+    expert_contrib.merge([d["fisher_shard_path"] for d in docs], out_path, required=record_shares)
     fisher_merged = merge_fisher_shards([d["fisher_shard_path"] for d in docs], out_path / "fisher")
     from fitq.convert import expert_fired
     expert_fired.merge([d["fisher_shard_path"] for d in docs], out_path / "fisher",
@@ -1114,6 +1123,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--offload-experts", default="auto", choices=("auto", "always", "never"))
     p.add_argument("--offload-expert-chunk", type=int, default=None)
     p.add_argument("--expert-source", default="auto", choices=("auto", "mmap", "copy"))
+    p.add_argument("--record-shares", action="store_true",
+                   help="Also write clean_dead_contrib.safetensors (each expert neuron's largest share of its expert's "
+                        "output on routed tokens, for 'fitq convert --clean-dead empirical')")
     return p
 
 
@@ -1121,7 +1133,7 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
         if a.merge:
-            res = merge_looped_hybrid_shards(a.merge, a.out, model_dir=a.model)
+            res = merge_looped_hybrid_shards(a.merge, a.out, model_dir=a.model, record_shares=a.record_shares)
             print(f"[fitq looped_hybrid_sens] merged -> {res['path']}", flush=True)
             return 0
         if not a.model or not a.text:
@@ -1135,6 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
             depth_rebalance_beta=a.depth_rebalance_beta, seed=a.seed, shard=a.shard, shards_here=a.shards_here,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=a.max_host_ram, single_node=a.single_node,
+            record_shares=a.record_shares,
         )
         print(f"[fitq looped_hybrid_sens] wrote {res['path']}", flush=True)
         return 0

@@ -19,6 +19,7 @@ from typing import Callable
 
 import torch
 
+from fitq.convert import clean_dead_shares as _cds
 from fitq.convert.capture import ExpertRecorder, HessianHooks, UpstreamTap, load_calls, spill_dir
 from fitq.convert.capture_accel import (
     AffinityThreadPlan,
@@ -1801,12 +1802,13 @@ class WorkerCoordinator:
                     if l >= 0 and hasattr(self.arch, "maybe_offload_experts_for_rounding"):
                         self.arch.maybe_offload_experts_for_rounding(blk, l, where=f"{who} {name}")
                     hall_p = (self.capd / f"{name}.hall.pt") if (l >= 0 and not self.a.record_to) else None
-                    with self.clock.phase("rounding"):
-                        round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
-                                      chunks=store, shared_down_hout=shared_dn_hout,
-                                      prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
-                                      prior_etap_apps=prior_etap_apps, should_yield=should_yield,
-                                      hall_path=hall_p, n_workers_hint=self._active_n_workers_hint())
+                    with self.clock.phase("rounding"):   # --clean-dead empirical: with the experts' share sink
+                        _cds.Converter(args[4], self.a, self.log).measured(round_experts)(
+                            exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
+                            chunks=store, shared_down_hout=shared_dn_hout,
+                            prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
+                            prior_etap_apps=prior_etap_apps, should_yield=should_yield,
+                            hall_path=hall_p, n_workers_hint=self._active_n_workers_hint())
                     del exb, calls, shared_dn_hout
                     did = True
         finally:

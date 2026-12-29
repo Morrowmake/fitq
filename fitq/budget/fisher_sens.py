@@ -63,6 +63,8 @@ from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.streamio import _read_threads
 from fitq.text.kl_mask import summarize_kl_mask
 
+CPU_DTYPE = torch.float32    # the model's dtype on a CPU (a GPU runs BF16); tests set BF16 to compare with the converter
+
 from fitq.budget.fisher_math import (
     DEFAULT_EB_K0,
     DEFAULT_EXPERT_ACCUM_MODE,
@@ -254,6 +256,7 @@ def _say(m: str) -> None:
     print(f"[fitq fisher_sens] {m}", flush=True)
 
 
+from fitq.budget import expert_contrib
 from fitq.convert import dead_neurons, expert_fired
 from fitq.budget.sens_fast import (
     _det_scatter_add_1d_f64,
@@ -620,8 +623,13 @@ def run_fisher_sensitivity(
     scratch_dir: Path | str | None = None,
     act_spill_dir: Path | str | None = None,
     hout_carry_dir: Path | str | None = None, chunk_rows: int | str | None = None, act_spill: bool | str | None = None,
+    record_shares: bool = False,
 ) -> dict[str, Any]:
-    """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
+    """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``).
+
+    ``record_shares``: also writes ``clean_dead_contrib.safetensors`` beside the result (per routed-expert neuron,
+    its largest share of its expert's output on a token routed to it; ``fitq.budget.expert_contrib``). Nothing else
+    the stage writes depends on it."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
     from fitq.budget.sens_fast import accum_dense_dot_gpu, allow_fisher_next_prefetch, flush_dense_dot_gpu, release_layer_mod, should_drop_fisher_read_cache
     from fitq.convert.families import load_arch
@@ -709,7 +717,7 @@ def run_fisher_sensitivity(
     dev = torch.device(device)
     if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
         dev = torch.device("cuda", torch.cuda.current_device())
-    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    dtype = torch.bfloat16 if dev.type == "cuda" else CPU_DTYPE
 
     from fitq.budget.sens_fast import (
         align_chunk_and_fwd_bs,
@@ -769,6 +777,7 @@ def run_fisher_sensitivity(
     has_routed_energy = False
     dead = dead_neurons.Report(_say, quiet=sh_num == 1)   # one run over every row: the lines come at the end
     fired: dict | None = {}   # layer -> expert_fired.FiredAccum (None: resumed from a checkpoint without flags)
+    shares_on, shares = bool(is_moe and record_shares), {}   # layer -> expert_contrib.ContribAccum on the host
 
     eff_exp_accum = expert_accum_mode
     if eff_exp_accum == "auto":
@@ -972,6 +981,14 @@ def run_fisher_sensitivity(
                         if isinstance(_ex_ckpt.get("shrink_gated_uids"), list):
                             shrink_gated_uids = {str(x) for x in _ex_ckpt["shrink_gated_uids"]}
                     fired = expert_fired.resume(_ex_ckpt.get("fired") if isinstance(_ex_ckpt, dict) else None, dead)
+                    if shares_on and done_rows > 0:
+                        _sst = _ex_ckpt.get("contrib") if isinstance(_ex_ckpt, dict) else None
+                        if not isinstance(_sst, dict):
+                            raise FisherSensitivityError(
+                                "fisher chunk checkpoint was written without --record-shares: its rows have no output "
+                                "shares; remove the checkpoint or resume without --record-shares"
+                            )
+                        shares = {k: expert_contrib.of_state(v) for k, v in _sst.items()}
                     if hout_acc is not None:
                         hout_acc.restore_from_ckpt(done_rows, _ex_ckpt)
                     if here_idx == 0:
@@ -1068,6 +1085,11 @@ def run_fisher_sensitivity(
                                 _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
                             from fitq.budget.sens_fast import fused_experts_module, stage_clean_experts_on_gpu
                             ex_mod_f, has_fused_ex_f = fused_experts_module(arch, lmod, is_moe)
+                            if shares_on and ex_mod_f is not None and not has_fused_ex_f:
+                                raise FisherSensitivityError(
+                                    f"--record-shares: layer {l_i} has routed experts that are not stacked "
+                                    f"gate_up_proj / down_proj tensors; this path measures no output shares"
+                                )
                             with (
                                 stage_clean_experts_on_gpu(ex_mod_f, dev, bwd_bs=fwd_bs, chunk_size=int(eff_offload_expert_chunk or 48))
                                 if (has_fused_ex_f and ex_mod_f is not None) else contextlib.nullcontext(False)
@@ -1390,7 +1412,12 @@ def run_fisher_sensitivity(
                                         e_gu_acc=e_gu_acc, w_dn_col_e=w_dn_col_e, a_shrink_by_uid=a_shrink_by_uid,
                                         chunk_size=ex_chk, x_flat_unindexed=True, gu_seed=gu_sd, dn_seed=dn_sd,
                                         rot_in_max=rot_in_max, fired_acc=(fired[ls] if fired is not None else None),
+                                        share_acc=(share_l := expert_contrib.ContribAccum(
+                                            int(W_gu_clean.shape[0]), int(W_dn_clean.shape[-1]), dev) if shares_on else None),
                                     )
+                                    if share_l is not None:
+                                        shares.setdefault(ls, expert_contrib.ContribAccum(*share_l.max.shape)).add(share_l.state())
+                                        del share_l
                                     if gu_uid is not None and experts_are_gated:
                                         shrink_gated_uids.add(gu_uid)
                                     del x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted, dom_sorted, vm_sorted
@@ -1433,6 +1460,8 @@ def run_fisher_sensitivity(
                         _ckpt_extra["shrink_gated_uids"] = sorted(shrink_gated_uids)
                     if fired is not None:   # with the scanned layers: a resume after the last chunk scans none
                         _ckpt_extra["fired"] = expert_fired.checkpoint(fired, dead)
+                    if shares_on:
+                        _ckpt_extra["contrib"] = {k: v.state() for k, v in shares.items()}
                     _save_chunk_ckpt(
                         out_path, sh_idx=sh_idx, sh_num=sh_num, signature=ckpt_sig, done_rows=c1,
                         a_unit_by_spec=a_unit_by_spec, a_head_by_spec=a_head_by_spec,
@@ -1503,6 +1532,7 @@ def run_fisher_sensitivity(
     out_path.mkdir(parents=True, exist_ok=True)
     result_name = f"shard_{sh_idx}_of_{sh_num}.json" if sh_num > 1 else "sensitivity.json"
     expert_fired.finish(out_path / result_name, fired, dead, _say if sh_num == 1 else None)   # before the result
+    expert_contrib.finish(out_path / result_name, shares if shares_on else None)
     if sh_num > 1:
         shard_doc: dict[str, Any] = {
             "format": FISHER_SHARD_SCHEMA,
@@ -1639,6 +1669,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--single-node", action="store_true")
     p.add_argument("--chunk-rows", default="auto", help="Override Fisher chunk rows (positive int or 'auto')")
     p.add_argument("--act-spill", default="auto", choices=["auto", "on", "off"], help="Activation disk spill policy")
+    p.add_argument("--record-shares", action="store_true",
+                   help="Also write clean_dead_contrib.safetensors (each expert neuron's largest share of its expert's "
+                        "output on routed tokens, for 'fitq convert --clean-dead empirical')")
     add_fisher_hout_cli_args(p)
     return p
 
@@ -1672,6 +1705,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
             scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir, chunk_rows=a.chunk_rows, act_spill=a.act_spill,
+            record_shares=a.record_shares,
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
@@ -1699,6 +1733,8 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--expert-source", str(a.expert_source)]
     if a.single_node:
         base_av.append("--single-node")
+    cd_av = ["--record-shares"] if a.record_shares else []
+    base_av += cd_av
 
     shards, shard_dirs = [], []
     for idx_g, gid in enumerate(gpus):
@@ -1708,7 +1744,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             "gpu": gid, "out": str(sdir), "shard": f"{idx_g}/{n_g}",
             "argv": [*base_av, "--out", str(sdir), "--shard", f"{idx_g}/{n_g}"],
         })
-    merge_argv = ["--merge", *shard_dirs, "--out", str(out_p)]
+    merge_argv = ["--merge", *shard_dirs, "--out", str(out_p), *cd_av]
     configure_multigpu_hout(a, shards, merge_argv)
     stage = {
         "name": "sensitivity", "module": "fitq.budget.fisher_sens",
@@ -1721,6 +1757,7 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
         if a.merge:
+            expert_contrib.merge(a.merge, a.out, required=bool(a.record_shares))
             res = merge_fisher_shards(a.merge, a.out)
             expert_fired.merge(a.merge, a.out, _say)
             doc = res["document"]
@@ -1745,6 +1782,7 @@ def main(argv: list[str] | None = None) -> int:
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
             scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir, chunk_rows=a.chunk_rows, act_spill=a.act_spill,
+            record_shares=a.record_shares,
         )
         doc = res["document"]
         print(f"[fitq fisher_sens] saved {res['path']} ({doc['rows']} rows, P={doc['probes']}, ref={doc['ref_spec']})", flush=True)

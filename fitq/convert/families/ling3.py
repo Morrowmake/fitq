@@ -315,6 +315,9 @@ class LingRouter(nn.Module):
 
 
 class Experts(nn.Module):
+    # --clean-dead: h = min(silu(g), L) * clamp(u, -L, L), or silu(g) * u without a limit
+    dead_neuron_gate_rules = ("up", "gate")
+
     def __init__(self, c, limit):
         super().__init__()
         self.num_experts = e = c.num_experts

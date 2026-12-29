@@ -513,8 +513,10 @@ def quantise_layer_multi(
     log,
     prior_etap=None,
     prior_etap_apps: list[int] | None = None,
+    cds=None,
 ) -> int:
-    """Quantize decoder layer ``l`` once for primary + all secondaries and commit atomically."""
+    """Quantize decoder layer ``l`` once for primary + all secondaries and commit atomically. ``cds``: the
+    conversion's ``clean_dead_shares.Converter`` (--clean-dead empirical: measured once, for every output)."""
     ensure_state_also(state, plan)
     name = f"L{l:03d}"
     if all_layer_files_exist(work, plan, l):
@@ -555,7 +557,7 @@ def quantise_layer_multi(
         if layer is not None and hasattr(arch, "maybe_offload_experts_for_rounding"):
             arch.maybe_offload_experts_for_rounding(layer, l, where=f"layer {l}")
         try:
-            exp_outs = round_experts_multi(
+            exp_outs = (round_experts_multi if cds is None else cds.measured(round_experts_multi))(
                 ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctxs, log,
                 tap_chunk=a.tap_chunk, shared_down_hout=shared_dn_hout,
                 prior_etap=prior_etap,
@@ -697,9 +699,13 @@ def assemble_all_outputs(
     for sec in plan.outputs:
         out_idx = sec.index + 1
         if out_idx not in done_set:
+            # --clean-dead: the drafter block is rounded once for every output, and the kept widths of its experts
+            # are read from its statistics, so this output needs them too. Without cleaning nothing is added.
+            cleaning = getattr(a, "clean_dead", "none") != "none"
+            mtp_stats = (torch.load(shared_mtp[0], weights_only=False).get("stats") or {}) if shared_mtp and cleaning else {}
             sec_state = {
                 "inputs": sec.sig_inputs,
-                "stats": state["also"][sec.index]["stats"],
+                "stats": {**mtp_stats, **state["also"][sec.index]["stats"]},
                 "hout": state["hout"],
                 "phase": state.get("phase"),
             }

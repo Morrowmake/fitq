@@ -656,6 +656,7 @@ class DeepSeekV41Experts(nn.Module):
     """Fused routed experts [E, 2*I, D] (gate=w1, up=w3) + [E, D, I] (down=w2) with clamped SwiGLU."""
 
     independent_probe_tail = True
+    dead_neuron_gate_rules = ("up", "gate")   # --clean-dead: h = silu(min(g, L)) * clamp(u, -L, L)
 
     def __init__(self, tc):
         super().__init__()

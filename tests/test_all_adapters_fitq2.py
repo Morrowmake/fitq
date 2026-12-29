@@ -570,7 +570,7 @@ def _make_tiny_glimmer_dir(root: Path, *, D: int = 64, I: int = 128, V: int = 12
     return root
 
 
-def _make_tiny_qwen35_moe_dir(root: Path, *, D: int = 64, V: int = 128, E: int = 4) -> Path:
+def _make_tiny_qwen35_moe_dir(root: Path, *, D: int = 64, V: int = 128, E: int = 4, I: int = 32) -> Path:
     from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig
     from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeDecoderLayer
 
@@ -580,7 +580,7 @@ def _make_tiny_qwen35_moe_dir(root: Path, *, D: int = 64, V: int = 128, E: int =
         "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
         "linear_conv_kernel_dim": 4, "linear_key_head_dim": 16, "linear_value_head_dim": 16,
         "linear_num_key_heads": 2, "linear_num_value_heads": 4,
-        "moe_intermediate_size": 32, "shared_expert_intermediate_size": 32,
+        "moe_intermediate_size": I, "shared_expert_intermediate_size": 32,
         "num_experts": E, "num_experts_per_tok": 2, "rms_norm_eps": 1e-6,
         "layer_types": ["linear_attention", "full_attention"],
         "tie_word_embeddings": False,

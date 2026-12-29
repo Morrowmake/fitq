@@ -161,6 +161,7 @@ class ErgoExperts(nn.Module):
     """Ergo routed experts: ungated ReLU^2 MLP + per-expert output RMSNorm before routing-weight reduction."""
 
     _custom_forward = True
+    dead_neuron_gate_rules = ("up",)   # --clean-dead: h = relu(u)^2
 
     def __init__(self, tc):
         super().__init__()

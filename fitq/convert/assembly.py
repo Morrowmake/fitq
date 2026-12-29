@@ -1196,6 +1196,13 @@ def assemble_and_write(
     shard_bytes = int(round(shard_gb * float(1 << 30))) if shard_gb > 0.0 else 0
     file_names = Names.of(st.record_names())
     meta["names"] = file_names.as_dict()
+    if getattr(a, "clean_dead", "none") != "none":
+        from fitq.convert.clean_dead import FEATURE, bpw_line, rule_lines, stored_bpw, summary_from_stats, written_summary
+        ragged = summary_from_stats(stats, file_names)
+        cd_written = dict(mode=a.clean_dead, **written_summary(stats, file_names))
+        if ragged is not None:   # only a file with a narrower expert needs a reader that knows the feature
+            meta[FEATURE] = ragged
+            meta["required_features"] = sorted(set(meta.get("required_features") or ()) | {FEATURE})
     for line in protect_table(stats):   # --protect: what was protected, at what width, at what cost (estimate)
         log(f"protect: {line}")
     if prot is not None and prot.mode == "off" and prot.would:   # --protect off: what the auto rule would have done
@@ -1538,7 +1545,15 @@ def assemble_and_write(
         log(f"wrote {folder}: {out_label} + {len(w.shards_meta)} shard(s) ({tot_out_b / 1e9:.3f} GB total) "
             f"+ {len(meta['source_files'])} model files")
     else:
-        log(f"wrote {folder}: {out.name} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
+        tot_out_b = out.stat().st_size
+        log(f"wrote {folder}: {out.name} ({tot_out_b / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
+    if getattr(a, "clean_dead", "none") != "none":   # what this conversion kept and wrote
+        cd_written.update(written_weight_file_bytes=int(tot_out_b), **stored_bpw(w.entries))
+        log(f"clean-dead {a.clean_dead}: {cd_written['expert_weights_written']} of {cd_written['expert_weights']} "
+            f"routed-expert weights written ({cd_written['experts_narrowed']} of {cd_written['experts']} experts "
+            f"narrower); weight files {tot_out_b} bytes")
+        for line in [bpw_line(a.clean_dead, cd_written), *rule_lines(a.clean_dead, cd_written.get("rule"))]:
+            log(line)
     log(clock.summary())
     from fitq.convert.runtime.preflight import collect_toolchain_metadata
     if not skip_work_cleanup:
@@ -1552,6 +1567,7 @@ def assemble_and_write(
                        (str(work / "hout") if hsrc is not None and not getattr(a, "hout_legacy", None) else getattr(a, "hout_legacy", None)), out=str(out),
                        work=str(work), transient=str(tdir)),
             clock=clock.d, stats=state["stats"] | ends["stats"], quality={}, pipeline=a.pipeline,
+            **({"clean_dead": cd_written} if getattr(a, "clean_dead", "none") != "none" else {}),
             capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
         _cleanup_work_after_verify(
             out, folder, work, tdir,
