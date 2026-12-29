@@ -301,6 +301,33 @@ def resolve_sens_stream_ram_cap_bytes(
     ))
 
 
+def meminfo_reclaimable_free_bytes(*, meminfo_path: Path | None = None) -> int | None:
+    """Return ``MemFree + Inactive(file)`` bytes from ``/proc/meminfo`` (excludes sticky ``Active(file)`` cache).
+
+    Returns ``None`` when ``/proc/meminfo`` is unavailable or does not expose both fields.
+    """
+    mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
+    mem_free_kb: int | None = None
+    inact_file_kb: int | None = None
+    try:
+        if not mi_p.is_file():
+            return None
+        for ln in mi_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.startswith("MemFree:"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    mem_free_kb = int(parts[1])
+            elif ln.startswith("Inactive(file):"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    inact_file_kb = int(parts[1])
+            if mem_free_kb is not None and inact_file_kb is not None:
+                return (mem_free_kb + inact_file_kb) * 1024
+    except OSError:
+        return None
+    return None
+
+
 def host_ram_status_bytes(*, meminfo_path: Path | None = None) -> tuple[int | None, int | None, int | None]:
     """Return ``(used_bytes, total_bytes, avail_bytes)`` for host RAM (respecting cgroup caps)."""
     avail = available_host_ram_bytes(

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import torch
 
-from fitq.convert import expert_batch, expert_post_fast, layer
+from fitq.convert import expert_batch, expert_post_fast, layer, runner
 from fitq.convert.runtime import compat
 
 
@@ -13,6 +13,7 @@ def test_unified_memory_reserves_headroom_and_caps_expert_batches(monkeypatch):
     tot = int(121.6 * (1 << 30))
     free = int(110.0 * (1 << 30))
     monkeypatch.setattr(expert_batch, "is_unified_cuda", lambda _d: True)
+    monkeypatch.setattr(runner, "meminfo_reclaimable_free_bytes", lambda **_kw: free)
     monkeypatch.setattr(layer, "_cuda_avail_vram_bytes", lambda _d: free)
     monkeypatch.setattr(layer, "_cap_mem_get_info", lambda _d: (free, tot))
     monkeypatch.delenv("FITQ_MAX_EXPERT_BATCH", raising=False)
@@ -82,6 +83,7 @@ def test_chunk_ahead_prefetcher_defaults_off_on_unified_memory(monkeypatch):
     # On UMA CUDA, explicit FITQ_CHUNK_PREFETCH=1 still enforces a 32 GiB free floor and 24 GiB OS reserve
     pf_uma = expert_post_fast.ChunkAheadPrefetcher("cuda:0", enabled=True)
     assert pf_uma.enabled is True
+    monkeypatch.setattr(runner, "meminfo_reclaimable_free_bytes", lambda **_kw: 60 << 30)
     monkeypatch.setattr(expert_post_fast, "_cuda_avail_bytes", lambda _d: 60 << 30)
     assert pf_uma.can_fit(10 << 30) is True
     assert pf_uma.can_fit(20 << 30) is False  # exceeds 0.45 * (60 - 24) = 16.2 GiB

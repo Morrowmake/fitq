@@ -458,6 +458,9 @@ def load_layer_part(path, names, *, mapped=False):
             h.update(_part_view(rec.parts[key]))
         if h.hexdigest() != rec.sha256:
             raise HxFormatError(f"{path}: {rec.name}: expert payload sha256 mismatch")
+    if not mapped:
+        from fitq.convert.runtime.atomic import evict_page_cache
+        evict_page_cache(path)
     return part
 
 
@@ -617,6 +620,8 @@ def save_prepacked_source(
         raise
     if write_sidecar:
         write_plan_sidecar(src, packed, names)
+    from fitq.convert.runtime.atomic import evict_page_cache
+    evict_page_cache(src)
     return src
 
 

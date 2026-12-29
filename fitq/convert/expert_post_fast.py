@@ -487,6 +487,12 @@ class ChunkAheadPrefetcher:
         except Exception:
             is_uni = False
         if is_uni:
+            if os.environ.get("FITQ_UMA_EXCLUDE_ACTIVE_FILE", "1").strip().lower() not in ("0", "off", "false", "no"):
+                from fitq.convert.runner import meminfo_reclaimable_free_bytes
+
+                reclaimable = meminfo_reclaimable_free_bytes()
+                if reclaimable is not None:
+                    avail_b = min(avail_b, int(reclaimable))
             return avail_b >= (32 << 30) and int(est_bytes) <= int(0.45 * max(0, avail_b - (24 << 30)))
         return avail_b >= (4 << 30) and int(est_bytes) <= int(0.45 * avail_b)
 

@@ -875,12 +875,14 @@ class SpilledCalls:
         return self._shards
 
     def _write(self, name: str, call: tuple, extra_meta: dict | None = None) -> None:
-        from fitq.convert.runtime.atomic import atomic_write_bytes
+        from fitq.convert.runtime.atomic import atomic_write_bytes, evict_page_cache
 
         buf = io.BytesIO()
         torch.save(call, buf)
         data = buf.getbuffer()
-        atomic_write_bytes(self.dir / name, data)
+        out_p = self.dir / name
+        atomic_write_bytes(out_p, data)
+        evict_page_cache(out_p)
         alg = _default_shard_digest_algo()
         entry = {"file": name, "bytes": data.nbytes, alg: shard_digest(data, algo=alg), "parts": _parts(call)}
         if extra_meta:
@@ -958,6 +960,7 @@ class SpilledCalls:
 
     def iter_compact(self):
         """Yield ``(raw_call, is_compact, compact_has_pw)`` with full shard integrity verification and zero expansion."""
+        from fitq.convert.runtime.atomic import evict_page_cache
         from fitq.convert.runtime.streamio import read_file
         scratch: list = []
         dir_key = str(self.dir.resolve())
@@ -974,6 +977,7 @@ class SpilledCalls:
                 self._verified.discard(fname)
             if fname not in self._verified:
                 data = read_file(p, scratch)
+                evict_page_cache(p)
                 if len(data) != s["bytes"] or alg not in s or shard_digest(data, algo=alg) != s[alg]:
                     raise RuntimeError(f"{p}: spilled expert call differs from its index entry (size / {alg})")
                 call = torch.load(io.BytesIO(data), weights_only=False)
@@ -988,6 +992,7 @@ class SpilledCalls:
                 raise RuntimeError(f"{p}: spilled expert call's shapes / dtypes differ from its index entry")
             yield call, ("compact_rows" in s), bool(s.get("compact_has_pw", False))
             del call
+            evict_page_cache(p)
 
     def __iter__(self):
         for call, is_compact, has_pw in self.iter_compact():

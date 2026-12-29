@@ -545,17 +545,37 @@ def is_unified_cuda(dev_obj: torch.device) -> bool:
         return False
 
 
-def unified_safe_avail_bytes(dev_obj: torch.device, avail_bytes: int, total_bytes: int | None = None) -> int:
+def _uma_exclude_active_file_enabled() -> bool:
+    raw = os.environ.get("FITQ_UMA_EXCLUDE_ACTIVE_FILE", "1").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def unified_safe_avail_bytes(
+    dev_obj: torch.device,
+    avail_bytes: int,
+    total_bytes: int | None = None,
+    *,
+    meminfo_path=None,
+) -> int:
     """Reserve OS / layer-weight / CPU-Cholesky headroom on unified-memory CUDA GPUs.
 
-    On discrete GPUs returns ``avail_bytes`` unchanged. On unified-memory GPUs reserves
-    ``max(24 GiB, 20% total)`` so unswappable CUDA allocations cannot trigger kernel OOM.
+    On discrete GPUs returns ``avail_bytes`` unchanged. On unified-memory GPUs caps ``avail_bytes``
+    against Linux ``MemFree + Inactive(file)`` (excluding sticky ``Active(file)`` page cache) when
+    available, and reserves ``max(24 GiB, 20% total)`` so unswappable CUDA allocations cannot
+    trigger kernel OOM.
     """
     if not is_unified_cuda(dev_obj):
         return max(0, int(avail_bytes))
+    eff_avail = max(0, int(avail_bytes))
+    if _uma_exclude_active_file_enabled():
+        from fitq.convert.runner import meminfo_reclaimable_free_bytes
+
+        reclaimable = meminfo_reclaimable_free_bytes(meminfo_path=meminfo_path)
+        if reclaimable is not None:
+            eff_avail = min(eff_avail, int(reclaimable))
     tot = int(avail_bytes) if total_bytes is None else int(total_bytes)
     reserve = max(24 << 30, int(0.20 * tot))
-    return max(0, int(avail_bytes) - reserve)
+    return max(0, eff_avail - reserve)
 
 
 def super_tap_limit(
