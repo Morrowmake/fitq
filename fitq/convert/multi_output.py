@@ -595,6 +595,24 @@ def quantise_layer_multi(
     return nw_primary
 
 
+def _shared_mtp_stats(state: dict, st, shared_mtp: list[Path]) -> dict[str, Any]:
+    """Return MTP tensor stats matching ``shared_mtp`` from primary ``state['stats']`` (falling back to ``MTP.pt``)."""
+    if not shared_mtp:
+        return {}
+    drafting = getattr(st, "drafting", None)
+    mtp_pfx = drafting.get("prefix") if isinstance(drafting, dict) else None
+    if mtp_pfx:
+        mtp_stats = {k: v for k, v in (state.get("stats") or {}).items() if k.startswith(mtp_pfx)}
+        if mtp_stats:
+            return mtp_stats
+    mtp_path = shared_mtp[0]
+    if mtp_path.is_file():
+        saved = torch.load(mtp_path, map_location="cpu", weights_only=False)
+        if isinstance(saved, dict):
+            return dict(saved.get("stats") or {})
+    return {}
+
+
 def assemble_all_outputs(
     *,
     plan: MultiOutputPlan,
@@ -694,12 +712,18 @@ def assemble_all_outputs(
                 raise RuntimeError(f"{out}: previously completed primary output has 0 tensors")
         log(f"multi-output: primary {folder} already assembled on resume (skipping)")
 
+    shared_mtp_stats: dict[str, Any] | None = None
     for sec in plan.outputs:
         out_idx = sec.index + 1
         if out_idx not in done_set:
+            if shared_mtp_stats is None:
+                shared_mtp_stats = _shared_mtp_stats(state, st, shared_mtp)
+            sec_stats = dict(state["also"][sec.index]["stats"])
+            if shared_mtp_stats:
+                sec_stats.update(shared_mtp_stats)
             sec_state = {
                 "inputs": sec.sig_inputs,
-                "stats": state["also"][sec.index]["stats"],
+                "stats": sec_stats,
                 "hout": state["hout"],
                 "phase": state.get("phase"),
             }
@@ -730,6 +754,15 @@ def assemble_all_outputs(
     if on_done is not None:
         on_done()
 
+    run_write_procs = a.write_procs
+    run_write_threads = a.write_threads
+    if run_write_procs is None:
+        for sec in plan.outputs:
+            if sec.args.write_procs is not None:
+                run_write_procs = sec.args.write_procs
+                run_write_threads = sec.args.write_threads
+                break
+
     from fitq.convert.runtime.preflight import collect_toolchain_metadata
     atomic_write_json(
         work / "run.json",
@@ -740,8 +773,8 @@ def assemble_all_outputs(
             toolchain=collect_toolchain_metadata(),
             gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None,
             seconds_this_job=time.time() - t0,
-            write_procs=a.write_procs,
-            write_threads=a.write_threads if a.write_procs > 1 else None,
+            write_procs=run_write_procs,
+            write_threads=run_write_threads if (run_write_procs is not None and run_write_procs > 1) else None,
             paths=dict(
                 model=a.model, text=a.text, coverage=a.coverage,
                 hout=a.hout or (str(work / "hout") if hsrc is not None else None),
