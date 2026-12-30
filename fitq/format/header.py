@@ -266,6 +266,7 @@ def _dtypes() -> dict:
         }
         _DTYPE_NAMES_CACHE = {v: k for k, v in _DTYPES_CACHE.items()}
         _DTYPES_CACHE["F8_E8M0"] = getattr(torch, "float8_e8m0fnu", torch.uint8)   # its bytes on torch < 2.7
+        _DTYPE_NAMES_CACHE.setdefault(_DTYPES_CACHE["F8_E8M0"], "F8_E8M0")          # torch.uint8 stays "U8"
     return _DTYPES_CACHE
 
 

@@ -584,3 +584,25 @@ def test_row_cache_of_a_block_scaled_table_uses_its_logical_width(tmp_path, fmt)
         cache.clear()
         assert cache.preload(name, np.arange(rows)) == 6            # as many decoded rows as fit
         assert tuple(cache.fetch(name, np.array([], dtype=np.int64)).shape) == tuple(f.table_rows(name, []).shape) == (0, k)
+
+
+# ------------------------------------------------------------------------------------------------- readers and verify
+def test_a_scale_that_was_read_can_be_written_again(tmp_path, monkeypatch):
+    from fitq.format import header
+
+    names = [c[6] for c in CASES if c[7] == "F8_E8M0"]
+    w = Writer(tmp_path / "out", tmp_path / "spool", names=NAMES)
+    with fitq_read(VECTOR) as f:
+        for n in names:
+            rec = ExactTensor(n, f.exact_tensor(n), "mtp")
+            native = rec.tensor.dtype is not torch.uint8     # torch < 2.7 has no dtype for it
+            assert header.record_fields(rec)[1]["dtype"] == ("F8_E8M0" if native else "U8")
+            w.add(rec)
+        w.close({"snapshot": "2.0", "names": NAMES.as_dict(), "partial": None})
+        with fitq_read(tmp_path / "out") as g:
+            assert names and all(g._raw(n, "data").tobytes() == f._raw(n, "data").tobytes() for n in names)
+
+    monkeypatch.delattr(torch, "float8_e8m0fnu", raising=False)
+    monkeypatch.setattr(header, "_DTYPES_CACHE", None)
+    monkeypatch.setattr(header, "_DTYPE_NAMES_CACHE", None)
+    assert header._dtypes()["F8_E8M0"] is torch.uint8 and header._dtype_names()[torch.uint8] == "U8"
