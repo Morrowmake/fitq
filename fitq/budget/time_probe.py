@@ -1224,6 +1224,8 @@ def _build_canonical_quantize_ns(
         argv += ["--table", "int8" if eff_table == "int8row" else str(eff_table)]
     if opts.get("drafter"):
         argv += ["--drafter", str(opts["drafter"])]
+    if opts.get("drafter_experts"):
+        argv += ["--drafter-experts", str(opts["drafter_experts"])]
     if opts.get("vision"):
         argv += ["--vision", str(opts["vision"])]
     if opts.get("embedding"):

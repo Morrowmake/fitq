@@ -954,7 +954,8 @@ def generate(
     model_dir: Path, *, bpw: float | None = None, target_gb: float | None = None,
     uniform_bits: int | float | None = None,
     vision: str = rules.VISION_DEFAULT,
-    mtp: str = rules.DRAFTER_DEFAULT, embedding: str = rules.EMBEDDING_DEFAULT, table: str | None = None,
+    mtp: str = rules.DRAFTER_DEFAULT, drafter_experts: str | None = None,
+    embedding: str = rules.EMBEDDING_DEFAULT, table: str | None = None,
     require_table: bool = False,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
     model_settings: str | None = None, per_expert: bool | None = None,
@@ -1023,8 +1024,9 @@ def generate(
             "use --bpw/--size with --role-widths or pin all roles with --role-widths alone"
         )
     from fitq.budget.inspect_model import (
-        format_missing_table_error, normalize_drafter_mode, normalize_embedding_mode,
-        normalize_table_mode, normalize_vision_mode,
+        drafter_bytes_for_modes, format_missing_table_error, normalize_drafter_mode,
+        normalize_embedding_mode, normalize_table_mode, normalize_vision_mode,
+        validate_drafter_experts_for_model, validate_drafter_experts_mode,
     )
     vision = normalize_vision_mode(vision)
     mtp = normalize_drafter_mode(mtp)
@@ -1036,6 +1038,7 @@ def generate(
                              ("--alloc", alloc, VALID_ALLOC)):
         if val not in valid:
             raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")
+    drafter_experts = validate_drafter_experts_mode(drafter_experts, mtp, error_cls=AutoMapError)
     if table_norm is not None and table_norm not in valid_table_modes(fmt):
         raise AutoMapError(f"--table {table!r}: expected exact | int8 | fq2..fq6")
 
@@ -1055,6 +1058,7 @@ def generate(
             raise AutoMapError(str(e)) from None
 
     info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
+    validate_drafter_experts_for_model(info, drafter_experts, error_cls=AutoMapError)
     if info.get("has_table") and table_norm is None:
         if require_table:
             raise AutoMapError(format_missing_table_error(info))
@@ -1228,7 +1232,7 @@ def generate(
     vis_disk_bytes: float = info["vision_bytes_by_mode"][vision]
     vis_vram_map = info.get("vision_vram_bytes_by_mode") or info["vision_bytes_by_mode"]
     vis_vram_bytes: float = 0.0 if vision == "omit" else vis_vram_map[vision]
-    mtp_bytes: float = info["mtp_bytes_by_mode"][mtp]
+    mtp_bytes: float = drafter_bytes_for_modes(info, mtp, drafter_experts)
 
     # Account for --protect auto tiny-tensor exact-BF16 promotions against the GPU-resident model size
     # (excludes CPU-only host tables, matching fitq.convert.protect.plan).
@@ -1738,6 +1742,7 @@ def generate(
         "replicated_text_vram_gib": round(replicated_text_bytes / float(mem.GIB), 4),
         "vision_mode": vision, "vision_disk_gb": round(vis_disk_bytes / float(mem.GB), 4),
         "has_vision": info["has_vision"], "mtp_mode": mtp, "drafter_mode": mtp,
+        **({"mtp_experts_mode": drafter_experts, "drafter_experts_mode": drafter_experts} if drafter_experts is not None else {}),
         "mtp_disk_gb": round(mtp_bytes / float(mem.GB), 4), "has_mtp": info["has_mtp"],
         "embedding_mode": embedding, "embedding_disk_gb": round(emb_selected_bytes / float(mem.GB), 4),
         "host_table_gb": round(host_table_bytes / float(mem.GB), 4),

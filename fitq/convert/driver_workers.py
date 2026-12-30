@@ -1444,11 +1444,12 @@ class WorkerCoordinator:
         log: Callable[[str], None], worker_active: Callable[[], None], shared_store_cls: Callable,
         dense_part_fn: Callable, cap_coord: CaptureShardCoordinator,
         lead_gate_fn: Callable[[], bool] | None = None,
+        mtp_experts_choice=None,
     ):
         self.a, self.arch, self.st, self.ctx, self.hsrc = a, arch, st, ctx, hsrc
         self.dev, self.work, self.tdir, self.capd = dev, work, tdir, capd
         self.sig, self.todo, self.last_app, self.ends_too = sig, todo, last_app, ends_too
-        self.mtp_choice, self.head_choice, self.clock = mtp_choice, head_choice, clock
+        self.mtp_choice, self.mtp_experts_choice, self.head_choice, self.clock = mtp_choice, mtp_experts_choice, head_choice, clock
         self.t0, self.log, self.worker_active = t0, log, worker_active
         self.shared_store_cls, self.dense_part_fn = shared_store_cls, dense_part_fn
         self.cap_coord, self.lead_gate_fn = cap_coord, lead_gate_fn
@@ -1728,7 +1729,10 @@ class WorkerCoordinator:
                     _ml, _kp = self.arch.mtp_records
                     _no_mtp_h = bool(self.hsrc is not None and self.hsrc.fisher_hout_no_mtp())
                     pfx_t = self.st.drafting["prefix"] + _kp
-                    ctx_t = _mtp_ctx(self.ctx, self.mtp_choice, self.a, force_onesided=_no_mtp_h)
+                    ctx_t = _mtp_ctx(
+                        self.ctx, self.mtp_choice, self.a, force_onesided=_no_mtp_h,
+                        mtp_experts_choice=getattr(self, "mtp_experts_choice", None),
+                    )
                 tp_w = plan_expert_tap_chunks(E, self.a.tap_chunk, self.a.expert_chunk, ctx_t, pfx_t, self.st.experts_module)
                 taps = [f"t{c0:04d}" for c0, _, _ in tp_w]
                 keys_of = {f"t{c0:04d}": ks for c0, _, ks in tp_w}
@@ -1782,7 +1786,10 @@ class WorkerCoordinator:
                             del hm_w
                             args = (
                                 ml, self.st.drafting["prefix"] + kp, "MTP", kp,
-                                _mtp_ctx(self.ctx, self.mtp_choice, self.a, force_onesided=_no_mtp_h),
+                                _mtp_ctx(
+                                    self.ctx, self.mtp_choice, self.a, force_onesided=_no_mtp_h,
+                                    mtp_experts_choice=getattr(self, "mtp_experts_choice", None),
+                                ),
                             )
                     except InputError:
                         if (self.work / "layers" / f"{name}.pt").exists():

@@ -25,7 +25,9 @@ VALID_VISION = ("fq6", "fq5", "fq4", "int8", "exact", "omit")
 VALID_DRAFTER = ("fq6", "fq5", "fq4", "int8", "exact", "omit")
 _VISION_PACKED_CODES_20: tuple[str, ...] = ("fq4", "fq5", "fq6")
 _DRAFTER_PACKED_CODES_20: tuple[str, ...] = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
+_DRAFTER_EXPERTS_PACKED_CODES_20: tuple[str, ...] = tuple(CODES_20)
 VALID_MTP = ("keep", "omit", *_DRAFTER_PACKED_CODES_20, "int8", "plain8", "exact", "asshipped", "packed4")
+VALID_DRAFTER_EXPERTS = (*_DRAFTER_EXPERTS_PACKED_CODES_20, "int8", "plain8", "packed4")
 _PACKED_TABLE_CODES_20: tuple[str, ...] = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
 VALID_EMBEDDING_20: tuple[str, ...] = ("int8", "int8row", *_PACKED_TABLE_CODES_20, "exact")
 VALID_TABLE_20: tuple[str, ...] = ("int8", "int8row", *_PACKED_TABLE_CODES_20, "exact")
@@ -78,6 +80,60 @@ def normalize_drafter_mode(raw: str | None) -> str:
     if v == "plain8":
         return "int8"
     return v
+
+
+def normalize_drafter_experts_mode(raw: str | None) -> str | None:
+    """Normalize ``--drafter-experts`` / ``--mtp-experts`` (``None`` = inherit ``--drafter``, ``plain8`` -> ``int8``, ``packed4`` -> ``fq4``)."""
+    if raw is None:
+        return None
+    v = str(raw).strip().lower()
+    if v == "packed4":
+        return "fq4"
+    if v == "plain8":
+        return "int8"
+    return v
+
+
+def validate_drafter_experts_mode(raw: str | None, drafter_mode: str, *, error_cls=ValueError) -> str | None:
+    """Validate ``--drafter-experts`` against ``--drafter`` mode and FITQ 2.0 codes; returns normalized value or ``None``."""
+    norm = normalize_drafter_experts_mode(raw)
+    if norm is None:
+        return None
+    if drafter_mode in ("omit", "exact", "asshipped"):
+        raise error_cls(
+            f"--drafter-experts cannot be combined with --drafter {drafter_mode!r} "
+            "(requires a quantized --drafter mode)"
+        )
+    if norm == "int8":
+        return "int8"
+    code, sep, eff = norm.partition(":")
+    if code not in CODES_20:
+        raise error_cls(
+            f"--drafter-experts {raw!r} is not supported in FITQ 2.0; expected fq0p5..fq6[:EFFORT] | int8"
+        )
+    if sep:
+        from fitq.format.codes import effort_ok, efforts_of
+        if not eff or not effort_ok(code, eff, snapshot="2.0"):
+            raise error_cls(
+                f"--drafter-experts {raw!r}: effort {eff!r} not valid for {code} ({efforts_of(code, snapshot='2.0')})"
+            )
+    return norm
+
+
+def validate_drafter_experts_for_model(info: dict, drafter_experts: str | None, *, error_cls=ValueError) -> None:
+    """Fail closed when ``--drafter-experts`` is given for a model with no quantized ``mtp_experts`` tensors."""
+    if drafter_experts is not None and not info.get("has_mtp_experts"):
+        raise error_cls("--drafter-experts requires a model with quantized MTP routed experts (mtp_experts)")
+
+
+def drafter_bytes_for_modes(info: dict, mtp: str, drafter_experts: str | None = None) -> float:
+    """Return planned MTP/drafter bytes for ``--drafter`` + optional ``--drafter-experts`` override."""
+    if drafter_experts is None:
+        return float(info["mtp_bytes_by_mode"][mtp])
+    if mtp == "omit":
+        return 0.0
+    exp_key = drafter_experts.partition(":")[0]
+    return float(info["mtp_core_bytes_by_mode"][mtp]) + float(info["mtp_experts_bytes_by_mode"][exp_key])
 
 
 def format_missing_table_error(info: dict) -> str:
@@ -269,6 +325,8 @@ def _fallback_classify(name: str) -> tuple[str, str]:
     if mem.is_vision_name(name):
         return "vision", "exact"
     if lo.startswith(("mtp.", "language_model.mtp.")):
+        if ".experts." in lo and not any(s in lo for s in ("_scale", ".scales", "scale_inv", "_amax")):
+            return "mtp", "packed"
         return "mtp", "packed" if name.endswith(".weight") else "exact"
     if ".ple_embedding.ngram_embedding." in lo:
         return "table", rules.TABLE_DEFAULT
@@ -535,11 +593,15 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     vision_vram_bytes_int8 = 0.0
     vision_bytes_packed: dict[str, float] = {c: 0.0 for c in _VISION_PACKED_CODES_20}
     vision_vram_bytes_packed: dict[str, float] = {c: 0.0 for c in _VISION_PACKED_CODES_20}
-    mtp_bytes_exact = 0.0
-    mtp_bytes_int8 = 0.0
-    mtp_bytes_packed: dict[str, float] = {c: 0.0 for c in _DRAFTER_PACKED_CODES_20}
+    mtp_core_bytes_exact = 0.0
+    mtp_core_bytes_int8 = 0.0
+    mtp_core_bytes_packed: dict[str, float] = {c: 0.0 for c in _DRAFTER_PACKED_CODES_20}
+    mtp_exp_bytes_exact = 0.0
+    mtp_exp_bytes_int8 = 0.0
+    mtp_exp_bytes_packed: dict[str, float] = {c: 0.0 for c in _DRAFTER_EXPERTS_PACKED_CODES_20}
     has_vision = False
     has_mtp = False
+    has_mtp_experts = False
     has_table = False
     role_params: Counter[str] = Counter()
     layer_params: Counter[int] = Counter()
@@ -579,10 +641,10 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                     m_sc_role = _map_settings_role(sc_role)
                     if m_sc_role == "mtp" and sc_kind != "packed":
                         has_mtp = True
-                        mtp_bytes_exact += sidecar_b
-                        mtp_bytes_int8 += sidecar_b
+                        mtp_core_bytes_exact += sidecar_b
+                        mtp_core_bytes_int8 += sidecar_b
                         for c_m in _DRAFTER_PACKED_CODES_20:
-                            mtp_bytes_packed[c_m] += sidecar_b
+                            mtp_core_bytes_packed[c_m] += sidecar_b
                     elif m_sc_role == "vision" and sc_kind == "exact":
                         has_vision = True
                         vision_bytes_exact += sidecar_b
@@ -693,22 +755,39 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             elif role == "mtp":
                 has_mtp = True
                 b_m_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
-                mtp_bytes_exact += b_m_ex
-                if st_kind == "packed":
-                    mtp_bytes_int8 += float(
+                is_mtp_exp = (st_role == "mtp_experts" and st_kind == "packed") or (
+                    st_role is None and st_kind == "packed" and ".experts." in name.lower()
+                )
+                if is_mtp_exp:
+                    has_mtp_experts = True
+                    mtp_exp_bytes_exact += b_m_ex
+                    mtp_exp_bytes_int8 += float(
                         mem.tensor_storage_bytes(shape, "plain8", scale_bytes_per_row=scale_bpr, include_out_signs=True)
                     )
-                    for c_m in _DRAFTER_PACKED_CODES_20:
-                        mtp_bytes_packed[c_m] += float(
+                    for c_m in _DRAFTER_EXPERTS_PACKED_CODES_20:
+                        mtp_exp_bytes_packed[c_m] += float(
                             mem.tensor_storage_bytes(
                                 shape, "packed", bits=float(CODES_20[c_m]["bits"]),
                                 scale_bytes_per_row=scale_bpr, include_out_signs=True,
                             )
                         )
                 else:
-                    mtp_bytes_int8 += b_m_ex
-                    for c_m in _DRAFTER_PACKED_CODES_20:
-                        mtp_bytes_packed[c_m] += b_m_ex
+                    mtp_core_bytes_exact += b_m_ex
+                    if st_kind == "packed":
+                        mtp_core_bytes_int8 += float(
+                            mem.tensor_storage_bytes(shape, "plain8", scale_bytes_per_row=scale_bpr, include_out_signs=True)
+                        )
+                        for c_m in _DRAFTER_PACKED_CODES_20:
+                            mtp_core_bytes_packed[c_m] += float(
+                                mem.tensor_storage_bytes(
+                                    shape, "packed", bits=float(CODES_20[c_m]["bits"]),
+                                    scale_bytes_per_row=scale_bpr, include_out_signs=True,
+                                )
+                            )
+                    else:
+                        mtp_core_bytes_int8 += b_m_ex
+                        for c_m in _DRAFTER_PACKED_CODES_20:
+                            mtp_core_bytes_packed[c_m] += b_m_ex
             elif role == "table":
                 # Host-side lookup table (PLE/Engram): 0 GPU VRAM; user selects via --table
                 has_table = True
@@ -1037,7 +1116,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "table_source_dtypes": sorted(table_source_dtypes),
         "table_bytes_by_mode": {"int8": table_bytes_int8, "int8row": table_bytes_int8, **table_bytes_packed_20, "exact": table_bytes_exact},
         "has_table": has_table, "table_mode": rules.TABLE_DEFAULT if has_table else None,
-        "has_vision": has_vision, "has_mtp": has_mtp,
+        "has_vision": has_vision, "has_mtp": has_mtp, "has_mtp_experts": has_mtp_experts,
         "vision_bytes_by_mode": {
             "omit": 0.0, **vision_bytes_packed, "int8": vision_bytes_int8, "int8row": vision_bytes_int8row,
             "plain8": vision_bytes_int8, "exact": vision_bytes_exact,
@@ -1046,10 +1125,22 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             "omit": 0.0, **vision_vram_bytes_packed, "int8": vision_vram_bytes_int8, "int8row": vision_vram_bytes_int8,
             "plain8": vision_vram_bytes_int8, "exact": vision_bytes_exact,
         },
+        "mtp_core_bytes_by_mode": {
+            "omit": 0.0, "keep": mtp_core_bytes_packed[rules.DRAFTER_DEFAULT],
+            **mtp_core_bytes_packed, "int8": mtp_core_bytes_int8, "plain8": mtp_core_bytes_int8,
+            "exact": mtp_core_bytes_exact, "asshipped": mtp_core_bytes_exact, "packed4": mtp_core_bytes_packed["fq4"],
+        },
+        "mtp_experts_bytes_by_mode": {
+            "omit": 0.0, "keep": mtp_exp_bytes_packed[rules.DRAFTER_DEFAULT],
+            **mtp_exp_bytes_packed, "int8": mtp_exp_bytes_int8, "plain8": mtp_exp_bytes_int8,
+            "exact": mtp_exp_bytes_exact, "asshipped": mtp_exp_bytes_exact, "packed4": mtp_exp_bytes_packed["fq4"],
+        },
         "mtp_bytes_by_mode": {
-            "omit": 0.0, "keep": mtp_bytes_packed[rules.DRAFTER_DEFAULT],
-            **mtp_bytes_packed, "int8": mtp_bytes_int8, "plain8": mtp_bytes_int8,
-            "exact": mtp_bytes_exact, "asshipped": mtp_bytes_exact, "packed4": mtp_bytes_packed["fq4"],
+            "omit": 0.0, "keep": mtp_core_bytes_packed[rules.DRAFTER_DEFAULT] + mtp_exp_bytes_packed[rules.DRAFTER_DEFAULT],
+            **{c: mtp_core_bytes_packed[c] + mtp_exp_bytes_packed[c] for c in _DRAFTER_PACKED_CODES_20},
+            "int8": mtp_core_bytes_int8 + mtp_exp_bytes_int8, "plain8": mtp_core_bytes_int8 + mtp_exp_bytes_int8,
+            "exact": mtp_core_bytes_exact + mtp_exp_bytes_exact, "asshipped": mtp_core_bytes_exact + mtp_exp_bytes_exact,
+            "packed4": mtp_core_bytes_packed["fq4"] + mtp_exp_bytes_packed["fq4"],
         },
         "fixed_bytes": fixed_text_vram_bytes + host_table_bytes + vision_bytes_packed[rules.VISION_DEFAULT],
         "pinned_non16_exact": pinned_non16_exact, "pinned_non16_info": pinned_non16_info,

@@ -458,7 +458,7 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | `-y` / `--yes` | off | Skip interactive confirmation prompt on `> 1 hr` runs (auto-skipped on non-TTY) |
 | `--role-widths` | *(none)* | Restrict or pin widths per role (e.g. `--role-widths core=6,experts=4` or `core=6,mlp=4`; auto-skips sensitivity when all roles pinned) |
 | `--single-node` | off | Opt-in uncapped wide input Hadamard blocks **strictly for 1-GPU non-TP serving** (default caps cut inputs at `128` for universal multi-node TP) |
-| `--vision` / `--drafter` (`--mtp`) | `fq6` / `fq6` | VLM vision (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`) and built-in MTP drafter (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`) |
+| `--vision` / `--drafter` (`--mtp`) / `--drafter-experts` (`--mtp-experts`) | `fq6` / `fq6` / *(follow `--drafter`)* | VLM vision (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`), built-in MTP drafter (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`), and optional independent bitrate for MTP routed experts (`fq0p5..fq6[:EFFORT]` \| `int8`) |
 | `--table` / `--embedding` / `--head` | *(required on table models)* / `int8row` / `auto` | Host lookup tables (`exact` \| `int8` \| `fq2..fq6`, explicitly required when model has PLE/Engram tables), token embeddings (`int8row` \| `fq2..fq6` \| `exact`), and `lm_head` (`plain8` \| `fq6` \| `exact`) |
 | `--work` / `--keep-work` / `--low-disk-noresume` / `--max-ram` | `<out>.work` / off / off / auto | Scratch path, work retention, reduced disk use with limited crash recovery during final assembly, and optional host RAM cap (`64G`) |
 | `--dry-run` | off | Validate inputs and print stage plan JSON without running |

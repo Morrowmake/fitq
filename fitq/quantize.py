@@ -270,8 +270,8 @@ def plan_signature(plan: dict) -> str:
         **({"personalize_sha256": plan.get("personalize_sha256")} if plan.get("personalize_sha256") else {}),
         **({"calib_sources_sha256": plan.get("calib_sources_sha256")} if plan.get("calib_sources_sha256") else {}),
         "vision": plan.get("vision"),
-        "mtp": plan.get("mtp"),
-        **({"mtp_code": plan.get("mtp_code")} if plan.get("mtp_code") is not None else {}),
+        "mtp": plan.get("mtp"), **({"mtp_code": plan.get("mtp_code")} if plan.get("mtp_code") is not None else {}),
+        **({"mtp_experts": plan.get("mtp_experts")} if plan.get("mtp_experts") is not None else {}),
         **({"head": plan.get("head")} if plan.get("head") is not None else {}),
         **({"seed": int(plan["seed"])} if plan.get("seed", 0) != 0 else {}),
         **({"embedding": plan.get("embedding")} if plan.get("embedding", "int8row") != "int8row" else {}),
@@ -310,7 +310,7 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
             if isinstance(prev_fields, dict):
                 cur_fields = {
                     k: plan.get(k) for k in (
-                        "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp",
+                        "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp", "mtp_experts",
                         "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
                         "trust_remote_code", "calib_sources_sha256",
                     )
@@ -329,7 +329,7 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
         "signature": sig,
         "signature_fields": {
             k: plan.get(k) for k in (
-                "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp",
+                "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp", "mtp_experts",
                 "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
                 "trust_remote_code", "calib_sources_sha256",
             )
@@ -778,7 +778,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         from fitq.budget.inspect_model import format_missing_table_error
         raise QuantizeError(format_missing_table_error(info))
 
-    from fitq.budget.inspect_model import unencodable_unaligned_weights
+    from fitq.budget.inspect_model import unencodable_unaligned_weights, validate_drafter_experts_for_model
+    validate_drafter_experts_for_model(info, opts.get("drafter_experts"), error_cls=QuantizeError)
     mapped_exact: set[str] = set()
     if a.width_map is not None:
         from fitq.convert.widthmap import load as _load_width_map
@@ -1187,6 +1188,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--device", stage_device, "--threads", str(a.threads), "--calib-bs", str(eff_calib_bs),
         "--rounding", rounding_mode, "--protect", "auto", "--head", head_width,
         "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", driver_drafter_val,
+        *(["--mtp-experts", _DRAFTER_TO_DRIVER.get(opts["drafter_experts"], opts["drafter_experts"])] if opts.get("drafter_experts") is not None else []),
         "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
     if seed_explicit:
@@ -1375,7 +1377,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         **({"expert_safe_floor": True} if (is_moe and opts.get("expert_safe_floor")) else {}),
         **({"personalize_sha256": personalize_sha256} if personalize_sha256 else {}),
         "vision": opts["vision"], "mtp": opts["mtp"],
-        **({"mtp_code": mtp_code_val} if mtp_code_val is not None else {}),
+        **({"mtp_code": mtp_code_val} if mtp_code_val is not None else {}), **({"mtp_experts": opts["drafter_experts"]} if opts.get("drafter_experts") is not None else {}),
         **({"head": head_override} if head_override is not None else {}),
         **({"seed": seed_val} if seed_explicit else {}),
         "embedding": opts["embedding"], "table": opts["table"],

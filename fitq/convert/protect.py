@@ -222,7 +222,7 @@ def check_recon_guard(code_or_label, wmse: float) -> tuple[bool, float]:
 
 
 def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choice="exact",
-         embedding_choice="int8row", log=None) -> Protect | None:
+         embedding_choice="int8row", log=None, *, mtp_experts_choice=None) -> Protect | None:
     """the rule for --protect auto|on|off (off: decisions are only logged), from the checkpoint's shapes, the role
     table and the model family's constants (settings `protect`), falling back to universal FITQ 1.0 defaults
     (share_min=0.99, floor_bits=4, tensor_frac=1e-4, role_frac=1e-3) whenever settings `protect` is None so
@@ -295,8 +295,9 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
         elif role in ("mtp", "mtp_experts", "mtp_fc"):
             if getattr(a, "mtp", None) == "omit":
                 continue
-            if kind == "packed" and mtp_choice is not None:
-                est_b = numel * bits_of(mtp_choice) / 8
+            mc = mtp_experts_choice if (role == "mtp_experts" and mtp_experts_choice is not None) else mtp_choice
+            if kind == "packed" and mc is not None:
+                est_b = numel * bits_of(mc) / 8
             else:
                 est_b = nb
             total += est_b

@@ -160,10 +160,11 @@ from fitq.convert.assembly import (
 )
 from fitq.convert.cli_args import (
     CHUNKING, CODE_OPTS, DEFAULTS, END_NAMED, FIXED, KIND_DEFAULTS, MAX_BATCH_TOKENS, MOE_KEEP_10,
-    REFERENCE_OPTS, _bits_arg, _mtp_ctx, _positive_int_arg, apply_model_recipe, banner, code_set_of,
-    effective_hout_experts, effective_moe_experts, effective_moe_keep, ends_choice, ends_value,
-    exact_stored, fp32_ieee, hout_expect, kind_defaults, layer_set, model_defaults, parser, recipe_of,
-    resolve_auto_calib_bs, resolve_long_bs, role_checks, role_choices, role_code_table, vision_record,
+    REFERENCE_OPTS, _bits_arg, _mtp_ctx, _positive_int_arg, apply_model_recipe, banner,
+    check_mtp_experts_present, code_set_of, effective_hout_experts, effective_moe_experts,
+    effective_moe_keep, ends_choice, ends_value, exact_stored, fp32_ieee, hout_expect, kind_defaults,
+    layer_set, model_defaults, parser, recipe_of, resolve_auto_calib_bs, resolve_long_bs,
+    resolve_mtp_choices, role_checks, role_choices, role_code_table, vision_record,
 )
 from fitq.convert.runtime.workers import (
     PLACEMENT, RECORDING, WORKER_EXIT_PHASES, WORKERS_DIR, LayerStatus, RunPhase, RunRole, Stream,
@@ -301,12 +302,7 @@ def main(argv=None):
         a.table = "int8row"
     if a.embedding == "int8":
         a.embedding = "int8row"
-    mtp_choice = ends_choice("mtp", a.mtp, a.kernel, starts=getattr(a, "starts", 1))
-    if a.mtp_code:   # explicit MTP code override when --mtp packed4 / keep
-        if a.mtp != "packed4":
-            raise SystemExit("--mtp-code: only with --mtp packed4")
-        mtp_choice = ends_choice("mtp", a.mtp_code, a.kernel, starts=getattr(a, "starts", 1))
-    mtp_choice = None if mtp_choice in ("exact", "asshipped", "omit") else mtp_choice   # CodeChoice or "plain8"
+    mtp_choice, mtp_experts_choice = resolve_mtp_choices(a)
     head_choice = ends_choice("head", a.head, a.kernel, starts=getattr(a, "starts", 1))
     head_choice = None if head_choice == "plain8" else head_choice
     a.table_choice = ends_choice("table", a.table, a.kernel, starts=getattr(a, "starts", 1))
@@ -325,6 +321,7 @@ def main(argv=None):
         tap_chunk=a.tap_chunk,
     )
     arch.offload_log = log
+    check_mtp_experts_present(arch, st, mtp_experts_choice)
     if a.read_threads < 0:
         raise SystemExit(f"--read-threads {a.read_threads}: 0 (one thread) or more")
     if a.read_threads:
@@ -350,7 +347,7 @@ def main(argv=None):
                              f"not built for: {', '.join(bad)}")
     from fitq.convert.protect import plan as protect_plan
     prot = protect_plan(a, arch, choice, role_choice, mtp_choice, head_choice, a.table_choice, a.embedding_choice,
-                        log=log)
+                        log=log, mtp_experts_choice=mtp_experts_choice)
     if prot is None:
         log(f"protect off: the model settings {st.name} have no protect constants (no would-protect log)")
     else:
@@ -393,7 +390,9 @@ def main(argv=None):
             )
     from fitq.convert.widthmap import lowbit_weights
     nlow = lowbit_weights(arch.ck, choice, role_choice, width_choice,
-                          ends={"mtp": mtp_choice, "mtp_experts": mtp_choice, "mtp_fc": mtp_choice, "head": head_choice,
+                          ends={"mtp": mtp_choice,
+                                "mtp_experts": (mtp_experts_choice if mtp_experts_choice is not None else mtp_choice),
+                                "mtp_fc": mtp_choice, "head": head_choice,
                                 "table": a.table_choice, "embedding": a.embedding_choice})
     if nlow:
         log(f"< 3-bit weights in this run: {nlow / 1e9:.3f}e9")
@@ -493,6 +492,8 @@ def main(argv=None):
                       package={"version": fitq_version, "sha256": package_digest()},
                       precision=precision,
                       mtp_code=(mtp_choice.describe() if isinstance(mtp_choice, CodeChoice) else (mtp_choice if mtp_choice == "plain8" else None)),
+                      **({"mtp_experts_code": mtp_experts_choice.describe() if isinstance(mtp_experts_choice, CodeChoice) else mtp_experts_choice}
+                         if mtp_experts_choice is not None else {}),
                       **({"role_codes": {r: c if isinstance(c, str) else c.describe()
                                          for r, c in sorted(role_choice.items())}}
                          if role_choice else {}),   # --role-code only: default runs keep their signature
@@ -532,7 +533,8 @@ def main(argv=None):
             man["inputs"], sort_keys=True).encode()).hexdigest(), converter=man["converter"])
     multi_plan = _mo.resolve_multi_output_plan(
         also_specs, a=a, arch=arch, st=st, work=work, primary_choice=choice, primary_role_choice=role_choice,
-        primary_sig_inputs=sig_inputs, mtp_choice=mtp_choice, head_choice=head_choice, up_on=up_on, log=log)
+        primary_sig_inputs=sig_inputs, mtp_choice=mtp_choice, mtp_experts_choice=mtp_experts_choice,
+        head_choice=head_choice, up_on=up_on, log=log)
     _layer_done = (lambda j: _mo.all_layer_files_exist(work, multi_plan, j)) if multi_plan else (lambda j: (work / "layers" / f"L{j:03d}.pt").exists())
     sig = hashlib.sha256(json.dumps(sig_inputs, sort_keys=True, default=str).encode()).hexdigest()
     role = resolve_run_role(a)
@@ -1388,9 +1390,9 @@ def main(argv=None):
     worker_coord = WorkerCoordinator(
         a=a, arch=arch, st=st, ctx=ctx, hsrc=hsrc, dev=dev, work=work, tdir=tdir, capd=capd,
         sig=sig, todo=todo, last_app=last_app, ends_too=ends_too, mtp_choice=mtp_choice,
-        head_choice=head_choice, clock=clock, t0=T0, log=log, worker_active=worker_active,
-        shared_store_cls=SharedChunkStore, dense_part_fn=dense_part, cap_coord=cap_coord,
-        lead_gate_fn=lead_gate,
+        mtp_experts_choice=mtp_experts_choice, head_choice=head_choice, clock=clock, t0=T0, log=log,
+        worker_active=worker_active, shared_store_cls=SharedChunkStore, dense_part_fn=dense_part,
+        cap_coord=cap_coord, lead_gate_fn=lead_gate,
     )
 
     if a.worker:
@@ -1902,7 +1904,7 @@ def main(argv=None):
     # hidden states, rounded by role with the MTP code whatever --bits is
     if ends_too and arch.has_mtp and mtp_choice is not None and not (work / "layers" / "MTP.pt").exists():
         set_phase(RunPhase.MTP)
-        ctx_m = _mtp_ctx(ctx, mtp_choice, a, force_onesided=_fh_no_mtp)
+        ctx_m = _mtp_ctx(ctx, mtp_choice, a, force_onesided=_fh_no_mtp, mtp_experts_choice=mtp_experts_choice)
         m = arch.build_mtp()
         exm = arch.experts(arch.mtp_layer(m))
         ml, kp = arch.mtp_records   # record layer field (-1 for 'mtp.' names) and the module prefix of its layer

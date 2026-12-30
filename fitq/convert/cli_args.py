@@ -423,6 +423,10 @@ def parser():
                         "omit = omit all mtp.* tensors (for external drafters such as DFlash2)")
     p.add_argument("--mtp-code", default=None, type=ends_value("mtp"), metavar="CODE[:EFFORT]",
                    help="--mtp packed4: explicit code for the drafting block (equivalent to --mtp CODE[:EFFORT])")
+    p.add_argument("--mtp-experts", "--drafter-experts", dest="mtp_experts", default=None,
+                   type=ends_value("mtp_experts"), metavar="CODE[:EFFORT]|plain8|int8",
+                   help="MTP / drafting block routed experts override (default: follow --mtp): "
+                        "any FITQ 2.0 CODE[:EFFORT], plain8, or int8; requires quantized --mtp")
     p.add_argument("--head", default=DEFAULTS["head"], type=ends_value("head"),
                    metavar="plain8|int8row|exact|packed4|CODE[:EFFORT]",
                    help="output layer (lm_head): plain8 (default), int8row (non-rotated per-row int8; required for "
@@ -617,10 +621,43 @@ def role_checks(a, moe: bool) -> None:
         raise SystemExit(f"--ad-cap {ad_cap}: must be >= 0 (0 = off / unlimited)")
 
 
-def _mtp_ctx(ctx, mtp_choice, a, *, force_onesided: bool = False):
-    """Shared MTP LayerCtx for both lead and expert-worker paths: applies --mtp choice, clears trunk-only
-    role/width/protect/moe_keep overrides, matches effective_moe_experts(a), and starts with fresh signs_done.
-    When ``force_onesided`` is True (fused fisher H_out without ``mtp.pt``), forces one-sided rounding for MTP."""
+def resolve_mtp_choices(a):
+    """Resolve ``(mtp_choice, mtp_experts_choice)`` from parsed driver args; fail closed on invalid combos."""
+    starts = effective_starts(a)
+    mtp_choice = ends_choice("mtp", a.mtp, a.kernel, starts=starts)
+    if a.mtp_code:   # explicit MTP code override when --mtp packed4 / keep
+        if a.mtp != "packed4":
+            raise SystemExit("--mtp-code: only with --mtp packed4")
+        mtp_choice = ends_choice("mtp", a.mtp_code, a.kernel, starts=starts)
+    mtp_choice = None if mtp_choice in ("exact", "asshipped", "omit") else mtp_choice   # CodeChoice or "plain8"
+    raw_me = getattr(a, "mtp_experts", None)
+    if raw_me is None:
+        return mtp_choice, None
+    if mtp_choice is None:
+        raise SystemExit(
+            f"--mtp-experts / --drafter-experts cannot be combined with --mtp {a.mtp!r} "
+            "(requires a quantized --mtp mode)"
+        )
+    if raw_me == "int8":
+        a.mtp_experts = "plain8"
+    return mtp_choice, ends_choice("mtp_experts", raw_me, a.kernel, starts=starts)
+
+
+def check_mtp_experts_present(arch, st, mtp_experts_choice) -> None:
+    """Fail closed when ``--mtp-experts`` / ``--drafter-experts`` is given for a model without quantized MTP experts."""
+    if mtp_experts_choice is not None and not (
+        arch.has_mtp and any(st.classify(k) == ("mtp_experts", "packed") for k in arch.ck.map)
+    ):
+        raise SystemExit(
+            "--mtp-experts / --drafter-experts requires a model with quantized MTP routed experts (mtp_experts)"
+        )
+
+
+def _mtp_ctx(ctx, mtp_choice, a, *, force_onesided: bool = False, mtp_experts_choice=None):
+    """Shared MTP LayerCtx for both lead and expert-worker paths: applies --mtp choice and optional
+    --mtp-experts override, clears trunk-only role/width/protect/moe_keep overrides, matches
+    effective_moe_experts(a), and starts with fresh signs_done. When ``force_onesided`` is True
+    (fused fisher H_out without ``mtp.pt``), forces one-sided rounding for MTP."""
     extra = (
         {"twosided": False, "dense_twosided": False, "experts_twosided": False}
         if force_onesided
@@ -630,7 +667,7 @@ def _mtp_ctx(ctx, mtp_choice, a, *, force_onesided: bool = False):
         ctx,
         choice=mtp_choice,
         expert_names=None,  # Drafting records acquire their final role only at commit.
-        role_choice={},
+        role_choice=({"experts": mtp_experts_choice} if mtp_experts_choice is not None else {}),
         width_choice={},
         protect=None,
         moe_keep=0,
@@ -707,6 +744,8 @@ def recipe_of(a, choice, st=None) -> dict:
         r["role_code"] = dev["role_code"] = role_code_table(a.role_code, st, default_effort_override=a.effort)
     if a.mtp_code:               # recorded only when given (default: the 4-bit default code, the decided recipe's keys)
         r["mtp_code"] = dev["mtp_code"] = canonical_value(a.mtp_code)
+    if getattr(a, "mtp_experts", None):   # recorded only when given (default: follows --mtp)
+        r["mtp_experts"] = dev["mtp_experts"] = canonical_value(a.mtp_experts)
     if getattr(a, "width_map", None):   # recorded only when given (budget mode)
         from fitq.convert.widthmap import read as width_read   # the resolved choices are added by main (recipe.width_map.choices)
         dev["width_map"] = dict(sha256=width_read(a)[1], allow_split=a.allow_split_groups)
@@ -781,6 +820,7 @@ def role_choices(a, choice, st=None) -> dict:
 # the storage names --mtp / --head / --table / --embedding / --vision take besides CODE[:EFFORT]
 END_NAMED = {
     "mtp": ("packed4", "asshipped", "exact", "plain8", "int8", "omit"),
+    "mtp_experts": ("packed4", "plain8", "int8"),
     "head": ("plain8", "int8", "packed4", "int8row", "exact"),
     "table": ("exact", "int8row", "int8"),
     "embedding": ("int8row", "int8", "exact"),

@@ -80,6 +80,9 @@ def add_targeting_arguments(
                        metavar="fq6|fq5|fq4|int8|exact|omit",
                        help="Vision-tower storage on VLMs: fq6 (default) | fq5 | fq4 | int8 | exact | omit")
 
+    g_adv.add_argument("--drafter-experts", "--mtp-experts", dest="drafter_experts", default=None,
+                       metavar="CODE|int8",
+                       help=H("Built-in drafter (MTP) routed-expert storage: fq0p5..fq6[:EFFORT] | int8 (default: follow --drafter)"))
     g_adv.add_argument("--bits", type=_bits_arg, default=None, metavar="BITS",
                        help=H("Uniform bit-width across all layers (e.g. 2, 2.5, 3, 3.5, 4, 5, 6)"))
     g_adv.add_argument("--max-expert-codes", dest="max_expert_codes_per_layer", type=int, default=None, metavar="{0,1,2,3}",
@@ -141,12 +144,17 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     )
 
     from fitq.budget.inspect_model import (
-        normalize_drafter_mode, normalize_embedding_mode, normalize_table_mode, normalize_vision_mode,
+        normalize_drafter_experts_mode, normalize_drafter_mode, normalize_embedding_mode,
+        normalize_table_mode, normalize_vision_mode,
     )
     raw_drafter = getattr(a, "drafter", None)
     if raw_drafter is None:
         raw_drafter = getattr(a, "mtp", automap.rules.DRAFTER_DEFAULT)
     drafter_mode = normalize_drafter_mode(raw_drafter)
+    raw_drafter_exp = getattr(a, "drafter_experts", None)
+    if raw_drafter_exp is None:
+        raw_drafter_exp = getattr(a, "mtp_experts", None)
+    drafter_experts_mode = normalize_drafter_experts_mode(raw_drafter_exp)
     vision_mode = normalize_vision_mode(getattr(a, "vision", automap.rules.VISION_DEFAULT))
     embedding_mode = normalize_embedding_mode(getattr(a, "embedding", "int8"))
     table_mode = normalize_table_mode(getattr(a, "table", None))
@@ -161,6 +169,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "vision": vision_mode,
         "drafter": drafter_mode,
         "mtp": drafter_mode,
+        **({"drafter_experts": drafter_experts_mode, "mtp_experts": drafter_experts_mode}
+           if drafter_experts_mode is not None else {}),
         "embedding": embedding_mode,
         "table": table_mode,
         "tp_safe": 1,
@@ -249,8 +259,10 @@ def format_plan_table(plan: dict) -> str:
     if s.get("has_mtp"):
         mtp_gb = float(s.get("mtp_disk_gb", 0.0))
         dft_m = s.get("drafter_mode") or s.get("mtp_mode") or "fq6"
+        dft_exp_m = s.get("drafter_experts_mode") or s.get("mtp_experts_mode")
+        dft_lbl = f"{dft_m}, experts={dft_exp_m}" if dft_exp_m else dft_m
         vis_parts.append(
-            f"{mtp_gb:.2f} GB drafter ({dft_m})"
+            f"{mtp_gb:.2f} GB drafter ({dft_lbl})"
             if dft_m != "omit" and mtp_gb > 0.0
             else "drafter omitted"
         )

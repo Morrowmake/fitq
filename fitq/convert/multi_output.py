@@ -274,6 +274,7 @@ def resolve_multi_output_plan(
     head_choice,
     up_on: bool,
     log,
+    mtp_experts_choice=None,
 ) -> MultiOutputPlan | None:
     """Validate every secondary width-map/spec against ``arch.ck`` before compute and build ``MultiOutputPlan``."""
     if not specs:
@@ -309,7 +310,7 @@ def resolve_multi_output_plan(
             sec_a._width_map = (groups, wm_sha)
             sec_prot = protect_plan(
                 sec_a, arch, sec_choice, sec_role_choice, mtp_choice, head_choice,
-                a.table_choice, a.embedding_choice, log=None,
+                a.table_choice, a.embedding_choice, log=None, mtp_experts_choice=mtp_experts_choice,
             )
             sec_rec = recipe_of(sec_a, sec_choice, st)
             sec_rec["width_map"]["choices"] = wm.record(sec_width_choice, unit_roles, st)
@@ -331,7 +332,7 @@ def resolve_multi_output_plan(
                 sec_width_choice = {u: "plain8" for u, r in unit_roles.items() if r in PACKED_ROLES}
                 sec_prot = protect_plan(
                     sec_a, arch, sec_choice, sec_role_choice, mtp_choice, head_choice,
-                    a.table_choice, a.embedding_choice, log=None,
+                    a.table_choice, a.embedding_choice, log=None, mtp_experts_choice=mtp_experts_choice,
                 )
                 sec_rec = recipe_of(sec_a, sec_choice, st)
                 sec_rec["uniform_trunk"] = "plain8"
@@ -355,7 +356,7 @@ def resolve_multi_output_plan(
                 sec_width_choice = {}
                 sec_prot = protect_plan(
                     sec_a, arch, sec_choice, sec_role_choice, mtp_choice, head_choice,
-                    a.table_choice, a.embedding_choice, log=None,
+                    a.table_choice, a.embedding_choice, log=None, mtp_experts_choice=mtp_experts_choice,
                 )
                 sec_rec = recipe_of(sec_a, sec_choice, st)
                 if sec_prot is not None and sec_prot.mode != "off":

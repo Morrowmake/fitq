@@ -365,7 +365,8 @@ def validate_targeting_opts(
         resolve_sensitivity_method(raw_smeth, error_cls=error_cls)
     from fitq.budget.inspect_model import (
         VALID_MTP, VALID_VISION, normalize_drafter_mode, normalize_embedding_mode,
-        normalize_table_mode, normalize_vision_mode, valid_embedding_modes, valid_table_modes,
+        normalize_table_mode, normalize_vision_mode, validate_drafter_experts_mode,
+        valid_embedding_modes, valid_table_modes,
     )
 
     tbl_mode = normalize_table_mode(opts.get("table"))
@@ -384,6 +385,8 @@ def validate_targeting_opts(
     dft_mode = normalize_drafter_mode(dft_raw)
     if dft_mode not in VALID_MTP:
         raise error_cls(f"--drafter {dft_raw!r} is not supported in FITQ 2.0; expected fq6 | fq5 | fq4 | int8 | exact | omit")
+    dft_exp_raw = opts.get("drafter_experts") if opts.get("drafter_experts") is not None else opts.get("mtp_experts")
+    validate_drafter_experts_mode(dft_exp_raw, dft_mode, error_cls=error_cls)
 
 
 def build_automap_kwargs(
@@ -407,6 +410,9 @@ def build_automap_kwargs(
         "model_settings": opts["model_settings"],
         "fmt": "2.0",
     }
+    eff_dft_exp = opts.get("drafter_experts") if opts.get("drafter_experts") is not None else opts.get("mtp_experts")
+    if eff_dft_exp is not None:
+        kw["drafter_experts"] = eff_dft_exp
     if uniform_bits is not None:
         kw["uniform_bits"] = uniform_bits
     if per_expert is not None:
