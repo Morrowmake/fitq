@@ -531,15 +531,26 @@ def pack_pass_result(
     return meta, arrays
 
 
-def model_identity_digests(orig_dir: Path, quant_path: Path) -> tuple[str | None, str | None]:
-    """Compute host-independent SHA-256 digests for ``orig_dir/config.json`` and ``quant_path``."""
+def model_identity_digests(orig_dir: Path, quant_path: Path) -> tuple[str, str]:
+    """Compute host-independent SHA-256 digests for ``orig_dir`` config (``config.json`` or ``params.json``) and ``quant_path``.
+
+    Fails closed with :class:`EvalError` if either digest cannot be resolved so peer verification can never match ``None == None``.
+    """
     cfg_sha: str | None = None
-    cfg_p = Path(orig_dir) / "config.json"
-    if cfg_p.is_file():
-        try:
-            cfg_sha = hashlib.sha256(cfg_p.read_bytes()).hexdigest()
-        except OSError:
-            cfg_sha = None
+    orig_p = Path(orig_dir)
+    for cfg_name in ("config.json", "params.json"):
+        cfg_p = orig_p / cfg_name
+        if cfg_p.is_file():
+            try:
+                cfg_sha = hashlib.sha256(cfg_p.read_bytes()).hexdigest()
+                break
+            except OSError:
+                cfg_sha = None
+    if cfg_sha is None:
+        raise EvalError(
+            f"Multi-host eval could not resolve original model config digest in {orig_p} "
+            "(expected readable config.json or params.json)"
+        )
     quant_sha: str | None = None
     qp = Path(quant_path)
     try:
@@ -556,6 +567,8 @@ def model_identity_digests(orig_dir: Path, quant_path: Path) -> tuple[str | None
             quant_sha = hashlib.sha256(qp.read_bytes()).hexdigest()
         except OSError:
             quant_sha = None
+    if quant_sha is None:
+        raise EvalError(f"Multi-host eval could not resolve quantized weights digest for {qp}")
     return cfg_sha, quant_sha
 
 

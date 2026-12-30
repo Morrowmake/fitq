@@ -171,3 +171,49 @@ def test_multihost_eval_timeouts_and_cli_validation(tmp_path: Path, capsys):
     rc = fq_eval.main(["--orig", str(orig), "--quant", str(quant), "--shard", "0/2"])
     assert rc == 2
     assert "--shard and --shard-dir must be provided together" in capsys.readouterr().err
+
+
+def test_model_identity_digests_params_json_fallback_and_fail_closed(tmp_path: Path):
+    """model_identity_digests falls back to params.json when config.json is absent and fails closed on missing files."""
+    import hashlib
+    from fitq.eval_shards import model_identity_digests
+
+    quant_f = tmp_path / "fitq_manifest.json"
+    quant_f.write_text(json.dumps({"meta": {"weights_sha256": "abc123"}}), encoding="utf-8")
+
+    # 1. params.json fallback (e.g. Mistral/NemoChonk checkpoints without config.json)
+    params_dir = tmp_path / "params_only"
+    params_dir.mkdir()
+    params_bytes = b'{"dim": 128, "n_layers": 2}\n'
+    (params_dir / "params.json").write_bytes(params_bytes)
+    cfg_sha, q_sha = model_identity_digests(params_dir, quant_f)
+    assert cfg_sha == hashlib.sha256(params_bytes).hexdigest()
+    assert q_sha == "abc123"
+
+    # 2. Missing both config.json and params.json must fail closed (never return None)
+    empty_orig = tmp_path / "empty_orig"
+    empty_orig.mkdir()
+    with pytest.raises(EvalError, match="config digest"):
+        model_identity_digests(empty_orig, quant_f)
+
+    # 3. Missing quant weights file must fail closed (never return None)
+    with pytest.raises(EvalError, match="quantized weights digest"):
+        model_identity_digests(params_dir, tmp_path / "missing_manifest.json")
+
+
+@pytest.mark.parametrize("stale_name", ["plan_meta.json", "plan_tensors.pt", "shard_0_of_2.npz"])
+def test_multihost_eval_lead_refuses_stale_shard_dir(tmp_path: Path, stale_name: str):
+    """Shard 0 refuses a --shard-dir containing prior plan or shard files so peers cannot grab stale plans."""
+    orig, quant = _make_tiny_qwen3_pair(tmp_path)
+    suites_map = _make_three_diverse_suites(tmp_path)
+    tok = _ByteChatTok()
+    stale_dir = tmp_path / f"stale_{stale_name}"
+    stale_dir.mkdir()
+    (stale_dir / stale_name).write_bytes(b"stale")
+    with pytest.raises(EvalError, match="stale shard/plan"):
+        evaluate_suites_multihost(
+            orig, quant, {"s0": str(next(iter(suites_map.values())))},
+            shard_spec="0/2", shard_dir=stale_dir,
+            seq_len=64, no_long=True, batch_size=1, activation="a8",
+            device="cpu", dtype="bf16", tokenizer=tok, quiet=True, ref_cache="off",
+        )

@@ -1029,7 +1029,7 @@ def run_multisuite_shard_worker(
     k, m = parse_shard_spec(shard_spec)
     plan_meta, plan_tensors = _load_multisuite_shard_plan(shard_plan)
     is_multi_host = bool(plan_meta.get("multi_host", False))
-    orig_cfg_sha, quant_w_sha = model_identity_digests(orig_dir, quant_path)
+    orig_cfg_sha, quant_w_sha = model_identity_digests(orig_dir, quant_path) if is_multi_host else (None, None)
 
     if int(plan_meta.get("num_shards", -1)) != m:
         raise EvalError(f"Shard worker num_shards mismatch: --_shard {shard_spec!r} vs plan num_shards={plan_meta.get('num_shards')}")
@@ -1684,6 +1684,16 @@ def evaluate_suites_multihost(
     plan_meta: dict[str, Any] = {}
 
     if k == 0:
+        stale = [
+            p.name for p in sorted(sdir.iterdir())
+            if p.name in ("plan_meta.json", "plan_tensors.pt")
+            or (p.name.startswith("shard_") and p.name.endswith(".npz"))
+        ]
+        if stale:
+            raise EvalError(
+                f"Multi-host eval --shard-dir {sdir} already contains stale shard/plan file(s) {stale}; "
+                "use a fresh directory so peers cannot race on prior plans"
+            )
         if not suites:
             raise EvalError("Multi-host eval shard 0 requires --suite NAME=SRC")
         parsed_suites = parse_suite_specs(suites, default_source_fn=fq_eval.default_eval_source)
