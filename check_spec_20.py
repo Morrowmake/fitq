@@ -7,7 +7,7 @@ Compiles an independent C99 reference decoder (-std=c99 -O2 -Wall -Wextra -Werro
 all 15 unified FITQ 2.0 trellis codes (fq0p5..fq6), planar fine unpacking (f_bits 0..4),
 short packedrow rings, signed-i8 (q ^ 0x80) factored-centre dot equivalence, and normative
 block-128 A8 FP32 ties-to-even quantization, and cross-checks every vector bit-for-bit (0 ULP)
-against the Python reference implementation. The same C decoder and a loader written from FORMAT.md §1.4
+against the Python reference implementation. The same C decoder and a loader written from FORMAT.md section 1.4
 decode vectors_v2/ragged (routed experts of different widths) and refuse vectors_v2/ragged_refused.
 
 Usage:

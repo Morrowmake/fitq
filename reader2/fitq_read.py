@@ -541,7 +541,7 @@ class FitqFile:
             refuse("meta.shards", f"empty shard(s) with zero assigned tensors: {empty}")
         self.shards = list(shards)
 
-    # ---- routed experts (FORMAT.md §1.4) ----
+    # ---- routed experts (FORMAT.md section 1.4) ----
     def _expert_records(self) -> dict:
         """{layer key: {expert: {projection: record name}}}; layer key '<l>' or 'mtp.<i>' (meta.names patterns)."""
         mn = self.meta["names"]
@@ -577,13 +577,14 @@ class FitqFile:
             refuse(f + ".block", f"{s['block']!r} != {RAGGED_BLOCK}")
         if not _is_int(s["align_blocks"]) or s["align_blocks"] != 1:
             refuse(f + ".align_blocks", f"{s['align_blocks']!r} != 1")
-        if self.meta.get("a8_block_size") not in (None, RAGGED_BLOCK):
-            refuse("meta.a8_block_size", f"{self.meta['a8_block_size']!r}: {RAGGED_FEATURE} needs {RAGGED_BLOCK} or null")
+        a8 = self.meta.get("a8_block_size")
+        if a8 is not None and not (_is_int(a8) and a8 == RAGGED_BLOCK):
+            refuse("meta.a8_block_size", f"{a8!r}: {RAGGED_FEATURE} needs {RAGGED_BLOCK} or null")
         if type(s["layers"]) is not dict or not s["layers"]:
             refuse(f + ".layers", "must be a non-empty object")
         for key, lay in sorted(s["layers"].items()):
             fk = f"{f}.layers[{key!r}]"
-            if not re.fullmatch(r"(mtp\.)?(0|[1-9]\d*)", key):
+            if type(key) is not str or not re.fullmatch(r"(mtp\.)?(0|[1-9][0-9]*)", key):
                 refuse(fk, "key must be '<l>' or 'mtp.<i>' in decimal without padding")
             if type(lay) is not dict or set(lay) != {"blocks", "full_blocks"} or type(lay["blocks"]) is not list:
                 refuse(fk, "must be an object with exactly blocks (a list) and full_blocks")

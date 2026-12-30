@@ -41,6 +41,7 @@ from fitq.format.header import (
     _dtypes,
     _int,
     _pow2,
+    _ragged_summary,
     check_partial,
     check_ragged_experts,
     check_required_features,
@@ -1004,7 +1005,7 @@ class HxFile:
 
         Experts of different widths come padded to the layer's full width I with zero neurons."""
         key = "mtp.0" if layer == "mtp" else layer
-        if not (_int(key) or (isinstance(key, str) and re.fullmatch(r"mtp\.\d+", key))):
+        if not (_int(key) or (isinstance(key, str) and re.fullmatch(r"mtp\.[0-9]+", key))):
             raise KeyError(f"experts({layer!r}): a decoder layer int, 'mtp' or 'mtp.<i>'")
         ex = self._experts.get(key)
         if ex is None:
@@ -1074,11 +1075,68 @@ class HxFile:
         }
 
 
+_DECODER_LAYER_KEY_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+
+def _ragged_decoder_layers(ragged: dict | None) -> list[int]:
+    """Sorted decoder-layer indices listed in ``ragged`` (ignoring drafting ``mtp.*`` layers)."""
+    if not isinstance(ragged, dict):
+        return []
+    out: list[int] = []
+    for k in ragged:
+        if isinstance(k, str) and _DECODER_LAYER_KEY_RE.fullmatch(k):
+            out.append(int(k))
+        elif _int(k) and k >= 0:
+            out.append(int(k))
+    return sorted(out)
+
+
 def refuse_ragged_experts(f, layer, what: str) -> None:
     """Raise for a consumer that needs every routed expert of ``layer`` stored at the layer's full width."""
-    if str(layer) in (getattr(f, "ragged_experts", None) or {}):
+    key = "mtp.0" if layer == "mtp" else str(layer)
+    if key in (getattr(f, "ragged_experts", None) or {}):
         raise HxFormatError(
-            f"{getattr(f, 'path', '?')}: layer {layer} has routed experts of different widths "
+            f"{getattr(f, 'path', '?')}: layer {key} has routed experts of different widths "
+            f"(meta.{RAGGED_FEATURE}), which {what} does not support"
+        )
+
+
+def refuse_ragged_decoder_layers(target, what: str) -> None:
+    """Fail-fast check for consumers that cannot run a checkpoint with ragged decoder-layer routed experts.
+
+    ``target`` may be an open ``HxFile`` or a checkpoint path (folder / ``fitq_manifest.json``).
+    For a path, reads only the manifest JSON (zero full-shard hashing) and ignores drafting-only
+    ``mtp.*`` entries.
+    """
+    if isinstance(target, (str, os.PathLike)):
+        path = resolve_weights_path(target)
+        if not path.is_file():
+            return
+        try:
+            hdr = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(hdr, dict):
+            return
+        meta = hdr.get("meta")
+        tensors = hdr.get("tensors")
+        if not isinstance(meta, dict):
+            return
+        if RAGGED_FEATURE in (meta.get("required_features") or []) or RAGGED_FEATURE in meta:
+            ragged = _ragged_summary(meta, str(path))
+        elif isinstance(tensors, dict) and meta.get("names") is not None:
+            ragged = check_ragged_experts(meta, tensors, str(path))
+        else:
+            ragged = {}
+    else:
+        path = getattr(target, "path", "?")
+        ragged = getattr(target, "ragged_experts", None) or {}
+    layers = _ragged_decoder_layers(ragged)
+    if layers:
+        label = f"layer {layers[0]}" if len(layers) == 1 else f"layers {layers}"
+        verb = "has" if len(layers) == 1 else "have"
+        raise HxFormatError(
+            f"{path}: {label} {verb} routed experts of different widths "
             f"(meta.{RAGGED_FEATURE}), which {what} does not support"
         )
 

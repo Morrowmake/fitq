@@ -374,15 +374,24 @@ def _check_expert_completeness(tensors: dict, names: hx.Names) -> list[str]:
 
 
 def _config_expert_width(folder: Path) -> int | None:
-    """Routed-expert width in the model's ``config.json``, read through the model settings file that matches it;
-    None when no settings file names it."""
+    """Routed-expert width in the model's ``config.json``, read through a registered settings file that matches it;
+    None when no settings file names it (pure-JSON lookup; never invokes generic HF/transformers introspection)."""
     try:
         from fitq.convert import settings
 
         cfg = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-        st = settings.for_config(cfg, folder)
-        if st.path is None or not st.moe:
+        if not isinstance(cfg, dict):
             return None
+        mt = cfg.get("model_type")
+        if not isinstance(mt, str) or not mt:
+            return None
+        hits = [s for s in settings.available() if mt in s.model_types and s.matches_config(cfg)]
+        if not hits:
+            return None
+        pick = [s for s in hits if settings._template_holds(s, folder)] or [s for s in hits if not s.template_contains]
+        if len(pick) != 1 or not pick[0].moe:
+            return None
+        st = pick[0]
         v = st.value(st.text_config(cfg), "expert_width")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):   # no or an unknown config.json
         return None

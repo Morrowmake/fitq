@@ -763,7 +763,7 @@ def test_eval_default_batch_size_1_deterministic_zero_padding_noise(tmp_path: Pa
         assert rep_solo["metrics"][k] == dom_code[k], f"doc A mismatch on {k}: solo={rep_solo['metrics'][k]} vs multi={dom_code[k]}"
 
 
-def test_eval_unfused_experts_parity_a8_a16_and_planted_controls(tmp_path: Path):
+def test_eval_unfused_experts_parity_a8_a16_and_planted_controls(tmp_path: Path, monkeypatch):
     """Unfused FITQ 2.0 routed experts (gate_proj.weight / up_proj.weight / down_proj.weight) decode and
     evaluate bit-identically to fused (gate_up / down) under both A8 and A16, with planted RED controls."""
     from fitq.eval_weights import EvalError, _apply_hx_layer
@@ -897,9 +897,15 @@ def test_eval_unfused_experts_parity_a8_a16_and_planted_controls(tmp_path: Path)
         nm, bm = _apply_hx_layer(_FakeArch(), lm_a16, 0, hxm, {}, activation="a16")
         assert nm == 3 * E and bm == 0
 
-    # 4. Planted-fault control B: duplicate projection mapping on same expert MUST refuse on open
+    # 4. Planted-fault control B: duplicate projection mapping on same expert MUST refuse on write and on open
     dup_recs = list(unfused_recs) + [_mk_plain8("model.layers.0.mlp.experts.0.gate", w_gates[0], sv_gu.key, rot)]
     d_dup = tmp_path / "dup"
+    with pytest.raises(HxFormatError, match="both map to expert 0.gate"):
+        write_fitq(d_dup, dup_recs, meta)
+    # Bypass writer checks so a malformed on-disk checkpoint is also verified to refuse on open
+    monkeypatch.setattr("fitq.format.header._check_expert_record_sets", lambda *a, **k: None)
+    monkeypatch.setattr("fitq.format.header.check_ragged_experts", lambda *a, **k: {})
     write_fitq(d_dup, dup_recs, meta)
+    monkeypatch.undo()
     with pytest.raises(HxFormatError, match="both map to expert 0.gate"):
         open_fitq(d_dup)

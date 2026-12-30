@@ -65,7 +65,7 @@ from fitq.eval_weights import (
     _should_compact_hidden,
     reader_device,
 )
-from fitq.format.container import HxFile, resolve_weights_path
+from fitq.format.container import HxFile, refuse_ragged_decoder_layers, resolve_weights_path
 from fitq.plan import PlanError, resolve_model_dir
 from fitq.text.ingest import (
     IngestError,
@@ -1341,6 +1341,7 @@ def evaluate_suites(
     quant_path = resolve_weights_path(quant_model)
     if not quant_path.is_file():
         raise EvalError(f"FITQ weights file not found: {quant_path}")
+    refuse_ragged_decoder_layers(quant_path, "fitq eval")
 
     dt = torch.bfloat16 if dtype == "bf16" else torch.float32
 

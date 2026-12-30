@@ -138,6 +138,7 @@ Everything else stays at full width: the `D` side of these records (`down`'s `s_
 
 - the feature without the summary or the reverse; another `block` or `align_blocks`; `n_e` outside `1 .. full_blocks`; a listed layer in which no expert is narrower;
 - a summary that disagrees with the record shapes (rows of gate/up, columns of `down`), and a layer that is not listed but has experts of different widths;
+- in a listed layer: any expert's gate/up record with `rot_out != 128` or `down` record with `rot_in != 128`, or a checkpoint whose `meta.a8_block_size` is neither `128`, `null`, nor absent;
 - when the model's expert width is known: `128 * full_blocks != I`, or an unlisted layer whose width is not `I`.
 
 In a checkpoint without the feature, a layer whose experts have different widths that are all multiples of 128 MUST be refused; it lost its feature entry. Everything else reads as before.

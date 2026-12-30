@@ -378,7 +378,7 @@ def test_long_calib_disjoint_offset_and_fair_subdomain_redistribution():
     assert abs(counts["A"] - counts["B"]) == 1  # fair 5/4 split of remaining 9 slots!
 
 
-def test_ergo_ungated_experts_gate_up_and_v2_up_reader_consistency(tmp_path: Path):
+def test_ergo_ungated_experts_gate_up_and_v2_up_reader_consistency(tmp_path: Path, monkeypatch):
     names = Names("layers.", "feed_forward.experts", "tok_embeddings.weight", "output.weight")
 
     def _mk_exp(name: str, rows: int, cols: int, s_key: str):
@@ -411,7 +411,7 @@ def test_ergo_ungated_experts_gate_up_and_v2_up_reader_consistency(tmp_path: Pat
             assert f.input_rotation(0, f"feed_forward.experts.0.{up_suf}") is not None
             assert f.input_rotation(0, "feed_forward.experts.0.down") is not None
 
-    # Planted-fault RED control: mixing .gate_up and .up on the same layer must be refused
+    # Planted-fault RED control: mixing .gate_up and .up on the same layer must be refused on write and on open
     p_bad = tmp_path / "ergo_mixed"
     recs_bad = [
         SignVector("L0.in.feed_forward.experts.gate_up", torch.zeros(16, dtype=torch.bool), 16),
@@ -422,10 +422,11 @@ def test_ergo_ungated_experts_gate_up_and_v2_up_reader_consistency(tmp_path: Pat
         _mk_exp("layers.0.feed_forward.experts.1.up", 32, 16, "L0.in.feed_forward.experts.gate_up"),
         _mk_exp("layers.0.feed_forward.experts.1.down", 16, 32, "L0.in.feed_forward.experts.1.down"),
     ]
-    hx.write(
-        p_bad, recs_bad,
-        {"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "a8_block_size": 128},
-        spool_dir=tmp_path / "sp_bad",
-    )
+    bad_meta = {"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "a8_block_size": 128}
+    with pytest.raises(HxFormatError, match="experts must be"):
+        hx.write(p_bad, recs_bad, bad_meta, spool_dir=tmp_path / "sp_bad")
+    monkeypatch.setattr("fitq.format.header._check_expert_record_sets", lambda *a, **k: None)
+    hx.write(p_bad, recs_bad, bad_meta, spool_dir=tmp_path / "sp_bad2")
+    monkeypatch.undo()
     with pytest.raises(HxFormatError, match="experts must be"):
         hx_load(p_bad)
