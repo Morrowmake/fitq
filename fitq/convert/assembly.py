@@ -45,21 +45,23 @@ SHM_STREAMS_RAM_HEADROOM_BYTES = 16 << 30  # 16 GiB host RAM headroom above 2-pa
 SHM_STREAMS_PREFIX = "fitq-streams-"
 
 
-def _block_float_streams(ck, key, role) -> list:
-    """The shipped bytes of a block-scaled weight and of its scale; [] for a weight stored as values (BF16 / FP32)."""
+def _block_float_streams(ck, key, role, *, stream: bool = True) -> list:
+    """The shipped bytes of a block-scaled weight and of its scale (``stream``: read while writing, else in memory); []
+    for a weight stored as values (BF16 / FP32)."""
     src = ck.blockfp(key) if hasattr(ck, "blockfp") else None
     if src is None:
         return []
     done = ck.__dict__.setdefault("_block_float", {})   # shipped() reads the tensor; both passes ask
     if key not in done:
         done[key] = block_float.shipped(src)
-    return block_float.records(src, role, done[key])
+    return block_float.records(src, role, done[key], stream=stream)
 
 
-def _as_shipped(ck, records):
-    """``records`` with every exact tensor of a block-scaled weight replaced by its shipped bytes and scale."""
+def _as_shipped(ck, records, *, stream: bool = True):
+    """``records``, not packed yet, with every exact tensor of a block-scaled weight replaced by its shipped bytes and
+    scale."""
     for r in records:
-        yield from (isinstance(r, ExactTensor) and _block_float_streams(ck, r.name, r.role)) or (r,)
+        yield from (isinstance(r, ExactTensor) and _block_float_streams(ck, r.name, r.role, stream=stream)) or (r,)
 
 
 def _exact_stream(ck, key, role, budget=64 << 20):
@@ -1381,9 +1383,9 @@ def assemble_and_write(
                     names_done.add(k)
                     if role == "vision" and a.vision != "exact":
                         if k in vision_cache:
-                            yield from _as_shipped(arch.ck, vision_cache.get(
+                            yield from vision_cache.get(
                                 k, verify_bytes=(not w.verify_prepacked), consume=True,
-                            ))
+                            )
                         else:
                             raw_v = pre_vision.pop(k)
                             if raw_v is None:
@@ -1394,7 +1396,8 @@ def assemble_and_write(
                                 raw_v = vision_records(
                                     k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
                                 )
-                            yield from _as_shipped(arch.ck, vision_cache.store(k, raw_v))
+                            # before store(), which packs: tensors in memory, because it can't pack a stream
+                            yield from vision_cache.store(k, _as_shipped(arch.ck, raw_v, stream=False))
                     else:
                         exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role
                         if shipped := _block_float_streams(arch.ck, k, exact_role):

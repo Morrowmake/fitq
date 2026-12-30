@@ -495,3 +495,51 @@ def test_plan_prices_exact_weights_as_they_are_written(weight, scale, stored, gr
     headers = {name: dict(zip(("dtype", "shape"), weight)), "x." + suffix: dict(zip(("dtype", "shape"), scale[1:]))}
     assert exact_stored_bytes(name, headers) == stored
     assert _exact_growth_bytes(name, headers) == growth
+
+
+@pytest.mark.parametrize("mode,procs,cache_ram", [("int8", "1", None), ("fq4", "1", "0"), ("int8row", "1", None), ("int8", "2", None)])
+def test_exact_vision_weights_are_converted_as_shipped(tmp_path, monkeypatch, mode, procs, cache_ram):
+    """Vision weights that --vision can't encode (sides not multiples of 16) keep their bytes, also from the cache on disk."""
+    from safetensors.torch import load_file
+
+    from fitq.budget.inspect_model import inspect_model
+    from fitq.convert.ckpt import Checkpoint
+    from fitq.convert.enc.pmvit import PMCode
+    from tests import test_multi_output_convert as M
+    from tests.test_all_adapters_fitq2 import _make_calib_dir
+    from tests.test_deepseek_v41_family import _pack_mxfp4_i8
+    from tests.test_drafter_option import _driver_argv, _model
+
+    monkeypatch.setattr(PMCode, "_encode", lambda self, X, keep=None, info=None, out_dec=None: M._cpu_fitq2_encode(
+        self, X, keep=keep, info=info, out_dec=out_dec))
+    if cache_ram is not None:
+        monkeypatch.setenv("FITQ_VISION_CACHE_MAX_RAM_BYTES", cache_ram)
+    model, profile = _model(tmp_path, drafter=False)
+    doc = json.loads(profile.read_text())
+    doc["roles"].insert(0, {"role": "vision", "match": r"^model\.visual\.", "kind": "exact"})
+    profile.write_text(json.dumps(doc))
+    t, g = load_file(str(model / "model.safetensors")), torch.Generator().manual_seed(5)
+    t["model.visual.fp8.weight"] = (torch.randn(40, 72, generator=g) * 20).to(torch.float8_e4m3fn)
+    t["model.visual.fp8.weight_scale"] = torch.full((40, 1), 1 / 128, dtype=torch.bfloat16)
+    t["model.visual.fp4.weight"], t["model.visual.fp4.scale"] = _pack_mxfp4_i8(torch.randn(24, 32, generator=g) * 0.05)
+    t["model.visual.even.weight"], t["model.visual.even.scale"] = _pack_mxfp4_i8(torch.randn(32, 64, generator=g) * 0.05)
+    save_file({k: v.contiguous() for k, v in t.items()}, str(model / "model.safetensors"))
+    out = tmp_path / "out"
+    M._run_driver(_driver_argv(model, _make_calib_dir(tmp_path / "calib"), out, profile, "--vision", mode, "--write-procs", procs))
+
+    unaligned = {"model.visual.fp8.weight": "model.visual.fp8.weight_scale", "model.visual.fp4.weight": "model.visual.fp4.scale"}
+    if mode == "int8row":   # it takes every row length
+        unaligned = {}
+    with fitq_read(out) as f, Checkpoint(model) as ck:
+        vision = {n: e for n, e in f.tensors.items() if e["role"] == "vision" and e["kind"] != "signs"}
+        assert {n: e["block_float"]["scale"] for n, e in vision.items() if "block_float" in e} == unaligned
+        assert set(vision) == {"model.visual.fp8.weight", "model.visual.fp4.weight", "model.visual.even.weight", *unaligned.values()}
+        assert vision["model.visual.even.weight"]["kind"] == {"int8": "plain8", "fq4": "packed", "int8row": "int8row"}[mode]
+        for w, s in unaligned.items():
+            for r in (w, s):
+                assert f._raw(r, "data").tobytes() == t[r].contiguous().reshape(-1).view(torch.uint8).numpy().tobytes(), r
+            assert torch.equal(f.weight(w), ck.get(w).float())
+        size = sum(sum(f._part_loc(n, p)[1] for p in e["parts"]) for n, e in vision.items())
+    assert size == inspect_model(model, str(profile))["vision_bytes_by_mode"][mode]
+    assert verify_target(out)["ok"]
+    r2.FitqFile(str(out))
