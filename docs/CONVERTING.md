@@ -49,6 +49,7 @@ The converter streams **one decoder layer on GPU at a time**. Calibration activa
 | `fitq eval` | Recommended | Compare your quantized FITQ 2.0 checkpoint against the original BF16 model on held-out text (forward/reverse KL, equal-domain macro KL, doc median KL, top-1/top-5, HC flips, perplexity). |
 | `fitq eval-compare` | No | Run paired statistical comparisons (paired bootstrap CIs + exact Wilcoxon signed-rank test) between two `fitq eval` JSON reports. |
 | `fitq drafter` | Optional | Convert a standalone speculative drafter (e.g. DFlash2, unrotated `plain8` default) that pairs generically with any FITQ 2.0 bit-width of the same base model. |
+| `fitq repair-exact` | No | Replace exact FP8/FP4 tensors that an earlier release stored as BF16 by their shipped bytes and scales, in a new folder, without converting again (`--dry-run` shows the sizes). |
 
 > **Using an AI coding agent?** Point it at [`SKILL.md`](../SKILL.md) in the repository root for guided hardware probing, grounded bitrate planning, collaborative personal session curation, live resource monitoring, and post-conversion verification gates.
 

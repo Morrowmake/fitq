@@ -105,14 +105,20 @@ def values(name: str, e: dict, s: dict, data: np.ndarray, scale: np.ndarray) -> 
     return v
 
 
-def decode(name: str, e: dict, s: dict, data: np.ndarray, scale: np.ndarray) -> np.ndarray:
-    """fp32 [N, K] of a whole record from its bytes and its scale's bytes."""
+def row_blocks(name: str, e: dict, s: dict, data: np.ndarray, scale: np.ndarray):
+    """(first row, fp32 [n, K]) over a whole record, from its bytes and its scale's bytes."""
     n, k = shape_of(e)
-    data, scale = data.reshape(n, -1), scale.reshape(_grid(e)[0], -1)
-    out, step = np.empty((n, k), dtype=np.float32), max(1, _STEP // (4 * k))
+    data, scale, step = data.reshape(n, -1), scale.reshape(_grid(e)[0], -1), max(1, _STEP // (4 * k))
     for a in range(0, n, step):
         rows = np.arange(a, min(n, a + step))
-        out[rows[0]:rows[-1] + 1] = values(name, e, s, data[rows], scale[rows // e[KEY]["block"][0]])
+        yield a, values(name, e, s, data[rows], scale[rows // e[KEY]["block"][0]])
+
+
+def decode(name: str, e: dict, s: dict, data: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """fp32 [N, K] of a whole record."""
+    out = np.empty(shape_of(e), dtype=np.float32)
+    for a, v in row_blocks(name, e, s, data, scale):
+        out[a:a + len(v)] = v
     return out
 
 

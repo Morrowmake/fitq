@@ -15,6 +15,7 @@ Utilities:
     fitq stats export|verify|info ...  Export or verify model calibration statistics repos
     fitq eval-compare A B [args...]    Paired statistical comparison of two fitq eval JSON reports
     fitq drafter SRC TARGET OUT        Convert a speculative drafter to FITQ 2.0
+    fitq repair-exact PKG SOURCE OUT   Give a finished package its shipped FP8/FP4 exact tensors back
 """
 from __future__ import annotations
 
@@ -75,6 +76,8 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_module("fitq.eval_compare", rest)
     if cmd == "drafter":
         return _dispatch_module("fitq.convert.drafter", rest)
+    if cmd == "repair-exact":
+        return _dispatch_module("fitq.convert.repair_exact", rest)
     if cmd == "stats":
         return _dispatch_module("fitq.stats_repo", rest)
     # Internal / advanced module dispatch aliases (intentionally omitted from top-level --help)
