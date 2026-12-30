@@ -906,7 +906,8 @@ def block_scale_name(name: str, headers: dict) -> str | None:
         return None
     base = name.removesuffix(".weight")
     cands = (name + "_scale_inv", name + "_scale", base + ".scale", base + ".qscale_weight")
-    return next((c for c in cands if c in headers), None)
+    ok_dtypes = (*E8M0_DTYPES, "F8_E4M3") if h["dtype"] in FP4_PACKED_DTYPES else None
+    return next((c for c in cands if c in headers and (ok_dtypes is None or headers[c]["dtype"] in ok_dtypes)), None)
 
 
 def discover_sources(headers: dict, model_dir, *, tp_size=1) -> tuple[dict, set]:
