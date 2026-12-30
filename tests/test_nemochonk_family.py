@@ -457,8 +457,18 @@ def test_heal_runs_on_merged_layers(tmp_path, monkeypatch):
     ref, ple, extra = compute_teacher_ref_activations_shard(model, ids, mask, device=torch.device("cpu"), eval_bs=4, rank_label="test")
     save_teacher_cache(assemble_teacher_cache(
         model, ids[:8], mask[:8], ["default"] * 8, ids[8:], mask[8:], ["default"] * 4, ref, ple, meta_extra=extra), tmp_path / "teacher.pt")
+    from fitq.heal import engine as heal_engine
+    seen_masks: list[list[bool]] = []
+    orig_init = heal_engine.Fitq2SRowHealer.__init__
+
+    def _spy_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        seen_masks.append(list(self.ckpt_mask))
+
+    monkeypatch.setattr(heal_engine.Fitq2SRowHealer, "__init__", _spy_init)
     result = heal_checkpoint(
         model, tmp_path / "pkg", out_dir=tmp_path / "healed", teacher_cache_path=tmp_path / "teacher.pt", work_dir=tmp_path / "heal", device="cpu",
         cfg=HealConfig(steps=8, batch_rows=8, lr_max=3e-4, lr_min=3e-5, warmup_steps=1, eval_every=1, seq_len=24, micro_bs=2, eval_bs=4,
                        logit_chunk=64, ckpt_every=0, train_rows=8, val_rows=4, weight_mode="resident"))
     assert result.best_step > 0 and result.best_val_kl < result.b0_val_kl
+    assert seen_masks and all(not m for m in seen_masks[-1])

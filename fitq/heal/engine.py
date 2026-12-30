@@ -447,7 +447,8 @@ class Fitq2SRowHealer:
         if (self.offload_q or self.stream_packed) and device.type == "cuda":
             torch.cuda.empty_cache()
         self.ckpt_mask = list(ckpt_mask or ())
-        self.ckpt_mask += [True] * (self.n_layers - len(self.ckpt_mask))   # the plan ends at the last layer with tensors
+        pad = bool(self.ckpt_mask[-1]) if self.ckpt_mask else True
+        self.ckpt_mask += [pad] * (self.n_layers - len(self.ckpt_mask))   # the plan ends at the last layer with tensors
 
         self.layers: list[nn.Module] = []
         self.dense_packed: dict[str, Fitq2PackedLinear] = {}

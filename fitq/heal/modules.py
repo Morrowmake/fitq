@@ -178,6 +178,8 @@ def _gate_without_weights(experts: nn.Module):
         return None
     owner = copy.copy(experts)
     owner._parameters = {}
+    owner._buffers = {}
+    owner._modules = {}
     owner.__dict__.pop("forward", None)   # a patched forward is bound to the module with the weights
     return owner._apply_gate
 

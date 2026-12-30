@@ -223,7 +223,35 @@ def test_grouped_experts_apply_the_family_gate(tmp_path: Path, family: str):
         unclamped = grouped_experts_forward(ref, x, idx, wts)
     assert float((got - want).norm() / want.norm()) < 0.03   # A8 and BF16 rounding only
     assert float((unclamped - want).norm() / want.norm()) > 0.3   # control: these inputs do reach the limit
-    assert not list(healed._apply_gate.__self__.parameters())   # no second set of weights
+    gate_owner = healed._apply_gate.__self__
+    assert list(gate_owner.parameters()) == []   # no second set of weights
+    assert gate_owner._buffers == {}
+    assert gate_owner._modules == {}
+
+
+def test_gate_without_weights_clears_buffers_and_submodules():
+    from fitq.heal.modules import _gate_without_weights
+
+    class _DummyExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.clamp = 7.0
+            self.w = torch.nn.Parameter(torch.ones(2, 2))
+            self.register_buffer("buf", torch.ones(2))
+            self.post_expert_norm = torch.nn.Linear(2, 2)
+
+        def _apply_gate(self, x):
+            return x.clamp(max=self.clamp)
+
+    ex = _DummyExperts()
+    gate = _gate_without_weights(ex)
+    assert gate is not None
+    owner = gate.__self__
+    assert list(owner.parameters()) == []
+    assert owner._buffers == {}
+    assert owner._modules == {}
+    assert owner.clamp == 7.0
+    assert float(gate(torch.tensor([10.0])).item()) == 7.0
 
 
 @pytest.mark.parametrize("softcap", [None, 20.0])
