@@ -1249,6 +1249,7 @@ def main(argv=None):
             with arch.offload_phase_scope("full"):
                 layer = arch.build_layer(l)
             ex_l = arch.experts(layer)
+            dead.layer(f"layer {l}", ex_l)
             calls_l = load_calls(cp) if ex_l is not None else None
             etap_p, etap_apps = None, None
             ep_meta = capd / f"L{l:03d}.etap.json"
@@ -1587,12 +1588,10 @@ def main(argv=None):
                     and nxt_l in todo and not (work / "layers" / f"L{nxt_l:03d}.pt").exists()):
                 hsrc.prefetch(nxt_l, unpack_dense=(not a.expert_workers and not arch.moe))
             # Flush non-pipelined async commit BEFORE capture overwrites h[par]; cross_pipe keeps manifest + .parts on disk
-            if cross_pipe:
-                _committer.poll_completed()
-            else:
-                _committer.flush()
+            (_committer.poll_completed if cross_pipe else _committer.flush)()
             ex = arch.experts(layer) if layer is not None else None
-            dead.layer(f"layer {l}", ex if l in todo else None)   # counted: the layers this run converts
+            if _need_lead_layer:   # skip when lead did not build the layer (e.g. _hin_hit under pipeline)
+                dead.layer(f"layer {l}", ex if l in todo else None)
             # a layer outside --layers is only forwarded (its output feeds the next layer): no input statistics and no
             # host copies of its experts' inputs, only their routing (the coverage record); the same hidden states
             # --capture-shards K > 1: the slices' processes make their own hooks and recorders (sharded_capture)

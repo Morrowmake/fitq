@@ -61,24 +61,79 @@ class FiredAccum:
             return
         if self.fired.device != h.device:
             self.fired = self.fired.to(h.device)
-        self.fired[j] |= (h.amax(dim=0) != 0) | (h.amin(dim=0) != 0)   # some h != 0, without a [tokens, I] temporary
+            self.routed = self.routed.to(h.device)
+        self.fired[j].logical_or_(h.any(dim=0))   # 2 kernels, no [tokens, I] temporary
         if routed:
             self.routed[j] += int(h.shape[0])
 
-    def note_sorted(self, h: torch.Tensor, counts, *, first: int = 0, valid: torch.Tensor | None = None) -> None:
+    @torch.no_grad()
+    def note_sorted(
+        self,
+        h: torch.Tensor,
+        counts,
+        *,
+        first: int = 0,
+        valid: torch.Tensor | None = None,
+        routed: bool = True,
+        expert_mask: torch.Tensor | None = None,
+    ) -> None:
         """``h`` ``[rows, I]`` holds the tokens of experts ``first, first + 1, ...`` back to back, ``counts`` rows
-        each. ``valid`` (bool ``[rows]``): rows that are real tokens; the others are neither flagged nor counted."""
-        s = 0
-        for k, c in enumerate(counts):
-            rows = h[s:s + int(c)]
-            self.note(first + k, rows if valid is None else rows[valid[s:s + int(c)]])
-            s += int(c)
+        each. ``valid`` (bool ``[rows]``): rows that are real tokens; the others are neither flagged nor counted.
+        ``expert_mask`` (bool ``[len(counts)]``): optional per-expert inclusion mask. Vectorized without per-expert
+        loops, boolean-mask indexing, or device-to-host syncs."""
+        if self.fired is None or h.shape[0] == 0:
+            return
+        dev = h.device
+        if self.fired.device != dev:
+            self.fired = self.fired.to(dev)
+            self.routed = self.routed.to(dev)
+        if torch.is_tensor(counts):
+            counts_t = counts.to(device=dev, dtype=torch.long).reshape(-1)
+        else:
+            counts_t = torch.as_tensor(counts, dtype=torch.long, device=dev).reshape(-1)
+        n_exp = int(counts_t.shape[0])
+        if n_exp == 0:
+            return
+        offs = torch.zeros(n_exp + 1, dtype=torch.long, device=dev)
+        torch.cumsum(counts_t, dim=0, out=offs[1:])
+        vm = None
+        if valid is not None:
+            vm = valid if (valid.device == dev and valid.dtype == torch.bool) else valid.to(device=dev, dtype=torch.bool)
+            vm = vm.reshape(-1)
+        em = None
+        if expert_mask is not None:
+            em = (
+                expert_mask
+                if (expert_mask.device == dev and expert_mask.dtype == torch.bool)
+                else expert_mask.to(device=dev, dtype=torch.bool)
+            ).reshape(-1)
+        end = int(first) + n_exp
+        if int(h.shape[1]) > 0:
+            src = h if h.is_floating_point() else (h != 0).to(torch.float32)
+            if vm is not None:
+                src = torch.where(vm[:, None], src, src.new_zeros(()))
+            hi = torch.segment_reduce(src, "max", offsets=offs, axis=0, unsafe=True, initial=0.0)
+            lo = torch.segment_reduce(src, "min", offsets=offs, axis=0, unsafe=True, initial=0.0)
+            hit = (hi != 0) | (lo != 0)
+            if em is not None:
+                hit.logical_and_(em[:, None])
+            self.fired[int(first):end].logical_or_(hit)
+        if routed:
+            if vm is not None:
+                cs = torch.zeros(int(h.shape[0]) + 1, dtype=torch.long, device=dev)
+                torch.cumsum(vm, dim=0, dtype=torch.long, out=cs[1:])
+                add_c = cs.index_select(0, offs).diff()
+            else:
+                add_c = counts_t
+            if em is not None:
+                add_c = add_c * em.to(dtype=torch.long)
+            self.routed[int(first):end].add_(add_c)
 
     def state(self) -> dict | None:
         """CPU copy for a saved statistics state, with packed flags (None: no flags)."""
         if self.fired is None:
             return None
-        return {"fired": pack(self.fired), "width": int(self.fired.shape[1]), "routed": self.routed.clone(),
+        return {"fired": pack(self.fired), "width": int(self.fired.shape[1]), "routed": self.routed.detach().cpu().clone(),
                 "floor": self.floor}
 
     def load(self, state) -> "FiredAccum":
@@ -131,26 +186,29 @@ def keep(work, label: str, ex, ids, state: dict | None) -> None:
     gu, dn = getattr(ex, "gate_up_proj", None), getattr(ex, "down_proj", None)
     if work is None or state is None or not ids or not (torch.is_tensor(gu) and torch.is_tensor(dn)):
         return
-    m = dead_neurons.masks(gu[list(ids)], dn[list(ids)])
+    m = dead_neurons.masks(gu, dn, ids=ids)
     if m is None:
         return
     path = Path(work) / WORK_DIR / f"{label.replace(' ', '.')}.from{int(ids[0]):04d}.json"
     never = json.loads(path.read_text(encoding="utf-8"))["never_fired"] if path.is_file() else {}
     never.update(zip((str(int(e)) for e in ids), never_fired(state, m[0] | m[1])))
-    atomic_write_json(path, {"block": label, "experts": int(dn.shape[0]), "min_tokens": int(state["floor"]),
-                             "never_fired": never})
+    atomic_write_json(path, {"block": label, "experts": int(dn.shape[0]), "width": int(dn.shape[2]),
+                             "min_tokens": int(state["floor"]), "never_fired": never})
 
 
 def collect(work, rep: dead_neurons.Report) -> None:
     """Move the kept counts of every block of which each expert was seen into ``rep``, which saves them in the work
     directory, then delete their folder. A run that stops in between collects the same counts again."""
-    blocks: dict[str, tuple] = {}
+    blocks: dict[str, list] = {}
     for p in sorted((Path(work) / WORK_DIR).glob("*.json")):
         d = json.loads(p.read_text(encoding="utf-8"))
-        blocks.setdefault(d["block"], (d["experts"], d["min_tokens"], {}))[2].update(d["never_fired"])
-    for label, (experts, floor, never) in blocks.items():
+        blk = blocks.setdefault(d["block"], [d["experts"], d.get("width"), d["min_tokens"], {}])
+        if blk[1] is None and d.get("width") is not None:
+            blk[1] = d["width"]
+        blk[3].update(d["never_fired"])
+    for label, (experts, width, floor, never) in blocks.items():
         if len(never) == experts:
-            rep.fired(label, counts(list(never.values()), floor))
+            rep.fired(label, counts(list(never.values()), floor), experts=experts, width=width)
     shutil.rmtree(Path(work) / WORK_DIR, ignore_errors=True)
 
 

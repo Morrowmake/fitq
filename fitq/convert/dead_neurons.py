@@ -25,13 +25,23 @@ from pathlib import Path
 
 import torch
 
+from fitq.convert.runtime.atomic import atomic_write_json
+
 STATE_NAME = "dead_neurons.json"   # in the converter's work directory: the counts of every layer seen so far
 NOT_SCANNED = "not scanned"        # a layer taken from a recording made before these counts existed
 
 
+def _take_chunk(t: torch.Tensor, sub: list[int]) -> torch.Tensor:
+    """View ``t[e0:e0 + n]`` when ``sub`` is a contiguous in-bounds range, else index at most ``len(sub)`` rows."""
+    n, e0 = len(sub), sub[0]
+    if e0 >= 0 and sub[-1] < t.shape[0] and sub[-1] - e0 + 1 == n and all(sub[k] == e0 + k for k in range(1, n)):
+        return t[e0:e0 + n]
+    return t[sub]
+
+
 @torch.no_grad()
-def masks(gu, dn, *, chunk: int = 16) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """``(zero_down, zero_in)``, bool ``[E, I]`` on the CPU, of stacked expert weights (``gate_up_proj``
+def masks(gu, dn, *, chunk: int = 16, ids=None) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``(zero_down, zero_in)``, bool ``[len(ids) or E, I]`` on the CPU, of stacked expert weights (``gate_up_proj``
     ``[E, I or 2I, D]``, ``down_proj`` ``[E, D, I]``); None when the experts are not stacked tensors."""
     if not (torch.is_tensor(gu) and torch.is_tensor(dn) and gu.dim() == 3 and dn.dim() == 3):
         return None
@@ -39,9 +49,18 @@ def masks(gu, dn, *, chunk: int = 16) -> tuple[torch.Tensor, torch.Tensor] | Non
     halves = int(gu.shape[1]) // I if I else 0
     if E == 0 or int(gu.shape[0]) != E or halves not in (1, 2) or int(gu.shape[1]) != halves * I:
         return None
-    no_out = torch.cat([(~(dn[e0:e0 + chunk] != 0).any(dim=1)).cpu() for e0 in range(0, E, chunk)])
-    no_in = torch.cat([(~(gu[e0:e0 + chunk] != 0).any(dim=2).reshape(-1, halves, I).all(dim=1)).cpu()
-                       for e0 in range(0, E, chunk)])
+    step = max(1, int(chunk))
+    if ids is None:
+        slices = [slice(e0, min(E, e0 + step)) for e0 in range(0, E, step)]
+        no_out = torch.cat([(~dn[s].any(dim=1)).cpu() for s in slices])
+        no_in = torch.cat([(~gu[s].any(dim=2).reshape(-1, halves, I).all(dim=1)).cpu() for s in slices])
+    else:
+        id_list = [int(e) for e in ids]
+        if not id_list:
+            return None
+        groups = [id_list[i0:i0 + step] for i0 in range(0, len(id_list), step)]
+        no_out = torch.cat([(~_take_chunk(dn, g).any(dim=1)).cpu() for g in groups])
+        no_in = torch.cat([(~_take_chunk(gu, g).any(dim=2).reshape(-1, halves, I).all(dim=1)).cpu() for g in groups])
     return no_out, no_in & ~no_out
 
 
@@ -103,14 +122,12 @@ class Report:
     def _keep(self, label: str, d) -> None:
         self.seen[label] = d
         if self.path is not None:
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.seen, sort_keys=True), encoding="utf-8")
-            tmp.replace(self.path)
+            atomic_write_json(self.path, self.seen, sort_keys=True)
 
     def layer(self, label: str, ex) -> torch.Tensor | None:
         """Scan the experts module of a layer this run works on (None: the layer has no routed experts). Returns the
         neurons dead by their weights, bool ``[E, I]``; None when nothing was scanned (now, or at all)."""
-        if label in self.seen:
+        if label in self.seen and (ex is None or self.seen[label] is not None):
             return None
         m = masks(getattr(ex, "gate_up_proj", None), getattr(ex, "down_proj", None)) if ex is not None else None
         d = _counts(m)
@@ -120,10 +137,15 @@ class Report:
             self.log(line)
         return None if m is None else m[0] | m[1]
 
-    def fired(self, label: str, counts: dict) -> None:
-        """Add the firing counts (``expert_fired.counts``) of a scanned layer."""
-        if isinstance(self.seen.get(label), dict):
-            self._keep(label, {**self.seen[label], "fired": counts})
+    def fired(self, label: str, counts: dict, *, experts: int | None = None, width: int | None = None) -> None:
+        """Add the firing counts (``expert_fired.counts``) of a layer. When the layer was not scanned for weights
+        (skipped, deferred, or stored as None), record its firing counts if ``experts`` and ``width`` are given."""
+        cur = self.seen.get(label)
+        if isinstance(cur, dict):
+            self._keep(label, {**cur, "fired": counts})
+        elif cur is None and experts is not None and width is not None:
+            self._keep(label, {"experts": int(experts), "width": int(width), "zero_down": 0, "zero_in": 0,
+                               "experts_affected": 0, "fired": counts})
 
     def restore(self, label: str, recorded: dict) -> None:
         """Take a layer's counts from its entry in a recording, unless an earlier job of the run has; an entry without

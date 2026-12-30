@@ -52,6 +52,75 @@ def test_scan_skips_what_it_cannot_read():
     assert dn.scan(None) is None
     assert dn.scan(SimpleNamespace(gate_up_proj=[torch.zeros(4, 2)], down_proj=[torch.zeros(2, 4)])) is None
     assert dn.scan(SimpleNamespace(gate_up_proj=torch.zeros(2, 5, 3), down_proj=torch.zeros(2, 3, 4))) is None
+    assert dn.masks(torch.zeros(2, 4, 3), torch.zeros(2, 3, 2), ids=[]) is None
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_masks_with_ids_chunks_without_full_copy(gated: bool):
+    """Passing ``ids`` into ``masks`` must never materialize all ``len(ids)`` experts at once."""
+    E, I, D, chunk = 36, 8, 4, 7
+    ex = _experts(E=E, I=I, D=D, gated=gated, seed=11)
+    for e in range(0, E, 3):
+        ex.down_proj[e, :, e % I] = 0.0
+    for e in range(1, E, 4):
+        ex.gate_up_proj[e, e % I] = 0.0
+        if gated:
+            ex.gate_up_proj[e, I + ((e + 1) % I)] = -0.0
+
+    class _SpyTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data, log_list):
+            t = torch.Tensor._make_subclass(cls, data, require_grad=False)
+            t._log = log_list
+            return t
+
+        def __getitem__(self, item):
+            self._log.append(item)
+            return super().__getitem__(item)
+
+    # Contiguous ids: every __getitem__ is a zero-copy slice of length <= chunk
+    contig_ids = list(range(3, 33))
+    log_c: list = []
+    got_c = dn.masks(_SpyTensor(ex.gate_up_proj, log_c), _SpyTensor(ex.down_proj, log_c), chunk=chunk, ids=contig_ids)
+    ref_c = dn.masks(ex.gate_up_proj[contig_ids], ex.down_proj[contig_ids], chunk=chunk)
+    assert got_c is not None and ref_c is not None
+    assert torch.equal(got_c[0], ref_c[0]) and torch.equal(got_c[1], ref_c[1])
+    assert log_c and all(isinstance(k, slice) and (k.stop - k.start) <= chunk for k in log_c), log_c
+
+    # Non-contiguous + duplicate ids: every __getitem__ indexes at most chunk experts
+    mixed_ids = [35, 0, 12, 13, 14, 7, 7, 29, 2, 18, 4, 22, 1, 30, 19, 8]
+    log_m: list = []
+    got_m = dn.masks(_SpyTensor(ex.gate_up_proj, log_m), _SpyTensor(ex.down_proj, log_m), chunk=chunk, ids=mixed_ids)
+    ref_m = dn.masks(ex.gate_up_proj[mixed_ids], ex.down_proj[mixed_ids], chunk=chunk)
+    assert got_m is not None and ref_m is not None
+    assert torch.equal(got_m[0], ref_m[0]) and torch.equal(got_m[1], ref_m[1])
+    assert log_m
+    for k in log_m:
+        size = (k.stop - k.start) if isinstance(k, slice) else len(k)
+        assert size <= chunk, f"indexed {size} experts at once (> chunk={chunk}): {k!r}"
+
+
+def test_report_state_uses_pid_safe_atomic_write_json(tmp_path: Path, monkeypatch):
+    """Report._keep writes via atomic_write_json with a PID-suffixed temp path (never fixed dead_neurons.tmp)."""
+    import os
+
+    replaced: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        replaced.append((Path(src), Path(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    rep = dn.Report(lambda m: None, tmp_path, resumed=False)
+    rep.layer("layer 0", _experts(seed=4))
+    assert len(replaced) == 1
+    src, dst = replaced[0]
+    assert dst == tmp_path / dn.STATE_NAME
+    assert src.name == f"{dn.STATE_NAME}.{os.getpid()}.tmp"
+    assert src.name != "dead_neurons.tmp"
+    assert not src.exists() and dst.is_file()
+    assert json.loads(dst.read_text(encoding="utf-8")) == rep.seen
 
 
 def _hashes(folder: Path) -> dict[str, str]:

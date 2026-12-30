@@ -1008,6 +1008,7 @@ class OnlineExpertTap:
                 else total_routed
             )
             if active_rows > 0:
+                self.fired.note_sorted(h_routed, counts_valid_t, routed=not is_topup, expert_mask=tm_dev)
                 if tm_list is not None and active_rows * 2 < total_routed:
                     # Sparse top-up: only scale the few active cold experts.
                     s0 = 0
@@ -1019,7 +1020,6 @@ class OnlineExpertTap:
                         if tm_list[e]:
                             sw_e = sw_all[s0:s1]
                             xr = x_routed[s0:s1].float() * sw_e
-                            self.fired.note(e, h_routed[s0:s1], routed=not is_topup)
                             hr = h_routed[s0:s1].float() * sw_e
                             if r_buf is not None:
                                 r_buf.add(e, xr, self.R)
@@ -1064,8 +1064,7 @@ class OnlineExpertTap:
                             loc1 = loc + c_eff
                             if tm_list is None or tm_list[e]:
                                 xr_e = xr_sl[loc:loc1]
-                                hr_e = hr_sl[loc:loc1]   # the flags: the forward's own activations, before cast and weights
-                                self.fired.note(e, h_routed[sl_s0 + loc:sl_s0 + loc1], routed=not is_topup)
+                                hr_e = hr_sl[loc:loc1]
                                 if r_buf is not None:
                                     # Detach buffered slice from whole-slab storage so BufferedGramAccum never pins slabs.
                                     r_buf.add(e, xr_e.clone() if (c_eff < r_buf.flush_rows and xr_e.is_cuda) else xr_e, self.R)

@@ -1731,19 +1731,19 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 if qi >= len(queue) and not deferred:
                     call_cache.clear()
                 eres = tap.result()
-            expert_fired.keep(ctx.work, dead_neurons.label(l, kp), ex, tap_ids,
-                              tap.fired.state() if tap is not None else expert_fired.rows(rec_calls.fired, tap_ids))
+            fired_st = tap.fired.state() if tap is not None else expert_fired.rows(rec_calls.fired, tap_ids)
+            del tap
             if _GC_EACH_TAP:
                 # card tensors that are only reachable through reference cycles wait for the cyclic collector, which
                 # runs rarely in a long layer: collect once per tap group (frees unreachable objects only)
                 gc.collect()
+            expert_fired.keep(ctx.work, dead_neurons.label(l, kp), ex, tap_ids, fired_st)
             if _MEM_LOG and torch.cuda.is_available():
                 log(f"  mem tap {c0:04d}: allocated {torch.cuda.memory_allocated(dev) / 2 ** 30:.2f} GiB")
             if cached_hall is None:
                 cached_hall = eres["Hall"]
                 if hall_path is not None and prior_etap is None:
                     save_shared_hall(hall_path, cached_hall)
-            del tap
             prof.stop(_ps)
             if two:
                 max_batch_exps = _max_twosided_expert_batch(I, D, dev, ctx.expert_chunk)

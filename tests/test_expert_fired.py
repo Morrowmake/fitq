@@ -84,6 +84,216 @@ def test_note_sorted_skips_rows_that_are_not_tokens_and_the_floor_judges_by_rout
     assert ef.FiredAccum(3, 2, 2).load(None).state() is None  # statistics without flags: nothing is recorded
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_note_sorted_and_note_parity_no_bool_mask_index_and_minimal_ops(dtype: torch.dtype, deterministic: bool):
+    """note_sorted avoids bool-mask indexing / nonzero / scalar syncs and matches naive reference across dtypes;
+    note uses minimal ops (any + logical_or_) without amax/amin."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    tiny = torch.nextafter(torch.tensor(0.0, dtype=dtype), torch.tensor(1.0, dtype=dtype)).item()
+    # 5 experts (written at first=1 into an 8-expert accum): empty at start/middle/end, mixed valid/invalid,
+    # -0.0, smallest subnormals, negative-only, positive-only, inf, and NaN on both valid and invalid rows.
+    rows = torch.tensor([
+        [0.0, -0.0, tiny, -tiny, float("inf"), float("-inf"), float("nan"), 0.0],   # exp 1 valid
+        [1.0,  1.0,  0.0,   0.0,          0.0,           0.0, float("nan"), 5.0],   # exp 1 invalid
+        [3.0, -3.0,  3.0,   3.0, float("inf"), float("-inf"), float("nan"), 2.0],   # exp 3 invalid
+        [0.0, -0.0,  0.0,   0.0,          0.0,           0.0,          0.0, 0.0],   # exp 3 valid (all zeros)
+        [0.0,  0.0, -tiny,  0.0,          0.0,           0.0,          0.0, 0.0],   # exp 4 valid (neg subnormal only)
+        [0.0, -0.0, -1.0,  tiny,          0.0,           0.0, float("nan"), 0.0],   # exp 4 valid
+    ], dtype=dtype)
+    counts_t = torch.tensor([0, 2, 0, 2, 2, 0], dtype=torch.int32)
+    valid = torch.tensor([True, False, False, True, True, True])
+    exp_mask = torch.tensor([True, True, True, False, True, True])
+
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    try:
+        torch.use_deterministic_algorithms(deterministic)
+
+        class _OpSpy(TorchDispatchMode):
+            def __init__(self):
+                self.ops: list[str] = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        # 1. note_sorted without expert_mask (tensor counts + valid mask)
+        acc = ef.FiredAccum(8, 8, d_in=2)
+        spy = _OpSpy()
+        with spy:
+            acc.note_sorted(rows, counts_t, first=1, valid=valid)
+        forbidden = [op for op in spy.ops if any(bad in op for bad in ("nonzero", "_local_scalar_dense", "aten.index.Tensor"))]
+        assert not forbidden, f"forbidden sync/bool-index ops in note_sorted: {forbidden} (all={spy.ops})"
+
+        ref_f = torch.zeros((8, 8), dtype=torch.bool)
+        ref_r = torch.zeros(8, dtype=torch.long)
+        s = 0
+        for k, c in enumerate(counts_t.tolist()):
+            sub = rows[s:s + c][valid[s:s + c]]
+            if sub.shape[0]:
+                ref_f[1 + k] |= (sub != 0).any(dim=0)
+                ref_r[1 + k] += sub.shape[0]
+            s += c
+        assert torch.equal(acc.fired, ref_f) and torch.equal(acc.routed, ref_r)
+
+        # 2. note_sorted with expert_mask and routed=False (coverage top-up)
+        acc_m = ef.FiredAccum(8, 8, d_in=2)
+        acc_m.note_sorted(rows, counts_t, first=1, valid=valid, routed=False, expert_mask=exp_mask)
+        want_m = ref_f.clone()
+        for k, keep_e in enumerate(exp_mask.tolist()):
+            if not keep_e:
+                want_m[1 + k] = False
+        assert torch.equal(acc_m.fired, want_m) and torch.equal(acc_m.routed, torch.zeros(8, dtype=torch.long))
+
+        # 3. FiredAccum.note uses minimal ops (no amax/amin) and matches reference
+        acc_s = ef.FiredAccum(2, 8, d_in=2)
+        spy_s = _OpSpy()
+        with spy_s:
+            acc_s.note(1, rows[4:6], routed=False)
+        assert not any("amax" in op or "amin" in op for op in spy_s.ops), spy_s.ops
+        assert any("aten.any" in op for op in spy_s.ops), spy_s.ops
+        assert torch.equal(acc_s.fired[1], (rows[4:6] != 0).any(dim=0))
+        assert acc_s.routed.tolist() == [0, 0]
+    finally:
+        torch.use_deterministic_algorithms(prev_det)
+
+
+def test_online_dispatch_uses_vectorized_note_sorted_and_respects_topup_mask(monkeypatch):
+    """OnlineExpertTap.feed_from_dispatch routes firing updates through note_sorted (never per-expert note)."""
+    n, D, I = 6, 8, 10
+    ex = _stub_experts(n, D, I, seed=13)
+    ex.gate_up_proj[2, I + 4] = 0.0
+    calls = _calls(n, D, n_calls=2, T=18, K=2, seed=17)
+    on = OnlineExpertTap(ex, device="cpu")
+
+    note_calls = []
+    monkeypatch.setattr(ef.FiredAccum, "note", lambda *a, **k: note_calls.append((a, k)))
+
+    def _dispatch(x, idx, w, **kw):
+        flat = idx.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        tok = order // idx.shape[1]
+        counts = torch.bincount(flat, minlength=n)
+        h = torch.cat([F.silu(z[:, :I]) * z[:, I:] for z in
+                       (F.linear(x[tok[flat[order] == e]], ex.gate_up_proj[e]) for e in range(n))])
+        on.feed_from_dispatch(x, x[tok], h, tok, w.reshape(-1)[order], counts, torch.cumsum(counts, 0), **kw)
+
+    _dispatch(*calls[0])
+    # Sparse top-up mask: only expert 5 gets updated (and routed counts must not increase)
+    tm = torch.tensor([False, False, False, False, False, True])
+    _dispatch(*calls[1], topup_mask=tm)
+    assert note_calls == [], f"feed_from_dispatch must not call per-expert FiredAccum.note: {note_calls}"
+
+    ref0, routed0 = _reference(ex, [calls[0]])
+    ref1, _ = _reference(ex, [calls[1]])
+    want_fired = ref0.clone()
+    want_fired[5] |= ref1[5]
+    assert torch.equal(on.fired.fired, want_fired)
+    assert on.fired.routed.tolist() == routed0.tolist()
+
+
+def test_keep_passes_ids_to_masks_without_materializing_all_experts(tmp_path: Path):
+    """expert_fired.keep must slice at most chunk=16 experts at a time rather than copying gu[list(ids)]."""
+    E, D, I = 36, 4, 8
+    ex = _stub_experts(E, D, I, seed=21)
+    ex.down_proj[0, :, 1] = 0.0
+    ex.down_proj[35, :, 2] = 0.0
+    logged: list = []
+
+    class _SpyTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        def __getitem__(self, item):
+            logged.append(item)
+            return super().__getitem__(item)
+
+    spy_ex = types.SimpleNamespace(gate_up_proj=_SpyTensor(ex.gate_up_proj), down_proj=_SpyTensor(ex.down_proj))
+    fired = torch.ones((E, I), dtype=torch.bool)
+    fired[0, 1] = fired[0, 3] = fired[35, 2] = fired[35, 4] = False
+    ef.keep(tmp_path, "layer 2", spy_ex, list(range(E)), _state(fired, [40] * E))
+    assert logged and all(isinstance(k, slice) and (k.stop - k.start) <= 16 for k in logged), logged
+    rep = dn.Report(lambda m: None, tmp_path, quiet=True)
+    ef.collect(tmp_path, rep)
+    assert rep.seen["layer 2"]["fired"] == {"never_fired": 2, "experts_below_floor": 0, "min_tokens": 32}
+
+
+def test_firing_counts_survive_when_lead_layer_weight_scan_is_skipped_or_none(tmp_path: Path):
+    """When _need_lead_layer is False (weight scan skipped) or dead.layer(label, None) was stored,
+    expert_fired.collect -> dead.fired in assembly.py still records and emits the layer's firing counts."""
+    ex = _stub_experts(4, 16, 12, seed=23)
+    fired = torch.ones((4, 12), dtype=torch.bool)
+    fired[1, :3] = False
+    st = _state(fired, [40, 40, 40, 10])
+
+    # Case 1: weight scan skipped completely (as when _need_lead_layer == False in driver.py)
+    w1 = tmp_path / "skipped"
+    w1.mkdir()
+    ef.keep(w1, "layer 5", ex, [0, 1, 2, 3], st)
+    rep1 = dn.Report(lambda m: None, w1, quiet=True)
+    assert "layer 5" not in rep1.seen
+    ef.collect(w1, rep1)
+    assert rep1.seen["layer 5"]["fired"] == {"never_fired": 3, "experts_below_floor": 1, "min_tokens": 32}
+    assert rep1.totals()["total"]["layers_fired"] == 1
+    assert rep1.lines() == [
+        "layer 5: 3 of 48 expert neurons (6.2%) never fired on the calibration tokens",
+        "routed experts of 1 scanned layers: 3 of 48 expert neurons (6.2%) never fired on the calibration tokens "
+        "(1 experts with too few routed tokens were not judged)",
+    ]
+
+    # Case 2: dead.layer(label, None) was stored in dead.seen beforehand — firing counts must NOT be dropped
+    w2 = tmp_path / "none_seen"
+    w2.mkdir()
+    rep2 = dn.Report(lambda m: None, w2, quiet=True)
+    rep2.layer("layer 5", None)
+    assert rep2.seen["layer 5"] is None
+    ef.keep(w2, "layer 5", ex, [0, 1, 2, 3], st)
+    ef.collect(w2, rep2)
+    assert rep2.seen["layer 5"]["fired"] == {"never_fired": 3, "experts_below_floor": 1, "min_tokens": 32}
+    assert rep2.totals() == rep1.totals() and rep2.lines() == rep1.lines()
+
+    # Case 3: deferred dead.layer(label, ex) after an earlier None replaces None with real weight counts
+    w3 = tmp_path / "deferred"
+    w3.mkdir()
+    ex_dead = _stub_experts(4, 16, 12, seed=24)
+    ex_dead.down_proj[0, :, :2] = 0.0
+    rep3 = dn.Report(lambda m: None, w3, quiet=True)
+    rep3.layer("layer 5", None)
+    assert rep3.layer("layer 5", ex_dead) is not None
+    assert rep3.seen["layer 5"]["zero_down"] == 2
+
+
+def test_driver_skips_dead_layer_when_need_lead_layer_false_and_assembly_emits_firing(
+    tmp_path: Path, cpu_trellis, monkeypatch, capsys
+):
+    """End-to-end: if lead skips dead.layer (simulating _need_lead_layer == False), assembly.py still emits
+    the never-fired report into fitq_stats.json and the log."""
+    import inspect
+    from fitq.convert import driver
+
+    src = inspect.getsource(driver.main)
+    assert "if _need_lead_layer:" in src and "dead.layer(f\"layer {l}\", ex if l in todo else None)" in src
+
+    model_dir = _make_tiny_moe_ling3(tmp_path / "model", balanced_router=True)
+    calib_dir = _make_calib_dir(tmp_path / "calib", rows=8, seq_len=32)
+    f = model_dir / "model.safetensors"
+    t = load_file(str(f))
+    t[P + "1.gate_proj.weight"][2] = 1e-30
+    t[P + "1.up_proj.weight"][2] = 1e-30
+    save_file(t, str(f))
+    monkeypatch.setattr(ef, "min_tokens", lambda d_in: 1)
+    monkeypatch.setattr(dn.Report, "layer", lambda *a, **k: None)   # lead weight scan skipped
+
+    out = _convert(tmp_path, model_dir, calib_dir, "skip_lead")
+    log = capsys.readouterr().out
+    got = json.loads((out / STATS_NAME).read_text())["dead_neurons"]
+    assert got["layers"]["layer 1"]["fired"] == {"never_fired": 1, "experts_below_floor": 0, "min_tokens": 1}
+    assert got["total"]["layers_fired"] == 1 and got["total"]["fired"]["never_fired"] == 1
+    assert f"layer 1: 1 of {E * W} expert neurons (0.4%) never fired on the calibration tokens" in log
+
+
 @pytest.mark.parametrize("width", [1, 7, 8, 9, 64, 1027])
 def test_packed_flags_are_exact_for_every_width(width: int):
     mask = torch.rand((5, width), generator=torch.Generator().manual_seed(width)) < 0.5
@@ -331,6 +541,7 @@ def _weights_part(d: dict) -> dict:
 
 def _recording_off(monkeypatch) -> None:
     monkeypatch.setattr(ef.FiredAccum, "note", lambda *a, **k: None)
+    monkeypatch.setattr(ef.FiredAccum, "note_sorted", lambda *a, **k: None)
     monkeypatch.setattr(ef, "keep", lambda *a, **k: None)
     monkeypatch.setattr(ef, "finish", lambda *a, **k: None)
     monkeypatch.setattr(ef, "merge", lambda *a, **k: None)

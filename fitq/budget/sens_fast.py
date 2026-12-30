@@ -1142,7 +1142,7 @@ def _score_fused_experts_chunked(
         if gu_cursor is None or not gu_cursor.can_reuse(e0, e1, w_gu_c):
             w_gu_c = None
         if fired_acc is not None:
-            fired_acc.note_sorted(h_clean, counts_loc.tolist(), first=e0, valid=vm_sorted[s0:s1])
+            fired_acc.note_sorted(h_clean, counts_loc, first=e0, valid=vm_sorted[s0:s1])
         y_clean = y_clean_unw * w_c[:, None]
 
         # Fuse free-routing energy from the exact clean intermediates we just computed!

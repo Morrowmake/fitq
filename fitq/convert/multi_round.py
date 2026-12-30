@@ -1019,11 +1019,11 @@ def round_experts_multi(
                 if qi == len(tap_plans) - 1:
                     call_cache.clear()
                 eres = tap.result()
-            expert_fired.keep(ctx0.work, dead_neurons.label(l, kp), ex, es_tap,
-                              tap.fired.state() if tap is not None else expert_fired.rows(rec_calls.fired, es_tap))
+            fired_st = tap.fired.state() if tap is not None else expert_fired.rows(rec_calls.fired, es_tap)
+            del tap
             if cached_hall is None:
                 cached_hall = eres["Hall"]
-            del tap
+            expert_fired.keep(ctx0.work, dead_neurons.label(l, kp), ex, es_tap, fired_st)
             prof.stop(_ps)
 
             chunk_subs_per_out: list[list[dict]] = [[] for _ in range(n_out)]
