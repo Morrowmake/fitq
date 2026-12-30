@@ -123,6 +123,24 @@ def _attach_tag_summaries(
             info["row_sub_langs"] = sls
 
 
+def _report_text_info(
+    text_info: dict[str, Any], score_mask: np.ndarray, row_lens: list[int],
+) -> dict[str, Any]:
+    """Keep public text metadata and identify the unpadded predictions scored in each row."""
+    strip_keys = {
+        "row_categories", "row_sub_domains", "row_sub_langs", "row_lengths", "kl_mask_summary", "row_doc_hashes",
+    }
+    info = {k: v for k, v in text_info.items() if k not in strip_keys}
+    # Equal token IDs and counts need not mean the same predictions were scored.
+    # Ignore right padding introduced when combining passes of different widths.
+    h = hashlib.sha256()
+    for mask, length in zip(score_mask, row_lens, strict=True):
+        h.update(int(length).to_bytes(8, "little"))
+        h.update(mask[:length - 1].tobytes())
+    info["score_mask_sha256"] = h.hexdigest()
+    return info
+
+
 def _combined_trimmed_sha256(
     passes: list[tuple[torch.Tensor, list[int]]],
 ) -> str:
@@ -1008,6 +1026,12 @@ def build_eval_parser(
     g_adv.add_argument("--ref-cache", dest="ref_cache", default="auto", metavar="auto|PATH|off",
                        help=H("BF16 teacher hidden-state cache: auto (default, bounded LRU), explicit dir PATH, or off"))
     g_adv.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help=H("Dump per-token high-confidence flip records as JSONL"))
+    g_adv.add_argument("--shard", dest="mh_shard", default=None, metavar="K/M",
+                       help=H("Multi-host shard index/count (e.g. 0/2 on lead host, 1/2 on peer host; requires --shard-dir)"))
+    g_adv.add_argument("--shard-dir", dest="shard_dir", default=None, metavar="DIR",
+                       help=H("Shared directory (e.g. NFS) for multi-host eval plan and shard .npz receipts"))
+    g_adv.add_argument("--shard-timeout", dest="shard_timeout", type=float, default=7200.0, metavar="SEC",
+                       help=H("Max seconds to wait for peer multi-host eval plan/shards (default: 7200)"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
     p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)

@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -530,15 +531,61 @@ def pack_pass_result(
     return meta, arrays
 
 
+def model_identity_digests(orig_dir: Path, quant_path: Path) -> tuple[str, str]:
+    """Compute host-independent SHA-256 digests for ``orig_dir`` config (``config.json`` or ``params.json``) and ``quant_path``.
+
+    Fails closed with :class:`EvalError` if either digest cannot be resolved so peer verification can never match ``None == None``.
+    """
+    cfg_sha: str | None = None
+    orig_p = Path(orig_dir)
+    for cfg_name in ("config.json", "params.json"):
+        cfg_p = orig_p / cfg_name
+        if cfg_p.is_file():
+            try:
+                cfg_sha = hashlib.sha256(cfg_p.read_bytes()).hexdigest()
+                break
+            except OSError:
+                cfg_sha = None
+    if cfg_sha is None:
+        raise EvalError(
+            f"Multi-host eval could not resolve original model config digest in {orig_p} "
+            "(expected readable config.json or params.json)"
+        )
+    quant_sha: str | None = None
+    qp = Path(quant_path)
+    try:
+        raw_q = json.loads(qp.read_text(encoding="utf-8"))
+        qmeta = raw_q.get("meta") if isinstance(raw_q, dict) else None
+        if isinstance(qmeta, dict):
+            qval = qmeta.get("weights_sha256") or qmeta.get("signature")
+            if isinstance(qval, str) and qval:
+                quant_sha = qval
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        quant_sha = None
+    if quant_sha is None and qp.is_file():
+        try:
+            quant_sha = hashlib.sha256(qp.read_bytes()).hexdigest()
+        except OSError:
+            quant_sha = None
+    if quant_sha is None:
+        raise EvalError(f"Multi-host eval could not resolve quantized weights digest for {qp}")
+    return cfg_sha, quant_sha
+
+
 def save_shard_payload(path: Path, meta: dict[str, Any], arrays: dict[str, np.ndarray]) -> None:
     """Atomically save a shard payload ``.npz`` (metadata JSON + active-token arrays)."""
+    import platform
+
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    host_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", str(platform.node() or "host")).strip("_") or "host"
+    tmp = dst.with_name(f"{dst.name}.{host_tag}.{os.getpid()}.tmp")
     meta_bytes = np.frombuffer(json.dumps(meta, sort_keys=True).encode("utf-8"), dtype=np.uint8)
     try:
         with open(tmp, "wb") as fh:
             np.savez(fh, meta_json=meta_bytes, **arrays)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)

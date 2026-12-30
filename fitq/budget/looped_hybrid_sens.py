@@ -54,6 +54,7 @@ from fitq.budget.fisher_sens import (
 from fitq.budget.inspect_model import AllocUnit, inspect_model
 from fitq.budget.probe_math import PROBE_SPECS_20, _rotated_standin_multi_detail, width_mse_map
 from fitq.budget.shard_split import check_same_run, model_content_id, resolve_shards_here
+from fitq.convert.runner import maths_device
 from fitq.convert.runtime.atomic import atomic_write_json
 
 LOOPED_HYBRID_METHOD = "looped_qbg_fisher_hybrid"
@@ -1089,7 +1090,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default=None)
     p.add_argument("--text", default=None)
     p.add_argument("--out", required=True)
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", default="cuda", type=maths_device)
     p.add_argument("--format", default="2.0", choices=("2.0", "2.0-dev"))
     p.add_argument("--model-settings", default=None)
     p.add_argument("--max-rows", type=int, default=DEFAULT_ROWS)

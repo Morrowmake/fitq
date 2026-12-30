@@ -38,6 +38,7 @@ from fitq.convert.moe_pipe import (
     _default_free_disk_bytes,
     _env_enabled,
     _max_extra_slots_by_headroom,
+    _resolve_uma_ram_budget,
     moe_pipe_effective_window,
     publish_moe_layer_tasks,
     resolve_moe_pipeline_plan,
@@ -151,6 +152,10 @@ def resolve_moe_window_plan(
     est_calls_bytes: int,
     est_layer_raw_bytes: int,
     capd: Path,
+    capture_spill: bool = False,
+    device: str | torch.device | None = None,
+    unified_memory: bool | None = None,
+    unified_total_bytes: int | None = None,
     n_gpus: int = 2,
     auto_shm_active: bool = False,
     shared_expert_shm_bytes: int = 0,
@@ -182,6 +187,10 @@ def resolve_moe_window_plan(
         est_calls_bytes=est_calls_bytes,
         est_layer_raw_bytes=est_layer_raw_bytes,
         capd=capd,
+        capture_spill=capture_spill,
+        device=device,
+        unified_memory=unified_memory,
+        unified_total_bytes=unified_total_bytes,
         avail_ram_fn=avail_ram_fn,
         free_disk_fn=free_disk_fn,
         ram_reserve_bytes=ram_reserve_bytes,
@@ -211,14 +220,25 @@ def resolve_moe_window_plan(
     get_disk = free_disk_fn or _default_free_disk_bytes
     avail_ram = get_ram()
     free_disk = get_disk(capd)
+    per_ram_eff, eff_ram_reserve, ram_guard_why = _resolve_uma_ram_budget(
+        per_disk_bytes=base.per_layer_disk_bytes,
+        est_layer_raw_bytes=est_layer_raw_bytes,
+        capture_spill=base.capture_spill,
+        unified_memory=base.unified_memory,
+        unified_total_bytes=base.unified_total_bytes,
+        avail_ram_bytes=avail_ram,
+        ram_reserve_bytes=ram_reserve_bytes,
+        capd_on_shm=_is_on_shm(capd),
+    )
     allowed_extra, lim_reason = _max_extra_slots_by_headroom(
-        per_layer_ram_bytes=base.per_layer_ram_bytes,
+        per_layer_ram_bytes=max(base.per_layer_ram_bytes, per_ram_eff),
         per_layer_disk_bytes=base.per_layer_disk_bytes,
         avail_ram_bytes=avail_ram,
         free_disk_bytes=free_disk,
-        ram_reserve_bytes=ram_reserve_bytes,
+        ram_reserve_bytes=eff_ram_reserve,
         disk_reserve_bytes=disk_reserve_bytes,
         cap_extra=target_extra,
+        ram_guard_reason=ram_guard_why,
     )
     # Guard /dev/shm separately when auto-shm streams, shm-backed capture scratch, or shm-backed shared experts are active
     shx_shm_b = max(0, int(shared_expert_shm_bytes))
@@ -262,6 +282,9 @@ def resolve_moe_window_plan(
         free_disk_bytes=free_disk,
         per_layer_ram_bytes=base.per_layer_ram_bytes,
         per_layer_disk_bytes=base.per_layer_disk_bytes,
+        capture_spill=base.capture_spill,
+        unified_memory=base.unified_memory,
+        unified_total_bytes=base.unified_total_bytes,
     )
 
 
@@ -271,6 +294,9 @@ def effective_moe_window(
     measured_calls_bytes: int,
     est_layer_raw_bytes: int,
     capd: Path,
+    capture_spill: bool | None = None,
+    unified_memory: bool | None = None,
+    unified_total_bytes: int | None = None,
     auto_shm_active: bool = False,
     shared_expert_shm_bytes: int = 0,
     avail_ram_fn: Callable[[], int | None] | None = None,
@@ -287,6 +313,9 @@ def effective_moe_window(
         measured_calls_bytes=measured_calls_bytes,
         est_layer_raw_bytes=est_layer_raw_bytes,
         capd=capd,
+        capture_spill=capture_spill,
+        unified_memory=unified_memory,
+        unified_total_bytes=unified_total_bytes,
         avail_ram_fn=avail_ram_fn,
         free_disk_fn=free_disk_fn,
         ram_reserve_bytes=ram_reserve_bytes,

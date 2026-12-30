@@ -45,6 +45,7 @@ def test_build_rocm_detection_flags_and_stamp(monkeypatch, tmp_path):
 
     host, dev = cuda_build.flags("fitq2_v4_fused", (12, 0), [("/tmp/x", "/home")])
     assert "--offload-arch=gfx1201" in dev
+    assert "-DOCML_BASIC_ROUNDED_OPERATIONS" in dev
     assert not any(f.startswith("-arch=sm_") for f in dev)
     assert not any(f == "-Xcompiler" for f in dev)
     assert host == ["-ffile-prefix-map=/tmp/x=/home"]
@@ -173,3 +174,23 @@ def test_build_rocm_refuses_wave64_cdna_gpu(monkeypatch):
         cuda_build.check_hip_wave32()
     with pytest.raises(RuntimeError, match="Wave32"):
         cuda_build.load("fitq2_v4_fused", (9, 4))
+
+
+def test_hip_kernel_launches_parenthesize_template_smem_args():
+    import re
+    enc_dir = Path(__file__).resolve().parents[1] / "fitq" / "convert" / "enc"
+    bad = re.compile(r"<<<[^>\n]*,\s*LayV\d+<[^>\n]*,[^>\n]*>::total\s*,")
+    for fname in ("fitq2_v16_fused.cu", "fitq2_v8_fused.cu", "fitq2_v4_fused.cu"):
+        src = (enc_dir / fname).read_text(encoding="utf-8")
+        assert bad.search(src) is None, f"{fname} has unparenthesized template SMEM arg in <<<...>>> (breaks hipLaunchKernelGGL)"
+
+
+def test_hip_dp4a_uses_rdna_dot4_intrinsics_with_gfx1010_fallback():
+    common_hdr = (Path(__file__).resolve().parents[1] / "fitq" / "convert" / "enc" / "fitq2_common.cuh").read_text(
+        encoding="utf-8"
+    )
+    assert "__builtin_amdgcn_sudot4(true, (int)a, true, (int)b, c, false)" in common_hdr
+    assert "__builtin_amdgcn_sdot4((int)a, (int)b, c, false)" in common_hdr
+    assert "!defined(__gfx1010__)" in common_hdr
+    assert "!defined(__gfx1013__)" in common_hdr
+    assert "!defined(__gfx10_1_generic__)" in common_hdr

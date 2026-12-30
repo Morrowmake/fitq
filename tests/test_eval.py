@@ -1139,6 +1139,40 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert info_f1["rows"] + info_f2["rows"] == 288
 
 
+def test_eval_compare_rejects_different_scored_positions(tmp_path: Path):
+    from fitq.eval import evaluate_checkpoint
+    from fitq.eval_compare import EvalCompareError, compare_eval_reports
+
+    orig = tmp_path / "orig"
+    sd, _ = _write_tiny_qwen3_ckpt(orig, seed=31)
+    quant = tmp_path / "quant"
+    _write_fitq_from_sd(quant, orig, sd, quantize_linears=False)
+    packed = tmp_path / "packed"
+    packed.mkdir()
+    torch.save(torch.arange(8).reshape(1, 8), packed / "tokens.pt")
+
+    def evaluate(start):
+        mask = torch.zeros((1, 8), dtype=torch.bool)
+        mask[:, start:start + 3] = True
+        torch.save(mask, packed / "kl_mask.pt")
+        return evaluate_checkpoint(
+            orig, quant, [str(packed)], rows=1, seq_len=8, device="cpu", dtype="fp32", quiet=True,
+        )
+
+    base = evaluate(1)
+    shifted = evaluate(2)
+    assert base["text"]["trimmed_ids_sha256"] == shifted["text"]["trimmed_ids_sha256"]
+    assert base["scored_tokens"] == shifted["scored_tokens"] == 3
+    with pytest.raises(EvalCompareError, match="score_mask_sha256 mismatch"):
+        compare_eval_reports(base, shifted, n_boot=10)
+
+    same = evaluate(1)
+    assert compare_eval_reports(base, same, n_boot=10)["tokens_evaluated"] == 3
+    # Reports predating the mask fingerprint still use the existing alignment checks.
+    del base["text"]["score_mask_sha256"]
+    assert compare_eval_reports(base, same, n_boot=10)["tokens_evaluated"] == 3
+
+
 def test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults(tmp_path: Path, capsys):
     """fitq eval-compare computes exact paired stats/CI/Wilcoxon/worst-3/domains and refuses all mismatches."""
     import numpy as np
@@ -1247,6 +1281,11 @@ def test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults(tmp_path: 
         compare_eval_reports(base_rep, _mk_report(base_rows, sha="b" * 64))
     with pytest.raises(EvalCompareError, match="trimmed_ids_sha256 mismatch"):
         compare_eval_reports(base_rep, _mk_report(base_rows, sha=None))
+    for invalid in (None, False, "", "a" * 63, "g" * 64):
+        malformed = _mk_report(base_rows)
+        malformed["text"]["score_mask_sha256"] = invalid
+        with pytest.raises(EvalCompareError, match="invalid score_mask_sha256"):
+            compare_eval_reports(base_rep, malformed, n_boot=10)
     bad_ids = [{**r, "row": r["row"] + 100} for r in base_rows]
     with pytest.raises(EvalCompareError, match="Document ID set mismatch"):
         compare_eval_reports(base_rep, _mk_report(bad_ids))

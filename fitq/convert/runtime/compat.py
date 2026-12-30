@@ -30,6 +30,7 @@ else:
 # Architecture-aware opt-in SMEM per block (bytes) for PyTorch < 2.7 where
 # DeviceProperties.shared_memory_per_block_optin is unavailable.
 _OPTIN_SMEM_BY_CC: dict[tuple[int, int], int] = {
+    (7, 0): 98304,    # V100 / Volta (96 KiB)
     (8, 0): 167936,   # A100 / CMP 170HX (164 KiB; opt-in 166,912..167,936 B)
     (8, 6): 101376,   # RTX 3090 / GA102 (99 KiB)
     (8, 7): 167936,   # Orin (164 KiB)
@@ -43,6 +44,8 @@ _OPTIN_SMEM_BY_CC: dict[tuple[int, int], int] = {
 _MM_OUT_DTYPE_OK: bool | None = None
 _BMM_OUT_DTYPE_OK: bool | None = None
 _UNIFIED_MEM_CACHE: dict[int, bool] = {}
+_CUDA_CC_CACHE: dict[int, tuple[int, int]] = {}
+_CUDA_CC_QUERY_FN: Any = None
 
 UNIFIED_CUDA_MEM_FRACTION_DEFAULTS: dict[str, float] = {
     "fisher_sens": 0.55,
@@ -355,17 +358,63 @@ def restore_fp32_state(saved: dict[str, object]) -> None:
         torch.backends.cudnn.allow_tf32 = bool(saved["cudnn"])
 
 
+def _cuda_device_capability(dev=None) -> tuple[int, int]:
+    """Cached ``torch.cuda.get_device_capability`` per device index (auto-invalidates if monkeypatched)."""
+    global _CUDA_CC_QUERY_FN
+    fn = torch.cuda.get_device_capability
+    if fn is not _CUDA_CC_QUERY_FN:
+        _CUDA_CC_CACHE.clear()
+        _CUDA_CC_QUERY_FN = fn
+    if dev is None:
+        try:
+            idx = int(torch.cuda.current_device())
+        except Exception:
+            return tuple(fn(None))
+    elif isinstance(dev, int):
+        idx = dev
+    else:
+        d = torch.device(dev)
+        if d.index is not None:
+            idx = int(d.index)
+        else:
+            try:
+                idx = int(torch.cuda.current_device())
+            except Exception:
+                return tuple(fn(dev))
+    cc = _CUDA_CC_CACHE.get(idx)
+    if cc is None:
+        cc = tuple(fn(idx))
+        _CUDA_CC_CACHE[idx] = cc
+    return cc
+
+
+def triton_cuda_arch_ok(dev=None) -> bool:
+    """True when Triton kernels may be auto-dispatched on ``dev`` (AMD HIP or NVIDIA sm_80+).
+
+    Triton 3.3+ dropped Volta (sm_70) codegen and rejects ``tl.bfloat16`` on pre-Ampere CUDA GPUs.
+    """
+    if getattr(torch.version, "hip", None):
+        return True
+    try:
+        return _cuda_device_capability(dev)[0] >= 8
+    except Exception:
+        return False
+
+
 def mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Compute ``a @ b`` with FP32 output.
 
     Uses fused ``torch.mm(a, b, out_dtype=torch.float32)`` on CUDA fp16/bf16 when supported
-    (PyTorch >= 2.8), caching support once and cleanly falling back to ``torch.mm(a.float(), b.float())``
-    on PyTorch < 2.8 (or non-CUDA / non-half inputs).
+    (PyTorch >= 2.8, sm_80+ or HIP), caching support once and cleanly falling back to
+    ``torch.mm(a.float(), b.float())`` on PyTorch < 2.8 (or pre-Ampere / non-CUDA / non-half inputs).
     """
     global _MM_OUT_DTYPE_OK
     if a.dtype == torch.float32 and b.dtype == torch.float32:
         return torch.mm(a, b)
-    if a.is_cuda and b.is_cuda and a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16):
+    if (
+        a.is_cuda and b.is_cuda and a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16)
+        and (getattr(torch.version, "hip", None) or _cuda_device_capability(a.device)[0] >= 8)
+    ):
         if _MM_OUT_DTYPE_OK is not False:
             try:
                 out = torch.mm(a, b, out_dtype=torch.float32)
@@ -382,13 +431,16 @@ def bmm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Compute batched ``a @ b`` with FP32 output.
 
     Uses fused ``torch.bmm(a, b, out_dtype=torch.float32)`` on CUDA fp16/bf16 when supported
-    (PyTorch >= 2.8), caching support once and cleanly falling back to ``torch.bmm(a.float(), b.float())``
-    on PyTorch < 2.8 (or non-CUDA / non-half inputs).
+    (PyTorch >= 2.8, sm_80+ or HIP), caching support once and cleanly falling back to
+    ``torch.bmm(a.float(), b.float())`` on PyTorch < 2.8 (or pre-Ampere / non-CUDA / non-half inputs).
     """
     global _BMM_OUT_DTYPE_OK
     if a.dtype == torch.float32 and b.dtype == torch.float32:
         return torch.bmm(a, b)
-    if a.is_cuda and b.is_cuda and a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16):
+    if (
+        a.is_cuda and b.is_cuda and a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16)
+        and (getattr(torch.version, "hip", None) or _cuda_device_capability(a.device)[0] >= 8)
+    ):
         if _BMM_OUT_DTYPE_OK is not False:
             try:
                 out = torch.bmm(a, b, out_dtype=torch.float32)

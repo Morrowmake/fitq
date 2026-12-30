@@ -58,6 +58,7 @@ from fitq.budget.probe_math import (
 from fitq.budget.sens_io import AutoSensitivityError
 from fitq.budget.shard_split import resolve_shards_here, run_identity, shard_lengths
 from fitq.budget.shard_split import shard_whole_batch_positions as _shard_whole_batch_positions
+from fitq.convert.runner import maths_device
 from fitq.convert.runtime.compat import (
     configure_unified_cuda_allocator,
     is_unified_memory_device,
@@ -1654,7 +1655,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default=None)
     p.add_argument("--text", default=None)
     p.add_argument("--out", required=True)
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", default="cuda", type=maths_device)
     p.add_argument("--gpus", default=None, help="Multi-GPU row sharding IDs (e.g. 0,1,2,3 or auto)")
     p.add_argument("--model-settings", default=None)
     p.add_argument("--format", default="2.0", choices=["2.0", "2.0-dev"])

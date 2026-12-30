@@ -192,7 +192,7 @@ def estimate_checkpoint_q_bytes(quant_path: Path) -> tuple[int, int, bool]:
                 elem_b = 4 if str(ent.get("dtype", "")).lower() in ("f32", "fp32", "float32") else 2
                 q_bytes += n_el * elem_b
         is_moe = bool(hx._experts)
-        return q_bytes, max(1, len(layers)), is_moe
+        return q_bytes, max(layers, default=0) + 1, is_moe   # a layer without tensors of its own counts too
 
 
 def plan_vram_config(
@@ -446,7 +446,9 @@ class Fitq2SRowHealer:
         self.arch.embed_w = self.arch.embed_w.cpu()
         if (self.offload_q or self.stream_packed) and device.type == "cuda":
             torch.cuda.empty_cache()
-        self.ckpt_mask = list(ckpt_mask) if ckpt_mask is not None else [True] * self.n_layers
+        self.ckpt_mask = list(ckpt_mask or ())
+        pad = bool(self.ckpt_mask[-1]) if self.ckpt_mask else True
+        self.ckpt_mask += [pad] * (self.n_layers - len(self.ckpt_mask))   # the plan ends at the last layer with tensors
 
         self.layers: list[nn.Module] = []
         self.dense_packed: dict[str, Fitq2PackedLinear] = {}

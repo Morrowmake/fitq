@@ -54,8 +54,9 @@ class _ScopedMatmulIEEE:
         return False
 
 
-def fast_gdn_enabled() -> bool:
-    return _HAS_TRITON and fast_gdn_requested()
+def fast_gdn_enabled(dev=None) -> bool:
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
+    return _HAS_TRITON and fast_gdn_requested() and triton_cuda_arch_ok(dev)
 
 
 # ==============================================================================

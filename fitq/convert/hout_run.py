@@ -21,6 +21,7 @@ from pathlib import Path
 
 
 def main():
+    from fitq.convert.runner import maths_device
     p = argparse.ArgumentParser()
     p.add_argument("--model", required=True)
     p.add_argument("--model-settings", default=None, help="the model's settings file (default: matched by model_type)")
@@ -31,7 +32,7 @@ def main():
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--threads", type=int, default=6, help="torch/OpenMP CPU thread count (default: 6)")
     p.add_argument("--budget-min", type=float, default=None)
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", default="cuda", type=maths_device)
     p.add_argument("--experts", default="off", choices=["off", "on", "loop", "grouped_seq"], help="fitq.convert.hout --experts")
     p.add_argument("--sums", default="ieee", choices=["ieee", "bf16", "split"], help="fitq.convert.hout --sums")
     p.add_argument("--row-chunk", default="auto", help="fitq.convert.hout --row-chunk (default: auto)")

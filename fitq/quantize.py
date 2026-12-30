@@ -448,10 +448,10 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         selected = [g for g in gpus if g in smi] if gpus else sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
         for gid in selected:
             _, (maj, minr) = smi[gid]
-            if maj < 8:
+            if (maj, minr) != (7, 0) and maj < 8:
                 raise QuantizeError(
                     f"preflight failed: GPU {gid} has compute capability sm_{maj}{minr}; "
-                    f"FITQ CUDA trellis encoders require NVIDIA Ampere or newer (sm_80+)"
+                    f"FITQ CUDA trellis encoders require NVIDIA Volta (sm_70) or Ampere+ (sm_80+)"
                 )
         if selected:
             selected_arch = smi[selected[0]][1]
@@ -662,11 +662,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             mtp_code_val = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("exact", "asshipped", "plain8"))
     else:
         mtp_code_val = None
-    driver_drafter_val = (
-        mtp_code_val
-        if mtp_code_val is not None
-        else _DRAFTER_TO_DRIVER.get(opts["drafter"], opts["drafter"])
-    )
     raw_seed = getattr(a, "seed", 0)
     if isinstance(raw_seed, bool):
         raise QuantizeError(f"--seed must be an integer, got {raw_seed!r}")
@@ -771,14 +766,18 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Inspect model headers via automap/memory (zero weights loaded)
     try:
         info = automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=fitq_fmt)
+        drafter = automap.resolve_drafter_mode(opts["drafter"], info["settings"], info["has_mtp"], code=mtp_code_val)
     except automap.AutoMapError as e:
         raise QuantizeError(str(e)) from None
-
+    # "keep" reaches the driver only where it means exact: its recipe record then stays the one of a default run
+    is_default_exact = opts["drafter"] == "keep" and drafter == "exact"
+    driver_drafter_val = mtp_code_val or ("keep" if is_default_exact else _DRAFTER_TO_DRIVER.get(drafter, drafter))
+    opts["drafter"] = opts["mtp"] = drafter
+    from fitq.budget.inspect_model import (format_missing_table_error, unencodable_unaligned_weights,
+                                           validate_drafter_experts_for_model, validate_drafter_experts_mode)
     if info.get("has_table") and opts.get("table") is None:
-        from fitq.budget.inspect_model import format_missing_table_error
         raise QuantizeError(format_missing_table_error(info))
-
-    from fitq.budget.inspect_model import unencodable_unaligned_weights, validate_drafter_experts_for_model
+    validate_drafter_experts_mode(opts.get("drafter_experts"), drafter, error_cls=QuantizeError)
     validate_drafter_experts_for_model(info, opts.get("drafter_experts"), error_cls=QuantizeError)
     mapped_exact: set[str] = set()
     if a.width_map is not None:

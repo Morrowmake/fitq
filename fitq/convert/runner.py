@@ -301,6 +301,38 @@ def resolve_sens_stream_ram_cap_bytes(
     ))
 
 
+def meminfo_reclaimable_free_bytes(*, meminfo_path: Path | None = None) -> int | None:
+    """Return ``MemFree + Inactive(file) + SReclaimable`` bytes from ``/proc/meminfo`` (excludes sticky ``Active(file)`` cache).
+
+    Returns ``None`` when ``/proc/meminfo`` is unavailable or does not expose ``MemFree`` and ``Inactive(file)``.
+    """
+    mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
+    mem_free_kb: int | None = None
+    inact_file_kb: int | None = None
+    sreclaim_kb: int = 0
+    try:
+        if not mi_p.is_file():
+            return None
+        for ln in mi_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.startswith("MemFree:"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    mem_free_kb = int(parts[1])
+            elif ln.startswith("Inactive(file):"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    inact_file_kb = int(parts[1])
+            elif ln.startswith("SReclaimable:"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    sreclaim_kb = int(parts[1])
+        if mem_free_kb is not None and inact_file_kb is not None:
+            return (mem_free_kb + inact_file_kb + sreclaim_kb) * 1024
+    except OSError:
+        return None
+    return None
+
+
 def host_ram_status_bytes(*, meminfo_path: Path | None = None) -> tuple[int | None, int | None, int | None]:
     """Return ``(used_bytes, total_bytes, avail_bytes)`` for host RAM (respecting cgroup caps)."""
     avail = available_host_ram_bytes(
@@ -383,6 +415,30 @@ def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
     eff_reserve = max(reserve_gib, 10.0) if int(total_vram) >= (32 << 30) else reserve_gib
     avail = int(free_vram) + cached_free
     return max(0, avail - int(eff_reserve * (1 << 30)))
+
+
+def maths_device(device: str) -> str:
+    """``--device`` of a conversion stage: ``mps`` keeps the maths on the CPU, because MPS has no float64.
+    Only the trellis encoder runs on the Metal GPU (``fitq.convert.enc.pmvit``)."""
+    if device.split(":")[0].lower() != "mps":
+        return device
+    from fitq.convert.enc.pmvit import _use_metal_backend
+    if not _use_metal_backend():
+        raise RuntimeError(
+            "--device mps requires an Apple Silicon host with the Metal encoder backend available (not CUDA)"
+        )
+    print("[fitq] --device mps: MPS has no float64, so the maths runs on the CPU and only the trellis encoder "
+          "on the Metal GPU", file=sys.stderr, flush=True)
+    return "cpu"
+
+
+def driver_device(device: str) -> str:
+    """:func:`maths_device` for the convert driver, the stage that encodes: only ``mps`` opts in to CPU tiles on Metal."""
+    from fitq.convert.enc.pmvit import encode_cpu_tiles_on_metal
+    is_mps = device.split(":")[0].lower() == "mps"
+    out = maths_device(device)
+    encode_cpu_tiles_on_metal(is_mps)
+    return out
 
 
 def wide_fp64_to_host(

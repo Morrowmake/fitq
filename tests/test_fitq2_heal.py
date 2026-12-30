@@ -155,14 +155,30 @@ def test_packed_linear_scale_matmul_grad_matches_eager():
     assert float((a_fast.grad.float() - a_ref.grad.float()).abs().max().item()) < 5e-3
 
 
-@pytest.mark.parametrize("family", ["hy_v4_flash", "deepseek_v41"])
-def test_grouped_experts_apply_the_family_swiglu_clamp(tmp_path: Path, family: str):
-    """The packed experts module borrows the family's ``_apply_gate``, which reads ``self.swiglu_limit``."""
-    from fitq.convert.families.deepseek_v41 import DeepSeekV41Experts
-    from fitq.convert.families.hy_v4_flash import HyV4FlashExperts
+# family: experts class, its arguments after the config, where the gate finds its setting, a value that turns the setting off
+_GATES = {
+    "hy_v4_flash": ("HyV4FlashExperts", (), "swiglu_limit", 0.0),
+    "deepseek_v41": ("DeepSeekV41Experts", (), "swiglu_limit", 0.0),
+    "step5": ("Step5Experts", (0,), "limit", 0.0),
+    "ling3": ("Experts", (1.0,), "limit", 0.0),
+    "nemochonk": ("_Experts", (), "clamp", 1e6),
+    "kimi_k3": ("KimiExperts", (), "tc.activation_situ_linear_beta", 1e6),
+    "ernie55_flash": ("_Experts", (), "c.activation_situ_linear_beta", 1e6),
+}
+
+
+@pytest.mark.parametrize("family", _GATES)
+def test_grouped_experts_apply_the_family_gate(tmp_path: Path, family: str):
+    """The packed experts module borrows the family's ``_apply_gate`` with every setting that it reads."""
+    import importlib
+    import operator
+
+    from fitq.convert.families._common import grouped_experts_forward
     from fitq.heal.modules import GroupedFitq2PackedExperts
 
     E, D, I, limit = 2, 64, 32, 1.0
+    cls, args, setting, off = _GATES[family]
+    up, rows = ("up", I) if family == "nemochonk" else ("gate_up", 2 * I)
     out = tmp_path / "ckpt"
     out.mkdir()
     (out / "config.json").write_text("{}", encoding="utf-8")
@@ -172,7 +188,7 @@ def test_grouped_experts_apply_the_family_swiglu_clamp(tmp_path: Path, family: s
     w.add(SignVector(key="gu.in", neg=torch.rand(D, generator=g) < 0.5, block=D))
     w.add(SignVector(key="dn.in", neg=torch.rand(I, generator=g) < 0.5, block=I))
     for e in range(E):
-        for kind, shape, key in (("gate_up", (2 * I, D), "gu.in"), ("down", (D, I), "dn.in")):
+        for kind, shape, key in ((up, (rows, D), "gu.in"), ("down", (D, I), "dn.in")):
             w.add(Plain8Tensor(
                 name=f"model.layers.0.mlp.experts.{e}.{kind}", layer=0, shape=shape,
                 u8=torch.randint(1, 256, shape, dtype=torch.uint8, generator=g), s_row=torch.full((shape[0],), 0.004),
@@ -184,8 +200,12 @@ def test_grouped_experts_apply_the_family_swiglu_clamp(tmp_path: Path, family: s
     })
 
     dev = _device()
-    tc = SimpleNamespace(n_routed_experts=E, hidden_size=D, moe_intermediate_size=I, swiglu_limit=limit)
-    ref = {"hy_v4_flash": HyV4FlashExperts, "deepseek_v41": DeepSeekV41Experts}[family](tc).to(dev)
+    tc = SimpleNamespace(
+        n_routed_experts=E, num_experts=E, moe_num_experts=E, hidden_size=D, expert_hidden_size=D, routed_expert_hidden_size=D,
+        moe_latent_size=D, moe_intermediate_size=I, swiglu_limit=limit, swiglu_limits=[limit], activation_clamp=limit,
+        activation_situ_beta=limit, activation_situ_linear_beta=limit,
+    )
+    ref = getattr(importlib.import_module(f"fitq.convert.families.{family}"), cls)(tc, *args).to(dev)
     f = hx.HxFile(out, device=dev)
     weights = f.experts(0)
     with torch.no_grad():
@@ -197,11 +217,41 @@ def test_grouped_experts_apply_the_family_swiglu_clamp(tmp_path: Path, family: s
     idx = torch.randint(0, E, (48, 1), generator=g).to(dev)
     wts = torch.ones(48, 1, device=dev)
     with torch.no_grad():
-        want, got = ref(x, idx, wts), healed(x, idx, wts)
-        ref.swiglu_limit = 0.0
-        unclamped = ref(x, idx, wts)
+        want, got = grouped_experts_forward(ref, x, idx, wts), healed(x, idx, wts)
+        *owner, name = setting.split(".")
+        setattr(operator.attrgetter(owner[0])(ref) if owner else ref, name, off)
+        unclamped = grouped_experts_forward(ref, x, idx, wts)
     assert float((got - want).norm() / want.norm()) < 0.03   # A8 and BF16 rounding only
-    assert float((unclamped - want).norm() / want.norm()) > 0.3   # control: these inputs do reach the clamp
+    assert float((unclamped - want).norm() / want.norm()) > 0.3   # control: these inputs do reach the limit
+    gate_owner = healed._apply_gate.__self__
+    assert list(gate_owner.parameters()) == []   # no second set of weights
+    assert gate_owner._buffers == {}
+    assert gate_owner._modules == {}
+
+
+def test_gate_without_weights_clears_buffers_and_submodules():
+    from fitq.heal.modules import _gate_without_weights
+
+    class _DummyExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.clamp = 7.0
+            self.w = torch.nn.Parameter(torch.ones(2, 2))
+            self.register_buffer("buf", torch.ones(2))
+            self.post_expert_norm = torch.nn.Linear(2, 2)
+
+        def _apply_gate(self, x):
+            return x.clamp(max=self.clamp)
+
+    ex = _DummyExperts()
+    gate = _gate_without_weights(ex)
+    assert gate is not None
+    owner = gate.__self__
+    assert list(owner.parameters()) == []
+    assert owner._buffers == {}
+    assert owner._modules == {}
+    assert owner.clamp == 7.0
+    assert float(gate(torch.tensor([10.0])).item()) == 7.0
 
 
 @pytest.mark.parametrize("softcap", [None, 20.0])

@@ -51,7 +51,8 @@ else:
     torch: Any = lazy_torch()
 
 HERE = Path(__file__).resolve().parents[1]
-# Well-known compute capabilities -> build suffix ("": sm_80 original names); any major >= 8 is also accepted dynamically.
+# Well-known compute capabilities -> build suffix ("": sm_80 original names); sm_70 and any major >= 8 are accepted dynamically.
+# Keep sm_70 out of ARCHS so `--arch all` stays compatible with CUDA 13+ toolkits that dropped Volta.
 ARCHS = {
     (8, 0): "",
     (8, 6): "sm86",
@@ -149,13 +150,12 @@ def sources() -> dict:
 
 
 def is_supported_arch(arch: tuple[int, int]) -> bool:
-    """Return True for any Ampere or newer CUDA compute capability (major >= 8)."""
+    """Return True for Volta (sm_70) and any Ampere or newer CUDA compute capability (major >= 8)."""
     return (
         isinstance(arch, tuple)
         and len(arch) == 2
         and all(isinstance(x, int) and not isinstance(x, bool) for x in arch)
-        and arch[0] >= 8
-        and 0 <= arch[1] <= 9
+        and (arch == (7, 0) or (arch[0] >= 8 and 0 <= arch[1] <= 9))
     )
 
 
@@ -195,30 +195,30 @@ def arch_suffix(arch: tuple[int, int]) -> str:
     arch = tuple(arch)
     if not is_supported_arch(arch):
         raise RuntimeError(
-            f"unsupported CUDA compute capability {arch}: FITQ kernels require Ampere or newer (sm_80+, major >= 8)"
+            f"unsupported CUDA compute capability {arch}: FITQ kernels require Volta (sm_70) or Ampere+ (sm_80+)"
         )
     return ARCHS.get(arch, f"sm{arch[0]}{arch[1]}")
 
 
 def parse_arch(spec: str) -> tuple[int, int]:
-    """Parse an arch string like 'sm_86', 'sm_89', 'sm_120' into (major, minor)."""
+    """Parse an arch string like 'sm_70', 'sm_86', 'sm_89', 'sm_120' into (major, minor)."""
     if spec in ARCH_NAMES:
         return ARCH_NAMES[spec]
     m = _SM_RE.fullmatch(spec)
     if not m:
-        raise ValueError(f"invalid architecture {spec!r}: expected sm_<major><minor> (e.g. sm_80, sm_86, sm_89, sm_90, sm_120)")
+        raise ValueError(f"invalid architecture {spec!r}: expected sm_<major><minor> (e.g. sm_70, sm_80, sm_86, sm_89, sm_90, sm_120)")
     arch = (int(m.group(1)), int(m.group(2)))
     if not is_supported_arch(arch):
-        raise ValueError(f"unsupported architecture {spec!r}: FITQ requires sm_80 or newer (major >= 8)")
+        raise ValueError(f"unsupported architecture {spec!r}: FITQ requires sm_70 or sm_80+")
     return arch
 
 
 def device_arch() -> tuple:
-    """The visible card's compute capability (sm_80 without one: CPU prebuild default); pre-Ampere (< 8.0) is refused."""
+    """The visible card's compute capability (sm_80 without one: CPU prebuild default); unsupported caps are refused."""
     cc = tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else (8, 0)
     if not is_supported_arch(cc):
         raise RuntimeError(
-            f"device capability {cc}: FITQ converter kernels require Ampere or newer (sm_80+, compute capability >= 8.0)"
+            f"device capability {cc}: FITQ converter kernels require Volta (sm_70) or Ampere+ (sm_80+)"
         )
     return cc
 
@@ -321,7 +321,7 @@ def flags(name: str, arch: tuple, pmap: list) -> tuple:
     """(host C++ flags, nvcc/hipcc flags) of kernel `name` for `arch` with the prefix map `pmap`."""
     host = [f"-ffile-prefix-map={old}={new}" for old, new in pmap]
     if is_hip():
-        return host, [*NVCC, f"--offload-arch={rocm_arch()}", *host, *kernel_entry(name)[1]]
+        return host, [*NVCC, f"--offload-arch={rocm_arch()}", "-DOCML_BASIC_ROUNDED_OPERATIONS", *host, *kernel_entry(name)[1]]
     sm12x = ["-DFITQ2_SM12X"] if name in SM12X_KERNELS and tuple(arch) in ((12, 0), (12, 1)) else []
     return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *sm12x, *(x for h in host for x in ("-Xcompiler", h)),
                   *kernel_entry(name)[1]]
@@ -511,7 +511,7 @@ def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
     arch = dev if arch is None else tuple(arch)
     if not is_supported_arch(arch):
         raise RuntimeError(
-            f"{name}: architecture {arch}, FITQ converter kernels require Ampere or newer (sm_80+, major >= 8)"
+            f"{name}: architecture {arch}, FITQ converter kernels require Volta (sm_70) or Ampere+ (sm_80+)"
         )
     if torch.cuda.is_available() and arch != dev:
         raise RuntimeError(f"{name}: build for sm_{arch[0]}{arch[1]} requested on a device of capability {dev}")
@@ -599,7 +599,7 @@ def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="prebuild the converter's CUDA extensions")
     ap.add_argument("--arch", default=None,
-                    help="architecture to build (e.g. sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, any sm_>=80, or 'all'; "
+                    help="architecture to build (e.g. sm_70, sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, any sm_>=80, or 'all'; "
                          "default: the visible card's, sm_80 without one)")
     ap.add_argument("--only", nargs="+", default=None, help="build only the named kernel extension(s)")
     ap.add_argument("--jobs", type=int, default=None, help="parallel extension builds (default: up to 4)")

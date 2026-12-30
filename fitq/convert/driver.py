@@ -65,6 +65,7 @@ from fitq.convert.capture_accel import (
 from fitq.convert.elastic_sched import ElasticScheduler
 from fitq.convert.moe_pipe import (
     AsyncPartSaver,
+    MoePipeClampLogger,
     drop_loop_state,
     estimate_moe_layer_calls_bytes,
     merge_loop_applications,
@@ -84,7 +85,7 @@ from fitq.convert.pipe_accel import (
     run_bg_sharded_capture_and_publish,
     should_use_bg_capture_merge,
 )
-from fitq.convert.runner import arch_schedule_info, free_cuda_mem
+from fitq.convert.runner import arch_schedule_info, driver_device, free_cuda_mem
 from fitq.convert.runtime import capshard
 from fitq.convert.runtime import prof
 from fitq.convert.runtime.subprocess_orch import run_stage as _run_stage_subprocess
@@ -164,7 +165,7 @@ from fitq.convert.cli_args import (
     check_mtp_experts_present, code_set_of, effective_hout_experts, effective_moe_experts,
     effective_moe_keep, ends_choice, ends_value, exact_stored, fp32_ieee, hout_expect, kind_defaults,
     layer_set, model_defaults, parser, recipe_of, resolve_auto_calib_bs, resolve_long_bs,
-    resolve_mtp_choices, role_checks, role_choices, role_code_table, vision_record,
+    resolve_mtp, resolve_mtp_choices, role_checks, role_choices, role_code_table, vision_record,
 )
 from fitq.convert.runtime.workers import (
     PLACEMENT, RECORDING, WORKER_EXIT_PHASES, WORKERS_DIR, LayerStatus, RunPhase, RunRole, Stream,
@@ -200,7 +201,16 @@ def _resolve_default_tap_chunk(a, st, argv, *, total_vram_bytes: int | None = No
 
 def main(argv=None):
     """CLI entry for the low-level FITQ converter driver."""
+    from fitq.convert.enc.pmvit import encode_cpu_tiles_on_metal
+    try:
+        return _main(argv)
+    finally:
+        encode_cpu_tiles_on_metal(False)
+
+
+def _main(argv=None):
     a = parser().parse_args(argv)
+    a.device = driver_device(a.device)
     if getattr(a, "low_disk", False) and a.keep_work:
         raise SystemExit(
             "--low-disk-noresume and --keep-work are mutually exclusive: --low-disk-noresume deletes layer checkpoints during final assembly"
@@ -233,6 +243,7 @@ def main(argv=None):
     st = for_model(a.model, a.model_settings)
     apply_model_recipe(a, st, argv)
     kind_defaults(a, st, argv)
+    resolve_mtp(a, st, argv)
     from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
     from fitq.convert.capture import (ExpertRecorder, HessianHooks, UpstreamTap, _mm32, accumulate_loop_etap,
                           cover_summary, drop_spill, format_coverage_warning, load_calls, merge_results, spill_dir)
@@ -312,13 +323,8 @@ def main(argv=None):
     banner(rec)
     dev = a.device
     arch = load_arch(
-        a.model,
-        dev,
-        settings=st,
-        offload_experts=a.offload_experts,
-        offload_expert_chunk=a.offload_expert_chunk,
-        expert_source=a.expert_source,
-        tap_chunk=a.tap_chunk,
+        a.model, dev, settings=st, offload_experts=a.offload_experts,
+        offload_expert_chunk=a.offload_expert_chunk, expert_source=a.expert_source, tap_chunk=a.tap_chunk,
     )
     arch.offload_log = log
     check_mtp_experts_present(arch, st, mtp_experts_choice)
@@ -1330,17 +1336,19 @@ def main(argv=None):
         and not up_on and not looped and not a.record_to
         and len(todo) >= _dense_shard_n_gpus()
     )
-    _est_layer_raw_b = max(estimate_layer_raw_bytes(arch, min(todo)) if todo else 0, int(_est_shared_ex_b))
+    _est_raw_fn = (lambda: max((estimate_layer_raw_bytes(arch, li) for li in todo), default=0)) if a.offload_experts == "never" else (lambda: estimate_layer_raw_bytes(arch, min(todo)) if todo else 0)
+    _est_layer_raw_b = max(_est_raw_fn(), int(_est_shared_ex_b))
     _est_moe_calls_b = estimate_moe_layer_calls_bytes(streams, arch, st) if arch.moe else 0
     _shx_shm_per_layer = int(_est_shared_ex_b) if shared_experts_shm_dir is not None else 0
     moe_pipe_plan = resolve_moe_window_plan(
         is_moe=bool(arch.moe), expert_workers=bool(a.expert_workers), mode="streamed", up_on=up_on,
         layer_diag_on=False, looped=looped, record_to=a.record_to, dense_only=bool(a.dense_only),
         n_todo=len(todo), explicit_pipeline=int(a.pipeline), est_calls_bytes=_est_moe_calls_b,
-        est_layer_raw_bytes=_est_layer_raw_b, capd=capd,
+        est_layer_raw_bytes=_est_layer_raw_b, capd=capd, capture_spill=bool(a.capture_spill), device=dev,
         n_gpus=_dense_shard_n_gpus(), auto_shm_active=(auto_shm_dir is not None),
         shared_expert_shm_bytes=_shx_shm_per_layer,
     )
+    _moe_clamp_log = MoePipeClampLogger()
     moe_cross_pipe = bool(moe_pipe_plan.enabled and not a.worker)
     cross_pipe = bool(a.pipeline or dense_cross_pipe or moe_cross_pipe)
     if arch.moe and a.expert_workers and not a.worker:
@@ -1556,8 +1564,8 @@ def main(argv=None):
                     capd=capd, auto_shm_active=(auto_shm_dir is not None),
                     shared_expert_shm_bytes=_shx_shm_per_layer,
                 )
-                if _pw == 1 and moe_pipe_plan.window > 1:
-                    log(f"moe cross-layer pipeline: clamping to sync K=0 before layer {l} ({_pw_why})")
+                if (_clamp_msg := _moe_clamp_log.update(l, _pw, moe_pipe_plan.window, _pw_why)):
+                    log(_clamp_msg)
             else:
                 _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
             _cur_pw[0] = max(1, int(_pw))
@@ -2008,20 +2016,9 @@ def main(argv=None):
     # Reclaim streams (+ capture + remaining internal hout) BEFORE encode_tables writes TABLE.parts/.
     if not a.keep_work and not partial and not a.record_to and not a.round_from:
         _reclaim_pre_assembly_scratch(
-            work=work,
-            tdir=tdir,
-            capd=capd,
-            folder=folder,
-            model_dir=Path(a.model),
-            streams=streams,
-            hsrc=hsrc,
-            hout_dir=hdir,
-            hout_internal=hout_internal,
-            round_from=getattr(a, "round_from", None),
-            record_to=getattr(a, "record_to", None),
-            keep_work=bool(a.keep_work),
-            partial=bool(partial),
-            log=log,
+            work=work, tdir=tdir, capd=capd, folder=folder, model_dir=Path(a.model), streams=streams, hsrc=hsrc,
+            hout_dir=hdir, hout_internal=hout_internal, round_from=getattr(a, "round_from", None),
+            record_to=getattr(a, "record_to", None), keep_work=bool(a.keep_work), partial=bool(partial), log=log,
         )
 
     tbl_unique_leaf = encode_tables(arch, st, tables, a, dev, clock, ChunkStore, log) if ends_too else (

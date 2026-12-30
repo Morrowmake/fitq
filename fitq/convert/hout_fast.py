@@ -348,7 +348,8 @@ def pack_sym_triu_fast(t: torch.Tensor) -> torch.Tensor:
     if n == 0:
         return torch.empty((0,), dtype=t.dtype, device=t.device)
     tc = t.detach().contiguous()
-    if tc.is_cuda and _TRITON_OK and n >= 64 and tc.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
+    if tc.is_cuda and _TRITON_OK and triton_cuda_arch_ok(tc.device) and n >= 64 and tc.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
         out = torch.empty((n * (n + 1) // 2,), dtype=tc.dtype, device=tc.device)
         blk = 256 if n <= 512 else 1024
         with torch.cuda.device(tc.device):
@@ -382,7 +383,8 @@ def unpack_sym_triu_fast(packed: torch.Tensor, n: int, *, device=None) -> torch.
     if ni == 0:
         return torch.empty((0, 0), dtype=packed.dtype, device=dst_dev)
     p = packed.detach().to(device=dst_dev, non_blocking=(dst_dev.type == "cuda")).contiguous()
-    if p.is_cuda and _TRITON_OK and ni >= 64 and p.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
+    if p.is_cuda and _TRITON_OK and triton_cuda_arch_ok(dst_dev) and ni >= 64 and p.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
         out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
         tile = 32
         nt = (ni + tile - 1) // tile
@@ -416,7 +418,8 @@ def unpack_sym_triu_fast(packed: torch.Tensor, n: int, *, device=None) -> torch.
 
 def _triton_syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, *, cast_f32: bool = False) -> bool:
     """In-place ``acc [D, D] fp32 += X^T @ X`` via lower-triangle Triton kernel (sm_86 <= 64 KiB SMEM, 0 temp matrix)."""
-    if not (_TRITON_OK and X.is_cuda and acc.is_cuda and acc.device == X.device and acc.dtype == torch.float32 and X.ndim == 2):
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
+    if not (_TRITON_OK and X.is_cuda and triton_cuda_arch_ok(X.device) and acc.is_cuda and acc.device == X.device and acc.dtype == torch.float32 and X.ndim == 2):
         return False
     if X.dtype not in (torch.bfloat16, torch.float32):
         return False
@@ -494,9 +497,11 @@ def gather_seq_sum(
     D = int(y.shape[-1])
     if T == 0 or K == 0:
         return torch.zeros((T, D), dtype=out_dtype, device=y.device)
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
     if (
         _TRITON_OK
         and y.is_cuda
+        and triton_cuda_arch_ok(y.device)
         and pos.is_cuda
         and y.device == pos.device
         and y.dtype in (torch.bfloat16, torch.float16, torch.float32)

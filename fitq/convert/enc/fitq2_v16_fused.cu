@@ -677,7 +677,18 @@ __device__ __noinline__ void setup_attempt_screen_v16() {
     const float T_safe = (T < 1e36f) ? __fmul_ru(T, 1.00001f) : V16_INF;
     const float W = (T_safe < 1e36f) ? __fsub_ru(T_safe, __fadd_rd(F->Mmin, F->emin_all_rd)) : V16_INF;
     const bool use_q8 = (T_safe < 1e36f) && (W > 1e-12f);
+    // Sound downward-rounded FP32 division (avoids missing __ocml_div_rtn_f32 in ROCm 7.2 ocml.bc).
+#ifdef __HIP_PLATFORM_AMD__
+    auto fdiv_rd = [](float a, float b) __attribute__((always_inline)) -> float {
+        const double q = (double)a / (double)b;
+        float r = (float)q;
+        if ((double)r > q) r = nextafterf(r, -V16_INF);
+        return r;
+    };
+    const float scale = use_q8 ? fdiv_rd(248.0f, W) : 0.0f;
+#else
     const float scale = use_q8 ? __fdiv_rd(248.0f, W) : 0.0f;
+#endif
 
     if (tid == 0) {
         F->T_safe = T_safe;
@@ -3195,18 +3206,18 @@ void encode_tiles_core(
     if (fast_lin) {
         if (use_512) {
             fitq2_v16_fused_kernel<2048, false, 512, 2>
-                <<<grid_fast, 512, LayV16<2048, false, 512>::total, stream>>>(cfg, io);
+                <<<grid_fast, 512, (LayV16<2048, false, 512>::total), stream>>>(cfg, io);
         } else {
             fitq2_v16_fused_kernel<2048, false, 256, 4>
-                <<<grid_fast, 256, LayV16<2048, false, 256>::total, stream>>>(cfg, io);
+                <<<grid_fast, 256, (LayV16<2048, false, 256>::total), stream>>>(cfg, io);
         }
     } else if (fast_tern) {
         if (use_512) {
             fitq2_v16_fused_kernel<512, true, 512, 2>
-                <<<grid_fast, 512, LayV16<512, true, 512>::total, stream>>>(cfg, io);
+                <<<grid_fast, 512, (LayV16<512, true, 512>::total), stream>>>(cfg, io);
         } else {
             fitq2_v16_fused_kernel<512, true, 256, 3>
-                <<<grid_fast, 256, LayV16<512, true, 256>::total, stream>>>(cfg, io);
+                <<<grid_fast, 256, (LayV16<512, true, 256>::total), stream>>>(cfg, io);
         }
     }
 

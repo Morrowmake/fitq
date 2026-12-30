@@ -401,7 +401,7 @@ def build_automap_kwargs(
         "bpw": opts["bpw"] if bpw is None else bpw,
         "target_gb": opts["target_gb"],
         "vision": opts.get("vision", rules.VISION_DEFAULT),
-        "mtp": opts.get("drafter", opts.get("mtp", rules.DRAFTER_DEFAULT)),
+        "mtp": opts.get("drafter", opts.get("mtp", "keep")),
         "embedding": opts.get("embedding", rules.EMBEDDING_DEFAULT),
         "table": opts.get("table"),
         "tp_safe": opts["tp_safe"], "alloc": opts.get("alloc", "fast") if alloc is None else alloc,

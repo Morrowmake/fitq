@@ -67,12 +67,12 @@ def normalize_vision_mode(raw: str | None) -> str:
 
 
 def normalize_drafter_mode(raw: str | None) -> str:
-    """Normalize ``--drafter`` / ``--mtp`` user value (``keep`` -> ``fq6``, ``asshipped`` -> ``exact``, ``plain8`` -> ``int8``)."""
+    """Normalize ``--drafter`` / ``--mtp`` user value (``asshipped`` -> ``exact``, ``plain8`` -> ``int8``).
+
+    ``keep`` (also when the option is not given) stays: ``resolve_drafter_mode`` turns it into the model's default."""
     if raw is None:
-        return rules.DRAFTER_DEFAULT
+        return "keep"
     v = str(raw).strip().lower()
-    if v == "keep":
-        return rules.DRAFTER_DEFAULT
     if v == "packed4":
         return "fq4"
     if v == "asshipped":
@@ -146,7 +146,7 @@ def format_missing_table_error(info: dict) -> str:
     gb_fq4 = (float(tbl_map.get("fq4", 0.0)) + const_b) / float(mem.GB)
     dtypes = list(info.get("table_source_dtypes") or [])
     dt_str = "/".join(dtypes) if dtypes else "unknown"
-    is_fp8 = bool(dtypes) and all(d in ("F8_E4M3", "F8_E5M2", "U8", "I8") for d in dtypes)
+    is_fp8 = bool(dtypes) and all(d in ("F8_E4M3", "F8_E5M2", "U8", "I8") for d in dtypes) and gb_exact < gb_int8
     exact_note = " — recommended (already 1-byte FP8/8-bit, lossless)" if is_fp8 else " (lossless)"
     int8_note = " (slightly larger than exact due to per-row scales)" if is_fp8 else " — recommended (halves 16-bit table size)"
     fq6_note = " — smaller 6-bit option" if is_fp8 else ""
@@ -221,6 +221,24 @@ _PER_EXPERT_RX = re.compile(r"^(.*experts)\.(\d+)\.(gate|up|down|w1|w2|w3)(?:_pr
 
 class AutoMapError(ValueError):
     """Hard refusal when auto width-map generation cannot satisfy the requested target."""
+
+
+def resolve_drafter_mode(raw: str | None, st, has_drafter: bool, *, code: str | None = None) -> str:
+    """Return how the built-in drafter is stored for a ``--drafter`` / ``--mtp`` value (``code``: ``--mtp-code``).
+
+    Model settings without a drafting pass (``architecture.drafting``) can't calibrate the drafter. There it is kept
+    ``exact`` (the default) or omitted, and every other value is refused.
+    """
+    mode = normalize_drafter_mode(raw)
+    if not has_drafter or st is None or st.drafting is not None:
+        return rules.DRAFTER_DEFAULT if mode == "keep" else mode
+    if code is not None or mode not in ("keep", "exact", "omit"):
+        flag = f"--mtp-code {code}" if code is not None else f"--drafter {mode}"
+        raise AutoMapError(
+            f"{flag}: FITQ can't quantize the built-in drafter of {st.name} (its model settings have no drafting "
+            f"pass); use --drafter exact (default) or --drafter omit"
+        )
+    return "exact" if mode == "keep" else mode
 
 
 @dataclasses.dataclass(frozen=True)
@@ -541,11 +559,39 @@ def _is_quant_scale_sidecar(name: str, all_tensors: dict[str, dict] | None = Non
         if all_tensors is not None:
             return (name[:-len(".scale")] + ".weight") in all_tensors
         return True
+    if all_tensors is not None and lo.endswith("_scale") and not lo.endswith(
+        (".weight_scale", "_weight_scale", "_global_scale", ".input_scale", "_input_scale", ".k_scale", ".v_scale")
+    ):
+        return name[:-len("_scale")] in all_tensors   # else a parameter (e.g. hc_attn_scale)
     return lo.endswith((
         ".qscale_weight", "_scale", "_scales", "_scale_inv", ".weight_scale", "_weight_scale",
         ".weight_scale_inv", ".input_scale", ".scale_inv", "_amax", ".amax",
         ".weight_scale_2", "_weight_scale_2", "_scale_2", "_outer_scale_denominator",
     ))
+
+
+def exact_stored_bytes(name: str, tensors: dict[str, dict]) -> float:
+    """Bytes ``convert`` writes for the source tensor ``name`` when it is kept ``exact``.
+
+    A block-scaled weight (FP8 / FP4 with a scale tensor) is decoded and written as BF16, without its scales. Every
+    other tensor keeps its source dtype.
+    """
+    from fitq.format.blockfp import block_scale_name
+
+    shape, dtype = tensors[name]["shape"], tensors[name]["dtype"]
+    if block_scale_name(name, tensors) is not None:
+        shape, dtype = _effective_weight_shape(name, shape, dtype, tensors), "BF16"
+    return float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+
+
+def _exact_growth_bytes(name: str, tensors: dict[str, dict]) -> float:
+    """``exact_stored_bytes`` minus the source bytes of the tensor and its scales."""
+    from fitq.format.blockfp import block_scale_name
+
+    parts = [tensors[k] for k in (name, block_scale_name(name, tensors)) if k is not None]
+    return exact_stored_bytes(name, tensors) - sum(
+        mem.tensor_storage_bytes(t["shape"], "exact", dtype=t["dtype"]) for t in parts
+    )
 
 
 def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: str = "2.0") -> dict:
@@ -603,6 +649,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     has_mtp = False
     has_mtp_experts = False
     has_table = False
+    exact_growth: Counter[str] = Counter()   # part -> bytes that exact storage adds to the source size
     role_params: Counter[str] = Counter()
     layer_params: Counter[int] = Counter()
     max_linear_dim = 0
@@ -628,33 +675,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         raw_shape = meta["shape"]
         dtype = meta["dtype"]
         if _is_quant_scale_sidecar(name, tensors):
-            sidecar_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
-            orig_model_bytes += sidecar_b
-            # Scale sidecars belonging to exact-as-shipped roles (e.g. MXFP4/FP8 DSpark MTP)
-            # are copied verbatim alongside their parent tensors in the FITQ container.
-            if st is not None:
-                try:
-                    sc_role, sc_kind = st.classify(name)
-                except UnknownRole:
-                    sc_role, sc_kind = None, None
-                if sc_role is not None:
-                    m_sc_role = _map_settings_role(sc_role)
-                    if m_sc_role == "mtp" and sc_kind != "packed":
-                        has_mtp = True
-                        mtp_core_bytes_exact += sidecar_b
-                        mtp_core_bytes_int8 += sidecar_b
-                        for c_m in _DRAFTER_PACKED_CODES_20:
-                            mtp_core_bytes_packed[c_m] += sidecar_b
-                    elif m_sc_role == "vision" and sc_kind == "exact":
-                        has_vision = True
-                        vision_bytes_exact += sidecar_b
-                        vision_bytes_int8 += sidecar_b
-                        vision_bytes_int8row += sidecar_b
-                        vision_vram_bytes_int8 += sidecar_b
-                        for c_v in _VISION_PACKED_CODES_20:
-                            vision_bytes_packed[c_v] += sidecar_b
-                            vision_vram_bytes_packed[c_v] += sidecar_b
-            continue
+            orig_model_bytes += float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+            continue   # not written: exact_stored_bytes(weight) covers a weight and its scales
         shape = _effective_weight_shape(name, raw_shape, dtype, tensors)
         numel = math.prod(shape) if shape else 0
         if numel <= 0:
@@ -710,7 +732,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             if role == "embed":
                 embed_shape = list(shape)
                 emb_b = float(mem.tensor_storage_bytes(shape, rules.EMBEDDING_DEFAULT))
-                emb_b_exact = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                emb_b_exact = exact_stored_bytes(name, tensors)
                 embed_bytes_int8 += emb_b
                 embed_bytes_exact += emb_b_exact
                 for c_emb in _PACKED_TABLE_CODES_20:
@@ -726,8 +748,9 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 lm_head_key = name[:-len(".weight")] if name.endswith(".weight") else name
             elif role == "vision":
                 has_vision = True
-                b_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+                b_ex = exact_stored_bytes(name, tensors)
                 vision_bytes_exact += b_ex
+                exact_growth["vision"] += _exact_growth_bytes(name, tensors)
                 is_2d_w = name.endswith(".weight") and len(shape) == 2
                 is_16_w = is_2d_w and (int(shape[0]) % 16 == 0) and (int(shape[1]) % 16 == 0)
                 if is_2d_w:
@@ -754,7 +777,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                         vision_vram_bytes_packed[c_v] += b_ex
             elif role == "mtp":
                 has_mtp = True
-                b_m_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+                b_m_ex = exact_stored_bytes(name, tensors)
+                exact_growth["mtp"] += _exact_growth_bytes(name, tensors)
                 is_mtp_exp = (st_role == "mtp_experts" and st_kind == "packed") or (
                     st_role is None and st_kind == "packed" and ".experts." in name.lower()
                 )
@@ -793,7 +817,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 has_table = True
                 table_source_dtypes.add(str(dtype))
                 tb_int8 = float(mem.tensor_storage_bytes(shape, "int8row"))
-                tb_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+                tb_ex = exact_stored_bytes(name, tensors)
                 table_bytes_int8 += tb_int8
                 table_bytes_exact += tb_ex
                 for c_tbl in _PACKED_TABLE_CODES_20:
@@ -805,12 +829,13 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 host_table_bytes += tb_int8
                 host_table_params += numel
             elif st_role == "table_const" or (st is not None and st.host_side(name)):
-                hc_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+                hc_b = exact_stored_bytes(name, tensors)
                 host_table_const_bytes += hc_b
                 host_table_bytes += hc_b
                 host_table_params += numel
             else:
-                ex_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+                ex_b = exact_stored_bytes(name, tensors)
+                exact_growth["text"] += _exact_growth_bytes(name, tensors)
                 fixed_text_non_head_bytes += ex_b
                 replicated_text_vram_bytes += ex_b
             continue
@@ -1109,7 +1134,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "lm_head_default_kind": lm_head_default_kind, "lm_head_key": lm_head_key,
         "lm_head_unit": lm_head_unit, "lm_head_bytes_plain8": lm_head_bytes_plain8,
         "lm_head_bytes_fast": lm_head_bytes_fast,
-        "protect_role_ckpt_bytes": protect_role_ckpt_bytes,
+        "protect_role_ckpt_bytes": protect_role_ckpt_bytes, "exact_growth_bytes": dict(exact_growth),
         "protect_unit_members": protect_unit_members,
         "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
         "host_table_const_bytes": host_table_const_bytes, "host_table_params": host_table_params,

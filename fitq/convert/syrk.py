@@ -345,7 +345,8 @@ def _use_triton_for(X: torch.Tensor, mode: str) -> bool:
             raise RuntimeError("FITQ_SYRK=triton requested but Triton is not installed")
         return X.dtype in (torch.bfloat16, torch.float32) and X.shape[0] > 0
     # mode == "auto": only dispatch where lower-triangle Triton SYRK measurably beats cuBLAS
-    if not _TRITON_OK or X.shape[0] < 64:
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
+    if not _TRITON_OK or not triton_cuda_arch_ok(X.device) or X.shape[0] < 64:
         return False
     N, D = X.shape
     if X.dtype == torch.float32:

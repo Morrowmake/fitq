@@ -7,7 +7,47 @@ import gzip
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any
+
+
+def fadvise_dontneed_enabled() -> bool:
+    """True unless explicitly disabled via ``FITQ_CONVERT_FADVISE_DONTNEED=0|off|false|no``."""
+    raw = os.environ.get("FITQ_CONVERT_FADVISE_DONTNEED", "1").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def evict_page_cache(path: str | Path, *, sync: bool = False) -> bool:
+    """Best-effort Linux ``POSIX_FADV_DONTNEED`` hint to drop read-once/write-once artifact page cache.
+
+    When ``sync=True`` (write-side paths), calls ``os.fdatasync(fd)`` first so dirty pages are
+    flushed before ``POSIX_FADV_DONTNEED`` rather than being silently skipped by the kernel.
+    """
+    if (
+        sys.platform != "linux"
+        or not fadvise_dontneed_enabled()
+        or not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"))
+    ):
+        return False
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        if sync:
+            if hasattr(os, "fdatasync"):
+                os.fdatasync(fd)
+            else:
+                os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _tmp_path(path: Path) -> Path:

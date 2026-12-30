@@ -2817,7 +2817,12 @@ __device__ __noinline__ void select_beam_v8(const V8FastIO& io) {
         uint32_t* const bt_row = F->bt_tile + (size_t)t * (size_t)K;
         for (int k = tid; k < n_out; k += NT) {
             const uint32_t gv = new_bG[k];
-            __stcs(&bt_row[k], ((uint32_t)sel_jb[k] << 12) | (gv & L::MASK_SYM));
+            const uint32_t bt_val = ((uint32_t)sel_jb[k] << 12) | (gv & L::MASK_SYM);
+#ifdef __HIP_PLATFORM_AMD__
+            bt_row[k] = bt_val;
+#else
+            __stcs(&bt_row[k], bt_val);
+#endif
             bGM[k].x = gv;
         }
     } else if (t < mid_step) {
@@ -3814,54 +3819,54 @@ void encode_tiles_core(
             if (K <= 1024) {
                 if (use_512) {
                     fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 512, 2>
-                        <<<grid_fast, 512, LayV8<MODE_U4_V8, 8, 1024, 512>::total, stream>>>(io);
+                        <<<grid_fast, 512, (LayV8<MODE_U4_V8, 8, 1024, 512>::total), stream>>>(io);
                 } else {
                     fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>
-                        <<<grid_fast, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, stream>>>(io);
+                        <<<grid_fast, 256, (LayV8<MODE_U4_V8, 8, 1024, 256>::total), stream>>>(io);
                 }
             } else {
                 fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>
-                    <<<grid_fast, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total, stream>>>(io);
+                    <<<grid_fast, 128, (LayV8<MODE_U4_V8, 8, 2048, 128>::total), stream>>>(io);
             }
         } else if (kS_c == 10) {
             if (K <= 1024) {
                 if (use_512) {
                     fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 512, 2>
-                        <<<grid_fast, 512, LayV8<MODE_Q2, 10, 1024, 512>::total, stream>>>(io);
+                        <<<grid_fast, 512, (LayV8<MODE_Q2, 10, 1024, 512>::total), stream>>>(io);
                 } else if (use_256_q2_10) {
                     fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>
-                        <<<grid_fast, 256, LayV8<MODE_Q2, 10, 1024, 256>::total, stream>>>(io);
+                        <<<grid_fast, 256, (LayV8<MODE_Q2, 10, 1024, 256>::total), stream>>>(io);
                 } else if (K <= 512) {
                     fitq2_v8_fast_kernel<MODE_Q2, 10, 512, 128, 6>
-                        <<<grid_fast, 128, LayV8<MODE_Q2, 10, 512, 128>::total, stream>>>(io);
+                        <<<grid_fast, 128, (LayV8<MODE_Q2, 10, 512, 128>::total), stream>>>(io);
                 } else {
                     fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 5>
-                        <<<grid_fast, 128, LayV8<MODE_Q2, 10, 1024, 128>::total, stream>>>(io);
+                        <<<grid_fast, 128, (LayV8<MODE_Q2, 10, 1024, 128>::total), stream>>>(io);
                 }
             } else {
                 fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>
-                    <<<grid_fast, 128, LayV8<MODE_Q2, 10, 2048, 128>::total, stream>>>(io);
+                    <<<grid_fast, 128, (LayV8<MODE_Q2, 10, 2048, 128>::total), stream>>>(io);
             }
         } else {
             if (K <= 512) {
                 if (use_512) {
                     fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>
-                        <<<grid_fast, 512, LayV8<MODE_Q2, 12, 512, 512>::total, stream>>>(io);
+                        <<<grid_fast, 512, (LayV8<MODE_Q2, 12, 512, 512>::total), stream>>>(io);
                 } else {
                     fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 3>
-                        <<<grid_fast, 256, LayV8<MODE_Q2, 12, 512, 256>::total, stream>>>(io);
+                        <<<grid_fast, 256, (LayV8<MODE_Q2, 12, 512, 256>::total), stream>>>(io);
                 }
             } else if (K <= 1024) {
                 if (use_512) {
                     fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>
-                        <<<grid_fast, 512, LayV8<MODE_Q2, 12, 1024, 512>::total, stream>>>(io);
+                        <<<grid_fast, 512, (LayV8<MODE_Q2, 12, 1024, 512>::total), stream>>>(io);
                 } else {
                     fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 128, 5>
-                        <<<grid_fast, 128, LayV8<MODE_Q2, 12, 1024, 128>::total, stream>>>(io);
+                        <<<grid_fast, 128, (LayV8<MODE_Q2, 12, 1024, 128>::total), stream>>>(io);
                 }
             } else {
                 fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>
-                    <<<grid_fast, 128, LayV8<MODE_Q2, 12, 2048, 128>::total, stream>>>(io);
+                    <<<grid_fast, 128, (LayV8<MODE_Q2, 12, 2048, 128>::total), stream>>>(io);
             }
         }
     }
