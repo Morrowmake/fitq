@@ -3,7 +3,9 @@
 """Chunk sizing, CPU-staged ``G_cur`` policy, and atomic mid-shard crash-resume checkpoints for Fisher sensitivity."""
 from __future__ import annotations
 
+import errno
 import hashlib
+import io
 import math
 import os
 from pathlib import Path
@@ -11,10 +13,13 @@ import re
 import shutil
 import socket
 import sys
+import time
 from typing import Any
 
 import numpy as np
 import torch
+
+from fitq.convert.runtime.atomic import fadvise_dontneed_enabled as _fadvise_dontneed_enabled
 
 CHUNK_CKPT_SCHEMA = "fitq-fisher-chunk-ckpt/1"
 
@@ -24,15 +29,126 @@ _DEFAULT_ACT_SPILL_SLICE_BYTES = 256 << 20
 _UNIFIED_TIGHT_RAM_BYTES = 140 << 30
 
 
-def _readinto_full(fh, mv: memoryview) -> int:
-    """Read into ``mv`` until full or EOF; returns exact number of bytes read."""
+_IO_CHUNK_BYTES = 256 * 1024
+_ENOMEM_MAX_RETRIES = 40
+_ENOMEM_BACKOFF_STEP_S = 0.05
+_ENOMEM_BACKOFF_MAX_S = 2.0
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _fadvise_dontneed_fd(fd: int, *, sync: bool = False) -> None:
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        return
+    try:
+        if sync:
+            if hasattr(os, "fdatasync"):
+                os.fdatasync(fd)
+            else:
+                os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+
+
+def _fadvise_dontneed_fh(fh: Any, *, sync: bool = False) -> None:
+    if not hasattr(fh, "fileno"):
+        return
+    try:
+        fd = fh.fileno()
+    except (OSError, AttributeError, io.UnsupportedOperation):
+        return
+    _fadvise_dontneed_fd(fd, sync=sync)
+
+
+def _tell_or_none(fh: Any) -> int | None:
+    if not hasattr(fh, "tell"):
+        return None
+    try:
+        return int(fh.tell())
+    except (io.UnsupportedOperation, AttributeError):
+        return None
+    except OSError as e:
+        if e.errno in (errno.ESPIPE, errno.EINVAL):
+            return None
+        raise
+
+
+def _flush_fh_with_retry(fh: Any, *, retries: int = 0) -> int:
+    if not hasattr(fh, "flush"):
+        return retries
+    while True:
+        try:
+            fh.flush()
+            return retries
+        except OSError as e:
+            if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                retries += 1
+                _fadvise_dontneed_fh(fh, sync=True)
+                time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                continue
+            raise
+
+
+def _retry_prepare_fh(fh: Any, pos: int | None, *, flush: bool = False, retries: int = 0) -> int:
+    if flush:
+        retries = _flush_fh_with_retry(fh, retries=retries)
+    _fadvise_dontneed_fh(fh, sync=flush)
+    if pos is not None:
+        if not hasattr(fh, "seek"):
+            raise OSError(errno.ESPIPE, "cannot restore stream position after ENOMEM")
+        fh.seek(pos)
+    return retries
+
+
+def _write_all_chunked(fh, mv: memoryview) -> None:
+    """Write ``mv`` in bounded <=256 KiB chunks with transient ENOMEM retry and flushed tail safety."""
+    mv_b = mv.cast("B")
+    base_pos = _tell_or_none(fh)
     total = 0
-    n = len(mv)
+    n = len(mv_b)
+    retries = 0
     while total < n:
-        got = fh.readinto(mv[total:])
-        if not got:
-            break
-        total += got
+        end = min(n, total + _IO_CHUNK_BYTES)
+        try:
+            got = fh.write(mv_b[total:end])
+            if not got:
+                raise OSError(errno.EIO, "short write")
+            total += int(got)
+            retries = 0
+        except OSError as e:
+            if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                retries += 1
+                pos = None if base_pos is None else base_pos + total
+                retries = _retry_prepare_fh(fh, pos, flush=True, retries=retries)
+                time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                continue
+            raise
+    _flush_fh_with_retry(fh)
+
+
+def _readinto_full(fh, mv: memoryview) -> int:
+    """Read into ``mv`` in bounded <=256 KiB chunks with transient ENOMEM retry; returns exact bytes read."""
+    mv_b = mv.cast("B")
+    base_pos = _tell_or_none(fh)
+    total = 0
+    n = len(mv_b)
+    retries = 0
+    while total < n:
+        end = min(n, total + _IO_CHUNK_BYTES)
+        try:
+            got = fh.readinto(mv_b[total:end])
+            if not got:
+                break
+            total += int(got)
+            retries = 0
+        except OSError as e:
+            if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                retries += 1
+                pos = None if base_pos is None else base_pos + total
+                retries = _retry_prepare_fh(fh, pos, flush=False, retries=retries)
+                time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                continue
+            raise
     return total
 
 
@@ -63,7 +179,7 @@ class DiskActSpill:
                 elif t.ndim == 0:
                     chunk = t.detach().to("cpu").contiguous()
                     raw = chunk.reshape(-1).view(torch.uint8).numpy()
-                    fh.write(memoryview(raw))
+                    _write_all_chunked(fh, memoryview(raw))
                     del chunk, raw
                 else:
                     n_rows = int(shape[0])
@@ -73,16 +189,11 @@ class DiskActSpill:
                         sl = t[r0:r1].detach()
                         chunk = sl if (sl.device.type == "cpu" and sl.is_contiguous()) else sl.to("cpu").contiguous()
                         raw = chunk.reshape(-1).view(torch.uint8).numpy()
-                        fh.write(memoryview(raw))
+                        _write_all_chunked(fh, memoryview(raw))
                         del sl, chunk, raw
-                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-                    try:
-                        if hasattr(fh, "flush"):
-                            fh.flush()
-                        if hasattr(fh, "fileno"):
-                            os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                    except (OSError, AttributeError):
-                        pass
+                _flush_fh_with_retry(fh)
+                if _fadvise_dontneed_enabled():
+                    _fadvise_dontneed_fh(fh, sync=True)
         except Exception:
             try:
                 p.unlink(missing_ok=True)
@@ -159,36 +270,56 @@ class DiskActSpill:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def _fadvise_dontneed_fd(fd: int) -> None:
-    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        except OSError:
-            pass
-
-
 def _pread_full(fd: int, mv: memoryview, offset: int, path: Path) -> None:
-    total, n, has_preadv = 0, len(mv), hasattr(os, "preadv")
+    mv_b = mv.cast("B")
+    total, n, has_preadv = 0, len(mv_b), hasattr(os, "preadv")
+    retries = 0
     while total < n:
-        if has_preadv:
-            got = os.preadv(fd, [mv[total:]], offset + total)
-        else:
-            chunk = os.pread(fd, n - total, offset + total)
-            got = len(chunk)
-            if got > 0:
-                mv[total : total + got] = chunk
-        if got <= 0:
-            raise EOFError(f"truncated history spill {path}: expected {n} bytes at {offset}, got {total}")
-        total += got
+        end = min(n, total + _IO_CHUNK_BYTES)
+        try:
+            if has_preadv:
+                got = os.preadv(fd, [mv_b[total:end]], offset + total)
+            else:
+                chunk = os.pread(fd, end - total, offset + total)
+                got = len(chunk)
+                if got > 0:
+                    mv_b[total : total + got] = chunk
+            if got <= 0:
+                raise EOFError(f"truncated history spill {path}: expected {n} bytes at {offset}, got {total}")
+            total += int(got)
+            retries = 0
+        except OSError as e:
+            if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                retries += 1
+                _fadvise_dontneed_fd(fd, sync=False)
+                time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                continue
+            raise
 
 
 def _pwrite_full(fd: int, mv: memoryview, offset: int) -> None:
-    total, n, has_pwritev = 0, len(mv), hasattr(os, "pwritev")
+    mv_b = mv.cast("B")
+    total, n, has_pwritev = 0, len(mv_b), hasattr(os, "pwritev")
+    retries = 0
     while total < n:
-        wrote = os.pwritev(fd, [mv[total:]], offset + total) if has_pwritev else os.pwrite(fd, mv[total:], offset + total)
-        if wrote <= 0:
-            raise OSError(f"short pwrite to history spill fd at {offset + total}")
-        total += wrote
+        end = min(n, total + _IO_CHUNK_BYTES)
+        try:
+            wrote = (
+                os.pwritev(fd, [mv_b[total:end]], offset + total)
+                if has_pwritev
+                else os.pwrite(fd, mv_b[total:end], offset + total)
+            )
+            if wrote <= 0:
+                raise OSError(errno.EIO, f"short pwrite to history spill fd at {offset + total}")
+            total += int(wrote)
+            retries = 0
+        except OSError as e:
+            if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                retries += 1
+                _fadvise_dontneed_fd(fd, sync=True)
+                time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                continue
+            raise
 
 
 def _discover_history_entry_refs(arch: Any, n_apps: int) -> tuple[dict[int, int], dict[int, int]]:
@@ -246,18 +377,19 @@ class DiskHistorySpill:
         self._write_fds.clear()
 
     def _evict_pending(self) -> None:
-        for p in self._pending_evict_paths:
-            try:
-                fd = os.open(p, os.O_RDONLY)
-            except OSError:
-                continue
-            try:
-                _fadvise_dontneed_fd(fd)
-            finally:
+        if _fadvise_dontneed_enabled():
+            for p in self._pending_evict_paths:
                 try:
-                    os.close(fd)
+                    fd = os.open(p, os.O_RDONLY | _O_BINARY)
                 except OSError:
-                    pass
+                    continue
+                try:
+                    _fadvise_dontneed_fd(fd, sync=True)
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
         self._pending_evict_paths.clear()
 
     def reset_chunk(self) -> None:
@@ -277,7 +409,7 @@ class DiskHistorySpill:
         elem_size = int(torch.empty((), dtype=dtype).element_size())
         p = self.dir / f"hist_{ei:04d}.bin"
         total_b = int(Bc) * int(Sc) * self._saved_w * elem_size
-        fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o600)
         try:
             if total_b > 0:
                 os.ftruncate(fd, total_b)
@@ -328,7 +460,7 @@ class DiskHistorySpill:
         row_stride_b = Sc * self._saved_w * elem_size
         out = torch.empty((rc, int(s_end), self._saved_w), dtype=saved_dt, device="cpu")
         out_u8 = out.reshape(-1).view(torch.uint8).numpy()
-        fd = os.open(p, os.O_RDONLY)
+        fd = os.open(p, os.O_RDONLY | _O_BINARY)
         try:
             if int(s_end) == Sc:
                 _pread_full(fd, memoryview(out_u8), int(r0) * row_stride_b, p)

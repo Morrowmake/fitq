@@ -30,7 +30,7 @@ from fitq.convert.runtime.streamio import (
     RowWriter,
     _mem_available as _streamio_mem_available,
 )
-from fitq.convert.runtime.subprocess_orch import _sha256_stream, atomic_hash_torch_save
+from fitq.convert.runtime.subprocess_orch import _ChunkedFileReader, _sha256_stream, atomic_hash_torch_save
 from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, pathfree
 from fitq.text.kl_mask import (
     hout_domain_scales_sha256 as _hout_domain_scales_sha256,
@@ -432,12 +432,13 @@ def matching_experts(acc, rec):
 
 
 def _load_verified_torch(fp: Path, expected_sha: str) -> dict:
-    """Verify SHA-256 via GIL-free streaming digest, then deserialize via native C++ file reader."""
+    """Verify SHA-256 via bounded streaming reads, then deserialize directly from disk."""
     with open(fp, "rb") as fh:
         got = _sha256_stream(fh)
-    if got != expected_sha:
-        raise HoutError(f"{fp}: sha256 differs from its manifest")
-    return torch.load(str(fp), map_location="cpu")
+        if got != expected_sha:
+            raise HoutError(f"{fp}: sha256 differs from its manifest")
+        fh.seek(0)
+        return torch.load(_ChunkedFileReader(fh), map_location="cpu")
 
 
 def _sum_file(n: str, parts: list, shas: list) -> dict:
@@ -458,15 +459,16 @@ def _sum_file(n: str, parts: list, shas: list) -> dict:
 
 
 def _verify_existing_merged_layer(fp: Path, expected_sha: str | None = None) -> str:
-    """Verify SHA-256 (if recorded) and torch payload via GIL-free streaming I/O, returning SHA-256."""
+    """Verify SHA-256 (if recorded) and torch payload via bounded streaming I/O, returning SHA-256."""
     with open(fp, "rb") as fh:
         got_sha = _sha256_stream(fh)
-    if expected_sha is not None and got_sha != expected_sha:
-        raise HoutError(f"{fp}: sha256 differs from merge state ({got_sha[:12]} != {expected_sha[:12]})")
-    try:
-        obj = torch.load(str(fp), map_location="cpu", weights_only=False)
-    except Exception as e:
-        raise HoutError(f"{fp}: corrupted existing merged layer file ({e})") from None
+        if expected_sha is not None and got_sha != expected_sha:
+            raise HoutError(f"{fp}: sha256 differs from merge state ({got_sha[:12]} != {expected_sha[:12]})")
+        fh.seek(0)
+        try:
+            obj = torch.load(_ChunkedFileReader(fh), map_location="cpu", weights_only=False)
+        except Exception as e:
+            raise HoutError(f"{fp}: corrupted existing merged layer file ({e})") from None
     if not isinstance(obj, dict) or not isinstance(obj.get("dense"), dict):
         raise HoutError(f"{fp}: invalid merged layer payload (missing 'dense' dict)")
     return got_sha

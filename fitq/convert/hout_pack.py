@@ -2,10 +2,14 @@
 """Bit-exact lossless upper-triangle packing and safetensors I/O for ``H_out`` statistics."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import math
 import os
 import re
+import struct
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -452,13 +456,241 @@ def unpack_hout_tensor(
     return out
 
 
+_SAFETENSORS_FALLBACK_ERRNOS = frozenset({errno.ENOMEM, errno.ENODEV, errno.EINVAL})
+_SAFETENSORS_FALLBACK_MSG_TOKENS = (
+    "cannot allocate memory",
+    "out of memory",
+    "outofmemory",
+    "no such device",
+    "invalid argument",
+    "mmap",
+    f"os error {errno.ENOMEM}",
+    f"os error {errno.ENODEV}",
+    f"os error {errno.EINVAL}",
+)
+_SAFETENSORS_MAX_HEADER_BYTES = 100_000_000
+
+_TORCH_TO_ST_DTYPE: dict[torch.dtype, str] = {
+    torch.float32: "F32",
+    torch.float64: "F64",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.int64: "I64",
+    torch.int32: "I32",
+    torch.int16: "I16",
+    torch.int8: "I8",
+    torch.uint8: "U8",
+    torch.bool: "BOOL",
+}
+for _attr, _code in (("uint16", "U16"), ("uint32", "U32"), ("uint64", "U64")):
+    _dt = getattr(torch, _attr, None)
+    if _dt is not None:
+        _TORCH_TO_ST_DTYPE[_dt] = _code
+
+_ST_DTYPE_TO_TORCH: dict[str, torch.dtype] = {v: k for k, v in _TORCH_TO_ST_DTYPE.items()}
+
+
+def _is_chunked_safetensors_fallback_error(exc: BaseException) -> bool:
+    """True only for constrained-FS / mmap failures (ENOMEM/ENODEV/EINVAL or matching SafetensorError)."""
+    if isinstance(exc, OSError):
+        return exc.errno in _SAFETENSORS_FALLBACK_ERRNOS
+    try:
+        from safetensors import SafetensorError
+    except Exception:
+        return False
+    if isinstance(exc, SafetensorError):
+        msg = str(exc).lower()
+        return any(tok in msg for tok in _SAFETENSORS_FALLBACK_MSG_TOKENS)
+    return False
+
+
+def _write_safetensors_chunked(
+    tensors: dict[str, torch.Tensor],
+    dst_tmp: Path,
+    *,
+    metadata: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    """Stream safetensors to ``dst_tmp`` in <=256 KiB chunks without materializing a full-shard bytes buffer."""
+    from fitq.format.header import write_bytes_chunked, write_chunks_chunked
+
+    if sys.byteorder != "little" or any(t.dtype not in _TORCH_TO_ST_DTYPE for t in tensors.values()):
+        from safetensors.torch import save as st_save
+
+        blob = st_save(tensors, metadata=metadata)
+        try:
+            digest = hashlib.sha256(blob).hexdigest()
+            size = len(blob)
+            write_bytes_chunked(dst_tmp, blob)
+            return size, digest
+        finally:
+            del blob
+
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+    keep_refs: list[Any] = []
+    chunks: list[Any] = []
+    offset = 0
+    for name in sorted(tensors.keys()):
+        tc = tensors[name].detach().cpu().contiguous()
+        raw_u8 = _tensor_to_le_uint8_view(tc)
+        nbytes = int(raw_u8.size)
+        header[name] = {
+            "dtype": _TORCH_TO_ST_DTYPE[tc.dtype],
+            "shape": [int(s) for s in tc.shape],
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+        if nbytes > 0:
+            keep_refs.append((tc, raw_u8))
+            chunks.append(memoryview(raw_u8))
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (-len(hdr_bytes)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+    len_prefix = struct.pack("<Q", len(hdr_bytes))
+    return write_chunks_chunked(dst_tmp, [len_prefix, hdr_bytes, *chunks])
+
+
+class _DictSafeOpen:
+    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+        self._tensors = tensors
+
+    def __enter__(self) -> "_DictSafeOpen":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+    def keys(self):
+        return self._tensors.keys()
+
+    def get_tensor(self, k: str) -> torch.Tensor:
+        return self._tensors[k]
+
+
+class _ChunkedSafeOpen:
+    """Lazy per-tensor safetensors reader using <=256 KiB chunked reads with ENOMEM retry (no mmap, no full-file RAM copy)."""
+
+    def __init__(self, path_p: Path) -> None:
+        from fitq.convert.runtime.subprocess_orch import _ChunkedFileReader
+
+        self._path = Path(path_p)
+        self._fh = open(self._path, "rb")
+        try:
+            self._reader = _ChunkedFileReader(self._fh)
+            file_size = int(os.fstat(self._fh.fileno()).st_size)
+            hdr_len_raw = self._reader.read(8)
+            if len(hdr_len_raw) != 8:
+                raise HoutPackError(f"{self._path}: truncated safetensors header length")
+            hlen = int(struct.unpack("<Q", hdr_len_raw)[0])
+            if hlen <= 0 or hlen > _SAFETENSORS_MAX_HEADER_BYTES or (8 + hlen) > file_size:
+                raise HoutPackError(f"{self._path}: invalid safetensors header length {hlen}")
+            hdr_raw = self._reader.read(hlen)
+            if len(hdr_raw) != hlen:
+                raise HoutPackError(f"{self._path}: truncated safetensors header")
+            try:
+                hdr = json.loads(hdr_raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HoutPackError(f"{self._path}: malformed safetensors JSON header ({exc})") from None
+            if not isinstance(hdr, dict):
+                raise HoutPackError(f"{self._path}: safetensors header must be a JSON object")
+            self._data_offset = 8 + hlen
+            data_bytes = file_size - self._data_offset
+            entries: dict[str, tuple[torch.dtype, list[int], int, int]] = {}
+            for k, v in hdr.items():
+                if k == "__metadata__":
+                    continue
+                if not isinstance(v, dict):
+                    raise HoutPackError(f"{self._path}:{k}: malformed safetensors entry")
+                st_dt = v.get("dtype")
+                if st_dt not in _ST_DTYPE_TO_TORCH:
+                    raise KeyError(f"unsupported dtype {st_dt!r}")
+                tdt = _ST_DTYPE_TO_TORCH[st_dt]
+                shape = v.get("shape")
+                offsets = v.get("data_offsets")
+                if (
+                    not isinstance(shape, list)
+                    or not all(isinstance(s, int) and not isinstance(s, bool) and s >= 0 for s in shape)
+                    or not isinstance(offsets, list)
+                    or len(offsets) != 2
+                    or not all(isinstance(o, int) and not isinstance(o, bool) for o in offsets)
+                ):
+                    raise HoutPackError(f"{self._path}:{k}: malformed shape/offsets")
+                start, end = int(offsets[0]), int(offsets[1])
+                expect_bytes = math.prod(shape) * int(torch.empty((), dtype=tdt).element_size())
+                if start < 0 or end < start or end > data_bytes or (end - start) != expect_bytes:
+                    raise HoutPackError(f"{self._path}:{k}: invalid safetensors data_offsets {[start, end]}")
+                entries[k] = (tdt, [int(s) for s in shape], start, end)
+            self._entries = entries
+        except BaseException:
+            self._fh.close()
+            raise
+
+    def __enter__(self) -> "_ChunkedSafeOpen":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        self._fh.close()
+        return False
+
+    def keys(self):
+        return self._entries.keys()
+
+    def get_tensor(self, k: str) -> torch.Tensor:
+        tdt, shape, start, end = self._entries[k]
+        t = torch.empty(shape, dtype=tdt, device="cpu")
+        nbytes = end - start
+        if nbytes > 0:
+            self._reader.seek(self._data_offset + start)
+            buf_mv = memoryview(t.reshape(-1).view(torch.uint8).numpy())
+            got = self._reader.readinto(buf_mv)
+            if got != nbytes:
+                raise HoutPackError(f"{self._path}:{k}: truncated tensor payload ({got} != {nbytes})")
+        return t
+
+
+def _open_safetensors(path_p: Path):
+    """Open a safetensors shard via streaming ``safe_open``, falling back to chunked reads only on mmap/OS failures."""
+    from safetensors import safe_open
+
+    try:
+        return safe_open(str(path_p), framework="pt", device="cpu")
+    except Exception as exc:
+        if not _is_chunked_safetensors_fallback_error(exc):
+            raise
+        if sys.byteorder == "little":
+            try:
+                return _ChunkedSafeOpen(path_p)
+            except KeyError:
+                pass
+        from safetensors.torch import load as st_load
+        from fitq.format.header import read_bytes_chunked
+
+        raw = read_bytes_chunked(path_p)
+        blob = bytes(raw)
+        del raw
+        tensors = st_load(blob)
+        del blob
+        return _DictSafeOpen(tensors)
+
+
 def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst: Path, *, metadata: dict[str, str] | None = None) -> tuple[int, str]:
     from safetensors.torch import save_file
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
     try:
-        save_file(tensors, str(tmp), metadata=metadata)
+        try:
+            save_file(tensors, str(tmp), metadata=metadata)
+        except Exception as exc:
+            if not _is_chunked_safetensors_fallback_error(exc):
+                raise
+            tmp.unlink(missing_ok=True)
+            size, digest = _write_safetensors_chunked(tensors, tmp, metadata=metadata)
+            os.replace(tmp, dst)
+            return size, digest
         os.replace(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -531,48 +763,50 @@ def export_hout_to_safetensors(
                 raise HoutPackError(f"{mp}: malformed file metadata for {fname}")
             if fmeta.get("sha256") and file_sha256(src_fp) != str(fmeta["sha256"]):
                 raise HoutPackError(f"{src_fp}: shard SHA-256 mismatch against manifest")
-            from safetensors.torch import load_file
-
-            loaded = load_file(str(src_fp), device="cpu")
             src_tmeta = fmeta.get("tensors") or {}
-            if set(loaded.keys()) != set(src_tmeta.keys()):
-                raise HoutPackError(f"{src_fp}: tensor key set differs from manifest")
             has_experts = bool(fmeta.get("has_experts", False))
             if fmeta.get("ntok") is not None:
                 ntok_val = int(fmeta["ntok"])
-            for tk in sorted(loaded.keys()):
-                tm = src_tmeta[tk]
-                enc = str(tm.get("encoding") or ENCODING_RAW)
-                t_val = loaded[tk]
-                if enc == ENCODING_FP32_TRIU_U32:
-                    packed_t, pmeta = pack_hout_tensor(
-                        t_val, name=tk, already_triu_dim=int(tm["logical_shape"][0]),
-                    )
-                elif enc == ENCODING_FP32_BLOCK_TRIU_U32:
-                    packed_t, pmeta = pack_hout_tensor(
-                        t_val, name=tk, already_block_shape=list(tm["logical_shape"]),
-                    )
-                else:
-                    is_eb = (tm.get("kind") == "experts" and tm.get("name") in EXPERT_BLOCK_KEYS)
-                    packed_t, pmeta = pack_hout_tensor(t_val, name=tk, is_expert_block=is_eb)
-                if tm.get("reconstructed_sha256") and pmeta["reconstructed_sha256"] != str(tm["reconstructed_sha256"]):
-                    raise HoutPackError(f"{src_fp}:{tk}: reconstructed_sha256 mismatch during re-export")
-                tensors_out[tk] = packed_t
-                tensors_meta[tk] = {
-                    "kind": tm.get("kind", "dense"),
-                    "name": tm.get("name", tk),
-                    **pmeta,
-                }
-                if pmeta["encoding"] != ENCODING_RAW:
-                    packed_count += 1
-                else:
-                    raw_count += 1
+            with _open_safetensors(src_fp) as sf:
+                if set(sf.keys()) != set(src_tmeta.keys()):
+                    raise HoutPackError(f"{src_fp}: tensor key set differs from manifest")
+                for tk in sorted(src_tmeta.keys()):
+                    tm = src_tmeta[tk]
+                    enc = str(tm.get("encoding") or ENCODING_RAW)
+                    t_val = sf.get_tensor(tk)
+                    if enc == ENCODING_FP32_TRIU_U32:
+                        packed_t, pmeta = pack_hout_tensor(
+                            t_val, name=tk, already_triu_dim=int(tm["logical_shape"][0]),
+                        )
+                    elif enc == ENCODING_FP32_BLOCK_TRIU_U32:
+                        packed_t, pmeta = pack_hout_tensor(
+                            t_val, name=tk, already_block_shape=list(tm["logical_shape"]),
+                        )
+                    else:
+                        is_eb = (tm.get("kind") == "experts" and tm.get("name") in EXPERT_BLOCK_KEYS)
+                        packed_t, pmeta = pack_hout_tensor(t_val, name=tk, is_expert_block=is_eb)
+                    del t_val
+                    if tm.get("reconstructed_sha256") and pmeta["reconstructed_sha256"] != str(tm["reconstructed_sha256"]):
+                        raise HoutPackError(f"{src_fp}:{tk}: reconstructed_sha256 mismatch during re-export")
+                    tensors_out[tk] = packed_t
+                    tensors_meta[tk] = {
+                        "kind": tm.get("kind", "dense"),
+                        "name": tm.get("name", tk),
+                        **pmeta,
+                    }
+                    if pmeta["encoding"] != ENCODING_RAW:
+                        packed_count += 1
+                    else:
+                        raw_count += 1
         else:
             want_sha = src_files[fname]
             if isinstance(want_sha, str) and file_sha256(src_fp) != want_sha:
                 raise HoutPackError(f"{src_fp}: sha256 differs from manifest")
             try:
-                rec = torch.load(str(src_fp), map_location="cpu", weights_only=True)
+                from fitq.convert.runtime.subprocess_orch import _ChunkedFileReader
+
+                with open(src_fp, "rb") as fh:
+                    rec = torch.load(_ChunkedFileReader(fh), map_location="cpu", weights_only=True)
             except Exception as exc:
                 raise HoutPackError(
                     f"{src_fp}: failed safe weights_only=True load of legacy H_out shard ({exc})"
@@ -694,8 +928,6 @@ def load_hout_safetensors_layer(
     ``stored_sha256``), while ``unpack_experts`` independently controls whether expert block tensors
     are unpacked (defaulting to ``unpack``).
     """
-    from safetensors import safe_open
-
     fp = Path(shard_path)
     if not fp.is_file():
         raise HoutPackError(f"{fp}: H_out shard file missing")
@@ -714,7 +946,7 @@ def load_hout_safetensors_layer(
     expert_blocks: dict[str, list[int]] = {}
     has_experts = bool(file_meta.get("has_experts", False))
 
-    with safe_open(str(fp), framework="pt", device="cpu") as sf:
+    with _open_safetensors(fp) as sf:
         file_keys = set(sf.keys())
         if file_keys != set(tmeta_all.keys()):
             raise HoutPackError(

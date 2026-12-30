@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import atexit
 from enum import Enum
+import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -856,20 +858,245 @@ def run_parallel_shard_merge(
             _ACTIVE_SHM_DIRS.discard(fhout_shm_dir)
 
 
-def _sha256_stream(fh: Any) -> str:
-    """Compute SHA-256 hex digest of an open binary stream without holding the GIL."""
-    fd_fn = getattr(hashlib, "file_digest", None)
-    if fd_fn is not None:
-        return fd_fn(fh, "sha256").hexdigest()
-    h = hashlib.sha256()
-    buf = bytearray(1 << 20)
-    mv = memoryview(buf)
+_IO_CHUNK_BYTES = 256 * 1024
+_ENOMEM_MAX_RETRIES = 40
+_ENOMEM_BACKOFF_STEP_S = 0.05
+_ENOMEM_BACKOFF_MAX_S = 2.0
+
+
+def _fadvise_dontneed_fh(fh: Any, *, sync: bool = False) -> None:
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED") and hasattr(fh, "fileno")):
+        return
+    try:
+        fd = fh.fileno()
+        if sync:
+            if hasattr(os, "fdatasync"):
+                os.fdatasync(fd)
+            else:
+                os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (OSError, AttributeError, io.UnsupportedOperation):
+        pass
+
+
+def _tell_or_none(fh: Any) -> int | None:
+    if not hasattr(fh, "tell"):
+        return None
+    try:
+        return int(fh.tell())
+    except (io.UnsupportedOperation, AttributeError):
+        return None
+    except OSError as e:
+        if e.errno in (errno.ESPIPE, errno.EINVAL):
+            return None
+        raise
+
+
+def _flush_fh_with_retry(fh: Any, *, retries: int = 0) -> int:
+    if not hasattr(fh, "flush"):
+        return retries
     while True:
-        n = fh.readinto(buf)
+        try:
+            fh.flush()
+            return retries
+        except OSError as e:
+            if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                retries += 1
+                _fadvise_dontneed_fh(fh, sync=True)
+                time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                continue
+            raise
+
+
+def _retry_prepare_fh(fh: Any, pos: int | None, *, flush: bool = False, retries: int = 0) -> int:
+    if flush:
+        retries = _flush_fh_with_retry(fh, retries=retries)
+    _fadvise_dontneed_fh(fh, sync=flush)
+    if pos is not None:
+        if not hasattr(fh, "seek"):
+            raise OSError(errno.ESPIPE, "cannot restore stream position after ENOMEM")
+        fh.seek(pos)
+    return retries
+
+
+def _sha256_stream(fh: Any) -> str:
+    """Compute SHA-256 hex digest of an open binary stream in <=256 KiB chunks with transient ENOMEM retry."""
+    h = hashlib.sha256()
+    buf = bytearray(_IO_CHUNK_BYTES)
+    mv = memoryview(buf)
+    base_pos = _tell_or_none(fh)
+    total = 0
+    retries = 0
+    while True:
+        try:
+            n = fh.readinto(buf)
+        except OSError as e:
+            if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                retries += 1
+                pos = None if base_pos is None else base_pos + total
+                retries = _retry_prepare_fh(fh, pos, flush=False, retries=retries)
+                time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                continue
+            raise
         if not n:
             break
+        total += int(n)
+        retries = 0
         h.update(mv[:n])
     return h.hexdigest()
+
+
+class _ChunkedFileProxy:
+    """Bounds per-write syscall size to <=256 KiB with transient ENOMEM retry on write and flush.
+
+    Avoids single-syscall allocation failures on bounded-buffer filesystems (such as WSL 9P,
+    VirtIO-FS, or network mounts).
+    """
+
+    def __init__(self, fh: Any, chunk_bytes: int = _IO_CHUNK_BYTES) -> None:
+        self._fh = fh
+        self._chunk = max(1, min(int(chunk_bytes), _IO_CHUNK_BYTES))
+
+    def write(self, data: Any) -> int:
+        mv = memoryview(data).cast("B")
+        base_pos = _tell_or_none(self._fh)
+        total = 0
+        n = len(mv)
+        retries = 0
+        while total < n:
+            end = min(n, total + self._chunk)
+            try:
+                got = self._fh.write(mv[total:end])
+                if not got:
+                    raise OSError(errno.EIO, "short write")
+                total += int(got)
+                retries = 0
+            except OSError as e:
+                if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                    retries += 1
+                    pos = None if base_pos is None else base_pos + total
+                    retries = _retry_prepare_fh(self._fh, pos, flush=True, retries=retries)
+                    time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                    continue
+                raise
+        return total
+
+    def flush(self) -> None:
+        _flush_fh_with_retry(self._fh)
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        self.flush()
+        return int(self._fh.seek(offset, whence))
+
+    def close(self) -> None:
+        if not getattr(self._fh, "closed", False):
+            self.flush()
+        if hasattr(self._fh, "close"):
+            self._fh.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fh, name)
+
+
+class _ChunkedFileReader:
+    """Seekable streaming reader bounding per-read syscalls to <=256 KiB with transient ENOMEM retry.
+
+    Keeps ``torch.load`` streaming directly from disk without copying the entire file into RAM.
+    Deliberately does not expose ``fileno()`` so readers cannot bypass bounded chunked reads.
+    """
+
+    def __init__(self, fh: Any, chunk_bytes: int = _IO_CHUNK_BYTES) -> None:
+        self._fh = fh
+        self._chunk = max(1, min(int(chunk_bytes), _IO_CHUNK_BYTES))
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return hasattr(self._fh, "seek") and (
+            not hasattr(self._fh, "seekable") or bool(self._fh.seekable())
+        )
+
+    def tell(self) -> int:
+        return int(self._fh.tell())
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return int(self._fh.seek(offset, whence))
+
+    def readinto(self, buf: Any) -> int:
+        mv = memoryview(buf).cast("B")
+        n = len(mv)
+        if n == 0:
+            return 0
+        base_pos = _tell_or_none(self._fh)
+        has_readinto = hasattr(self._fh, "readinto")
+        total = 0
+        retries = 0
+        while total < n:
+            end = min(n, total + self._chunk)
+            try:
+                if has_readinto:
+                    got = self._fh.readinto(mv[total:end])
+                else:
+                    chunk = self._fh.read(end - total)
+                    got = len(chunk)
+                    if got > 0:
+                        mv[total : total + got] = chunk
+                if not got:
+                    break
+                total += int(got)
+                retries = 0
+            except OSError as e:
+                if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                    retries += 1
+                    pos = None if base_pos is None else base_pos + total
+                    retries = _retry_prepare_fh(self._fh, pos, flush=False, retries=retries)
+                    time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                    continue
+                raise
+        return total
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks: list[bytes] = []
+            scratch = bytearray(self._chunk)
+            mv = memoryview(scratch)
+            while True:
+                got = self.readinto(mv)
+                if not got:
+                    break
+                chunks.append(bytes(mv[:got]))
+            return b"".join(chunks)
+        if size == 0:
+            return b""
+        buf = bytearray(size)
+        got = self.readinto(buf)
+        if got == size:
+            return bytes(buf)
+        return bytes(memoryview(buf)[:got])
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._fh.readline() if size is None or size < 0 else self._fh.readline(size)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        if hasattr(self._fh, "close"):
+            self._fh.close()
+
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self._fh, "closed", False))
+
+    def __enter__(self) -> "_ChunkedFileReader":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
 
 
 def atomic_hash_torch_save(
@@ -879,7 +1106,7 @@ def atomic_hash_torch_save(
     tmp_path: Path | None = None,
     fsync: bool = False,
 ) -> str:
-    """Save ``obj`` via native C++ ``torch.save``, hash without GIL contention, and atomically replace ``dst_path``."""
+    """Save ``obj`` via ``torch.save`` with bounded <=256 KiB writes, hash via bounded reads, and atomically replace ``dst_path``."""
     import threading
     import torch
 
@@ -891,8 +1118,9 @@ def atomic_hash_torch_save(
     )
     try:
         with open(tmp, "w+b") as fh:
-            torch.save(obj, fh)
-            fh.flush()
+            proxy = _ChunkedFileProxy(fh)
+            torch.save(obj, proxy)
+            proxy.flush()
             fh.seek(0)
             digest = _sha256_stream(fh)
             if fsync:

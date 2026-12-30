@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -65,12 +67,76 @@ class StatsRepoError(ValueError):
     """Hard refusal for invalid, incomplete, mismatched, or corrupted model stats repositories."""
 
 
-def file_sha256(path: Path | str, *, chunk_bytes: int = 1 << 24) -> str:
-    """Pure-Python streaming SHA-256 helper (zero torch/numpy imports)."""
+_IO_CHUNK_BYTES = 256 * 1024
+_ENOMEM_MAX_RETRIES = 40
+_ENOMEM_BACKOFF_STEP_S = 0.05
+_ENOMEM_BACKOFF_MAX_S = 2.0
+_FADVISE_INTERVAL_BYTES = 16 << 20
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _sha256_fadvise_enabled() -> bool:
+    """Only evict in ``file_sha256`` when explicitly opted in via ``FITQ_CONVERT_FADVISE_DONTNEED``."""
+    raw = os.environ.get("FITQ_CONVERT_FADVISE_DONTNEED", "").strip().lower()
+    return raw in ("1", "on", "true", "yes")
+
+
+def _fadvise_dontneed(fd: int, offset: int = 0, length: int = 0) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+def _lseek_restore(fd: int, pos: int) -> None:
+    try:
+        os.lseek(fd, pos, os.SEEK_SET)
+    except OSError as e:
+        if e.errno != errno.ESPIPE:
+            raise
+
+
+def file_sha256(path: Path | str, *, chunk_bytes: int = _IO_CHUNK_BYTES) -> str:
+    """Pure-Python streaming SHA-256 helper (<=256 KiB bounded reads with transient ENOMEM retry; zero torch/numpy)."""
+    cs = max(1, min(int(chunk_bytes), _IO_CHUNK_BYTES))
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(chunk_bytes), b""):
-            h.update(chunk)
+    fd = os.open(str(path), os.O_RDONLY | _O_BINARY)
+    pos = 0
+    retries = 0
+    last_evicted = 0
+    next_fadvise = _FADVISE_INTERVAL_BYTES
+    allow_evict = _sha256_fadvise_enabled()
+    evicted = False
+    try:
+        while True:
+            try:
+                b = os.read(fd, cs)
+                if not b:
+                    break
+                h.update(b)
+                pos += len(b)
+                retries = 0
+                if allow_evict and pos >= next_fadvise:
+                    _fadvise_dontneed(fd, last_evicted, pos - last_evicted)
+                    last_evicted = pos
+                    evicted = True
+                    while next_fadvise <= pos:
+                        next_fadvise += _FADVISE_INTERVAL_BYTES
+            except OSError as e:
+                if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                    retries += 1
+                    _fadvise_dontneed(fd, 0, 0)
+                    last_evicted = pos
+                    evicted = True
+                    _lseek_restore(fd, pos)
+                    time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                    continue
+                raise
+        if evicted and pos > last_evicted:
+            _fadvise_dontneed(fd, last_evicted, 0)
+    finally:
+        os.close(fd)
     return h.hexdigest()
 
 

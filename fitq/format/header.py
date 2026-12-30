@@ -3,17 +3,22 @@
 """FITQ 2.0 manifest, layout, bit-packing, validation, and sidecar metadata helpers."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 import struct
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from fitq.convert.runtime.atomic import fadvise_dontneed_enabled as _fadvise_dontneed_enabled
 from fitq.format.hadamard import RHT, unrotate_weight
 from fitq.format.records import (
     ExactTensor,
@@ -160,12 +165,226 @@ def resolve_weights_path(path) -> Path:
     return manifest
 
 
-def file_sha256(path: Path | str, *, chunk_bytes: int = 1 << 24) -> str:
-    """Return lowercase hex SHA-256 of ``path`` via bounded streaming reads."""
+_IO_CHUNK_BYTES = 256 * 1024
+_ENOMEM_MAX_RETRIES = 40
+_ENOMEM_BACKOFF_STEP_S = 0.05
+_ENOMEM_BACKOFF_MAX_S = 2.0
+_FADVISE_INTERVAL_BYTES = 16 << 20
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _sha256_fadvise_enabled() -> bool:
+    """Only evict in ``file_sha256`` when explicitly opted in via ``FITQ_CONVERT_FADVISE_DONTNEED``."""
+    raw = os.environ.get("FITQ_CONVERT_FADVISE_DONTNEED", "").strip().lower()
+    return raw in ("1", "on", "true", "yes")
+
+
+def _fadvise_dontneed(fd: int, offset: int = 0, length: int = 0, *, sync: bool = False) -> None:
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        return
+    try:
+        if sync:
+            if hasattr(os, "fdatasync"):
+                os.fdatasync(fd)
+            else:
+                os.fsync(fd)
+        os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+
+
+def _lseek_restore(fd: int, pos: int) -> None:
+    try:
+        os.lseek(fd, pos, os.SEEK_SET)
+    except OSError as e:
+        if e.errno != errno.ESPIPE:
+            raise
+
+
+def read_bytes_chunked(path: Path | str, *, chunk_bytes: int = _IO_CHUNK_BYTES) -> bytearray:
+    """Read a file into a bytearray in bounded <=256 KiB chunks with transient ENOMEM retry.
+
+    Avoids single-syscall allocation failures on bounded-buffer filesystems (such as WSL 9P,
+    VirtIO-FS, or network mounts).
+    """
+    cs = max(1, min(int(chunk_bytes), _IO_CHUNK_BYTES))
+    fd = os.open(str(path), os.O_RDONLY | _O_BINARY)
+    pos = 0
+    retries = 0
+    last_evicted = 0
+    next_fadvise = _FADVISE_INTERVAL_BYTES
+    allow_evict = _fadvise_dontneed_enabled()
+    evicted = False
+    try:
+        st_size = 0
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                st_size = int(st.st_size)
+        except OSError:
+            st_size = 0
+        out = bytearray(st_size)
+        while True:
+            try:
+                b = os.read(fd, cs)
+                if not b:
+                    break
+                nb = len(b)
+                if pos + nb <= len(out):
+                    out[pos : pos + nb] = b
+                elif pos < len(out):
+                    head = len(out) - pos
+                    out[pos:] = b[:head]
+                    out.extend(b[head:])
+                else:
+                    out.extend(b)
+                pos += nb
+                retries = 0
+                if allow_evict and pos >= next_fadvise:
+                    _fadvise_dontneed(fd, last_evicted, pos - last_evicted, sync=False)
+                    last_evicted = pos
+                    evicted = True
+                    while next_fadvise <= pos:
+                        next_fadvise += _FADVISE_INTERVAL_BYTES
+            except OSError as e:
+                if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                    retries += 1
+                    _fadvise_dontneed(fd, 0, 0, sync=False)
+                    last_evicted = pos
+                    evicted = True
+                    _lseek_restore(fd, pos)
+                    time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                    continue
+                raise
+        if pos < len(out):
+            del out[pos:]
+        if evicted and pos > last_evicted:
+            _fadvise_dontneed(fd, last_evicted, 0, sync=False)
+    finally:
+        os.close(fd)
+    return out
+
+
+def _write_chunks_fd(fd: int, chunks, *, cs: int, hasher: Any = None) -> int:
+    file_pos = 0
+    last_evicted = 0
+    next_fadvise = _FADVISE_INTERVAL_BYTES
+    allow_evict = _fadvise_dontneed_enabled()
+    evicted = False
+    for buf in chunks:
+        mv = memoryview(buf).cast("B")
+        pos = 0
+        n = len(mv)
+        retries = 0
+        while pos < n:
+            end = min(n, pos + cs)
+            try:
+                got = os.write(fd, mv[pos:end])
+                if not got:
+                    raise OSError(errno.EIO, "short write")
+                got_i = int(got)
+                if hasher is not None:
+                    hasher.update(mv[pos : pos + got_i])
+                pos += got_i
+                file_pos += got_i
+                retries = 0
+                if allow_evict and file_pos >= next_fadvise:
+                    _fadvise_dontneed(fd, last_evicted, file_pos - last_evicted, sync=True)
+                    last_evicted = file_pos
+                    evicted = True
+                    while next_fadvise <= file_pos:
+                        next_fadvise += _FADVISE_INTERVAL_BYTES
+            except OSError as e:
+                if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                    retries += 1
+                    _fadvise_dontneed(fd, 0, 0, sync=True)
+                    last_evicted = file_pos
+                    evicted = True
+                    _lseek_restore(fd, file_pos)
+                    time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                    continue
+                raise
+    if evicted and file_pos > last_evicted:
+        _fadvise_dontneed(fd, last_evicted, 0, sync=True)
+    return file_pos
+
+
+def write_chunks_chunked(
+    path: Path | str,
+    chunks,
+    *,
+    chunk_bytes: int = _IO_CHUNK_BYTES,
+) -> tuple[int, str]:
+    """Stream ``chunks`` to ``path`` in bounded <=256 KiB writes with transient ENOMEM retry, returning ``(bytes, sha256)``."""
+    cs = max(1, min(int(chunk_bytes), _IO_CHUNK_BYTES))
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(chunk_bytes), b""):
-            h.update(chunk)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o666)
+    try:
+        total = _write_chunks_fd(fd, chunks, cs=cs, hasher=h)
+    finally:
+        os.close(fd)
+    return total, h.hexdigest()
+
+
+def write_bytes_chunked(
+    path: Path | str,
+    data: bytes | bytearray | memoryview,
+    *,
+    chunk_bytes: int = _IO_CHUNK_BYTES,
+) -> None:
+    """Write ``data`` to ``path`` in bounded <=256 KiB chunks with transient ENOMEM retry.
+
+    Avoids single-syscall allocation failures on bounded-buffer filesystems (such as WSL 9P,
+    VirtIO-FS, or network mounts).
+    """
+    cs = max(1, min(int(chunk_bytes), _IO_CHUNK_BYTES))
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o666)
+    try:
+        _write_chunks_fd(fd, (data,), cs=cs, hasher=None)
+    finally:
+        os.close(fd)
+
+
+def file_sha256(path: Path | str, *, chunk_bytes: int = _IO_CHUNK_BYTES) -> str:
+    """Return lowercase hex SHA-256 of ``path`` via bounded <=256 KiB reads with transient ENOMEM retry."""
+    cs = max(1, min(int(chunk_bytes), _IO_CHUNK_BYTES))
+    h = hashlib.sha256()
+    fd = os.open(str(path), os.O_RDONLY | _O_BINARY)
+    pos = 0
+    retries = 0
+    last_evicted = 0
+    next_fadvise = _FADVISE_INTERVAL_BYTES
+    allow_evict = _sha256_fadvise_enabled()
+    evicted = False
+    try:
+        while True:
+            try:
+                b = os.read(fd, cs)
+                if not b:
+                    break
+                h.update(b)
+                pos += len(b)
+                retries = 0
+                if allow_evict and pos >= next_fadvise:
+                    _fadvise_dontneed(fd, last_evicted, pos - last_evicted, sync=False)
+                    last_evicted = pos
+                    evicted = True
+                    while next_fadvise <= pos:
+                        next_fadvise += _FADVISE_INTERVAL_BYTES
+            except OSError as e:
+                if e.errno == errno.ENOMEM and retries < _ENOMEM_MAX_RETRIES:
+                    retries += 1
+                    _fadvise_dontneed(fd, 0, 0, sync=False)
+                    last_evicted = pos
+                    evicted = True
+                    _lseek_restore(fd, pos)
+                    time.sleep(min(_ENOMEM_BACKOFF_MAX_S, _ENOMEM_BACKOFF_STEP_S * retries))
+                    continue
+                raise
+        if evicted and pos > last_evicted:
+            _fadvise_dontneed(fd, last_evicted, 0, sync=False)
+    finally:
+        os.close(fd)
     return h.hexdigest()
 
 
