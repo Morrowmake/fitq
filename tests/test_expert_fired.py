@@ -273,7 +273,7 @@ def test_driver_skips_dead_layer_when_need_lead_layer_false_and_assembly_emits_f
     import inspect
     from fitq.convert import driver
 
-    src = inspect.getsource(driver.main)
+    src = inspect.getsource(driver._main)
     assert "if _need_lead_layer:" in src and "dead.layer(f\"layer {l}\", ex if l in todo else None)" in src
 
     model_dir = _make_tiny_moe_ling3(tmp_path / "model", balanced_router=True)

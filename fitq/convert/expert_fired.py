@@ -112,6 +112,7 @@ class FiredAccum:
             src = h if h.is_floating_point() else (h != 0).to(torch.float32)
             if vm is not None:
                 src = torch.where(vm[:, None], src, src.new_zeros(()))
+            src = src.contiguous()
             hi = torch.segment_reduce(src, "max", offsets=offs, axis=0, unsafe=True, initial=0.0)
             lo = torch.segment_reduce(src, "min", offsets=offs, axis=0, unsafe=True, initial=0.0)
             hit = (hi != 0) | (lo != 0)
