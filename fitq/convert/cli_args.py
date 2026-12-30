@@ -417,10 +417,11 @@ def parser():
                    help="MoE models, trunk layers: routed experts onesided (default, skips routed-expert H_out) "
                         "or twosided; dense linears follow --moe-dense; --rounding onesided forces one-sided everywhere")
     p.add_argument("--moe-keep", type=int, default=None, metavar="N", help=argparse.SUPPRESS)
-    p.add_argument("--mtp", default=DEFAULTS["mtp"], type=ends_value("mtp"), metavar="packed4|asshipped|omit|CODE[:EFFORT]",
+    p.add_argument("--mtp", default=DEFAULTS["mtp"], type=ends_value("mtp"), metavar="packed4|asshipped|omit|keep|CODE[:EFFORT]",
                    help="MTP / drafting block: packed4 (default) = packed with fq4, two-sided (needs MTP output "
-                        "statistics); CODE[:EFFORT] = any FITQ 2.0 code; asshipped = stored exact (source dtype); "
-                        "omit = omit all mtp.* tensors (for external drafters such as DFlash2)")
+                        "statistics); CODE[:EFFORT] = any FITQ 2.0 code; asshipped = stored exact; keep = fq6; "
+                        "omit = omit all mtp.* tensors (for external drafters such as DFlash2). Model settings "
+                        "without a drafting pass store the block exact: only asshipped, omit and keep are accepted")
     p.add_argument("--mtp-code", default=None, type=ends_value("mtp"), metavar="CODE[:EFFORT]",
                    help="--mtp packed4: explicit code for the drafting block (equivalent to --mtp CODE[:EFFORT])")
     p.add_argument("--head", default=DEFAULTS["head"], type=ends_value("head"),
@@ -593,6 +594,23 @@ def kind_defaults(a, st, argv) -> None:
         if k in dests and any(o in given or any(g.startswith(o + "=") for g in given) for o in dests[k]):
             continue
         setattr(a, k, v)
+
+
+def resolve_mtp(a, st, argv) -> None:
+    """Refuse an --mtp / --mtp-code value that the model settings can't apply; ``keep`` becomes the default code."""
+    given = any(str(g).partition("=")[0] == "--mtp" for g in (sys.argv[1:] if argv is None else argv))
+    if (given or a.mtp_code) and st.drafting is None:
+        from fitq.budget.inspect_model import AutoMapError, resolve_drafter_mode
+        from fitq.convert.ckpt import Checkpoint
+        with Checkpoint(a.model) as ck:
+            has_drafter = any(st.classify(k)[0].startswith("mtp") for k in ck.map)
+        try:
+            resolve_drafter_mode(a.mtp if given else None, st, has_drafter, code=a.mtp_code)
+        except AutoMapError as e:
+            raise SystemExit(str(e)) from None
+    if a.mtp == "keep":
+        from fitq.budget.rules import DRAFTER_DEFAULT
+        a.mtp = DRAFTER_DEFAULT
 
 
 def role_checks(a, moe: bool) -> None:
@@ -780,7 +798,7 @@ def role_choices(a, choice, st=None) -> dict:
 
 # the storage names --mtp / --head / --table / --embedding / --vision take besides CODE[:EFFORT]
 END_NAMED = {
-    "mtp": ("packed4", "asshipped", "exact", "plain8", "int8", "omit"),
+    "mtp": ("packed4", "asshipped", "exact", "plain8", "int8", "omit", "keep"),
     "head": ("plain8", "int8", "packed4", "int8row", "exact"),
     "table": ("exact", "int8row", "int8"),
     "embedding": ("int8row", "int8", "exact"),

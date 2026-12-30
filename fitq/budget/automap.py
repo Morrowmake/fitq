@@ -92,6 +92,7 @@ from fitq.budget.inspect_model import (
     inspect_model,
     nearest_valid_bits,
     read_safetensors_headers,
+    resolve_drafter_mode,
     valid_embedding_modes,
     valid_table_modes,
 )
@@ -954,7 +955,7 @@ def generate(
     model_dir: Path, *, bpw: float | None = None, target_gb: float | None = None,
     uniform_bits: int | float | None = None,
     vision: str = rules.VISION_DEFAULT,
-    mtp: str = rules.DRAFTER_DEFAULT, embedding: str = rules.EMBEDDING_DEFAULT, table: str | None = None,
+    mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, table: str | None = None,
     require_table: bool = False,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
     model_settings: str | None = None, per_expert: bool | None = None,
@@ -1055,6 +1056,7 @@ def generate(
             raise AutoMapError(str(e)) from None
 
     info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
+    mtp = resolve_drafter_mode(mtp, info["settings"], info["has_mtp"])
     if info.get("has_table") and table_norm is None:
         if require_table:
             raise AutoMapError(format_missing_table_error(info))
@@ -1241,9 +1243,13 @@ def generate(
         if target_gb is not None:
             gpu_protect_base = max(1.0, float(target_gb) * float(mem.GB))
         else:
+            # fitq.convert.protect.plan counts exact block-scaled weights with their source size
+            growth = info.get("exact_growth_bytes") or {}
+            exact_parts = ["text", *(p for p, m in (("vision", vision), ("mtp", mtp)) if m == "exact")]
             gpu_protect_base = max(
                 1.0,
-                fixed_text_bytes + vis_disk_bytes + mtp_bytes + float(mapped_params) * (est_bpw / 8.0),
+                fixed_text_bytes + vis_disk_bytes + mtp_bytes + float(mapped_params) * (est_bpw / 8.0)
+                - sum(growth.get(p, 0.0) for p in exact_parts),
             )
         t_frac = float(rules.PROTECT_DEFAULTS["tensor_frac"])
         r_frac = float(rules.PROTECT_DEFAULTS["role_frac"])

@@ -616,14 +616,16 @@ def test_drafter_defaults_to_fq6_and_omit_is_optional():
     from fitq.budget import automap
 
     for parser, extra in [(plan.parser(), []), (quantize.parser(), ["--out", "out"])]:
-        for flags, expected in [([], "fq6"), (["--drafter", "omit"], "omit"), (["--mtp", "omit"], "omit")]:
+        for flags, expected in [([], "keep"), (["--drafter", "omit"], "omit"), (["--mtp", "omit"], "omit")]:
             args = parser.parse_args(["--model", "model", "--bpw", "4.0", *extra, *flags])
             assert args.drafter == expected
             options = plan.parse_targeting_options(args)
             assert options["mtp"] == options["drafter"] == expected
-            assert quantize._DRAFTER_TO_DRIVER.get(args.drafter, args.drafter) == expected
+            driver_value = "fq6" if expected == "keep" else expected
+            assert quantize._DRAFTER_TO_DRIVER.get(args.drafter, args.drafter) == driver_value
+            assert automap.resolve_drafter_mode(args.drafter, None, True) == driver_value
 
-    assert inspect.signature(automap.generate).parameters["mtp"].default == "fq6"
+    assert inspect.signature(automap.generate).parameters["mtp"].default == "keep"
 
 
 

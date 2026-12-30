@@ -163,7 +163,7 @@ from fitq.convert.cli_args import (
     REFERENCE_OPTS, _bits_arg, _mtp_ctx, _positive_int_arg, apply_model_recipe, banner, code_set_of,
     effective_hout_experts, effective_moe_experts, effective_moe_keep, ends_choice, ends_value,
     exact_stored, fp32_ieee, hout_expect, kind_defaults, layer_set, model_defaults, parser, recipe_of,
-    resolve_auto_calib_bs, resolve_long_bs, role_checks, role_choices, role_code_table, vision_record,
+    resolve_auto_calib_bs, resolve_long_bs, role_checks, role_choices, role_code_table, resolve_mtp, vision_record,
 )
 from fitq.convert.runtime.workers import (
     PLACEMENT, RECORDING, WORKER_EXIT_PHASES, WORKERS_DIR, LayerStatus, RunPhase, RunRole, Stream,
@@ -232,6 +232,7 @@ def main(argv=None):
     st = for_model(a.model, a.model_settings)
     apply_model_recipe(a, st, argv)
     kind_defaults(a, st, argv)
+    resolve_mtp(a, st, argv)
     from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
     from fitq.convert.capture import (ExpertRecorder, HessianHooks, UpstreamTap, _mm32, accumulate_loop_etap,
                           cover_summary, drop_spill, format_coverage_warning, load_calls, merge_results, spill_dir)

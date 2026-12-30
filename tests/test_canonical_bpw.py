@@ -394,7 +394,7 @@ def test_legacy_manifest_without_meta_final_bpw_and_frozen_vectors_fallback(tmp_
 def test_low_bpw_1p75_targeting_unaffected_by_head_vision_mtp_embedding(tmp_path: Path, is_moe: bool):
     """Targeting --bpw 1.75 hits final_bpw ~ 1.75 and stays invariant to vision/mtp/embedding modes."""
     mdir = _make_stub_model_with_aux(tmp_path / f"lowbpw_{int(is_moe)}", is_moe=is_moe)
-    res_a = automap.generate(mdir, bpw=1.75, vision="fq6", mtp="fq6", embedding="int8", fmt="2.0-dev")
+    res_a = automap.generate(mdir, bpw=1.75, vision="fq6", mtp="exact", embedding="int8", fmt="2.0-dev")
     res_b = automap.generate(mdir, bpw=1.75, vision="omit", mtp="omit", embedding="exact", fmt="2.0-dev")
 
     fbpw_a = res_a["summary"]["final_bpw"]

@@ -899,6 +899,16 @@ def normalize_packed_mxfp4(headers: dict, model_dir, weight_map: dict | None = N
             weight_map[logical] = weight_map.pop(name)
 
 
+def block_scale_name(name: str, headers: dict) -> str | None:
+    """Scale tensor of a block-scaled weight (what ``discover_sources`` reads as a BlockSource), else None. Header only."""
+    h = headers[name]
+    if len(h.get("shape") or ()) not in (2, 3) or h["dtype"] not in (*ELEM_DTYPE, *FP4_PACKED_DTYPES):
+        return None
+    base = name.removesuffix(".weight")
+    cands = (name + "_scale_inv", name + "_scale", base + ".scale", base + ".qscale_weight")
+    return next((c for c in cands if c in headers), None)
+
+
 def discover_sources(headers: dict, model_dir, *, tp_size=1) -> tuple[dict, set]:
     """Model-agnostic block-scaled source discovery:
       1. If hf_quant_config.json has parameter_groups (e.g. Thinking Machines' Inkling-2-Mini), use sources().

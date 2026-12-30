@@ -73,9 +73,10 @@ def add_targeting_arguments(
                        type=lambda s: s.strip().lower(), choices=automap.valid_table_modes(DEFAULT_FORMAT),
                        help="Host-side lookup table storage (required in 'fitq convert' when model has a table, "
                             "e.g. PLE/Engram): exact | int8 | fq2..fq6")
-    g_opt.add_argument("--drafter", "--mtp", dest="drafter", default=automap.rules.DRAFTER_DEFAULT,
+    g_opt.add_argument("--drafter", "--mtp", dest="drafter", default="keep",
                        metavar="fq6|fq5|fq4|int8|exact|omit",
-                       help="Built-in drafter (MTP/NextN/EAGLE) storage: fq6 (default) | fq5 | fq4 | int8 | exact | omit")
+                       help="Built-in drafter (MTP/NextN/EAGLE) storage: fq6 (default) | fq5 | fq4 | int8 | exact | omit. "
+                            "Models whose drafter FITQ can't calibrate take only exact (their default) or omit")
     g_opt.add_argument("--vision", default=automap.rules.VISION_DEFAULT,
                        metavar="fq6|fq5|fq4|int8|exact|omit",
                        help="Vision-tower storage on VLMs: fq6 (default) | fq5 | fq4 | int8 | exact | omit")
@@ -145,7 +146,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     )
     raw_drafter = getattr(a, "drafter", None)
     if raw_drafter is None:
-        raw_drafter = getattr(a, "mtp", automap.rules.DRAFTER_DEFAULT)
+        raw_drafter = getattr(a, "mtp", None)
     drafter_mode = normalize_drafter_mode(raw_drafter)
     vision_mode = normalize_vision_mode(getattr(a, "vision", automap.rules.VISION_DEFAULT))
     embedding_mode = normalize_embedding_mode(getattr(a, "embedding", "int8"))
@@ -599,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
             if (la_warn := _linear_attention_advisory(model_dir, opts["model_settings"])):
                 print(f"[fitq plan] {la_warn}", file=sys.stderr, flush=True)
             return 0
-    except (PlanError, OSError) as e:
+    except (PlanError, automap.AutoMapError, OSError) as e:
         print(f"fitq plan: {e}", file=sys.stderr)
         return 2
     if a.as_json:

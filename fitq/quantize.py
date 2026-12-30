@@ -662,11 +662,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             mtp_code_val = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("exact", "asshipped", "plain8"))
     else:
         mtp_code_val = None
-    driver_drafter_val = (
-        mtp_code_val
-        if mtp_code_val is not None
-        else _DRAFTER_TO_DRIVER.get(opts["drafter"], opts["drafter"])
-    )
     raw_seed = getattr(a, "seed", 0)
     if isinstance(raw_seed, bool):
         raise QuantizeError(f"--seed must be an integer, got {raw_seed!r}")
@@ -771,8 +766,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Inspect model headers via automap/memory (zero weights loaded)
     try:
         info = automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=fitq_fmt)
+        drafter = automap.resolve_drafter_mode(opts["drafter"], info["settings"], info["has_mtp"], code=mtp_code_val)
     except automap.AutoMapError as e:
         raise QuantizeError(str(e)) from None
+    # "keep" reaches the driver only where it means exact: its recipe record then stays the one of a default run
+    is_default_exact = opts["drafter"] == "keep" and drafter == "exact"
+    driver_drafter_val = mtp_code_val or ("keep" if is_default_exact else _DRAFTER_TO_DRIVER.get(drafter, drafter))
+    opts["drafter"] = opts["mtp"] = drafter
 
     if info.get("has_table") and opts.get("table") is None:
         from fitq.budget.inspect_model import format_missing_table_error

@@ -16,6 +16,7 @@ from fitq.budget import automap
 from fitq.convert import cli_args, drafter as fq_drafter
 from fitq.format.header import classify_shard_group
 from fitq.format.records import ExactTensor, PackedTensor, Plain8Tensor, SignVector
+from tests.test_all_adapters_fitq2 import _make_tiny_qwen35_moe_dir
 
 
 def _make_model_dir(
@@ -106,7 +107,7 @@ def test_table_required_on_convert_when_model_has_table_and_not_when_absent(tmp_
 
 
 def test_unified_drafter_and_vision_defaults_and_int8_auto_mapping(tmp_path: Path):
-    m = _make_model_dir(tmp_path / "m_vlm", with_vision=True, with_mtp=True)
+    m = _make_tiny_qwen35_moe_dir(tmp_path / "m_vlm")   # vision tower and a drafter that its settings calibrate
 
     # Default --drafter and --vision are both fq6
     a_def = fq.parser().parse_args([str(m), str(tmp_path / "o_def"), "--bpw", "4", "--device", "cpu", "--dry-run"])
@@ -136,6 +137,13 @@ def test_unified_drafter_and_vision_defaults_and_int8_auto_mapping(tmp_path: Pat
         pm = fq.build_plan(a_m)
         cm = next(s for s in pm["stages"] if s["name"] == "convert")["argv"]
         assert cm[cm.index("--mtp") + 1] == expected_driver
+
+    # The generic HF settings have no drafting pass: the drafter stays exact, a code for it is refused
+    m_gen = _make_model_dir(tmp_path / "m_generic", with_mtp=True)
+    argv_gen = [str(m_gen), str(tmp_path / "o_gen"), "--bpw", "4", "--device", "cpu", "--dry-run"]
+    assert fq.build_plan(fq.parser().parse_args(argv_gen))["mtp"] == "exact"
+    with pytest.raises(fq.QuantizeError, match="no drafting pass"):
+        fq.build_plan(fq.parser().parse_args([*argv_gen, "--drafter", "fq6"]))
 
 
 def test_vision_records_fq6_int8_exact_and_shard_group():
