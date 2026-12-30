@@ -254,6 +254,29 @@ def test_gate_without_weights_clears_buffers_and_submodules():
     assert float(gate(torch.tensor([10.0])).item()) == 7.0
 
 
+def test_gate_without_weights_keeps_an_activation_module():
+    """Transformers stores ``act_fn`` as a submodule without weights, and its default gate needs it."""
+    from fitq.heal.modules import _gate_without_weights
+
+    class _Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.act_fn = torch.nn.SiLU()
+            self.norm = torch.nn.Linear(2, 2)
+            self.table = torch.nn.Module()
+            self.table.register_buffer("buf", torch.ones(2), persistent=False)
+
+        def _apply_gate(self, x):
+            gate, up = x.chunk(2, dim=-1)
+            return self.act_fn(gate) * up
+
+    ex, x = _Experts(), torch.randn(3, 8)
+    gate = _gate_without_weights(ex)
+    assert torch.equal(gate(x), ex._apply_gate(x))
+    assert list(gate.__self__._modules) == ["act_fn"]   # control: submodules with weights or buffers are dropped
+    assert list(ex._modules) == ["act_fn", "norm", "table"]   # the original is not changed
+
+
 @pytest.mark.parametrize("softcap", [None, 20.0])
 def test_analytic_chunked_vocab_kl_grad_matches_autograd(softcap: float | None):
     dev = _device()

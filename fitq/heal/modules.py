@@ -179,7 +179,8 @@ def _gate_without_weights(experts: nn.Module):
     owner = copy.copy(experts)
     owner._parameters = {}
     owner._buffers = {}
-    owner._modules = {}
+    # an activation such as ``act_fn`` is a submodule too, but has no weights
+    owner._modules = {k: m for k, m in experts._modules.items() if m is not None and not [*m.parameters(), *m.buffers()]}
     owner.__dict__.pop("forward", None)   # a patched forward is bound to the module with the weights
     return owner._apply_gate
 
