@@ -34,19 +34,29 @@ def config_from_params(params: dict) -> dict:
     pattern, moe, gdp, dsa = params["hybrid_layer_pattern"], params["moe"], params["gdp"], params["dsa"]
     wide, mtp = params["residual"]["wide_residual"], params.get("mtp")
     draft = mtp and mtp["dsa"]
+    quant = params.get("quantization")
+    quant_ok = not quant or (
+        isinstance(quant, dict)
+        and quant.get("qscheme_weight") == "BLOCK"
+        and quant.get("qformat_weight") == "fp8_e4m3"
+        and quant.get("use_ue8m0_for_qscales") is True
+        and quant.get("block_size_out") == 1
+        and quant.get("block_size_in") == 32
+        and not quant.get("quantize_kv_a")
+    )
     known = (
         len(pattern) == params["n_layers"] and not set(pattern) - set("M*-E")
         and params["n_kv_heads"] == 1 and params["nope"] == "nope" and params["ffn_type"] == "squared_relu"
-        and params["unemb_logits_in_fp32"] and not params["tied_embeddings"] and not params.get("quantization")
+        and params["unemb_logits_in_fp32"] and not params["tied_embeddings"] and quant_ok
         and moe["num_expert_groups"] == moe["num_shared_experts"] == 1 and moe["use_load_balancing_bias"]
-        and moe["renorm_strategy"] == "NORMALIZED_SIGMOID" and moe["router_bias_space"] == "logit"
+        and moe["renorm_strategy"] == "NORMALIZED_SIGMOID" and moe["router_bias_space"] in ("logit", "score")
         and moe["expert_latent_rms_norm"] and moe["shortcut_moe_pos1"]
         and gdp["n_qk_heads"] == gdp["n_v_heads"] and gdp["output_gate"] == "mamba2"
         and gdp["decay"]["activation"] == "softplus" and not wide["wide_embedding"]
         and dsa["rope_head_dim"] == 0 and not dsa["ssmax_scaling"]
         and all((s == "full") == (c == "*") for s, c in zip(dsa["sharing"].split(","), pattern, strict=True))
         and (not mtp or (mtp["n_layers"] == 1 and mtp["is_moe"] and mtp["norm_strategy"] == "megatron"
-                         and not mtp.get("shortcut_moe") and not mtp.get("dspark")
+                         and not mtp.get("dspark")
                          and all(draft[k] == dsa[k] for k in ("topk", "n_heads", "head_dim", "norm_eps"))))
     )
     types = []
@@ -75,7 +85,8 @@ def config_from_params(params: dict) -> dict:
         num_residual_streams=wide["num_residuals"], residual_max_forget=wide["retention"]["max_forget"],
         num_experts=moe["num_experts"], num_experts_per_tok=moe["num_experts_per_tok"],
         moe_intermediate_size=moe["expert_hidden_dim"], expert_hidden_size=moe["expert_latent_dim"],
-        routed_scaling_factor=moe["routed_scale"], num_nextn_predict_layers=1 if mtp else 0,
+        routed_scaling_factor=moe["routed_scale"], router_bias_space=moe["router_bias_space"],
+        num_nextn_predict_layers=1 if mtp else 0, mtp_shortcut_moe=bool(mtp.get("shortcut_moe", False)) if mtp else False,
     )
 
 
@@ -101,6 +112,32 @@ class NemoChonkRouter(nn.Module):
         ids = topk_lowest(logits + self.router_biases.float(), self.top_k)[1]
         scores = logits.gather(1, ids).sigmoid()
         return logits, scores * (self.routed_scaling_factor / scores.sum(-1, keepdim=True)), ids
+
+
+@register_router("nemochonk_sigmoid_score_bias")
+def _route_score(self, hidden_states):
+    """FP32 logits, top-k of sigmoid(logits) + bias, renormalised sigmoid weights times the routed scale."""
+    x = hidden_states.reshape(-1, self.weight.shape[1])
+    logits = F.linear(x.float(), self.weight.float())
+    scores = logits.sigmoid()
+    indices = topk_lowest(scores + self.router_biases.float(), self.top_k)[1]
+    weights = scores.gather(1, indices)
+    return logits, weights / weights.sum(-1, keepdim=True) * self.routed_scaling_factor, indices
+
+
+class NemoChonkScoreRouter(nn.Module):
+    def __init__(self, tc):
+        super().__init__()
+        self.top_k, self.routed_scaling_factor = tc.num_experts_per_tok, tc.routed_scaling_factor
+        self.weight = nn.Parameter(torch.empty(tc.num_experts, tc.hidden_size))
+        self.router_biases = nn.Parameter(torch.empty(tc.num_experts))
+
+    def forward(self, x):
+        logits = F.linear(x.flatten(0, -2).float(), self.weight.float())
+        scores = logits.sigmoid()
+        ids = topk_lowest(scores + self.router_biases.float(), self.top_k)[1]
+        weights = scores.gather(1, ids)
+        return logits, weights * (self.routed_scaling_factor / weights.sum(-1, keepdim=True)), ids
 
 
 def _clamped(x, clamp):
@@ -232,7 +269,9 @@ class _DeltaProduct(nn.Module):
         q = torch.cat((q.new_zeros(b, s, r - 1, *q.shape[3:]), q), 2).flatten(1, 2)
         k, v = (project(n).view(b, s, h, r, -1).transpose(2, 3).flatten(1, 2) for n in "kv")
         decay = -self.decay.A_log.float().exp() * F.softplus(self.w_decay(x).float() + self.decay.dt_bias.float())
-        decay = decay.clamp_min(tc.gdp_decay_lower_bound).unsqueeze(2)
+        if tc.gdp_decay_lower_bound is not None:
+            decay = decay.clamp_min(tc.gdp_decay_lower_bound)
+        decay = decay.unsqueeze(2)
         decay = torch.cat((decay, decay.new_zeros(b, s, r - 1, h)), 2).flatten(1, 2)
         beta = self.w_beta(x).float().sigmoid().view(b, s, h, r).transpose(2, 3).flatten(1, 2)
         y, _ = _fast_delta_rule(q, k, v, decay, beta, use_qk_l2norm_in_kernel=True)
@@ -322,7 +361,8 @@ class _Block(nn.Module):
             self.ffn = nn.Module()
             self.ffn.ffn = _MLP(tc, tc.intermediate_size)
         if moe:
-            self.gate = NemoChonkRouter(tc)
+            router_cls = NemoChonkScoreRouter if getattr(tc, "router_bias_space", "logit") == "score" else NemoChonkRouter
+            self.gate = router_cls(tc)
             self.routed_expert_down_proj = nn.Linear(d, tc.expert_hidden_size, bias=False)
             self.experts = _Experts(tc)
             self.routed_expert_norm = RMSNormFP32(tc.expert_hidden_size, tc.rms_norm_eps)
@@ -330,6 +370,8 @@ class _Block(nn.Module):
             self.shared_experts = _MLP(tc, tc.moe_intermediate_size)
             if streams:
                 self.shortcut_moe_reader = _Reader(tc.num_residual_streams)
+                self.shortcut_moe_pre_norm = RMSNormFP32(d, tc.rms_norm_eps)
+            elif getattr(tc, "mtp_shortcut_moe", False):
                 self.shortcut_moe_pre_norm = RMSNormFP32(d, tc.rms_norm_eps)
 
     def routed(self, x):
@@ -339,9 +381,11 @@ class _Block(nn.Module):
 
     def forward(self, x):
         if not self.streams:
+            before = x
             x = (x.float() + self.attention(self.attention_norm(x)).float()).to(x.dtype)
             z = self.ffn_norm(x)
-            y = (self.routed(z).float() + self.shared_experts(z).float()).to(x.dtype)
+            routed_in = self.shortcut_moe_pre_norm(before) if hasattr(self, "shortcut_moe_pre_norm") else z
+            y = (self.routed(routed_in).float() + self.shared_experts(z).float()).to(x.dtype)
             return (x.float() + y.float()).to(x.dtype)
         before = x
         if self.kind != "feed_forward":

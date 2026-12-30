@@ -122,12 +122,22 @@
     },
     {
       "role": "mtp",
-      "match": "^mtp_(norm|norm_e|norm_h|layers\\.0\\.(attention_norm|ffn_norm|routed_expert_norm|gate|attention\\.indexer\\.weights_proj))\\.weight$",
+      "match": "^mtp_(norm|norm_e|norm_h|layers\\.0\\.(attention_norm|ffn_norm|shortcut_moe_pre_norm|routed_expert_norm|gate|attention\\.indexer\\.weights_proj))\\.weight$",
       "kind": "exact"
     },
     {
       "role": "mtp",
       "match": "^mtp_layers\\.0\\.(attention\\.indexer\\.(k_norm|q_input_norm)\\.(weight|bias)|router_biases|experts\\.\\d+\\.w[12]\\.weight_scale)$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}(attention\\.(wq|wk|wv|wo|indexer\\.wq_b)|(ffn\\.ffn|shared_experts)\\.w[12])\\.qscale_weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "^mtp_(linear|layers\\.0\\.(attention\\.(wq|wk|wv|wo|indexer\\.wq_b)|shared_experts\\.w[12]))\\.qscale_weight$",
       "kind": "exact"
     },
     {
@@ -225,7 +235,8 @@
       "dispatch": "f32_loop"
     },
     "routers": {
-      "NemoChonkRouter": "nemochonk_sigmoid_logit_bias"
+      "NemoChonkRouter": "nemochonk_sigmoid_logit_bias",
+      "NemoChonkScoreRouter": "nemochonk_sigmoid_score_bias"
     },
     "embedding": "tok_embeddings.weight",
     "final_norm": "norm.weight",

@@ -45,24 +45,35 @@ def _params(pattern="M-M*EME", topk=5):
     )
 
 
-def _checkpoint(path, params, seed=5):
+def _checkpoint(path, params, seed=5, *, bf16_core=False):
     """Write the checkpoint. Return its values with the experts decoded."""
     rng = torch.Generator().manual_seed(seed)
+    add_qscales = bool(params.get("quantization"))
 
     def rand(*shape, scale=.08):
-        return torch.randn(*shape, generator=rng) * scale
+        t = torch.randn(*shape, generator=rng) * scale
+        return t.to(torch.bfloat16) if bf16_core else t
 
     out, plain = {}, {}
 
+    def qscale(wkey):
+        if not add_qscales:
+            return
+        w = out[wkey]
+        out[wkey[:-len(".weight")] + ".qscale_weight"] = torch.ones((w.shape[0], w.shape[1] // 32), dtype=torch.float32)
+
     def norm(name, n):
-        out[name] = 1 + rand(n)
+        out[name] = (1 + torch.randn(n, generator=rng) * .08).to(torch.bfloat16 if bf16_core else torch.float32)
 
     def attention(p):
         for k, n in (("wq", 64), ("wk", 32), ("wv", 32)):
             out[f"{p}attention.{k}.weight"] = rand(n, D)
+            qscale(f"{p}attention.{k}.weight")
         out[p + "attention.wo.weight"] = rand(D, 64)
+        qscale(p + "attention.wo.weight")
         i = p + "attention.indexer."
         out[i + "wq_b.weight"], out[i + "wk.weight"], out[i + "weights_proj.weight"] = rand(64, D), rand(32, D), rand(2, D)
+        qscale(i + "wq_b.weight")
         for k, n in (("q_input_norm", D), ("k_norm", 32)):
             norm(f"{i}{k}.weight", n)
             out[f"{i}{k}.bias"] = rand(n)
@@ -70,9 +81,11 @@ def _checkpoint(path, params, seed=5):
     def moe(p):
         norm(p + "ffn_norm.weight", D)
         norm(p + "routed_expert_norm.weight", LATENT)
-        out[p + "gate.weight"], out[p + "router_biases"] = rand(EXPERTS, D, scale=.3), rand(EXPERTS, scale=.3)
+        out[p + "gate.weight"], out[p + "router_biases"] = rand(EXPERTS, D, scale=.3), torch.randn(EXPERTS, generator=rng) * .3
         out[p + "routed_expert_down_proj.weight"], out[p + "routed_expert_up_proj.weight"] = rand(LATENT, D), rand(D, LATENT)
         out[p + "shared_experts.w1.weight"], out[p + "shared_experts.w2.weight"] = rand(INNER, D), rand(D, INNER)
+        qscale(p + "shared_experts.w1.weight")
+        qscale(p + "shared_experts.w2.weight")
         for e in range(EXPERTS):
             for k, rows, cols in (("w1", INNER, LATENT), ("w2", LATENT, INNER)):
                 name = f"{p}experts.{e}.{k}.weight"
@@ -110,6 +123,8 @@ def _checkpoint(path, params, seed=5):
             norm(p + "ffn_norm.weight", D)
             connection(p + "ffn_connection")
             out[p + "ffn.ffn.w1.weight"], out[p + "ffn.ffn.w2.weight"] = rand(256, D), rand(D, 256)
+            qscale(p + "ffn.ffn.w1.weight")
+            qscale(p + "ffn.ffn.w2.weight")
         if pattern[l + 1:l + 2] == "E":
             moe(p)
             connection(p + "ffn_connection")
@@ -118,7 +133,10 @@ def _checkpoint(path, params, seed=5):
     attention("mtp_layers.0.")
     moe("mtp_layers.0.")
     norm("mtp_layers.0.attention_norm.weight", D)
+    if params["mtp"].get("shortcut_moe"):
+        norm("mtp_layers.0.shortcut_moe_pre_norm.weight", D)
     out["mtp_linear.weight"] = rand(D, 2 * D)
+    qscale("mtp_linear.weight")
     for k in ("mtp_norm", "mtp_norm_e", "mtp_norm_h"):
         norm(k + ".weight", D)
     out["vision_encoder.ln_pre.weight"] = torch.ones(16)
@@ -146,15 +164,17 @@ def _write(s, w, name, y):
     return [s[i] * keep[i] + 2 * w[name + ".write_logit"][i].sigmoid() * y for i in range(STREAMS)]
 
 
-def _gdp(x, w):
+def _gdp(x, w, lower_bound=-20.0):
     def filtered(k):
         u = F.pad(x @ w[f"attention.w{k}.weight"].T, (0, 0, 3, 0))
         return F.silu(sum(u[j:j + len(x)] * w[f"attention.{k}_conv1d.weight"][:, j] for j in range(4)))
 
     q = filtered("q").view(-1, HEADS, KEY)
     k, v = filtered("k").view(-1, HEADS, RANK, KEY), filtered("v").view(-1, HEADS, RANK, VALUE)
-    decay = (-w["attention.decay.A_log"].exp() * F.softplus(
-        x @ w["attention.w_decay.weight"].T + w["attention.decay.dt_bias"])).clamp(min=-20)
+    decay = -w["attention.decay.A_log"].exp() * F.softplus(
+        x @ w["attention.w_decay.weight"].T + w["attention.decay.dt_bias"])
+    if lower_bound is not None:
+        decay = decay.clamp(min=lower_bound)
     beta = (x @ w["attention.w_beta.weight"].T).sigmoid().view(-1, HEADS, RANK)
     rows = []
     for h in range(HEADS):
@@ -187,13 +207,18 @@ def _mqa(x, w, topk):
     return torch.stack(rows) @ w["attention.wo.weight"].T
 
 
-def _moe(x, w):
+def _moe(x, w, bias_space="logit"):
     logits = x @ w["gate.weight"].T
     z = x @ w["routed_expert_down_proj.weight"].T
     rows = []
     for t in range(len(x)):
-        ids = (logits[t] + w["router_biases"]).argsort(descending=True)[:TOPK]
-        p = logits[t, ids].sigmoid()
+        if bias_space == "score":
+            scores = logits[t].sigmoid()
+            ids = (scores + w["router_biases"]).argsort(descending=True)[:TOPK]
+            p = scores[ids]
+        else:
+            ids = (logits[t] + w["router_biases"]).argsort(descending=True)[:TOPK]
+            p = logits[t, ids].sigmoid()
         rows.append(sum(3.16 * p[i] / p.sum() * (_relu2(z[t] @ w[f"experts.{e}.w1.weight"].T)
                                                  @ w[f"experts.{e}.w2.weight"].T) for i, e in enumerate(ids.tolist())))
     return _norm(torch.stack(rows), w["routed_expert_norm.weight"]) @ w["routed_expert_up_proj.weight"].T
@@ -203,17 +228,17 @@ def _shared(x, w, p="shared_experts"):
     return _relu2(x @ w[p + ".w1.weight"].T) @ w[p + ".w2.weight"].T
 
 
-def _sublayer(s, w, pattern, l, topk):
+def _sublayer(s, w, pattern, l, topk, *, lower_bound=-20.0, bias_space="logit"):
     kind, before = pattern[l], s
     if kind == "E":
         return s
     if kind in "M*":
         x = _norm(_read(s, w, "attention_connection.reader.read_logit"), w["attention_norm.weight"])
-        s = _write(s, w, "attention_connection.writer", _gdp(x, w) if kind == "M" else _mqa(x, w, topk))
+        s = _write(s, w, "attention_connection.writer", _gdp(x, w, lower_bound=lower_bound) if kind == "M" else _mqa(x, w, topk))
     if kind == "-":
         y = _shared(_norm(_read(s, w, "ffn_connection.reader.read_logit"), w["ffn_norm.weight"]), w, "ffn.ffn")
     elif pattern[l + 1:l + 2] == "E":
-        y = _moe(_norm(_read(before, w, "shortcut_moe_reader.read_logit"), w["shortcut_moe_pre_norm.weight"]), w)
+        y = _moe(_norm(_read(before, w, "shortcut_moe_reader.read_logit"), w["shortcut_moe_pre_norm.weight"]), w, bias_space=bias_space)
         y = y + _shared(_norm(_read(s, w, "ffn_connection.reader.read_logit"), w["ffn_norm.weight"]), w)
     else:
         return s
@@ -245,9 +270,20 @@ def test_params_conversion(tmp_path):
     subprocess.run([sys.executable, "-m", "fitq.convert.families.nemochonk", src, tmp_path / "out"], check=True)
     assert json.loads((tmp_path / "out" / "config.json").read_text()) == cfg
     assert (tmp_path / "out" / "consolidated.safetensors").read_bytes() == b"x"
-    for edit in (lambda p: p["moe"].update(router_bias_space="score"), lambda p: p["mtp"].update(shortcut_moe=True),
-                 lambda p: p.update(quantization={"core": "mxfp8"}), lambda p: p["dsa"].update(sharing=",".join(["off"] * 7)),
-                 lambda p: p.update(hybrid_layer_pattern="M-EM*EM")):
+    # Nano-95B options are accepted (score-space router bias, MTP shortcut MoE, unbounded GDP decay, OCP MXFP8 core metadata)
+    nano_p = _nano_params()
+    nano_cfg = config_from_params(nano_p)
+    assert nano_cfg["router_bias_space"] == "score"
+    assert nano_cfg["mtp_shortcut_moe"] is True
+    assert nano_cfg["gdp_decay_lower_bound"] is None
+    for edit in (
+        lambda p: p["moe"].update(router_bias_space="unknown"),
+        lambda p: p.update(quantization={"core": "mxfp8"}),
+        lambda p: p.update(quantization={**_nano_params()["quantization"], "quantize_kv_a": True}),
+        lambda p: p.update(quantization={**_nano_params()["quantization"], "block_size_in": 64}),
+        lambda p: p["dsa"].update(sharing=",".join(["off"] * 7)),
+        lambda p: p.update(hybrid_layer_pattern="M-EM*EM"),
+    ):
         bad = _params()
         edit(bad)
         with pytest.raises(ValueError, match="not a supported"):
@@ -472,3 +508,195 @@ def test_heal_runs_on_merged_layers(tmp_path, monkeypatch):
                        logit_chunk=64, ckpt_every=0, train_rows=8, val_rows=4, weight_mode="resident"))
     assert result.best_step > 0 and result.best_val_kl < result.b0_val_kl
     assert seen_masks and all(not m for m in seen_masks[-1])
+
+
+def _nano_params(pattern="M-M*EME", topk=5):
+    p = _params(pattern=pattern, topk=topk)
+    p["moe"]["router_bias_space"] = "score"
+    p["mtp"]["shortcut_moe"] = True
+    p["gdp"]["decay"]["lower_bound"] = None
+    p["quantization"] = {
+        "qscheme_act": "BLOCK",
+        "qformat_weight": "fp8_e4m3",
+        "qdynamic_act": True,
+        "qscheme_weight": "BLOCK",
+        "use_ue8m0_for_qscales": True,
+        "block_size_out": 1,
+        "block_size_in": 32,
+        "quantize_kv_a": False,
+    }
+    return p
+
+
+def test_score_router_matches_registered_router_and_differs_from_logit_bias():
+    """NemoChonkScoreRouter and @register_router break ties via topk_lowest and bias in sigmoid score space."""
+    from types import SimpleNamespace
+    from fitq.convert.families.nemochonk import NemoChonkRouter, NemoChonkScoreRouter, _route_score
+
+    tc = SimpleNamespace(num_experts=4, hidden_size=4, num_experts_per_tok=1, routed_scaling_factor=3.16)
+    srouter = NemoChonkScoreRouter(tc)
+    lrouter = NemoChonkRouter(tc)
+
+    # 1. Exact ties break to lowest index identically between forward() and @register_router.
+    with torch.no_grad():
+        srouter.weight.zero_()
+        srouter.router_biases.copy_(torch.tensor([0.25, 0.25, 0.25, 0.1]))
+    x = torch.ones(2, 3, 4)
+    l_fwd, w_fwd, idx_fwd = srouter(x)
+    l_reg, w_reg, idx_reg = _route_score(srouter, x)
+    assert torch.equal(idx_fwd, idx_reg)
+    assert torch.equal(idx_fwd, torch.zeros((6, 1), dtype=torch.long))
+    torch.testing.assert_close(l_fwd, l_reg, rtol=0, atol=0)
+    torch.testing.assert_close(w_fwd, w_reg, rtol=1e-6, atol=1e-6)
+
+    # 2. Score-space bias (sigmoid(logit) + bias) picks a different expert than logit-space bias (logit + bias).
+    # Expert 0: logit=4.0 (sigmoid~0.982), bias=0.0  -> logit+b=4.0,  score+b=0.982
+    # Expert 1: logit=0.0 (sigmoid=0.500), bias=0.6  -> logit+b=0.6,  score+b=1.100 (wins in score space!)
+    with torch.no_grad():
+        w = torch.zeros(4, 4)
+        w[0, 0] = 4.0
+        w[2, 0] = -4.0
+        w[3, 0] = -4.0
+        b = torch.tensor([0.0, 0.6, 0.0, 0.0])
+        srouter.weight.copy_(w)
+        srouter.router_biases.copy_(b)
+        lrouter.weight.copy_(w)
+        lrouter.router_biases.copy_(b)
+    x1 = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]])
+    ls_f, ws_f, is_f = srouter(x1)
+    ls_r, ws_r, is_r = _route_score(srouter, x1)
+    _, _, il_f = lrouter(x1)
+    assert is_f.item() == 1 and is_r.item() == 1 and il_f.item() == 0
+    torch.testing.assert_close(ls_f, ls_r, rtol=0, atol=0)
+    torch.testing.assert_close(ws_f, ws_r, rtol=1e-6, atol=1e-6)
+
+
+def test_nano_95b_roles_optional_bf16_qscale_weight_and_orphan_rejection(tmp_path):
+    """Optional *.qscale_weight companions alongside BF16 weights are classified, skipped as companions, and orphans fail closed."""
+    from fitq.convert.ckpt import Checkpoint
+    from fitq.format.blockfp import BlockFPError
+
+    params = _nano_params()
+    path = tmp_path / "nano_bf16"
+    _checkpoint(path, params, seed=11, bf16_core=True)
+
+    raw_keys = list(load_file(path / "consolidated-00001-of-00001.safetensors").keys())
+    qscale_keys = [k for k in raw_keys if k.endswith(".qscale_weight")]
+    assert len(qscale_keys) >= 10
+    assert "mtp_layers.0.shortcut_moe_pre_norm.weight" in raw_keys
+
+    st = for_model(path)
+    for name in raw_keys:
+        st.classify(name)
+    assert st.classify("mtp_layers.0.shortcut_moe_pre_norm.weight") == ("mtp", "exact")
+    assert st.classify("mtp_linear.qscale_weight") == ("mtp", "exact")
+    assert st.classify("layers.3.attention.wq.qscale_weight") == ("exact_misc", "exact")
+
+    with Checkpoint(path) as ck:
+        for k in qscale_keys:
+            assert k in ck.companions and k not in ck.map and k not in ck.blocks
+        assert "layers.3.attention.wq.weight" in ck.map and "layers.3.attention.wq.weight" not in ck.blocks
+
+    info = inspect_model(path)
+    assert info["has_mtp"] is True and info["has_mtp_experts"] is True
+    assert info["mtp_core_bytes_by_mode"]["fq6"] > 0.0
+    assert info["mtp_experts_bytes_by_mode"]["fq3"] > 0.0
+
+    # Planted fault: an orphan *.qscale_weight with no sibling *.weight must still be refused.
+    orphan_dir = tmp_path / "nano_orphan"
+    orphan_dir.mkdir()
+    (orphan_dir / "config.json").write_text((path / "config.json").read_text())
+    tensors = load_file(path / "consolidated-00001-of-00001.safetensors")
+    tensors["layers.3.attention.missing_proj.qscale_weight"] = torch.ones((64, 4), dtype=torch.float32)
+    save_file(tensors, orphan_dir / "consolidated-00001-of-00001.safetensors")
+    with pytest.raises(BlockFPError, match="orphan block-scaled companion"):
+        Checkpoint(orphan_dir)
+
+
+def test_nano_95b_forward_backward_parity_and_planted_faults(tmp_path):
+    """Nano-95B score-space router bias, unbounded GDP decay, and MTP shortcut_moe match reference forward/backward."""
+    params = _nano_params()
+    path = tmp_path / "nano_f32"
+    weights = _checkpoint(path, params, seed=13, bf16_core=False)
+    # Push layer 0 A_log high so decay drops below -20, proving gdp_decay_lower_bound=None is genuinely unclamped.
+    raw = load_file(path / "consolidated-00001-of-00001.safetensors")
+    raw["layers.0.attention.decay.A_log"] = torch.full((HEADS,), 3.5)
+    raw["layers.0.attention.decay.dt_bias"] = torch.full((HEADS,), 2.0)
+    save_file(raw, path / "consolidated-00001-of-00001.safetensors")
+    weights["layers.0.attention.decay.A_log"] = raw["layers.0.attention.decay.A_log"]
+    weights["layers.0.attention.decay.dt_bias"] = raw["layers.0.attention.decay.dt_bias"]
+
+    arch = load_arch(path, device="cpu", dtype=torch.float32)
+    ids = torch.randint(0, 128, (2, 11), generator=torch.Generator().manual_seed(7))
+    x = arch.embed(ids).requires_grad_()
+    ref = [[x[b, :, i * D:(i + 1) * D] for i in range(STREAMS)] for b in range(2)]
+    y = x
+    for l in range(arch.n_layers):
+        layer = arch.build_layer(l)
+        if hasattr(layer, "gate"):
+            assert type(layer.gate).__name__ == "NemoChonkScoreRouter"
+        y = arch.run_layer(layer, l, y)
+        ref = [_sublayer(s, _local(weights, f"layers.{l}."), params["hybrid_layer_pattern"], l, 5,
+                         lower_bound=None, bias_space="score") for s in ref]
+        torch.testing.assert_close(y, torch.stack([torch.cat(s, -1) for s in ref]), rtol=2e-4, atol=2e-5)
+    h = arch.final(y)
+    expected = torch.stack([_norm(_read(s, weights, "wide_residual_readout.read_logit"), weights["norm.weight"]) for s in ref])
+    torch.testing.assert_close(h, expected, rtol=2e-4, atol=2e-5)
+    seed = torch.randn(h.shape, generator=torch.Generator().manual_seed(9))
+    got, = torch.autograd.grad(h, x, seed, retain_graph=True)
+    want, = torch.autograd.grad(expected, x, seed)
+    assert (got - want).abs().max() < 5e-5 * want.abs().max() and (got - want).norm() < 5e-5 * want.norm()
+
+    # Verify layer 0 unclamped GDP actually sees decay < -20 and diverges from a clamped reference.
+    l0 = _local(weights, "layers.0.")
+    x0 = _norm(_read([x[0, :, i * D:(i + 1) * D].detach() for i in range(STREAMS)], l0, "attention_connection.reader.read_logit"),
+               l0["attention_norm.weight"])
+    raw_decay = -l0["attention.decay.A_log"].exp() * F.softplus(
+        x0 @ l0["attention.w_decay.weight"].T + l0["attention.decay.dt_bias"])
+    assert raw_decay.min().item() < -20.0
+    assert (_gdp(x0, l0, lower_bound=None) - _gdp(x0, l0, lower_bound=-1.0)).abs().max() > 1e-4
+
+    # Draft block with shortcut_moe=True: routed MoE reads pre-attention `before` via shortcut_moe_pre_norm.
+    w = _local(weights, "mtp_layers.0.")
+    mtp_mod = arch.build_mtp()
+    assert hasattr(mtp_mod.layers[0], "shortcut_moe_pre_norm")
+    assert type(mtp_mod.layers[0].gate).__name__ == "NemoChonkScoreRouter"
+    draft = arch.run_mtp(mtp_mod, h.detach(), ids)
+    for b in range(2):
+        e = _norm(weights["tok_embeddings.weight"][ids[b, 1:]], weights["mtp_norm_e.weight"])
+        before = torch.cat([e, _norm(h[b, :-1].detach(), weights["mtp_norm_h.weight"])], -1) @ weights["mtp_linear.weight"].T
+        z = before + _mqa(_norm(before, w["attention_norm.weight"]), w, 5)
+        routed_in = _norm(before, w["shortcut_moe_pre_norm.weight"])
+        n = _norm(z, w["ffn_norm.weight"])
+        out_b = _norm(z + _moe(routed_in, w, bias_space="score") + _shared(n, w), weights["mtp_norm.weight"])
+        torch.testing.assert_close(draft[b], out_b, rtol=5e-4, atol=5e-5)
+
+    # Planted fault: negating MTP shortcut_moe_pre_norm changes the draft output.
+    mtp_mod.layers[0].shortcut_moe_pre_norm.weight.data.neg_()
+    assert (arch.run_mtp(mtp_mod, h.detach(), ids) - draft).abs().max() > 1e-3
+
+
+def test_nano_95b_drafter_experts_e2e_convert(tmp_path, monkeypatch):
+    """Nano-95B checkpoint with *.qscale_weight and MTP shortcut_moe converts cleanly with --mtp and --mtp-experts."""
+    import tests.test_multi_output_convert as moc
+    from fitq.verify import verify_target
+
+    monkeypatch.setattr(moc.PMCode, "_encode", moc._cpu_fitq2_encode)
+    model = tmp_path / "nano_model"
+    _checkpoint(model, _nano_params("M-M*EME"), seed=17, bf16_core=True)
+    (model / "tokenizer.json").write_text("{}")
+    calib = moc._make_calib_dir(tmp_path / "calib", rows=8, seq_len=24)
+    out = tmp_path / "pkg"
+    argv = moc._base_driver_argv(model, calib, out, tmp_path / "work", extra=["--mtp", "fq6", "--mtp-experts", "fq3"])
+    moc._run_driver([a for a in argv if a != "--allow-split-groups"])
+
+    assert verify_target(out)["ok"]
+    man = json.loads((out / "fitq_manifest.json").read_text())
+    tensors = man["tensors"]
+    assert "mtp_layers.0.shortcut_moe_pre_norm.weight" in tensors
+    assert tensors["mtp_layers.0.shortcut_moe_pre_norm.weight"]["kind"] == "exact"
+    assert not any(k.endswith(".qscale_weight") for k in tensors)
+    assert tensors["mtp_linear.weight"]["code"] == "fq6"
+    assert tensors["mtp_layers.0.experts.0.gate_up"]["code"] == "fq3"
+    assert tensors["mtp_layers.0.experts.0.down"]["code"] == "fq3"
+    assert man["meta"]["recipe"]["mtp_experts"] == "fq3"
