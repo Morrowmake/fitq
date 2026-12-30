@@ -62,13 +62,20 @@ def _diag_block_inv_3d(U_blk: torch.Tensor, b: int) -> torch.Tensor:
     return torch.linalg.solve_triangular(Ub, eye, upper=True)
 
 
+def _hout_finite(h: torch.Tensor) -> torch.Tensor:
+    # CPU aminmax propagates NaNs and captures both infinities without a matrix-sized mask.
+    if h.device.type == "cpu" and h.numel() >= (1 << 20) and h.is_contiguous() and not h.is_neg():
+        return torch.isfinite(torch.stack(torch.aminmax(h.detach()))).all()
+    return torch.isfinite(h).all()
+
+
 def prepare_hout(Ho: torch.Tensor, damp_out: float) -> torch.Tensor:
     """Dense output factor: symmetrised, dead outputs (diag <= 0) decoupled, normalised to mean diagonal 1 over
     LIVE outputs FIRST (matching prepare_hessian so dead channels never wash out small live Fisher entries), then
     dead diagonals set to 1.0, plus damp_out * I (fp64)."""
     # Only the new symmetric matrix is modified below.
     Ho = Ho.to(dtype=torch.float64)
-    in_fin = torch.isfinite(Ho).all()
+    in_fin = _hout_finite(Ho)
     Ho = (Ho + Ho.T).mul_(0.5)
     diag = torch.diagonal(Ho)
     dead = diag <= 0
@@ -85,7 +92,7 @@ def prepare_hout(Ho: torch.Tensor, damp_out: float) -> torch.Tensor:
     elif diag.numel() > 0:
         Ho /= diag.contiguous().mean()
     diag.add_(damp_out)
-    if not bool(torch.isfinite(Ho).all()):
+    if not bool(_hout_finite(Ho)):
         raise HessianError("prepare_hout: prepared output Hessian is non-finite")
     return Ho
 
