@@ -612,6 +612,35 @@ def test_nano_95b_roles_optional_bf16_qscale_weight_and_orphan_rejection(tmp_pat
     with pytest.raises(BlockFPError, match="orphan block-scaled companion"):
         Checkpoint(orphan_dir)
 
+    # Planted faults: malformed qscale_weight dtype (I64) or 1D norm companion must be refused, and invalid router_bias_space must fail closed.
+    bad_dt_dir = tmp_path / "nano_bad_qscale_dtype"
+    bad_dt_dir.mkdir()
+    (bad_dt_dir / "config.json").write_text((path / "config.json").read_text())
+    bad_dt = load_file(path / "consolidated-00001-of-00001.safetensors")
+    bad_dt["layers.3.attention.wq.qscale_weight"] = torch.ones((64, 4), dtype=torch.int64)
+    save_file(bad_dt, bad_dt_dir / "consolidated-00001-of-00001.safetensors")
+    with pytest.raises(BlockFPError, match="orphan block-scaled companion"):
+        Checkpoint(bad_dt_dir)
+
+    bad_1d_dir = tmp_path / "nano_1d_qscale"
+    bad_1d_dir.mkdir()
+    (bad_1d_dir / "config.json").write_text((path / "config.json").read_text())
+    bad_1d = load_file(path / "consolidated-00001-of-00001.safetensors")
+    bad_1d["layers.3.attention_norm.qscale_weight"] = torch.ones((4,), dtype=torch.float32)
+    save_file(bad_1d, bad_1d_dir / "consolidated-00001-of-00001.safetensors")
+    with pytest.raises(BlockFPError, match="orphan block-scaled companion"):
+        Checkpoint(bad_1d_dir)
+
+    bad_rb_dir = tmp_path / "nano_bad_router_bias"
+    bad_rb_dir.mkdir()
+    bad_cfg = json.loads((path / "config.json").read_text())
+    bad_cfg["router_bias_space"] = "unknown"
+    (bad_rb_dir / "config.json").write_text(json.dumps(bad_cfg))
+    save_file(load_file(path / "consolidated-00001-of-00001.safetensors"), bad_rb_dir / "consolidated-00001-of-00001.safetensors")
+    arch_bad = load_arch(bad_rb_dir, device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="router_bias_space"):
+        arch_bad.build_layer(3)
+
 
 def test_nano_95b_forward_backward_parity_and_planted_faults(tmp_path):
     """Nano-95B score-space router bias, unbounded GDP decay, and MTP shortcut_moe match reference forward/backward."""

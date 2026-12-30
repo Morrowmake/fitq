@@ -40,8 +40,8 @@ def config_from_params(params: dict) -> dict:
         and quant.get("qscheme_weight") == "BLOCK"
         and quant.get("qformat_weight") == "fp8_e4m3"
         and quant.get("use_ue8m0_for_qscales") is True
-        and quant.get("block_size_out") == 1
-        and quant.get("block_size_in") == 32
+        and type(quant.get("block_size_out")) is int and quant.get("block_size_out") == 1
+        and type(quant.get("block_size_in")) is int and quant.get("block_size_in") == 32
         and not quant.get("quantize_kv_a")
     )
     known = (
@@ -361,7 +361,10 @@ class _Block(nn.Module):
             self.ffn = nn.Module()
             self.ffn.ffn = _MLP(tc, tc.intermediate_size)
         if moe:
-            router_cls = NemoChonkScoreRouter if getattr(tc, "router_bias_space", "logit") == "score" else NemoChonkRouter
+            bias_space = getattr(tc, "router_bias_space", "logit")
+            if bias_space not in ("logit", "score"):
+                raise ValueError(f"nemochonk: unsupported router_bias_space {bias_space!r} (expected 'logit' or 'score')")
+            router_cls = NemoChonkScoreRouter if bias_space == "score" else NemoChonkRouter
             self.gate = router_cls(tc)
             self.routed_expert_down_proj = nn.Linear(d, tc.expert_hidden_size, bias=False)
             self.experts = _Experts(tc)
