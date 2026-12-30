@@ -641,3 +641,26 @@ def test_a_weight_that_is_not_needed_may_have_an_unknown_form(tmp_path):
             fitq_read(path)
         with pytest.raises(r2.Refused):
             r2.FitqFile(str(path))
+
+
+def test_verify_reports_a_scale_with_a_wrong_byte_count(tmp_path):
+    """A shard header that gives the last byte of a scale to the next tensor: errors in the report, no crash."""
+    for i, (name, following) in enumerate(((F_SCALE, "model.layers.0.b.weight"), ("model.layers.0.a.weight_scale", F_SCALE),
+                                           ("model.layers.0.b.weight_scale", "model.layers.0.norm.weight"))):
+        out = tmp_path / str(i)
+        out.mkdir()
+        for p in VECTOR.iterdir():
+            (out / p.name).write_bytes(p.read_bytes())
+        shard = out / "model.safetensors"
+        raw = shard.read_bytes()
+        n = struct.unpack("<Q", raw[:8])[0]
+        h = json.loads(raw[8:8 + n])
+        cut = h[name]["data_offsets"][1] - 1
+        assert h[following]["data_offsets"][0] == cut + 1
+        for k, (a, b) in ((name, (h[name]["data_offsets"][0], cut)), (following, (cut, h[following]["data_offsets"][1]))):
+            h[k] = {"data_offsets": [a, b], "dtype": "U8", "shape": [b - a]}
+        text = json.dumps(h, sort_keys=True, separators=(",", ":")).encode()
+        assert len(text) <= n
+        shard.write_bytes(raw[:8] + text.ljust(n) + raw[8 + n:])
+        with pytest.raises(VerifyError, match=f"tensor '{name}': block-scaled data"):
+            verify_target(out)
