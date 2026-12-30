@@ -431,17 +431,24 @@ def test_refuses_drafter_experts_when_model_lacks_quantized_mtp_experts(tmp_path
     m_dense = _make_dense_no_mtp_dir(tmp_path / "dense")
     m_ds41 = _make_exact_mtp_deepseek_v41_dir(tmp_path / "ds41")
 
-    for mdir in (m_dense, m_ds41):
+    from fitq.budget.inspect_model import validate_drafter_experts_for_model
+
+    for mdir, am_rx, cli_rx in (
+        (m_dense, "mtp_experts", "mtp_experts"),
+        (m_ds41, "can't quantize the built-in drafter|mtp_experts", "cannot be combined with --drafter 'exact'|mtp_experts"),
+    ):
         info = inspect_model(mdir)
         assert info["has_mtp_experts"] is False
         with pytest.raises(automap.AutoMapError, match="mtp_experts"):
+            validate_drafter_experts_for_model(info, "fq3", error_cls=automap.AutoMapError)
+        with pytest.raises(automap.AutoMapError, match=am_rx):
             automap.generate(mdir, bpw=4.0, mtp="fq6", drafter_experts="fq3")
-        with pytest.raises(fq_plan.PlanError, match="mtp_experts"):
+        with pytest.raises(fq_plan.PlanError, match=cli_rx):
             fq_plan.compute_plan(mdir, fq_plan.parse_targeting_options(
                 fq_plan.parser().parse_args([str(mdir), "--bpw", "4.0", "--drafter-experts", "fq3"])
             ))
         for target_flags in (["--bpw", "4.0"], ["--bits", "4"]):
-            with pytest.raises(fq_quantize.QuantizeError, match="mtp_experts"):
+            with pytest.raises(fq_quantize.QuantizeError, match=cli_rx):
                 fq_quantize.build_plan(fq_quantize.parser().parse_args([
                     str(mdir), str(tmp_path / "o"), *target_flags,
                     "--drafter-experts", "fq3", "--calib", str(calib), "--device", "cpu", "--dry-run",
@@ -645,6 +652,7 @@ def test_e2e_nemochonk_per_expert_drafter_experts_and_resume_invalidation(tmp_pa
             "--vision", "omit",
             "--calib-bs", "2",
             "--write-procs", "1",
+            "--threads", "2",
             "--device", "cpu",
             "--keep-work",
             "--out", str(out_dir),
@@ -748,6 +756,7 @@ def test_e2e_expert_workers_lead_and_worker_parity_with_drafter_experts(tmp_path
             "--tap-chunk", "2",
             "--calib-bs", "2",
             "--write-procs", "1",
+            "--threads", "2",
             "--device", "cpu",
             "--out", str(out_dir),
             "--work", str(work_dir),
@@ -813,6 +822,7 @@ def test_e2e_fused_experts_qwen35_moe_drafter_experts_fq3_and_plain8(tmp_path: P
             "--vision", "omit",
             "--calib-bs", "2",
             "--write-procs", "1",
+            "--threads", "2",
             "--device", "cpu",
             "--out", str(out_dir),
             "--work", str(work_dir),

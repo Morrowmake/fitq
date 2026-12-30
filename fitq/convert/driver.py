@@ -1804,7 +1804,8 @@ def _main(argv=None):
                 def _on_layer_committed(_nw, _l=l, _last=last_of_l, _par=par, _ai=ai):
                     state["hout"] = hout_state()
                     save_state()
-                    _reclaim_step_streams(_par, _ai)
+                    if not cross_pipe:
+                        _reclaim_step_streams(_par, _ai)
                     _prune_internal_hout(f"layer{_l:03d}.pt", str(_l), work / "layers" / f"L{_l:03d}.pt", last_of_layer=_last)
                 if (_shx_prepop is not None and nxt_l is not None and nxt_l != l
                         and not (work / "layers" / f"L{nxt_l:03d}.pt").exists()):
