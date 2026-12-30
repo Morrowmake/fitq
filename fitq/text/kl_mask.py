@@ -1225,6 +1225,26 @@ def compute_hout_domain_row_scales(
     return scales, summary
 
 
+SPAN_ENCODE_GROUP_CHARS = 1_000_000   # characters per tokenizer batch in _kept_token_counts (bounds its memory)
+
+
+def _kept_token_counts(tok: Any, full_str: str, full_ids: list[int], cuts: set[int]) -> dict[int, tuple[int, int]]:
+    """For each cut: ``(leading tokens shared by full_ids and full_str[:cut], tokens of full_str[:cut])``."""
+    from fitq.text.ingest import _encode_batch
+
+    out: dict[int, tuple[int, int]] = {}
+    todo = sorted(cuts)
+    while todo:
+        n, chars = 1, todo[0]
+        while n < len(todo) and chars + todo[n] <= SPAN_ENCODE_GROUP_CHARS:
+            chars += todo[n]
+            n += 1
+        group, todo = todo[:n], todo[n:]
+        for cut, ids in zip(group, _encode_batch(tok, [full_str[:c] for c in group])):
+            out[cut] = (common_prefix_len(full_ids, ids), len(ids))
+    return out
+
+
 def find_assistant_token_spans(
     msgs: list[dict[str, Any]],
     tok: Any,
@@ -1240,7 +1260,6 @@ def find_assistant_token_spans(
     """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``."""
     from fitq.text.ingest import (
         _apply_chat_template_safe,
-        _encode_tokens,
         _has_reasoning_trace,
         _merge_leading_system_messages,
         _render_chat_messages,
@@ -1351,16 +1370,16 @@ def find_assistant_token_spans(
 
     tok_spans: list[tuple[int, int]] = []
     n_ids = len(full_ids)
+    kept = _kept_token_counts(
+        tok, full_str, full_ids, {c for span in char_spans for c in span if 0 < c < n_full})
     for c_start, c_end in char_spans:
-        p_start = _encode_tokens(tok, full_str[:c_start]) if c_start > 0 else []
-        t_start = common_prefix_len(full_ids, p_start)
+        t_start = kept[c_start][0] if c_start > 0 else 0
         if c_end >= n_full:
             t_end = n_ids
         else:
-            p_end = _encode_tokens(tok, full_str[:c_end])
-            t_end = common_prefix_len(full_ids, p_end)
+            t_end, n_end = kept[c_end]
             if t_end <= t_start:
-                t_end = min(n_ids, len(p_end))
+                t_end = min(n_ids, n_end)
         if t_end > t_start:
             tok_spans.append((t_start, t_end))
     return tok_spans
