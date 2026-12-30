@@ -280,3 +280,53 @@ def test_moe_pipe_clamp_logger_deduplicates_consecutive_clamps_and_logs_resume()
     assert cl.update(7, 1, 2, "host_ram_guard") == (
         "moe cross-layer pipeline: clamping to sync K=0 before layer 7 (host_ram_guard)"
     )
+
+
+def test_capture_spill_on_shm_disables_disk_ram_discount(tmp_path: Path):
+    """When capd lives on RAM-backed /dev/shm, --capture-spill must NOT discount spilled calls from RAM."""
+    from fitq.convert.moe_pipe import _resolve_uma_ram_budget
+
+    per_ram_disk, _, _ = _resolve_uma_ram_budget(
+        per_disk_bytes=38 << 30,
+        est_layer_raw_bytes=25 << 30,
+        capture_spill=True,
+        unified_memory=False,
+        unified_total_bytes=None,
+        avail_ram_bytes=48 << 30,
+        ram_reserve_bytes=2 << 30,
+        capd_on_shm=False,
+    )
+    per_ram_shm, _, _ = _resolve_uma_ram_budget(
+        per_disk_bytes=38 << 30,
+        est_layer_raw_bytes=25 << 30,
+        capture_spill=True,
+        unified_memory=False,
+        unified_total_bytes=None,
+        avail_ram_bytes=48 << 30,
+        ram_reserve_bytes=2 << 30,
+        capd_on_shm=True,
+    )
+    assert per_ram_disk == (1 << 30) + (25 << 30)
+    assert per_ram_shm == (38 << 30) + (25 << 30)
+
+    # End-to-end via resolve_moe_window_plan with /dev/shm capd: 38 GiB shm spill + 25 GiB raw > 48 GiB RAM -> clamps!
+    p_shm = resolve_moe_window_plan(
+        is_moe=True,
+        expert_workers=True,
+        mode="streamed",
+        up_on=False,
+        layer_diag_on=False,
+        looped=False,
+        record_to=None,
+        dense_only=False,
+        n_todo=16,
+        explicit_pipeline=0,
+        est_calls_bytes=38 << 30,
+        est_layer_raw_bytes=25 << 30,
+        capd=Path("/dev/shm/fitq_test_capd"),
+        capture_spill=True,
+        unified_memory=False,
+        avail_ram_fn=lambda: 48 << 30,
+        free_disk_fn=lambda _p: 200 << 30,
+    )
+    assert p_shm.enabled is False and p_shm.window == 1 and p_shm.reason == "host_ram_guard"

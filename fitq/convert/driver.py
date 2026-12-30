@@ -1329,7 +1329,8 @@ def main(argv=None):
         and not up_on and not looped and not a.record_to
         and len(todo) >= _dense_shard_n_gpus()
     )
-    _est_layer_raw_b = max(estimate_layer_raw_bytes(arch, min(todo)) if todo else 0, int(_est_shared_ex_b))
+    _est_raw_fn = (lambda: max((estimate_layer_raw_bytes(arch, li) for li in todo), default=0)) if a.offload_experts == "never" else (lambda: estimate_layer_raw_bytes(arch, min(todo)) if todo else 0)
+    _est_layer_raw_b = max(_est_raw_fn(), int(_est_shared_ex_b))
     _est_moe_calls_b = estimate_moe_layer_calls_bytes(streams, arch, st) if arch.moe else 0
     _shx_shm_per_layer = int(_est_shared_ex_b) if shared_experts_shm_dir is not None else 0
     moe_pipe_plan = resolve_moe_window_plan(

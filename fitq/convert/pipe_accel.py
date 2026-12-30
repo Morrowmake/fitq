@@ -228,6 +228,7 @@ def resolve_moe_window_plan(
         unified_total_bytes=base.unified_total_bytes,
         avail_ram_bytes=avail_ram,
         ram_reserve_bytes=ram_reserve_bytes,
+        capd_on_shm=_is_on_shm(capd),
     )
     allowed_extra, lim_reason = _max_extra_slots_by_headroom(
         per_layer_ram_bytes=max(base.per_layer_ram_bytes, per_ram_eff),

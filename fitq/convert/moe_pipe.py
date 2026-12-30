@@ -80,6 +80,14 @@ def _detect_unified_memory(device: str | torch.device | None) -> tuple[bool, int
         return False, None
 
 
+def _is_on_shm(path: Path) -> bool:
+    try:
+        res = str(Path(path).resolve())
+        return res == "/dev/shm" or res.startswith("/dev/shm/")
+    except OSError:
+        return False
+
+
 def _resolve_uma_ram_budget(
     *,
     per_disk_bytes: int,
@@ -89,15 +97,17 @@ def _resolve_uma_ram_budget(
     unified_total_bytes: int | None,
     avail_ram_bytes: int | None,
     ram_reserve_bytes: int,
+    capd_on_shm: bool = False,
 ) -> tuple[int, int, str]:
     """Return ``(per_layer_ram_bytes, effective_ram_reserve_bytes, ram_guard_reason)``.
 
     Distinguishes on-disk ``--capture-spill`` bytes from resident host RAM while reserving GPU
     working-set headroom on unified-memory CUDA devices so huge MoE layers clamp cleanly at startup.
+    When ``capd_on_shm`` is True (``/dev/shm`` tmpfs), spilled calls remain RAM-backed and receive no discount.
     """
     per_disk = max(_MIN_LAYER_CALLS_EST_BYTES, int(per_disk_bytes))
     raw_b = max(0, int(est_layer_raw_bytes))
-    if capture_spill:
+    if capture_spill and not capd_on_shm:
         if unified_memory:
             calls_ram = min(per_disk, max(DEFAULT_MOE_PIPE_SPILL_RAM_CAP_BYTES, per_disk // 4))
         else:
@@ -267,6 +277,7 @@ def resolve_moe_pipeline_plan(
     uma_on = bool(det_uma)
     uma_tot = unified_total_bytes if unified_total_bytes is not None else det_tot
     per_disk = max(_MIN_LAYER_CALLS_EST_BYTES, int(est_calls_bytes))
+    capd_on_shm = _is_on_shm(capd)
     per_ram, _, _ = _resolve_uma_ram_budget(
         per_disk_bytes=per_disk,
         est_layer_raw_bytes=est_layer_raw_bytes,
@@ -275,6 +286,7 @@ def resolve_moe_pipeline_plan(
         unified_total_bytes=uma_tot,
         avail_ram_bytes=None,
         ram_reserve_bytes=ram_reserve_bytes,
+        capd_on_shm=capd_on_shm,
     )
 
     def _off(why: str, aram: int | None = None, fdisk: int | None = None) -> MoePipePlan:
@@ -332,6 +344,7 @@ def resolve_moe_pipeline_plan(
         unified_total_bytes=uma_tot,
         avail_ram_bytes=avail_ram,
         ram_reserve_bytes=ram_reserve_bytes,
+        capd_on_shm=capd_on_shm,
     )
 
     target_extra = 1 if int(explicit_pipeline) <= 0 else max(0, int(explicit_pipeline) - 1)
@@ -414,6 +427,7 @@ def moe_pipe_effective_window(
         unified_total_bytes=uma_tot,
         avail_ram_bytes=avail_ram,
         ram_reserve_bytes=ram_reserve_bytes,
+        capd_on_shm=_is_on_shm(capd),
     )
     per_ram = (
         per_ram_calc
