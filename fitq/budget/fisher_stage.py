@@ -68,28 +68,17 @@ def is_looped_architecture(
                 cfg = {}
             if isinstance(cfg, dict):
                 if st is not None and hasattr(st, "arch") and isinstance(st.arch, dict):
-                    from fitq.convert.settings import _validate_loop_passes, compute_carry_spec
+                    from fitq.convert.settings import resolve_loop_passes
 
                     tc_key = st.arch.get("text_config")
                     tc_st = cfg.get(tc_key) if tc_key else cfg
                     if isinstance(tc_st, dict):
+                        cs = st.arch.get("carry_stream") or {}
                         n_l = st.value(tc_st, "layers") if hasattr(st, "value") else None
-                        if type(n_l) is int and n_l > 0:
-                            if compute_carry_spec(cfg, st, n_l).loop_passes:
-                                return True
-                        else:
-                            cs = st.arch.get("carry_stream") or {}
-                            if cs.get("loop_all_layers") or cs.get("loop_weight_keys"):
-                                lc_st = tc_st.get("loop_config") or {}
-                                passes = None
-                                for k in cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes", "num_loop_passes"):
-                                    v = tc_st.get(k)
-                                    if v is None and isinstance(lc_st, dict):
-                                        v = lc_st.get(k)
-                                    if v is not None:
-                                        passes = v
-                                        break
-                                _validate_loop_passes(tc_st, lc_st, cs, passes)
+                        n_l_ok = n_l if (type(n_l) is int and n_l > 0) else None
+                        _, _, passes_st, lp = resolve_loop_passes(tc_st, cs, n_l_ok)
+                        if lp or (n_l_ok is None and type(passes_st) is int and passes_st > 1 and cs.get("loop_all_layers")):
+                            return True
                 tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
                 lc = tc.get("loop_config") if isinstance(tc.get("loop_config"), dict) else (
                     cfg.get("loop_config") if isinstance(cfg.get("loop_config"), dict) else {}
@@ -103,17 +92,18 @@ def is_looped_architecture(
 
                             raise SettingsError(f"config 'num_loops' must be an integer >= 1, got {nl_v!r}")
                     lw = d.get("loop_loss_weights")
-                    if lw:
+                    if lw is not None:
                         from fitq.convert.settings import SettingsError
 
                         if not isinstance(lw, (list, tuple)):
                             raise SettingsError(f"config 'loop_loss_weights' must be a list/tuple, got {lw!r}")
-                        expected = len(lw) + 1
-                        nl_v = d.get("num_loops")
-                        if type(nl_v) is not int or nl_v != expected:
-                            raise SettingsError(
-                                f"config 'loop_loss_weights' implies {expected} loops, but num_loops={nl_v!r}"
-                            )
+                        if lw:
+                            expected = len(lw) + 1
+                            nl_v = next((sc.get("num_loops") for sc in (d, tc, lc, cfg) if sc.get("num_loops") is not None), None)
+                            if type(nl_v) is not int or nl_v != expected:
+                                raise SettingsError(
+                                    f"config 'loop_loss_weights' implies {expected} loops, but num_loops={nl_v!r}"
+                                )
                 pass_vals = [
                     int(d[k])
                     for d in scopes

@@ -752,3 +752,33 @@ def test_end_to_end_inspect_convert_verify_and_eval(tmp_path: Path):
     )
     assert ev["layers_evaluated"] == LAYERS * 2
     assert math.isfinite(ev["metrics"]["kl_mean"]) and ev["metrics"]["kl_mean"] < 0.05
+
+
+def test_is_looped_architecture_safe_on_extra_width_and_falsy_loop_weights(tmp_path):
+    """Non-looped extra_width profiles (e.g. glm5) must not fail when hidden_size is absent, and falsy non-list loop_loss_weights must raise."""
+    import types
+    from fitq.budget.fisher_stage import is_looped_architecture
+    from fitq.convert import settings as fq_settings
+    from fitq.convert.families.nanbeige_loop import _get_num_loops
+
+    glm_dir = tmp_path / "glm5_minimal"
+    glm_dir.mkdir()
+    glm_cfg = {"model_type": "glm_moe_dsa", "num_hidden_layers": 4}
+    (glm_dir / "config.json").write_text(json.dumps(glm_cfg), encoding="utf-8")
+    glm_st = fq_settings.for_config(glm_cfg)
+    assert is_looped_architecture(glm_st, model_dir=glm_dir) is False
+
+    nb_st = fq_settings.for_config({"model_type": "nanbeige", "num_loops": 2})
+    for bad_lw in (False, 0, "", {}):
+        with pytest.raises(ValueError, match="loop_loss_weights"):
+            _get_num_loops(types.SimpleNamespace(num_loops=2, loop_loss_weights=bad_lw))
+        d = tmp_path / f"bad_lw_{type(bad_lw).__name__}"
+        d.mkdir()
+        (d / "config.json").write_text(
+            json.dumps({"model_type": "nanbeige", "num_hidden_layers": 2, "num_loops": 2, "loop_loss_weights": bad_lw}),
+            encoding="utf-8",
+        )
+        with pytest.raises(fq_settings.SettingsError, match="loop_loss_weights"):
+            is_looped_architecture(nb_st, model_dir=d)
+        with pytest.raises(fq_settings.SettingsError, match="loop_loss_weights"):
+            is_looped_architecture(None, model_dir=d)

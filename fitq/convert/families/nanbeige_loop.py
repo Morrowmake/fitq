@@ -26,16 +26,17 @@ def _get_num_loops(tc) -> int:
     if raw is not None and (type(raw) is not int or raw < 1):
         raise ValueError(f"nanbeige_loop: num_loops must be an integer >= 1, got {raw!r}")
     loop_weights = getattr(tc, "loop_loss_weights", None)
-    if loop_weights:
+    if loop_weights is not None:
         if not isinstance(loop_weights, (list, tuple)):
             raise ValueError(f"nanbeige_loop: loop_loss_weights must be a list/tuple, got {loop_weights!r}")
-        expected = len(loop_weights) + 1
-        if raw is None or raw != expected:
-            raise ValueError(
-                f"nanbeige_loop: loop_loss_weights has {len(loop_weights)} entries (implying {expected} loops), "
-                f"but num_loops={raw!r}; set num_loops={expected} so adapter, planner, and KV accounting agree"
-            )
-        return expected
+        if loop_weights:
+            expected = len(loop_weights) + 1
+            if raw is None or raw != expected:
+                raise ValueError(
+                    f"nanbeige_loop: loop_loss_weights has {len(loop_weights)} entries (implying {expected} loops), "
+                    f"but num_loops={raw!r}; set num_loops={expected} so adapter, planner, and KV accounting agree"
+                )
+            return expected
     return 1 if raw is None else raw
 
 
@@ -58,7 +59,7 @@ def _parse_rope_scaling(rope_scaling: dict | None) -> tuple[str, float]:
         return "default", 1.0
     if stype in ("linear", "dynamic"):
         raw_factor = rope_scaling.get("factor")
-        if raw_factor is None or isinstance(raw_factor, bool):
+        if not isinstance(raw_factor, (int, float)) or isinstance(raw_factor, bool):
             raise ValueError(f"nanbeige_loop: rope_scaling {stype!r} requires a numeric 'factor', got {rope_scaling!r}")
         factor = float(raw_factor)
         if not math.isfinite(factor) or factor < 1.0:
