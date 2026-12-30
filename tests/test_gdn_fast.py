@@ -13,6 +13,13 @@ import torch.nn.functional as F
 from fitq.convert.runtime import gdn_fast
 
 
+def _pretend_triton_card(monkeypatch, capability=(8, 0)):
+    """Triton is installed and the card has this compute capability, also on machines without a GPU."""
+    monkeypatch.setattr(gdn_fast, "_HAS_TRITON", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: capability)
+    monkeypatch.setenv("FITQ_FAST_GDN", "1")
+
+
 def _ref_causal_conv1d(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None = None, activation: str | None = None):
     _, d, s = x.shape
     pad = w.shape[-1] - 1
@@ -210,8 +217,7 @@ def test_install_fast_gdn_idempotent_and_env_disable(monkeypatch):
 
 def test_install_fast_gdn_redirects_chunk_gated_delta_rule_away_from_external_kernel(monkeypatch):
     """When modeling_module.chunk_gated_delta_rule is bound (e.g. external BF16 kernel), redirect to exact-FP32 path + torch CPU fallback."""
-    monkeypatch.setattr(gdn_fast, "_HAS_TRITON", True)
-    monkeypatch.setenv("FITQ_FAST_GDN", "1")
+    _pretend_triton_card(monkeypatch)
 
     calls: list[str] = []
 
@@ -261,14 +267,24 @@ def test_install_fast_gdn_redirects_chunk_gated_delta_rule_away_from_external_ke
 def test_install_conv_cpu_reference(monkeypatch, width, act, prebound):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(gdn_fast, "_HAS_TRITON", True)
-    monkeypatch.setenv("FITQ_FAST_GDN", "1")
+    _pretend_triton_card(monkeypatch)
     mod = SimpleNamespace(causal_conv1d_fn=pytest.fail if prebound else None)
     assert gdn_fast.install_fast_gdn(mod)["causal_conv1d_fn"]
     x, w, b = torch.randn(2, 5, 13), torch.randn(5, width), torch.randn(5)
     got = mod.causal_conv1d_fn(x, w, bias=b, activation=act)
     assert torch.equal(got, _ref_causal_conv1d(x, w, b, act))
     assert not gdn_fast.install_fast_gdn(mod)["causal_conv1d_fn"]
+
+
+@pytest.mark.parametrize("capability,fast", [((7, 0), False), ((8, 0), True)])
+def test_fast_gdn_needs_a_card_that_triton_supports(monkeypatch, capability, fast):
+    from types import SimpleNamespace
+
+    _pretend_triton_card(monkeypatch, capability)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    mod = SimpleNamespace(causal_conv1d_fn=None, torch_chunk_gated_delta_rule=lambda *a: None)
+    applied = gdn_fast.install_fast_gdn(mod)
+    assert applied["causal_conv1d_fn"] is fast and applied["torch_chunk_gated_delta_rule"] is fast
 
 
 def test_disabled_fast_kernels_keep_reference_conv_callable(monkeypatch):

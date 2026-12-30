@@ -279,6 +279,7 @@ def test_reference_gdn_shrinks_auto_segment(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(hout_plan, "_cap_mem_get_info", lambda d: (40 * GIB, 40 * GIB))
     monkeypatch.setattr(gdn_fast, "_HAS_TRITON", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 0))
     monkeypatch.setenv("FITQ_FAST_GDN", "1")
 
     def plan():
