@@ -169,6 +169,22 @@ def _compile_capabilities(doc: dict) -> ModelCapabilities:
     )
 
 
+def _validate_loop_weights(tc: dict, lc: dict, cs: dict, passes) -> None:
+    """Fail loudly if declared loop-weight keys disagree with explicit loop pass count."""
+    for k in cs.get("loop_weight_keys") or ():
+        lw = tc.get(k)
+        if lw is None and isinstance(lc, dict):
+            lw = lc.get(k)
+        if lw:
+            if not isinstance(lw, (list, tuple)):
+                raise SettingsError(f"carry_stream: {k!r} must be a list/tuple, got {lw!r}")
+            expected = len(lw) + 1
+            if passes is None or isinstance(passes, bool) or int(passes) != expected:
+                raise SettingsError(
+                    f"carry_stream: {k!r} implies {expected} loop passes, but loop_passes={passes!r}"
+                )
+
+
 def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) -> CarrySpec:
     """Single source of truth for HC multiplicity, looped schedule passes, and carry width multiplier."""
     tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
@@ -193,6 +209,7 @@ def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) -> 
     if ls is not None and (count := _first(cs.get("loop_count_keys") or ())) is not None:
         le = int(ls) + int(count)
     passes = _first(cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes", "num_loop_passes"))
+    _validate_loop_weights(tc, lc, cs, passes)
     if passes is not None and ls is None and le is None and bool(cs.get("loop_all_layers")):
         ls, le = 0, n_layers
     block = _first(cs.get("attn_res_block_keys") or ("n_layers_per_attn_res_block",))
@@ -434,6 +451,18 @@ class ModelSettings:
         return default
 
     def kv_bytes_per_token(self, tc: dict) -> int:
+        cs = self.arch.get("carry_stream") or {}
+        if cs.get("loop_weight_keys"):
+            lc = tc.get("loop_config") or {}
+            passes = None
+            for k in cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes", "num_loop_passes"):
+                v = tc.get(k)
+                if v is None and isinstance(lc, dict):
+                    v = lc.get(k)
+                if v is not None:
+                    passes = v
+                    break
+            _validate_loop_weights(tc, lc, cs, passes)
         return int(evaluate(self.memory["kv_bytes_per_token"], tc, self.arch.get("layer_types_key", "layer_types")))
 
     def host_side(self, name: str) -> bool:

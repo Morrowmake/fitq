@@ -15,6 +15,11 @@
       "kind": "packed"
     },
     {
+      "role": "exact_misc",
+      "match": "{layer}self_attn\\.(q|k|v|o)_proj\\.bias$",
+      "kind": "exact"
+    },
+    {
       "role": "mlp",
       "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
       "kind": "packed"
@@ -106,6 +111,9 @@
       "loop_all_layers": true,
       "loop_passes_keys": [
         "num_loops"
+      ],
+      "loop_weight_keys": [
+        "loop_loss_weights"
       ],
       "default_carry_mult": 1
     }

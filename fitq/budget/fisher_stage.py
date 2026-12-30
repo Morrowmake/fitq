@@ -67,6 +67,13 @@ def is_looped_architecture(
             except (OSError, ValueError):
                 cfg = {}
             if isinstance(cfg, dict):
+                if st is not None and hasattr(st, "text_config") and hasattr(st, "value"):
+                    from fitq.convert.settings import compute_carry_spec
+
+                    n_l = st.value(st.text_config(cfg), "layers")
+                    if n_l is not None and not isinstance(n_l, bool) and int(n_l) > 0:
+                        if compute_carry_spec(cfg, st, int(n_l)).loop_passes:
+                            return True
                 tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
                 lc = tc.get("loop_config") if isinstance(tc.get("loop_config"), dict) else (
                     cfg.get("loop_config") if isinstance(cfg.get("loop_config"), dict) else {}

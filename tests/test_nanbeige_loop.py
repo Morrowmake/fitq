@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Nanbeige4.3-3B looped transformer plugin tests: profile, forward/backward parity,
-two-loop H_in / H_out accumulation, planted-fault controls, conversion, verify, and eval."""
+"""Nanbeige4.3-3B looped transformer plugin tests: profile, independent-reference FP64 parity,
+rope_scaling, loop_loss_weights consistency, attention_bias, two-loop H_in / H_out accumulation,
+real looped_hybrid_sens, planted-fault controls, conversion, verify, and eval."""
 from __future__ import annotations
 
-import copy
 import json
+import math
 import os
 import subprocess
 import sys
@@ -20,15 +21,11 @@ from safetensors.torch import save_file
 
 from fitq.budget.fisher_stage import is_looped_architecture
 from fitq.budget.inspect_model import inspect_model
-from fitq.convert import hout, settings
+from fitq.budget import looped_hybrid_sens
+from fitq.convert import cli_args, hout, settings
 from fitq.convert.capture import HessianHooks, merge_results
 from fitq.convert.families import load_arch
-from fitq.convert.families.nanbeige_loop import (
-    NanbeigeDecoderLayer,
-    NanbeigeLoopArch,
-    NanbeigeRMSNorm,
-    NanbeigeRotaryEmbedding,
-)
+from fitq.convert.families.nanbeige_loop import NanbeigeLoopArch, NanbeigeRotaryEmbedding
 from fitq.convert.roles import UnknownRole
 from fitq.convert.runner import arch_schedule_info
 from fitq.convert.sources import ids_sha256
@@ -45,31 +42,146 @@ ROWS = 2
 LENGTH = 24
 
 
+# ----------------------------------------------------------------------------------------------------
+# Independent PyTorch reference (zero shared layer/norm/rotary code with nanbeige_loop.py)
+# ----------------------------------------------------------------------------------------------------
+class _IndepRMSNorm(nn.Module):
+    def __init__(self, hidden_size: int, eps: float):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.eps = float(eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        xf = x.to(torch.float32)
+        rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (xf * rms).to(orig_dtype) * self.weight
+
+
+def _indep_rope_cos_sin(
+    seq_len: int,
+    head_dim: int,
+    base: float,
+    max_pos: int,
+    rope_scaling: dict | None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    pos = torch.arange(seq_len, device=device, dtype=torch.float32)
+    eff_base = float(base)
+    if rope_scaling:
+        stype = rope_scaling.get("rope_type") or rope_scaling.get("type") or "default"
+        if stype == "linear":
+            pos = pos / float(rope_scaling["factor"])
+        elif stype == "dynamic":
+            factor = float(rope_scaling["factor"])
+            if seq_len > max_pos:
+                eff_base = eff_base * ((factor * seq_len / max_pos) - (factor - 1.0)) ** (head_dim / (head_dim - 2))
+        elif stype != "default":
+            raise ValueError(f"unsupported reference rope_scaling type: {stype!r}")
+    inv_freq = 1.0 / (eff_base ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
+    angles = torch.outer(pos, inv_freq)  # [S, D/2]
+    emb = torch.cat((angles, angles), dim=-1)  # [S, D]
+    return emb.cos().to(dtype), emb.sin().to(dtype)
+
+
+def _indep_apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    # x: [B, H, S, D], cos/sin: [S, D]
+    half = x.shape[-1] // 2
+    x_first = x[..., :half]
+    x_second = x[..., half:]
+    c = cos[None, None, :, :half]
+    s = sin[None, None, :, :half]
+    return torch.cat((x_first * c - x_second * s, x_second * c + x_first * s), dim=-1)
+
+
+class _IndepAttention(nn.Module):
+    """Independent GQA causal attention using explicit matmul + mask + softmax (not SDPA)."""
+
+    def __init__(self, cfg: SimpleNamespace):
+        super().__init__()
+        self.num_heads = int(cfg.num_attention_heads)
+        self.num_kv_heads = int(cfg.num_key_value_heads)
+        self.head_dim = int(cfg.head_dim)
+        self.n_rep = self.num_heads // self.num_kv_heads
+        bias = bool(cfg.attention_bias)
+        self.q_proj = nn.Linear(cfg.hidden_size, self.num_heads * self.head_dim, bias=bias)
+        self.k_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
+        self.v_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, cfg.hidden_size, bias=bias)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        bsz, slen, _ = x.shape
+        q = self.q_proj(x).reshape(bsz, slen, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        k = self.k_proj(x).reshape(bsz, slen, self.num_kv_heads, self.head_dim).permute(0, 2, 1, 3)
+        v = self.v_proj(x).reshape(bsz, slen, self.num_kv_heads, self.head_dim).permute(0, 2, 1, 3)
+
+        q = _indep_apply_rope(q, cos, sin)
+        k = _indep_apply_rope(k, cos, sin)
+        if self.n_rep > 1:
+            k = k.repeat_interleave(self.n_rep, dim=1)
+            v = v.repeat_interleave(self.n_rep, dim=1)
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if slen > 1:
+            causal = torch.triu(torch.ones(slen, slen, device=x.device, dtype=torch.bool), diagonal=1)
+            scores = scores.masked_fill(causal[None, None, :, :], float("-inf"))
+        attn_dtype = torch.float32 if scores.dtype in (torch.float16, torch.bfloat16) else scores.dtype
+        probs = torch.softmax(scores.to(attn_dtype), dim=-1).to(q.dtype)
+        out = torch.matmul(probs, v).permute(0, 2, 1, 3).reshape(bsz, slen, self.num_heads * self.head_dim)
+        return self.o_proj(out)
+
+
+class _IndepMLP(nn.Module):
+    def __init__(self, cfg: SimpleNamespace):
+        super().__init__()
+        self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _IndepDecoderLayer(nn.Module):
+    def __init__(self, cfg: SimpleNamespace):
+        super().__init__()
+        self.self_attn = _IndepAttention(cfg)
+        self.mlp = _IndepMLP(cfg)
+        self.input_layernorm = _IndepRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.post_attention_layernorm = _IndepRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x
+
+
 class _ReferenceNanbeigeModel(nn.Module):
-    """Exact reference matching upstream NanbeigeModel + NanbeigeForCausalLM loop semantics."""
+    """Independent pure-PyTorch reference matching upstream NanbeigeModel + NanbeigeForCausalLM."""
 
     def __init__(self, cfg: SimpleNamespace):
         super().__init__()
         self.cfg = cfg
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
-        self.layers = nn.ModuleList([NanbeigeDecoderLayer(cfg, l) for l in range(cfg.num_hidden_layers)])
-        self.norm = NanbeigeRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.layers = nn.ModuleList([_IndepDecoderLayer(cfg) for _ in range(cfg.num_hidden_layers)])
+        self.norm = _IndepRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
-        self.rotary = NanbeigeRotaryEmbedding(
-            dim=cfg.head_dim,
-            max_position_embeddings=cfg.max_position_embeddings,
-            base=cfg.rope_theta,
-            rope_scaling=cfg.rope_scaling,
-        )
 
     def forward_hidden(self, input_ids: torch.Tensor | None = None, inputs_embeds: torch.Tensor | None = None) -> torch.Tensor:
         h = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        bsz, slen, _ = h.shape
-        pos = torch.arange(slen, device=h.device).unsqueeze(0).expand(bsz, -1)
-        pe = self.rotary(pos, h.dtype)
+        cos, sin = _indep_rope_cos_sin(
+            h.shape[1],
+            self.cfg.head_dim,
+            self.cfg.rope_theta,
+            self.cfg.max_position_embeddings,
+            self.cfg.rope_scaling,
+            h.device,
+            h.dtype,
+        )
         for _ in range(self.cfg.num_loops):
             for layer in self.layers:
-                h = layer(h, pe)
+                h = layer(h, cos, sin)
             if not self.cfg.skip_loop_final_norm:
                 h = self.norm(h)
         if self.cfg.skip_loop_final_norm:
@@ -84,12 +196,16 @@ def _make_model(
     path: Path,
     *,
     num_loops: int = NUM_LOOPS,
+    loop_loss_weights: list[float] | None = None,
     skip_loop_final_norm: bool = False,
+    attention_bias: bool = False,
+    rope_scaling: dict | None = None,
+    max_position_embeddings: int = 524288,
     dtype: torch.dtype = torch.float32,
 ) -> SimpleNamespace:
     cfg_dict = {
         "architectures": ["NanbeigeForCausalLM"],
-        "attention_bias": False,
+        "attention_bias": attention_bias,
         "attention_dropout": 0.0,
         "bos_token_id": 1,
         "eos_token_id": 2,
@@ -98,8 +214,8 @@ def _make_model(
         "hidden_size": HIDDEN,
         "intermediate_size": INTER,
         "kv_channels": HEAD_DIM,
-        "loop_loss_weights": [],
-        "max_position_embeddings": 524288,
+        "loop_loss_weights": [] if loop_loss_weights is None else list(loop_loss_weights),
+        "max_position_embeddings": max_position_embeddings,
         "model_type": "nanbeige",
         "num_attention_heads": HEADS,
         "num_hidden_layers": LAYERS,
@@ -107,7 +223,7 @@ def _make_model(
         "num_loops": num_loops,
         "pad_token_id": 0,
         "rms_norm_eps": 1e-5,
-        "rope_scaling": None,
+        "rope_scaling": rope_scaling,
         "rope_theta": 120000000,
         "skip_loop_final_norm": skip_loop_final_norm,
         "tie_word_embeddings": False,
@@ -118,16 +234,16 @@ def _make_model(
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(43)
         ref = _ReferenceNanbeigeModel(cfg).eval().requires_grad_(False)
-        for p in ref.parameters():
+        for name, p in ref.named_parameters():
             if p.dim() > 1:
                 p.normal_(0.0, 0.08)
+            elif name.endswith(".bias"):
+                p.normal_(0.0, 0.05)
             else:
                 p.uniform_(0.7, 1.3)
 
     tensors = {}
     for name, w in ref.state_dict().items():
-        if name.startswith("rotary."):
-            continue
         ckpt_name = name if name == "lm_head.weight" else f"model.{name}"
         tensors[ckpt_name] = w.to(dtype).clone()
 
@@ -170,6 +286,7 @@ def test_profile_classification_kv_and_carry_spec():
         "model_type": "nanbeige",
         "num_hidden_layers": 22,
         "num_loops": 2,
+        "loop_loss_weights": [],
         "hidden_size": 3072,
         "intermediate_size": 10752,
         "num_attention_heads": 48,
@@ -186,6 +303,10 @@ def test_profile_classification_kv_and_carry_spec():
     for name, expected in (
         ("model.layers.0.self_attn.q_proj.weight", ("attn", "packed")),
         ("model.layers.21.self_attn.o_proj.weight", ("attn", "packed")),
+        ("model.layers.0.self_attn.q_proj.bias", ("exact_misc", "exact")),
+        ("model.layers.0.self_attn.k_proj.bias", ("exact_misc", "exact")),
+        ("model.layers.0.self_attn.v_proj.bias", ("exact_misc", "exact")),
+        ("model.layers.0.self_attn.o_proj.bias", ("exact_misc", "exact")),
         ("model.layers.5.mlp.gate_proj.weight", ("mlp", "packed")),
         ("model.layers.5.mlp.down_proj.weight", ("mlp", "packed")),
         ("model.layers.5.input_layernorm.weight", ("norms", "exact")),
@@ -196,9 +317,11 @@ def test_profile_classification_kv_and_carry_spec():
     ):
         assert st.classify(name) == expected
 
-    # Planted-fault RED control: unrecognized tensor name MUST fail loudly
+    # Planted-fault RED controls: unrecognized weight or bias name MUST fail loudly
     with pytest.raises(UnknownRole):
         st.classify("model.layers.0.self_attn.mystery_proj.weight")
+    with pytest.raises(UnknownRole):
+        st.classify("model.layers.0.self_attn.mystery_proj.bias")
 
     spec = settings.compute_carry_spec(real_cfg, st, 22)
     assert spec.loop_passes == {l: 2 for l in range(22)}
@@ -207,14 +330,130 @@ def test_profile_classification_kv_and_carry_spec():
     assert st.kv_bytes_per_token(real_cfg) == st.memory["kv_bytes_per_token_check"]["bytes"] == 180224
 
 
+def test_rope_scaling_variants_and_loud_refusals(tmp_path: Path):
+    pos = torch.arange(LENGTH).unsqueeze(0)
+
+    # {"rope_type": "default"} and {"type": "default"} must not crash on missing "factor"
+    base_rot = NanbeigeRotaryEmbedding(HEAD_DIM, max_position_embeddings=16, base=10000.0, rope_scaling=None)
+    cos_none, sin_none = base_rot(pos, torch.float64)
+    for rs in ({"rope_type": "default"}, {"type": "default"}, {}):
+        rot = NanbeigeRotaryEmbedding(HEAD_DIM, max_position_embeddings=16, base=10000.0, rope_scaling=rs)
+        c, s = rot(pos, torch.float64)
+        torch.testing.assert_close(c, cos_none, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(s, sin_none, rtol=0.0, atol=0.0)
+
+    # Linear and dynamic scaling must support both "rope_type" and "type" and match independent FP64 reference
+    for rs in (
+        {"rope_type": "linear", "factor": 2.0},
+        {"type": "linear", "factor": 2.0},
+        {"rope_type": "dynamic", "factor": 2.0},
+        {"type": "dynamic", "factor": 2.0},
+    ):
+        rot = NanbeigeRotaryEmbedding(HEAD_DIM, max_position_embeddings=8, base=10000.0, rope_scaling=rs)
+        got_c, got_s = rot(pos, torch.float64)
+        want_c, want_s = _indep_rope_cos_sin(LENGTH, HEAD_DIM, 10000.0, 8, rs, torch.device("cpu"), torch.float64)
+        torch.testing.assert_close(got_c, want_c.unsqueeze(0), rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(got_s, want_s.unsqueeze(0), rtol=1e-12, atol=1e-12)
+        # Confirm scaling actually changed frequencies relative to unscaled RoPE
+        assert (got_c - cos_none).abs().max() > 1e-2
+
+    # End-to-end FP64 forward parity with dynamic scaling triggered (max_pos=8 < LENGTH=24)
+    model = _make_model(
+        tmp_path / "dyn_model",
+        num_loops=2,
+        rope_scaling={"rope_type": "dynamic", "factor": 2.0},
+        max_position_embeddings=8,
+        dtype=torch.float64,
+    )
+    ids = torch.randint(0, VOCAB, (ROWS, LENGTH), generator=torch.Generator().manual_seed(31))
+    arch = load_arch(model.path, device="cpu", dtype=torch.float64)
+    got = arch.final(_run_trunk(arch, ids))
+    want = model.ref.double().forward_hidden(ids)
+    torch.testing.assert_close(got, want, rtol=1e-11, atol=1e-11)
+
+    # Unsupported / malformed rope_scaling MUST raise ValueError loudly
+    for bad_rs in (
+        {"rope_type": "yarn", "factor": 4.0},
+        {"type": "llama3", "factor": 8.0},
+        {"rope_type": "longrope", "factor": 4.0},
+        {"rope_type": "linear"},
+        {"rope_type": "linear", "factor": 0.5},
+        {"rope_type": "linear", "type": "dynamic", "factor": 2.0},
+        {"factor": 2.0},
+    ):
+        with pytest.raises(ValueError):
+            NanbeigeRotaryEmbedding(HEAD_DIM, max_position_embeddings=16, base=10000.0, rope_scaling=bad_rs)
+
+
+def test_loop_loss_weights_and_num_loops_consistency(tmp_path: Path):
+    base = {
+        "model_type": "nanbeige",
+        "num_hidden_layers": LAYERS,
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTER,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "vocab_size": VOCAB,
+    }
+    st = settings.for_config(base)
+
+    # Consistent: num_loops == len(loop_loss_weights) + 1 -> adapter, carry spec, KV, and is_looped all agree
+    ok_model = _make_model(tmp_path / "ok_lw", num_loops=2, loop_loss_weights=[0.5], dtype=torch.float32)
+    spec = settings.compute_carry_spec(ok_model.cfg, st, LAYERS)
+    assert spec.loop_passes == {l: 2 for l in range(LAYERS)}
+    assert spec.n_apps == LAYERS * 2
+    assert is_looped_architecture(None, st=st, model_dir=ok_model.path) is True
+    assert st.kv_bytes_per_token(ok_model.cfg) == LAYERS * 2 * 2 * KV_HEADS * HEAD_DIM * 2
+    arch = load_arch(ok_model.path, device="cpu", dtype=torch.float32)
+    assert arch.num_loops == 2
+
+    # Disagreement or missing num_loops with non-empty loop_loss_weights MUST fail loudly everywhere
+    for tag, bad_patch in (
+        ("mismatch_1", {"num_loops": 1, "loop_loss_weights": [0.5]}),
+        ("mismatch_3", {"num_loops": 2, "loop_loss_weights": [0.3, 0.7]}),
+        ("missing_num_loops", {"num_loops": None, "loop_loss_weights": [0.5]}),
+    ):
+        bad_dir = tmp_path / tag
+        _make_model(bad_dir, num_loops=2, dtype=torch.float32)
+        bad_cfg = json.loads((bad_dir / "config.json").read_text(encoding="utf-8"))
+        if bad_patch["num_loops"] is None:
+            bad_cfg.pop("num_loops", None)
+        else:
+            bad_cfg["num_loops"] = bad_patch["num_loops"]
+        bad_cfg["loop_loss_weights"] = bad_patch["loop_loss_weights"]
+        (bad_dir / "config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+
+        with pytest.raises(settings.SettingsError):
+            settings.compute_carry_spec(bad_cfg, st, LAYERS)
+        with pytest.raises(settings.SettingsError):
+            st.kv_bytes_per_token(bad_cfg)
+        with pytest.raises(settings.SettingsError):
+            is_looped_architecture(None, st=st, model_dir=bad_dir)
+        with pytest.raises(settings.SettingsError):
+            cli_args.kind_defaults(SimpleNamespace(model=str(bad_dir)), st, [])
+        with pytest.raises(ValueError):
+            load_arch(bad_dir, device="cpu", dtype=torch.float32)
+
+
 @pytest.mark.parametrize("skip_loop_final_norm", [False, True])
-def test_forward_and_backward_parity_fp64(tmp_path: Path, skip_loop_final_norm: bool):
-    model = _make_model(tmp_path / "model", num_loops=2, skip_loop_final_norm=skip_loop_final_norm, dtype=torch.float64)
+@pytest.mark.parametrize("attention_bias", [False, True])
+def test_forward_and_backward_parity_fp64(tmp_path: Path, skip_loop_final_norm: bool, attention_bias: bool):
+    model = _make_model(
+        tmp_path / f"model_skip{int(skip_loop_final_norm)}_bias{int(attention_bias)}",
+        num_loops=2,
+        skip_loop_final_norm=skip_loop_final_norm,
+        attention_bias=attention_bias,
+        dtype=torch.float64,
+    )
+    info = inspect_model(model.path, fmt="2.0-dev")
+    assert info["n_apps"] == LAYERS * 2
+
     ids = torch.randint(0, VOCAB, (ROWS, LENGTH), generator=torch.Generator().manual_seed(7))
     arch = load_arch(model.path, device="cpu", dtype=torch.float64)
     assert isinstance(arch, NanbeigeLoopArch)
-    info = arch_schedule_info(arch)
-    assert info.is_looped and len(info.sched) == LAYERS * 2
+    sched_info = arch_schedule_info(arch)
+    assert sched_info.is_looped and len(sched_info.sched) == LAYERS * 2
 
     ref = model.ref.double()
     inputs = ref.embed_tokens(ids).requires_grad_()
@@ -305,6 +544,44 @@ def test_input_hessians_and_hout_sum_both_loops(tmp_path: Path):
             got = hout.unpack_sym_triu_fast(got, int(dims[name])) if name in dims else got
             want = ref_out[l, name]
             torch.testing.assert_close(got.double(), want, rtol=1e-3, atol=float(want.abs().max()) * 1e-4)
+
+
+def test_looped_hybrid_sensitivity_real_step(tmp_path: Path):
+    """Exercise a real CPU looped_hybrid_sens pass (QBG direct probe + 1-Bwd Fisher + fusion)."""
+    model = _make_model(tmp_path / "model", num_loops=2, skip_loop_final_norm=False, dtype=torch.float32)
+    ids = torch.randint(0, VOCAB, (ROWS, LENGTH), generator=torch.Generator().manual_seed(29))
+    calib = tmp_path / "calib"
+    _calib_dir(calib, ids)
+
+    sens_out = tmp_path / "sens_hybrid"
+    res = looped_hybrid_sens.run_looped_hybrid_sensitivity(
+        model.path,
+        calib,
+        sens_out,
+        device="cpu",
+        max_rows=ROWS,
+        max_tokens=LENGTH,
+        n_probes=1,
+        qbg_rows=ROWS,
+        qbg_max_tokens=LENGTH,
+        seed=5,
+    )
+    assert Path(res["path"]).is_file()
+    doc = res["document"]
+    assert doc["method"] == looped_hybrid_sens.LOOPED_HYBRID_METHOD
+    qbg_meta = doc.get("qbg_direct") or doc.get("qbg") or {}
+    dense_dkl = qbg_meta.get("dense_dkl_by_layer") or {}
+    assert set(dense_dkl.keys()) == {str(l) for l in range(LAYERS)}
+    for l in range(LAYERS):
+        v = float(dense_dkl[str(l)])
+        assert math.isfinite(v) and v > 0.0
+
+    units = doc["units"]
+    for l in range(LAYERS):
+        for proj in ("self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.down_proj"):
+            uid = f"L{l}.{proj}"
+            assert uid in units, f"missing fused sensitivity unit {uid}"
+            assert all(math.isfinite(float(v)) and float(v) > 0.0 for v in units[uid].values())
 
 
 def test_end_to_end_inspect_convert_verify_and_eval(tmp_path: Path):

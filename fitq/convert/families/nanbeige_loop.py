@@ -10,6 +10,7 @@ applying the shared final RMSNorm (``model.norm``) between loops whenever
 from __future__ import annotations
 
 import json
+import math
 import types
 
 import torch
@@ -21,20 +22,60 @@ from fitq.convert.families.registry import register_family
 
 
 def _get_num_loops(tc) -> int:
+    raw = getattr(tc, "num_loops", None)
+    if isinstance(raw, bool):
+        raise ValueError(f"nanbeige_loop: num_loops must be an integer >= 1, got {raw!r}")
+    n = None if raw is None else int(raw)
+    if n is not None and n < 1:
+        raise ValueError(f"nanbeige_loop: num_loops must be >= 1, got {n}")
     loop_weights = getattr(tc, "loop_loss_weights", None)
     if loop_weights:
-        return len(loop_weights) + 1
-    raw = getattr(tc, "num_loops", 1)
-    n = 1 if raw is None else int(raw)
-    if n < 1:
-        raise ValueError(f"nanbeige_loop: num_loops must be >= 1, got {n}")
-    return n
+        if not isinstance(loop_weights, (list, tuple)):
+            raise ValueError(f"nanbeige_loop: loop_loss_weights must be a list/tuple, got {loop_weights!r}")
+        expected = len(loop_weights) + 1
+        if n is None or n != expected:
+            raise ValueError(
+                f"nanbeige_loop: loop_loss_weights has {len(loop_weights)} entries (implying {expected} loops), "
+                f"but num_loops={raw!r}; set num_loops={expected} so adapter, planner, and KV accounting agree"
+            )
+        return expected
+    return 1 if n is None else n
+
+
+def _parse_rope_scaling(rope_scaling: dict | None) -> tuple[str, float]:
+    if rope_scaling is None:
+        return "default", 1.0
+    if not isinstance(rope_scaling, dict):
+        raise ValueError(f"nanbeige_loop: rope_scaling must be a dict or None, got {rope_scaling!r}")
+    if not rope_scaling:
+        return "default", 1.0
+    has_rt = "rope_type" in rope_scaling and rope_scaling["rope_type"] is not None
+    has_t = "type" in rope_scaling and rope_scaling["type"] is not None
+    if has_rt and has_t and rope_scaling["rope_type"] != rope_scaling["type"]:
+        raise ValueError(
+            f"nanbeige_loop: conflicting rope_scaling keys rope_type={rope_scaling['rope_type']!r} "
+            f"vs type={rope_scaling['type']!r}"
+        )
+    stype = rope_scaling["rope_type"] if has_rt else (rope_scaling["type"] if has_t else None)
+    if stype == "default":
+        return "default", 1.0
+    if stype in ("linear", "dynamic"):
+        raw_factor = rope_scaling.get("factor")
+        if raw_factor is None or isinstance(raw_factor, bool):
+            raise ValueError(f"nanbeige_loop: rope_scaling {stype!r} requires a numeric 'factor', got {rope_scaling!r}")
+        factor = float(raw_factor)
+        if not math.isfinite(factor) or factor < 1.0:
+            raise ValueError(f"nanbeige_loop: rope_scaling 'factor' must be finite and >= 1.0, got {raw_factor!r}")
+        return stype, factor
+    raise ValueError(
+        f"nanbeige_loop: unsupported rope_scaling type {stype!r} (supported: 'default', 'linear', 'dynamic')"
+    )
 
 
 class NanbeigeRMSNorm(nn.Module):
     """Exact match to upstream ``NanbeigeRMSNorm`` (FP32 variance, cast before weight multiply)."""
 
-    def __init__(self, hidden_size: int, eps: float = 1e-5):
+    def __init__(self, hidden_size: int, eps: float = 1e-6):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = float(eps)
@@ -62,6 +103,7 @@ class NanbeigeRotaryEmbedding(nn.Module):
         self.max_position_embeddings = int(max_position_embeddings)
         self.base = float(base)
         self.rope_scaling = dict(rope_scaling) if isinstance(rope_scaling, dict) else None
+        self.scaling_type, self.scaling_factor = _parse_rope_scaling(rope_scaling)
         inv_freq = 1.0 / (self.base ** (torch.arange(0, self.dim, 2, dtype=torch.int64).float() / self.dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
@@ -69,20 +111,17 @@ class NanbeigeRotaryEmbedding(nn.Module):
     def forward(self, position_ids: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         pos = position_ids.float()
         inv_freq = self.inv_freq.to(device=position_ids.device, dtype=torch.float32)
-        if self.rope_scaling is not None:
-            stype = self.rope_scaling.get("type")
-            factor = float(self.rope_scaling["factor"])
-            if stype == "linear":
-                pos = pos / factor
-            elif stype == "dynamic":
-                seq_len = int(position_ids.max().item()) + 1
-                if seq_len > self.max_position_embeddings:
-                    base = self.base * (
-                        (factor * seq_len / self.max_position_embeddings) - (factor - 1.0)
-                    ) ** (self.dim / (self.dim - 2))
-                    inv_freq = 1.0 / (
-                        base ** (torch.arange(0, self.dim, 2, dtype=torch.int64, device=position_ids.device).float() / self.dim)
-                    )
+        if self.scaling_type == "linear":
+            pos = pos / self.scaling_factor
+        elif self.scaling_type == "dynamic":
+            seq_len = int(position_ids.max().item()) + 1
+            if seq_len > self.max_position_embeddings:
+                base = self.base * (
+                    (self.scaling_factor * seq_len / self.max_position_embeddings) - (self.scaling_factor - 1.0)
+                ) ** (self.dim / (self.dim - 2))
+                inv_freq = 1.0 / (
+                    base ** (torch.arange(0, self.dim, 2, dtype=torch.int64, device=position_ids.device).float() / self.dim)
+                )
         inv_freq_expanded = inv_freq[None, :, None].expand(pos.shape[0], -1, 1)
         pos_expanded = pos[:, None, :]
         freqs = (inv_freq_expanded @ pos_expanded).transpose(1, 2)
@@ -183,7 +222,7 @@ class NanbeigeDecoderLayer(nn.Module):
 
     def __init__(self, tc, layer_idx: int):
         super().__init__()
-        eps = float(getattr(tc, "rms_norm_eps", 1e-5))
+        eps = float(getattr(tc, "rms_norm_eps", 1e-6))
         self.self_attn = NanbeigeSdpaAttention(tc, layer_idx)
         self.mlp = NanbeigeMLP(tc)
         self.input_layernorm = NanbeigeRMSNorm(int(tc.hidden_size), eps=eps)
