@@ -417,8 +417,10 @@ def _combine_domain_vectors(
     combine: str = "max",
     max_weight: float = 0.7,
 ):
-    um = np.maximum.reduce(dom_vecs)
-    uw = np.mean(dom_vecs, axis=0)
+    # Share the conversion, keeping both reductions for NumPy error handling.
+    domains = np.asarray(dom_vecs)
+    um = np.maximum.reduce(domains)
+    uw = domains.mean(axis=0)
     if combine == "max":
         v = um
     elif combine == "blend":
