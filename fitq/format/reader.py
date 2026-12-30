@@ -302,7 +302,7 @@ class HxFile:
                 if needed(name, tensors[name]):
                     raise HxFormatError(f"{what}: {u} (needed)") from None
                 self.skipped[name] = f"{u.field}: {u.reason}"
-        block_float.check(tensors, meta, what)
+        block_float.check(tensors, meta, what, skipped=self.skipped)
         for name, why in sorted(self.skipped.items()):
             print(f"{what}: skipped record {name!r} (not needed; unknown to this reader: {why})", file=sys.stderr)
 
@@ -1047,7 +1047,7 @@ class HxFile:
     def exact(self) -> dict:
         """{checkpoint name: :meth:`exact_tensor`} of every exact tensor (excluding skipped unknown records and the
         scales of block-scaled tensors, whose values have them applied)."""
-        scales = block_float.scales(self.tensors)
+        scales = block_float.scales(self.tensors, self.skipped)
         return {
             n: self.exact_tensor(n)
             for n in sorted(self.tensors)

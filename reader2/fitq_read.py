@@ -294,9 +294,9 @@ class FitqFile:
                 if need is None or need(name, self.tensors[name]):
                     refuse(f"tensors[{name!r}].{u.field}", f"{u.why} (needed)")
                 self.skipped[name] = str(u)
+        self._check_block_float_use()
         for name, why in sorted(self.skipped.items()):
             print(f"skipped record {name!r} (not needed; unknown to this reader: {why})", file=sys.stderr)
-        self._check_block_float_use()
         self._check_v2_safetensors_layout()
         self._check_integrity(verify_hashes)
         self._check_source_files()
@@ -815,11 +815,16 @@ class FitqFile:
             refuse(f + ".scale", f"shape {s.get('shape')}, needs {want} elements")
 
     def _check_block_float_use(self):
-        used = [r["block_float"]["scale"] for n, r in self.tensors.items() if "block_float" in r and n not in self.skipped]
-        if len(set(used)) != len(used):
+        """The rules over all records. A skipped record counts for the required feature only."""
+        having = [n for n, r in self.tensors.items() if type(r) is dict and "block_float" in r]
+        used = {n: self.tensors[n]["block_float"]["scale"] for n in having if n not in self.skipped}
+        for n, s in used.items():
+            if s in self.skipped:
+                refuse(f"tensors[{n!r}].block_float.scale", f"{s!r} is a record unknown to this reader (needed)")
+        if len(set(used.values())) != len(used):
             refuse("block_float.scale", "a scale belongs to two weights")
-        if bool(used) != ("exact_block_float" in self.required_features):
-            refuse("meta.required_features", f"'exact_block_float' and {len(used)} block_float record(s) disagree")
+        if bool(having) != ("exact_block_float" in self.required_features):
+            refuse("meta.required_features", f"'exact_block_float' and {len(having)} block_float record(s) disagree")
 
     def _block_values(self, name) -> np.ndarray:
         rec = self.tensors[name]

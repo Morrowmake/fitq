@@ -606,3 +606,38 @@ def test_a_scale_that_was_read_can_be_written_again(tmp_path, monkeypatch):
     monkeypatch.setattr(header, "_DTYPES_CACHE", None)
     monkeypatch.setattr(header, "_DTYPE_NAMES_CACHE", None)
     assert header._dtypes()["F8_E8M0"] is torch.uint8 and header._dtype_names()[torch.uint8] == "U8"
+
+
+def _open_both(path, not_needed: set):
+    """(names skipped by fitq's reader, by reader2) when ``not_needed`` may be skipped."""
+    with fitq_read(path, need=lambda n, e: n not in not_needed) as f:
+        got = set(f.skipped)
+        assert not got & set(f.exact())
+    return got, set(r2.FitqFile(str(path), need=lambda n, e: n not in not_needed).skipped)
+
+
+def test_a_needed_weight_with_a_skipped_scale_is_refused_on_open(tmp_path):
+    bad = _rewrite_v2_manifest(VECTOR, tmp_path / "bad", _set(F_SCALE, "bias", 0))   # a key of a later format
+    with pytest.raises(HxFormatError, match="scale .*unknown to this reader"):
+        fitq_read(bad, need=lambda n, e: n != F_SCALE)
+    with pytest.raises(r2.Refused, match="unknown to this reader"):
+        r2.FitqFile(str(bad), need=lambda n, e: n != F_SCALE)
+
+
+def test_a_weight_that_is_not_needed_may_have_an_unknown_form(tmp_path):
+    def later(name):
+        def edit(h):
+            h["tensors"][name]["bias"] = 0
+            h["tensors"][name]["block_float"] = "a later form"
+        return edit
+
+    one = _rewrite_v2_manifest(VECTOR, tmp_path / "one", later(F_PROJ))
+    assert _open_both(one, {F_PROJ}) == ({F_PROJ}, {F_PROJ})
+    weights = {c[0] for c in CASES}
+    every = _rewrite_v2_manifest(VECTOR, tmp_path / "all", lambda h: [later(n)(h) for n in weights])
+    assert _open_both(every, weights) == (weights, weights)     # the feature is still right: such records exist
+    for path in (one, every):
+        with pytest.raises(HxFormatError):
+            fitq_read(path)
+        with pytest.raises(r2.Refused):
+            r2.FitqFile(str(path))

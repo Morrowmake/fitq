@@ -44,11 +44,16 @@ def with_feature(meta: dict, entries: dict) -> dict:
     return {**meta, "required_features": sorted({*meta.get("required_features", ()), FEATURE})}
 
 
-def check(tensors: dict, meta: dict, what: str) -> None:
-    """Refuse a manifest whose block-scaled exact records and required feature break the format."""
+def check(tensors: dict, meta: dict, what: str, *, skipped=()) -> None:
+    """Refuse a manifest whose block-scaled exact records and required feature break the format. ``skipped``: names of
+    records that the reader doesn't know and the caller doesn't need. They are not checked, only counted for the feature."""
     seen: set[str] = set()
+    count = 0
     for name, e in tensors.items():
         if not isinstance(e, dict) or KEY not in e:
+            continue
+        count += 1
+        if name in skipped:
             continue
         b, at = e[KEY], f"{what}: {name}.{KEY}"
         if e.get("kind") != "exact" or not isinstance(b, dict) or set(b) != {"format", "block", "scale"}:
@@ -60,6 +65,8 @@ def check(tensors: dict, meta: dict, what: str) -> None:
         if len(e["shape"]) != 2 or min(e["shape"]) < 1:
             raise HxFormatError(f"{at}: needs a stored shape of two dimensions, got {e['shape']}")
         s = tensors.get(b["scale"]) if isinstance(b["scale"], str) else None
+        if s is not None and b["scale"] in skipped:
+            raise HxFormatError(f"{at}: scale {b['scale']!r} is a record unknown to this reader (needed)")
         if not isinstance(s, dict) or s.get("kind") != "exact" or KEY in s or s.get("dtype") not in SCALE_DTYPES:
             raise HxFormatError(f"{at}: scale {b['scale']!r} is not an exact record with a dtype of {SCALE_DTYPES}")
         if (s.get("role"), s.get("layer")) != (e["role"], e["layer"]):
@@ -70,8 +77,8 @@ def check(tensors: dict, meta: dict, what: str) -> None:
         if math.prod(s["shape"]) != math.prod(_grid(e)):
             raise HxFormatError(f"{at}: scale {b['scale']!r} has shape {s['shape']}, needs {math.prod(_grid(e))} "
                                 f"elements for {shape_of(e)} in blocks of {b['block']}")
-    if bool(seen) != (FEATURE in (meta.get("required_features") or ())):
-        raise HxFormatError(f"{what}: required feature {FEATURE!r} is {'missing' if seen else 'set'}, with {len(seen)} "
+    if bool(count) != (FEATURE in (meta.get("required_features") or ())):
+        raise HxFormatError(f"{what}: required feature {FEATURE!r} is {'missing' if count else 'set'}, with {count} "
                             f"record(s) that have {KEY!r}")
 
 
