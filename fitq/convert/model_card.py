@@ -18,6 +18,7 @@ from fitq.budget import memory as mem
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.runtime.atomic import atomic_write_text
 from fitq.convert.settings import tp_spec_for_checkpoint
+from fitq.format import block_float
 from fitq.format import codes as fitq_codes
 from fitq.format import header as hx
 from fitq.format.hadamard import (
@@ -218,11 +219,12 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
     fused_gate_up: list[tuple[int, int]] = []
 
     tp_spec = tp_spec_for_checkpoint(folder, meta=meta)
+    block_scales = block_float.scales(tensors)   # bytes, but no parameters
     for name, e in sorted(tensors.items()):
         kind = str(e.get("kind") or "")
         role = str(e.get("role") or "other")
         shape = e.get("shape") or []
-        numel = int(math.prod(int(x) for x in shape)) if shape else 0
+        numel = int(math.prod(block_float.shape_of(e))) if shape and name not in block_scales else 0
         parts = e.get("parts") or {}
 
         part_bytes = 0

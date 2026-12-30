@@ -41,7 +41,7 @@ def with_feature(meta: dict, entries: dict) -> dict:
     """``meta`` with the required feature when a record needs it; the same object otherwise."""
     if not any(KEY in e for e in entries.values()):
         return meta
-    return {**meta, "required_features": sorted({*meta.get("required_features", ()), FEATURE})}
+    return {**meta, "required_features": sorted({*(meta.get("required_features") or ()), FEATURE})}
 
 
 def check(tensors: dict, meta: dict, what: str, *, skipped=()) -> None:

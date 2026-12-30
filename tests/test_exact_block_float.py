@@ -664,3 +664,31 @@ def test_verify_reports_a_scale_with_a_wrong_byte_count(tmp_path):
         shard.write_bytes(raw[:8] + text.ljust(n) + raw[8 + n:])
         with pytest.raises(VerifyError, match=f"tensor '{name}': block-scaled data"):
             verify_target(out)
+
+
+# ------------------------------------------------------------------------------------------------------------ details
+def test_required_features_null_is_replaced():
+    entries = {"w": {"kind": "exact", "block_float": {}}}
+    assert block_float.with_feature({"required_features": None}, entries) == {"required_features": ["exact_block_float"]}
+
+
+def test_model_card_counts_logical_weights_without_their_scales():
+    from fitq.convert.model_card import summarize_manifest_for_model_card
+
+    got = summarize_manifest_for_model_card(VECTOR)
+    assert got["gpu_weight_params"] == 8 + sum(math.prod(c[3]) * (2 if c[4] == "fp4" else 1) for c in CASES)
+
+
+def test_standalone_drafter_does_not_decode_what_it_keeps_as_shipped(tmp_path, monkeypatch):
+    from fitq.convert import drafter
+    from fitq.convert.ckpt import Checkpoint
+
+    model, target = _v41_with_drafter(tmp_path), tmp_path / "target"
+    w = Writer(target, tmp_path / "spool", names=NAMES)
+    w.add(ExactTensor("model.layers.0.norm.weight", torch.ones(8), "norms"))
+    w.close({"snapshot": "2.0", "names": NAMES.as_dict(), "partial": None,
+             "model": {"model_type": "deepseek_v41", "config_sha256": "b" * 64}})
+    read, get = [], Checkpoint.get
+    monkeypatch.setattr(Checkpoint, "get", lambda self, k, *a, **kw: (read.append(k), get(self, k, *a, **kw))[1])
+    drafter.convert(model, target, tmp_path / "drafter", linear="exact", prefix="mtp.")
+    assert [k for k in read if k.startswith("mtp.")] == ["mtp.0.attn_norm.weight"]

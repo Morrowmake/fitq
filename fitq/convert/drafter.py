@@ -554,6 +554,9 @@ def convert(
         choice = CodeChoice(linear, effort=effort, snapshot=fmt, starts=starts) if linear in PACKED_KINDS else None
         recs, nlin = [], 0
         for k in names:
+            if linear == "exact" and (kept := shipped(k)):
+                recs.extend(kept)
+                continue
             t = ck.get(k)
             if linear != "exact" and t.dim() == 2 and rx.search(k[len(prefix):]):
                 rec, sv = rounded(
