@@ -477,3 +477,21 @@ def test_every_drafter_role_without_a_drafting_pass_is_recorded_exact_or_refused
                               (["--mtp-experts", "fq3"], {"mtp_experts": "fq3"}, "--mtp-experts fq3")):
         with pytest.raises(SystemExit, match=f"{named}: .*no drafting pass"):
             resolved(*argv, **opts)
+
+
+@pytest.mark.parametrize("weight,scale,stored,growth", [
+    (("F8_E4M3", [64, 96]), ("weight_scale_inv", "F32", [2, 3]), 64 * 96 + 24, 0),
+    (("F8_E4M3", [64, 96]), ("weight_scale", "BF16", [64, 1]), 64 * 96 + 128, 0),
+    (("F8_E4M3", [64, 96]), ("weight_scale", "F16", []), 64 * 96 + 2, 0),       # one scale for the tensor, no dimension
+    (("F8_E5M2", [64, 96]), ("scale", "F8_E8M0", [2, 3]), 64 * 96 + 6, 0),
+    (("I8", [64, 48]), ("scale", "F8_E8M0", [64, 3]), 64 * 48 + 192, 0),
+    (("F8_E4M3", [2, 64, 96]), ("weight_scale", "F32", [2]), 2 * 2 * 64 * 96, 2 * 64 * 96 - 8),   # a stack: BF16
+    (("U8", [64, 48]), ("weight_scale", "F8_E4M3", [64, 6]), 2 * 64 * 96, 2 * 64 * 96 - 64 * 48 - 384),   # NVFP4: BF16
+])
+def test_plan_prices_exact_weights_as_they_are_written(weight, scale, stored, growth):
+    from fitq.budget.inspect_model import _exact_growth_bytes, exact_stored_bytes
+
+    name, suffix = "x.weight", scale[0]
+    headers = {name: dict(zip(("dtype", "shape"), weight)), "x." + suffix: dict(zip(("dtype", "shape"), scale[1:]))}
+    assert exact_stored_bytes(name, headers) == stored
+    assert _exact_growth_bytes(name, headers) == growth

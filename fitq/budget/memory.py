@@ -140,9 +140,9 @@ def tensor_storage_bytes(
 
     Never assumes the source checkpoint is BF16 (so FP8 / NVFP4 / MXFP8 checkpoints size identically to BF16).
     """
-    if not shape:
+    if not shape and (kind != "exact" or shape is None):
         return 0
-    numel = math.prod(int(d) for d in shape)
+    numel = math.prod(int(d) for d in shape)   # 1 for a scalar, which only ``exact`` can store
     if numel <= 0:
         return 0
     out_rows = (int(shape[0]) * int(shape[1])) if len(shape) == 3 else (int(shape[0]) if len(shape) >= 2 else 0)
