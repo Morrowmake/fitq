@@ -41,6 +41,7 @@ from fitq.eval_weights import (
     _layer_quant_table_names,
     _weight_in_rotated,
 )
+from fitq.format import block_float
 from fitq.format.container import HxFile
 from fitq.format.hadamard import RHT
 from fitq.format.header import FORMAT_VERSION_20
@@ -187,7 +188,7 @@ def estimate_checkpoint_q_bytes(quant_path: Path) -> tuple[int, int, bool]:
                     q_bytes += int(sh[0]) * int(sh[1]) * elem_b
             elif kind == "exact" and li >= 0:
                 n_el = 1
-                for dim in sh:
+                for dim in block_float.shape_of(ent):
                     n_el *= int(dim)
                 elem_b = 4 if str(ent.get("dtype", "")).lower() in ("f32", "fp32", "float32") else 2
                 q_bytes += n_el * elem_b

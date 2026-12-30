@@ -519,6 +519,11 @@ def convert(
         if not names:
             raise SystemExit(f"{model}: no tensor under prefix {prefix!r}")
         rx = re.compile(linear_re)
+        from fitq.format import block_float
+
+        def shipped(k: str) -> list:
+            return block_float.records(src := ck.blockfp(k), ROLE, block_float.shipped(src), stream=False)
+
         if prefix:
             layer_prefix = prefix + "layers."
             emb_name = prefix + "embed_tokens.weight"
@@ -555,12 +560,12 @@ def convert(
                     k, t.float(), linear, rots, file_names.layer_of(k), choice=choice, fp32_scales=fp32_scales,
                     orig_tensor=t,
                 )
-                recs.append(rec)
+                recs.extend((isinstance(rec, ExactTensor) and shipped(k)) or [rec])
                 if sv is not None:
                     recs.append(sv)
                 nlin += 1
             else:
-                recs.append(ExactTensor(name=k, tensor=t, role=ROLE))
+                recs.extend(shipped(k) or [ExactTensor(name=k, tensor=t, role=ROLE)])
         if linear != "exact" and not nlin:
             raise SystemExit(
                 f"--linear-re {linear_re!r} matches no 2-D tensor under {prefix!r}: nothing would be rounded"

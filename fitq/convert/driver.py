@@ -164,7 +164,7 @@ from fitq.convert.cli_args import (
     REFERENCE_OPTS, _bits_arg, _mtp_ctx, _positive_int_arg, apply_model_recipe, banner,
     check_mtp_experts_present, code_set_of, effective_hout_experts, effective_moe_experts,
     effective_moe_keep, ends_choice, ends_value, exact_stored, fp32_ieee, hout_expect, kind_defaults,
-    layer_set, model_defaults, parser, recipe_of, resolve_auto_calib_bs, resolve_long_bs,
+    layer_set, model_defaults, parser, recipe_of, record_exact_mtp, resolve_auto_calib_bs, resolve_long_bs,
     resolve_mtp, resolve_mtp_choices, role_checks, role_choices, role_code_table, vision_record,
 )
 from fitq.convert.runtime.workers import (
@@ -313,6 +313,7 @@ def _main(argv=None):
         a.table = "int8row"
     if a.embedding == "int8":
         a.embedding = "int8row"
+    record_exact_mtp(a, st)
     mtp_choice, mtp_experts_choice = resolve_mtp_choices(a)
     head_choice = ends_choice("head", a.head, a.kernel, starts=getattr(a, "starts", 1))
     head_choice = None if head_choice == "plain8" else head_choice

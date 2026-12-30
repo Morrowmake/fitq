@@ -1,0 +1,23 @@
+{
+  "metadata": {
+    "format": "fitq",
+    "tile_order": "input_major",
+    "total_size": 6788,
+    "version": "2.0"
+  },
+  "weight_map": {
+    "model.layers.0.a.weight": "model.safetensors",
+    "model.layers.0.a.weight_scale": "model.safetensors",
+    "model.layers.0.attention.f_proj.weight": "model.safetensors",
+    "model.layers.0.attention.f_proj.weight_scale_inv": "model.safetensors",
+    "model.layers.0.b.weight": "model.safetensors",
+    "model.layers.0.b.weight_scale": "model.safetensors",
+    "model.layers.0.norm.weight": "model.safetensors",
+    "mtp.0.attn.wq.scale": "model.safetensors",
+    "mtp.0.attn.wq.weight": "model.safetensors",
+    "mtp.0.ffn.w1.scale": "model.safetensors",
+    "mtp.0.ffn.w1.weight": "model.safetensors",
+    "mtp.0.ffn.w2.weight": "model.safetensors",
+    "mtp.0.ffn.w2.weight_scale": "model.safetensors"
+  }
+}

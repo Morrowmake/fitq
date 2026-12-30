@@ -573,13 +573,16 @@ def _is_quant_scale_sidecar(name: str, all_tensors: dict[str, dict] | None = Non
 def exact_stored_bytes(name: str, tensors: dict[str, dict]) -> float:
     """Bytes ``convert`` writes for the source tensor ``name`` when it is kept ``exact``.
 
-    A block-scaled weight (FP8 / FP4 with a scale tensor) is decoded and written as BF16, without its scales. Every
-    other tensor keeps its source dtype.
+    A block-scaled weight (FP8 / FP4 with a scale tensor) is written as shipped, with its scale (FORMAT.md 1.3.1); a
+    stack of matrices or an NVFP4 weight is written as BF16. Every other tensor keeps its source dtype.
     """
     from fitq.format.blockfp import block_scale_name
 
     shape, dtype = tensors[name]["shape"], tensors[name]["dtype"]
-    if block_scale_name(name, tensors) is not None:
+    scale = block_scale_name(name, tensors)
+    if scale is not None and len(shape) == 2 and tensors[scale]["dtype"] != "F8_E4M3":
+        return float(sum(mem.tensor_storage_bytes(tensors[k]["shape"], "exact", dtype=tensors[k]["dtype"]) for k in (name, scale)))
+    if scale is not None:
         shape, dtype = _effective_weight_shape(name, shape, dtype, tensors), "BF16"
     return float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
 

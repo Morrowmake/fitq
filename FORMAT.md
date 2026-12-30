@@ -40,7 +40,7 @@ FITQ 2.0 stores quantized weights exclusively in **standard Hugging Face sharded
 3. **`meta.partial` (REQUIRED):** Must be `null` for a complete model, or `{"layers": [l, ...]}` (sorted distinct non-negative integers, optionally with `"ends": true`) for a layer-set checkpoint. Readers MUST validate `meta.partial` on open; `load()` refuses non-`null` `meta.partial` by default (unless `allow_partial=True`), and drafter pairing refuses partial checkpoints.
 4. **`meta.trim` (optional, non-complete marker):** Optional object marking a cut/trimmed engine-check checkpoint (e.g., `{"layers": k, "of": L, ...}`). A checkpoint carrying non-`null` `meta.trim` is NOT a complete model and MUST be refused by `load()` (unless explicitly opted in via `allow_trim=True` / `allow_partial=True`), drafter pairing, `fitq verify` (default), and independent reference readers (`reader2`).
 5. **`meta.a8_block_size` (optional, default `128`):** Valid values when present are `null` (whole-token `A8`) or a power-of-2 integer `>= 16`. When absent, engines MUST default to `128` for FITQ 2.0 checkpoints. Readers MUST refuse malformed values.
-6. **`meta.required_features` (hard-fail if unknown):** A sorted list of distinct non-empty feature strings required to decode this checkpoint. In FITQ 2.0, safetensors sharding and FP32 linear `s_row` are native (`KNOWN_REQUIRED_FEATURES_V2 = {}`), so `meta.required_features` is omitted by default. Every reader MUST refuse the checkpoint with a clear error if `meta.required_features` contains any feature it does not implement.
+6. **`meta.required_features` (hard-fail if unknown):** A sorted list of distinct non-empty feature strings required to decode this checkpoint. In FITQ 2.0, safetensors sharding and FP32 linear `s_row` are native, so `meta.required_features` is omitted by default. The known features (`KNOWN_REQUIRED_FEATURES_V2`) are `"exact_block_float"` (§1.3.1). Every reader MUST refuse the checkpoint with a clear error if `meta.required_features` contains any feature it does not implement.
 7. **`meta.optional_extensions` (safe to ignore):** Optional JSON object holding strictly non-semantic metadata (provenance, hints, stats pointers) that readers may safely ignore without altering decoded weights.
 8. **Forbidden `meta` keys & `meta.source_files`:** `meta.sizes` and `meta.stats` are forbidden in `fitq_manifest.json`; per-tensor stats live in the `fitq_stats.json` sidecar listed in `meta.source_files`. Every entry in `meta.source_files` maps a plain filename (`[A-Za-z0-9_.-]+`, never `.`, `..`, `fitq_manifest.json`, `*.safetensors`, `*.safetensors.index.json`, or legacy `*.fitq` / `*.fitq.shard`) to `{"bytes": int, "sha256": hex64}` and is verified byte-exact beside `fitq_manifest.json`. Specifically for `config.json`, `meta.model.config_sha256` hashes the base model's pre-annotation `config.json` so every FITQ bit-width of the same base model shares one identical hash for generic drafter pairing (§5), whereas `meta.source_files["config.json"].sha256` hashes the published annotated `config.json` on disk (with `quantization_config`). Serving loaders verifying the folder's on-disk `config.json` integrity MUST check `meta.source_files["config.json"].sha256` rather than comparing raw `config.json` bytes against `meta.model.config_sha256`.
 9. **Unconditional FP32 linear scales:** In container version `2`, every `packed` and `plain8` linear weight matrix stores `s_row` as IEEE-754 little-endian **FP32** (`4 * N` bytes, finite normal values `|s| >= 2^-126`). Lookup tables (`int8row`, `packedrow`) store `scale` as IEEE-754 little-endian **FP16** (`2 * R` bytes, finite non-zero) to avoid multi-hundred-MB overhead on large n-gram / PLE tables.
@@ -79,8 +79,34 @@ Every tensor entry in `fitq_manifest.json` carries the **6 common keys**: `kind`
 | `plain8` | `rot_in`, `rot_out`, `sign_in` | `u8` -> `<w>.q` `U8` `[N, K]` (`N*K` B); `s_row` -> `<w>.s_row` `F32` `[N]` (`4*N` B); `out_signs` -> `<w>.out_signs` `U32` `[ceil(N/32)]` (`4*ceil(N/32)` B, *iff `rot_out > 1`*) | `shape = [N, K]` (`N, K` positive multiples of `16`); `u in [0..255]`, `q = u - 128`. `w_tilde = fp32(s_row) * fp32(u - 128)`. |
 | `int8row` | *(none)* | `scale` -> `<w>.scales` `F16` `[R]` (`2*R` B); `u8` -> `<w>.q` `U8` `[R, d]` (`R*d` B) | `shape = [R, d]` (`R, d >= 1`); no rotation; `u in [0..255]`. `w = fp32(scale) * fp32(u - 128)`. |
 | `packedrow` | `code`, `effort`, `unit` | `scale` -> `<w>.scales` `F16` `[R]` (`2*R` B); `streams` -> `<w>.streams` `U32` `[R, row_words]` (`4*R*row_words(d, V, kS)` B) | `shape = [R, d]` (`R >= 1`, `d % 32 == 0`; `d % 64 == 0` for `V=16`); `code in fq0p5..fq6`; no rotation. Decodes as `packed` with `s_row := fp32(scale)`. |
-| `exact` | `dtype` | `data` -> `<w>` `<dtype>` `shape` (`numel * itemsize` B) | `numel >= 1`; `dtype` in `BOOL, U8, I8, U16, I16, U32, I32, U64, I64, F16, BF16, F32, F64, F8_E4M3, F8_E5M2`; raw little-endian bytes (`BOOL` bytes strictly `0` or `1`). |
+| `exact` | `dtype` | `data` -> `<w>` `<dtype>` `shape` (`numel * itemsize` B) | `numel >= 1`; `dtype` in `BOOL, U8, I8, U16, I16, U32, I32, U64, I64, F16, BF16, F32, F64, F8_E4M3, F8_E5M2, F8_E8M0`; raw little-endian bytes (`BOOL` bytes strictly `0` or `1`). Optional extra key `block_float` (§1.3.1). |
 | `signs` | `block`, `n` | `bits` -> `<s>.signs` `U32` `[ceil(n/32)]` (`4*ceil(n/32)` B) | `shape = [n]` (`n >= 1`, `block` power of 2 dividing `n`); LSB-first bits (`bit 1 = multiply by -1`), unused high bits strictly `0`. |
+
+#### 1.3.1 Block-scaled `exact` weights (`block_float`)
+
+A weight that the source checkpoint ships as FP8 or FP4 elements with one scale per block is stored as shipped: the element bytes and the scale, each as an `exact` record of its own. The weight's record has one extra key, `block_float`, an object with exactly these keys:
+
+| Key | Value |
+|---|---|
+| `format` | `"fp8"`: one element per byte, record `dtype` `F8_E4M3` or `F8_E5M2`. `"fp4"`: two E2M1 elements per byte, the left column in the **low** nibble, record `dtype` `I8` or `U8` |
+| `block` | `[br, bc]`: rows and **logical** columns that share one scale, positive integers |
+| `scale` | Name of the scale's record in `tensors` |
+
+- **Shapes:** `shape` is the stored shape `[N, S]`. The matrix is `[N, K]` with `K = S` for `fp8` and `K = 2 * S` for `fp4`. The scale has exactly `ceil(N/br) * ceil(K/bc)` elements in row-major order; its own `shape` is the shipped one and has no other meaning. Blocks at the lower and right edge may be partial.
+- **Scale record:** a plain `exact` record (no `block_float`) of `dtype` `F8_E8M0`, `U8`, `F32`, `F16` or `BF16`, with the `role` and `layer` of its weight, named by exactly one weight. It may be in another shard. `F8_E8M0` and `U8` bytes `b` mean `2^(b - 127)`; `b = 255` is refused.
+- A source scale whose blocks start again inside the matrix (concatenated tensor-parallel parts) is stored on the finer regular grid, with repeated rows.
+- **Values:** `w[r, c] = fp32(element[r, c]) * fp32(scale[r // br, c // bc])`, one FP32 multiplication. The scale always multiplies, also when the shipped name ends in `_scale_inv`. Readers MUST refuse a non-finite element, scale or product.
+- **E2M1 nibble:** `0, 0.5, 1, 1.5, 2, 3, 4, 6` for the low three bits, the fourth bit is the sign.
+- **Required feature:** `meta.required_features` contains `"exact_block_float"` if and only if at least one record has `block_float`. `meta.snapshot` stays `"2.0"`. Files without it are unchanged.
+- **Hashes:** weight and scale have one `tensor_sha256` each. `block_float` is part of the record in the `weights_sha256` preimage (§1.2).
+- Weights with more than two dimensions, and layouts with a second scale (NVFP4), have no `block_float` form; they are stored as `BF16` or `F32` values.
+
+```json
+"mtp.0.ffn.w1.weight": {"block_float": {"block": [1, 32], "format": "fp4", "scale": "mtp.0.ffn.w1.scale"},
+  "dtype": "I8", "kind": "exact", "layer": -1, "parts": {"data": "mtp.0.ffn.w1.weight"}, "role": "mtp", "shape": [2304, 2560], "shard": 0},
+"mtp.0.ffn.w1.scale": {"dtype": "F8_E8M0", "kind": "exact", "layer": -1, "parts": {"data": "mtp.0.ffn.w1.scale"},
+  "role": "mtp", "shape": [2304, 160], "shard": 0}
+```
 
 **Original-basis unrotation (`packed` and `plain8`):** With normalized Sylvester Hadamard blocks `H_b / sqrt(b)` and diagonal `±1` sign vectors (`bit 1 = -1`), `U = blockdiag(H_{rot_in} / sqrt(rot_in)) diag(s_in)` and `V = blockdiag(H_{rot_out} / sqrt(rot_out)) diag(s_out)`. Decoders recover `W = V^T W_tilde U = diag(s_out) blockdiag(H_{rot_out} / sqrt(rot_out)) W_tilde blockdiag(H_{rot_in} / sqrt(rot_in)) diag(s_in)` in FP64, rounded once to FP32.
 

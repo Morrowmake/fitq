@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from fitq.format import block_float
 from fitq.format.decode_cpu import decode_full_tiles
 from fitq.format.hadamard import RHT, unrotate_weight
 from fitq.format.header import (
@@ -131,7 +132,7 @@ def _check_entry(
     want = set(COMMON_KEYS) | set(KIND_KEYS_V2[kind]) | {"shard"}
     if not want <= set(e):
         raise HxFormatError(f"{name}: keys {sorted(e)}, kind {kind} has exactly {sorted(want)}")
-    extra = set(e) - want
+    extra = set(e) - want - ({block_float.KEY} if kind == "exact" else set())
     if extra:
         raise HxUnknownRecord(name, sorted(extra)[0], f"key not defined for kind {kind}")
     if not (_int(e["shard"]) and e["shard"] >= 0):
@@ -301,6 +302,7 @@ class HxFile:
                 if needed(name, tensors[name]):
                     raise HxFormatError(f"{what}: {u} (needed)") from None
                 self.skipped[name] = f"{u.field}: {u.reason}"
+        block_float.check(tensors, meta, what)
         for name, why in sorted(self.skipped.items()):
             print(f"{what}: skipped record {name!r} (not needed; unknown to this reader: {why})", file=sys.stderr)
 
@@ -776,9 +778,10 @@ class HxFile:
         """fp32 [len(idx), d] values of selected rows of a table (CPU)."""
         e = self.entry(name)
         exact_table = e["kind"] == "exact" and e.get("role") == "table" and len(e["shape"]) == 2
+        bf = e.get(block_float.KEY)
         if not exact_table and e["kind"] not in TABLE_KINDS:
             raise KeyError(f"{name!r} is a {e['kind']} tensor, not a table")
-        R, d = e["shape"]
+        R, d = block_float.shape_of(e)
         ix = torch.as_tensor(idx, dtype=torch.int64).reshape(-1)
         if ix.numel() and (int(ix.min()) < 0 or int(ix.max()) >= R):
             raise IndexError(f"{name}: row index out of range [0, {R})")
@@ -788,10 +791,18 @@ class HxFile:
             # Gather raw rows before interpreting the dtype. This keeps large tables
             # memory mapped and works even without native float8 advanced indexing.
             from fitq.convert.mapped_rows import gather_mmap_rows_raw
-            mm, buf_base = self._part_buf(name)
-            off, nb = self._part_loc(name, "data")
-            rb_ex = nb // R
-            rows = gather_mmap_rows_raw(mm, buf_base + off, R, rb_ex, ix.cpu().numpy(), fd=self._part_fd(name))
+
+            def gather(n: str, count: int, at: np.ndarray) -> np.ndarray:
+                mm, buf_base = self._part_buf(n)
+                off, nb = self._part_loc(n, "data")
+                return gather_mmap_rows_raw(mm, buf_base + off, count, nb // count, at, fd=self._part_fd(n))
+
+            at = ix.cpu().numpy()
+            rows = gather(name, R, at)
+            if bf is not None:
+                br = bf["block"][0]
+                return torch.from_numpy(block_float.values(
+                    name, e, self.tensors[bf["scale"]], rows, gather(bf["scale"], -(-R // br), at // br)))
             return torch.from_numpy(rows).view(_dtypes()[e["dtype"]]).reshape(-1, d).float()
         if e["kind"] in PACKED_ROW_KINDS:
             params = self.code_params(e)
@@ -916,8 +927,12 @@ class HxFile:
         return out
 
     def exact_tensor(self, name: str) -> torch.Tensor:
-        """An exact tensor as shipped (CPU)."""
+        """An exact tensor as shipped (CPU); of a block-scaled one (``block_float``) the fp32 values, scale applied."""
         e = self.entry(name)
+        if block_float.KEY in e:
+            s = e[block_float.KEY]["scale"]
+            return torch.from_numpy(
+                block_float.decode(name, e, self.entry(s), self._raw(name, "data"), self._raw(s, "data")))
         dt = _dtypes()[e["dtype"]]
         raw = torch.from_numpy(self._raw(name, "data"))
         return raw.view(dt).reshape(e["shape"])
@@ -1030,11 +1045,13 @@ class HxFile:
         return 1.0 - 2.0 * self.signs(e["sign_in"]).float(), e["rot_in"]
 
     def exact(self) -> dict:
-        """{checkpoint name: tensor as shipped} of every exact tensor (excluding skipped unknown records)."""
+        """{checkpoint name: :meth:`exact_tensor`} of every exact tensor (excluding skipped unknown records and the
+        scales of block-scaled tensors, whose values have them applied)."""
+        scales = block_float.scales(self.tensors)
         return {
             n: self.exact_tensor(n)
             for n in sorted(self.tensors)
-            if self.tensors[n]["kind"] == "exact" and n not in self.skipped
+            if self.tensors[n]["kind"] == "exact" and n not in self.skipped and n not in scales
         }
 
 

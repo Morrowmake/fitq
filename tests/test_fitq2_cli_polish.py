@@ -34,7 +34,7 @@ def _write_fake_safetensors(path: Path, header_tensors: dict[str, dict]) -> None
 
 
 def test_inspect_model_exact_mxfp4_mtp_bytes(tmp_path: Path) -> None:
-    """I8-packed MXFP4 MTP weights kept exact are written as BF16 of the logical shape, without their scales."""
+    """I8-packed MXFP4 exact MTP weights + E8M0 scale sidecars must be sized by raw_shape, not 2x unpacked shape."""
     cfg = {
         "model_type": "deepseek_v41",
         "text_config": {
@@ -57,7 +57,7 @@ def test_inspect_model_exact_mxfp4_mtp_bytes(tmp_path: Path) -> None:
         "head.weight": {"dtype": "BF16", "shape": [256, 256]},
         "norm.weight": {"dtype": "BF16", "shape": [256]},
         "layers.0.attn.wq_a.weight": {"dtype": "BF16", "shape": [256, 256]},
-        # Packed FP4 expert in MTP: raw_shape [128, 128] I8 + E8M0 scale [128, 8] -> BF16 [128, 256] (65,536 B)
+        # Packed FP4 expert in MTP: raw_shape [128, 128] I8 (16,384 B) + E8M0 scale [128, 8] (1,024 B) = 17,408 B exact
         "mtp.0.ffn.experts.0.w1.weight": {"dtype": "I8", "shape": [128, 128]},
         "mtp.0.ffn.experts.0.w1.scale": {"dtype": "F8_E8M0", "shape": [128, 8]},
         "mtp.0.attn.wq_a.weight": {"dtype": "F8_E4M3", "shape": [64, 64]},  # 4,096 B
@@ -65,8 +65,8 @@ def test_inspect_model_exact_mxfp4_mtp_bytes(tmp_path: Path) -> None:
     }
     _write_fake_safetensors(tmp_path / "model.safetensors", tensors)
     info = inspect_model(tmp_path, fmt="2.0-dev")
-    expected_mtp_bytes = 128 * 256 * 2 + 64 * 64 * 1 + 256 * 2
-    assert int(info["mtp_bytes_by_mode"]["exact"]) == expected_mtp_bytes
+    expected_mtp_bytes = 128 * 128 * 1 + 128 * 8 * 1 + 64 * 64 * 1 + 256 * 2
+    assert int(info["mtp_bytes_by_mode"]["keep"]) == expected_mtp_bytes
     assert int(info["mtp_bytes_by_mode"]["omit"]) == 0
 
 

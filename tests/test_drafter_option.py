@@ -19,6 +19,7 @@ from fitq.budget.inspect_model import (
 from fitq.convert import settings
 from fitq.convert.ckpt import Checkpoint
 from fitq.convert.enc.pmvit import PMCode
+from fitq.format.blockfp import block_scale_name
 from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_llama_dir
 from tests.test_deepseek_v41_family import _pack_fp8_e8m0_2d, _pack_mxfp4_i8
 from tests.test_multi_output_convert import _base_driver_argv, _cpu_fitq2_encode, _run_driver
@@ -159,12 +160,14 @@ def test_plan_bytes_are_the_written_bytes(tmp_path, monkeypatch, fmt):
         info = inspect_model(model, str(profile))
         assert sum(sizes.values()) == info["mtp_bytes_by_mode"]["exact"]
         headers = read_safetensors_headers(model)
+        for k in [k for k in sizes if (block_scale_name(k, headers) if k in headers else None)]:
+            sizes[k] += sizes.pop(block_scale_name(k, headers))   # a scale is a record of its own
         assert sizes == {k: exact_stored_bytes(k, headers) for k in sizes}
     assert digests["default"] == digests["keep"] == digests["exact"] != digests["omit"]
 
     as_shipped = sum(t.numel() * t.element_size() for k, t in load_file(str(model / "model.safetensors")).items()
                      if k.startswith("mtp."))
-    assert (info["mtp_bytes_by_mode"]["exact"] == as_shipped) == (fmt == "bf16")   # source size: wrong for FP8 / FP4
+    assert info["mtp_bytes_by_mode"]["exact"] == as_shipped
     assert info["exact_growth_bytes"]["mtp"] == info["mtp_bytes_by_mode"]["exact"] - as_shipped
     with Checkpoint(model) as ck:
         assert bool(ck.blocks) == (fmt != "bf16")

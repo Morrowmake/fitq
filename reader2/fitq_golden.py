@@ -70,6 +70,8 @@ def check_tensor(fq, n: str, e: dict) -> tuple:
     """Returns (list of failing keys, note) for one tensor expectation."""
     kind = fq.tensors[n]["kind"]
     want = GOLDEN_KEYS[golden_class(kind)]
+    if "block_float" in fq.tensors[n]:   # also the values with the scale applied
+        want = want | {"values_f32_sha256", "first16"}
     if set(e) != want:
         return [f"keys missing {sorted(want - set(e))} / extra {sorted(set(e) - want)}"], ""
     got = fq.summary(n, diag=False)

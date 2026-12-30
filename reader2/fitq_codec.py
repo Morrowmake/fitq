@@ -398,11 +398,14 @@ def _f8_table(ebits, mbits, bias, e4m3):
 
 F8_E4M3 = _f8_table(4, 3, 7, True)
 F8_E5M2 = _f8_table(5, 2, 15, False)
+F8_E8M0 = np.array([2.0 ** (v - 127) for v in range(255)] + [np.nan], dtype=F32)
+FP4_E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=F32)
 
 DTYPES = {
     "BOOL": (1, "u1"), "U8": (1, "u1"), "I8": (1, "i1"), "U16": (2, "<u2"), "I16": (2, "<i2"),
     "U32": (4, "<u4"), "I32": (4, "<i4"), "U64": (8, "<u8"), "I64": (8, "<i8"), "F16": (2, "<f2"),
     "BF16": (2, "<u2"), "F32": (4, "<f4"), "F64": (8, "<f8"), "F8_E4M3": (1, "u1"), "F8_E5M2": (1, "u1"),
+    "F8_E8M0": (1, "u1"),
 }
 
 
@@ -413,7 +416,26 @@ def exact_to_f32(dtype: str, a: np.ndarray) -> np.ndarray:
         return F8_E4M3[a]
     if dtype == "F8_E5M2":
         return F8_E5M2[a]
+    if dtype == "F8_E8M0":
+        return F8_E8M0[a]
     return a.astype(F32)
+
+
+def block_float_to_f32(bf: dict, dtype: str, a: np.ndarray, sdtype: str, s: np.ndarray) -> np.ndarray:
+    """FORMAT.md 1.3.1: fp32 [N, K] = element * scale of its block (one fp32 product), a = stored [N, S]."""
+    if bf["format"] == "fp4":
+        u = a.view(np.uint8)
+        v = np.empty((u.shape[0], 2 * u.shape[1]), dtype=F32)
+        v[:, 0::2], v[:, 1::2] = FP4_E2M1[u & 15], FP4_E2M1[u >> 4]
+    else:
+        v = exact_to_f32(dtype, a)
+    br, bc = bf["block"]
+    N, K = v.shape
+    f = exact_to_f32("F8_E8M0" if sdtype == "U8" else sdtype, s).reshape(-(-N // br), -(-K // bc))
+    with np.errstate(over="ignore", invalid="ignore"):
+        for r0 in range(0, N, br):
+            v[r0:r0 + br] *= np.repeat(f[r0 // br], bc)[:K]
+    return v
 
 
 # ---- §6.8 test vectors ----

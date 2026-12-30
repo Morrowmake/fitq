@@ -30,6 +30,7 @@ from fitq_codec import (
     check_ring_pad_bits,
     code_type_for_record,
     decode_rings,
+    block_float_to_f32,
     exact_to_f32,
     f16_bits_to_f32,
     logical_weights_sha256_v2,
@@ -54,7 +55,7 @@ SHARD_ALIGN_V2 = 16384
 PAD_TENSOR_PREFIX = "__fitq_pad_"
 SHARD_PAD_TENSOR = "__fitq_shard_pad"
 _ALIGNED_PART_SUFFIXES = (".streams", ".q", ".s_row", ".scales")
-KNOWN_REQUIRED_FEATURES_V2 = frozenset()
+KNOWN_REQUIRED_FEATURES_V2 = frozenset({"exact_block_float"})
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -295,6 +296,7 @@ class FitqFile:
                 self.skipped[name] = str(u)
         for name, why in sorted(self.skipped.items()):
             print(f"skipped record {name!r} (not needed; unknown to this reader: {why})", file=sys.stderr)
+        self._check_block_float_use()
         self._check_v2_safetensors_layout()
         self._check_integrity(verify_hashes)
         self._check_source_files()
@@ -559,8 +561,9 @@ class FitqFile:
         want = COMMON | {"shard"} | KIND_KEYS_V2[kind]
         if not want <= set(rec):
             refuse(f, f"keys missing {sorted(want - set(rec))}")
-        if set(rec) != want:
-            raise Unknown(sorted(set(rec) - want)[0], f"key not defined for kind {kind}")
+        extra = set(rec) - want - ({"block_float"} if kind == "exact" else set())
+        if extra:
+            raise Unknown(sorted(extra)[0], f"key not defined for kind {kind}")
         if kind == "packed" and rec.get("tile_order") != TILE_ORDER_V2:
             refuse(f + ".tile_order", f"{rec.get('tile_order')!r} != {TILE_ORDER_V2!r}")
         if "code" in rec:
@@ -575,6 +578,8 @@ class FitqFile:
                 refuse(f + ".dtype", f"not a string: {rec['dtype']!r}")
             if rec["dtype"] not in DTYPES:
                 raise Unknown("dtype", f"unknown dtype {rec['dtype']!r}")
+            if "block_float" in rec:
+                self._check_block_float(f + ".block_float", rec)
         if kind in MATRIX_KINDS:
             if len(shape) != 2 or min(shape) < 16 or shape[0] % 16 or shape[1] % 16:
                 refuse(f + ".shape", f"{shape} is not [N, K] with N, K positive multiples of 16")
@@ -781,6 +786,48 @@ class FitqFile:
         if rec["kind"] == "exact" and rec["dtype"] == "BOOL" and np.any(self.part(name, "data") > 1):
             refuse(f"{f}.parts['data']", "BOOL byte other than 0 or 1")
 
+        if "block_float" in rec and not np.isfinite(self._block_values(name)).all():
+            refuse(f"{f}.block_float", "a value is not finite")
+
+    def _check_block_float(self, f: str, rec: dict):
+        """FORMAT.md 1.3.1, except the rules over all records (_check_block_float_use)."""
+        bf, shape = rec["block_float"], rec["shape"]
+        if type(bf) is not dict or set(bf) != {"format", "block", "scale"}:
+            refuse(f, f"not an object with exactly format, block, scale: {bf!r}")
+        dts = {"fp8": ("F8_E4M3", "F8_E5M2"), "fp4": ("I8", "U8")}.get(str(bf["format"]), ())
+        if rec["dtype"] not in dts:
+            refuse(f + ".format", f"{bf['format']!r} with dtype {rec['dtype']!r}")
+        blk = bf["block"]
+        if type(blk) is not list or len(blk) != 2 or not all(_is_int(x) and x > 0 for x in blk):
+            refuse(f + ".block", f"{blk!r} is not [rows, columns], both positive")
+        if len(shape) != 2 or min(shape) < 1:
+            refuse(f, f"stored shape {shape} is not [N, S]")
+        s = self.tensors.get(bf["scale"]) if type(bf["scale"]) is str else None
+        if type(s) is not dict or s.get("kind") != "exact" or "block_float" in s:
+            refuse(f + ".scale", f"{bf['scale']!r} names no plain exact record")
+        if s.get("dtype") not in ("F8_E8M0", "U8", "F32", "F16", "BF16"):
+            refuse(f + ".scale", f"dtype {s.get('dtype')!r}")
+        if s.get("role") != rec["role"] or s.get("layer") != rec["layer"]:
+            refuse(f + ".scale", "role or layer differs from the weight's")
+        K = shape[1] * (2 if bf["format"] == "fp4" else 1)
+        want = -(-shape[0] // blk[0]) * -(-K // blk[1])
+        if type(s.get("shape")) is not list or not all(map(_is_int, s["shape"])) or math.prod(s["shape"]) != want:
+            refuse(f + ".scale", f"shape {s.get('shape')}, needs {want} elements")
+
+    def _check_block_float_use(self):
+        used = [r["block_float"]["scale"] for n, r in self.tensors.items() if "block_float" in r and n not in self.skipped]
+        if len(set(used)) != len(used):
+            refuse("block_float.scale", "a scale belongs to two weights")
+        if bool(used) != ("exact_block_float" in self.required_features):
+            refuse("meta.required_features", f"'exact_block_float' and {len(used)} block_float record(s) disagree")
+
+    def _block_values(self, name) -> np.ndarray:
+        rec = self.tensors[name]
+        s = self.tensors[rec["block_float"]["scale"]]
+        a = self.part(name, "data").view(DTYPES[rec["dtype"]][1]).reshape(rec["shape"])
+        b = self.part(rec["block_float"]["scale"], "data").view(DTYPES[s["dtype"]][1])
+        return block_float_to_f32(rec["block_float"], rec["dtype"], a, s["dtype"], b)
+
     # ---- decoding ----
     def _signs(self, sname):
         return sign_bits(self.part(sname, "bits"), self.tensors[sname]["n"])
@@ -797,7 +844,7 @@ class FitqFile:
         kind, shape = rec["kind"], rec["shape"]
         if kind == "exact":
             a = self.part(name, "data").view(DTYPES[rec["dtype"]][1]).reshape(shape)
-            v = exact_to_f32(rec["dtype"], a).reshape(-1)
+            v = self._block_values(name) if "block_float" in rec else exact_to_f32(rec["dtype"], a).reshape(-1)
             yield a, v, v
             return
         if kind == "signs":
@@ -843,6 +890,8 @@ class FitqFile:
         parts = list(self.chunks(name))
         if self.tensors[name]["kind"] in ("exact", "signs"):
             s, r, o = parts[0]
+            if "block_float" in self.tensors[name]:
+                return s, r, o
             return s, r.reshape(shape), o.reshape(shape)
         return tuple(np.concatenate([p[i] for p in parts]) for i in range(3))
 
@@ -882,6 +931,8 @@ class FitqFile:
             out.update(code=rec.get("code"), values_f32_sha256=hr.hexdigest(), first16=[jnum(x) for x in f16r])
         elif g == "exact":
             out.update(raw_sha256=hashlib.sha256(self.part(name, "data").data).hexdigest(), dtype=rec["dtype"])
+            if "block_float" in rec:
+                out.update(values_f32_sha256=ho.hexdigest(), first16=[jnum(x) for x in f16o])
         else:
             s = self._signs(name)
             out.update(

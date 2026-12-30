@@ -114,6 +114,34 @@ static const fq2_code *fq2_by_name(const char *name) {
   return NULL;
 }
 
+static float u32_to_f32(uint32_t b);
+
+/* Block-scaled exact records (FORMAT.md 1.3.1): element formats, and one value of the matrix. */
+static float e4m3_f32(uint8_t b) {
+  int e = (b >> 3) & 15, m = b & 7;
+  float v = e ? ldexpf(1.0f + (float)m / 8.0f, e - 7) : ldexpf((float)m, -9);
+  if (e == 15 && m == 7) v = NAN;
+  return (b & 0x80) ? -v : v;
+}
+static float e5m2_f32(uint8_t b) {
+  int e = (b >> 2) & 31, m = b & 3;
+  float v = e ? ldexpf(1.0f + (float)m / 4.0f, e - 15) : ldexpf((float)m, -16);
+  if (e == 31) v = m ? NAN : INFINITY;
+  return (b & 0x80) ? -v : v;
+}
+static float e2m1_f32(uint8_t n) {
+  static const float t[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  return (n & 8) ? -t[n & 7] : t[n & 7];
+}
+static float e8m0_f32(uint8_t b) { return b == 255 ? NAN : ldexpf(1.0f, (int)b - 127); }
+/* data: stored bytes, row-major; K, bc: logical columns; scale: ceil(N/br) x ceil(K/bc), row-major. */
+static float block_float_at(int fp4, const uint8_t *data, const uint8_t *scale, int K, int br, int bc, int r, int c) {
+  float s = e8m0_f32(scale[(r / br) * ((K + bc - 1) / bc) + c / bc]);
+  if (!fp4) return e4m3_f32(data[r * K + c]) * s;
+  uint8_t b = data[r * (K / 2) + c / 2];
+  return e2m1_f32((uint8_t)((c & 1) ? b >> 4 : b & 15)) * s;
+}
+
 static float u32_to_f32(uint32_t b) {
   float f;
   memcpy(&f, &b, 4);
@@ -313,6 +341,45 @@ def _python_decode_ring(code_name: str, words: list[int], ring_vals: int) -> tup
     return [int(x) for x in q.tolist()], w_u32
 
 
+def _block_float_lines(plant_fault: bool) -> list[str]:
+    """C checks of the block-scaled exact formats against fitq.format: every element and scale byte, and an FP8 and an
+    FP4 matrix with partial edge blocks."""
+    from fitq.format import blockfp
+    from fitq.format.block_float import decode
+
+    def arr(v, fmt="0x{:08X}u"):
+        return ", ".join(fmt.format(int(x)) for x in np.asarray(v).reshape(-1))
+
+    out = []
+    for fn, table in (("e4m3", blockfp.E4M3), ("e5m2", blockfp.E5M2), ("e2m1", blockfp.E2M1), ("e8m0", blockfp.E8M0)):
+        out += [
+            f"  {{ static const uint32_t ref[{len(table)}] = {{{arr(table.view(np.uint32))}}};",
+            f"    for (int i = 0; i < {len(table)}; i++) {{ float g = {fn}_f32((uint8_t)i), w = u32_to_f32(ref[i]);",
+            f'      if (isnan(w) ? !isnan(g) : f32_to_u32(g) != ref[i]) {{ fprintf(stderr, "{fn}[%d]\\n", i); return 50; }} }} }}',
+        ]
+    N, S = 5, 40
+    data = np.array([(i * 73 + 29) % 0x7F for i in range(N * S)], dtype=np.uint8)
+    for fp4 in (0, 1):
+        K, block = S * (1 + fp4), [2, 32]
+        n_s = -(-N // 2) * -(-K // 32)
+        scale = np.array([120 + i for i in range(n_s)], dtype=np.uint8)
+        e = {"dtype": "I8" if fp4 else "F8_E4M3", "shape": [N, S],
+             "block_float": {"format": "fp4" if fp4 else "fp8", "block": block, "scale": "s"}}
+        ref = decode("w", e, {"dtype": "F8_E8M0"}, data, scale).view(np.uint32).copy()
+        if plant_fault:
+            ref[0, 0] ^= 1
+        out += [
+            f"  {{ static const uint8_t d[{N * S}] = {{{arr(data, '{}')}}}, s[{n_s}] = {{{arr(scale, '{}')}}};",
+            f"    static const uint32_t ref[{N * K}] = {{{arr(ref)}}}; int swapped = 0;",
+            f"    for (int r = 0; r < {N}; r++) for (int c = 0; c < {K}; c++) {{",
+            f"      if (f32_to_u32(block_float_at({fp4}, d, s, {K}, 2, 32, r, c)) != ref[r * {K} + c]) {{",
+            f'        fprintf(stderr, "block_float fp4={fp4} [%d, %d]\\n", r, c); return 51; }}',
+            f"      if (f32_to_u32(block_float_at({fp4}, d, s, {K}, 2, 32, r, c ^ 1)) != ref[r * {K} + c]) swapped = 1; }}",
+            "    if (!swapped) return 52;   /* planted: the wrong nibble order / column must not pass */ }",
+        ]
+    return out
+
+
 def check(plant_fault: bool = False) -> int:
     # 1. Build 19 deterministic golden vectors (15 full tiles + 4 short rings) from Python reference
     vectors: list[tuple[str, int, list[int], list[int], list[int]]] = []
@@ -422,6 +489,7 @@ def check(plant_fault: bool = False) -> int:
     x_hex = ", ".join(f"u32_to_f32(0x{struct.unpack('<I', struct.pack('<f', float(v)))[0]:08X}u)" for v in x_a8)
     a_ref_s = ", ".join(str(v) for v in a_py_list)
     sc_ref_s = ", ".join(f"0x{v:08X}u" for v in sc_py_u32)
+    lines += _block_float_lines(plant_fault)
     lines += [
         f"  {{ float xa[256] = {{{x_hex}}};",
         f"    int8_t ao[256]; float so[2];",

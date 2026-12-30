@@ -12,10 +12,11 @@ from typing import Any
 
 from fitq.format.exact_stream import (
     _PIPELINE_MIN_BYTES,
-    _StreamCancelled,
     _pwrite_all,
     _stream_est_bytes,
+    _StreamCancelled,
     resolve_exact_workers,
+    stream_entry,
     try_fileno,
 )
 from fitq.format.header import HxFormatError, part_sizes
@@ -71,13 +72,7 @@ def plan_deferred_exact_stream(rec: Any, names: Any) -> tuple[str, dict[str, Any
     """Validate and plan a fixed-dtype DiskPartRef ``ExactStream`` in O(1) without reading its payload."""
     if not can_defer_exact_stream(rec):
         raise HxFormatError(f"{rec.name}: deferred exact plan requires fixed-dtype DiskPartRef")
-    entry = dict(
-        kind="exact",
-        shape=list(rec.shape),
-        dtype=rec.dtype,
-        layer=names.layer_of(rec.name),
-        role=rec.role,
-    )
+    entry = stream_entry(rec, names)
     sizes = part_sizes(entry)
     limit = int(sizes["data"])
     if limit <= 0 or any(int(d) <= 0 for d in rec.shape):
@@ -200,13 +195,7 @@ def stream_put_exact_single_pass(
 
     if not can_defer_exact_stream(rec):
         raise HxFormatError(f"{rec.name}: single-pass exact put requires fixed-dtype DiskPartRef")
-    entry = dict(
-        kind="exact",
-        shape=list(rec.shape),
-        dtype=rec.dtype,
-        layer=names.layer_of(rec.name),
-        role=rec.role,
-    )
+    entry = stream_entry(rec, names)
     if entry != planned:
         raise HxFormatError(f"{rec.name}: exact stream metadata changed")
     sizes = part_sizes(planned)

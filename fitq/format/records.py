@@ -66,10 +66,13 @@ class Plain8Tensor:
 
 @dataclass
 class ExactTensor:
-    """Stored as shipped: the checkpoint tensor, its dtype and shape."""
+    """Stored as shipped: the checkpoint tensor, its dtype and shape. dtype: the safetensors name of ``tensor``'s bytes
+    where torch's dtype does not say it. block_float: see fitq.format.block_float."""
     name: str
     tensor: torch.Tensor
     role: str = "exact"
+    dtype: str | None = None
+    block_float: dict | None = None
 
 
 def stored_record_bytes(r) -> int:

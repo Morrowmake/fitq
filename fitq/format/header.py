@@ -90,7 +90,7 @@ ROW_CHUNK_ABOVE = 1 << 26    # matrices with more elements than this are unrotat
 WRITER_META_KEYS_10 = ("signature", "tensor_sha256", "weights_sha256")
 READER_META_KEYS = ("file_bytes",)
 WRITE_SNAPSHOTS = ("2.0-dev", "2.0")
-KNOWN_REQUIRED_FEATURES_V2 = frozenset()
+KNOWN_REQUIRED_FEATURES_V2 = frozenset({"exact_block_float"})   # fitq.format.block_float
 OPTIONAL_COMMON_KEYS = ("shard",)
 PLAN_SIDECAR_FORMAT = "fitq-plan-sidecar/1"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -248,6 +248,7 @@ DTYPE_ITEMSIZE: dict[str, int] = {
     "BOOL": 1, "U8": 1, "I8": 1, "U16": 2, "I16": 2,
     "U32": 4, "I32": 4, "U64": 8, "I64": 8, "F16": 2,
     "BF16": 2, "F32": 4, "F64": 8, "F8_E4M3": 1, "F8_E5M2": 1,
+    "F8_E8M0": 1,
 }
 
 _DTYPES_CACHE: dict | None = None
@@ -264,6 +265,7 @@ def _dtypes() -> dict:
             "F8_E5M2": torch.float8_e5m2,
         }
         _DTYPE_NAMES_CACHE = {v: k for k, v in _DTYPES_CACHE.items()}
+        _DTYPES_CACHE["F8_E8M0"] = getattr(torch, "float8_e8m0fnu", torch.uint8)   # its bytes on torch < 2.7
     return _DTYPES_CACHE
 
 
@@ -1166,7 +1168,7 @@ def record_fields(rec) -> tuple[str, dict]:
         dnames = _dtype_names()
         if rec.tensor.dtype not in dnames:
             raise HxFormatError(f"{rec.name}: dtype {rec.tensor.dtype} has no safetensors name")
-        return rec.name, dict(kind="exact", shape=list(rec.tensor.shape), dtype=dnames[rec.tensor.dtype])
+        return rec.name, dict(kind="exact", shape=list(rec.tensor.shape), dtype=rec.dtype or dnames[rec.tensor.dtype])
     if isinstance(rec, SignVector):
         return rec.key, dict(kind="signs", shape=[rec.neg.numel()], n=rec.neg.numel())
     raise HxFormatError(f"not a FITQ 2.0 record of fitq.format.records: {type(rec).__name__}")
@@ -1426,9 +1428,16 @@ def _close_checks(entries: dict, meta, what: str, names: Names) -> None:
             f"meta.names {meta.get('names')!r} differs from the names the records were written with ({names.meta()!r})"
         )
     _check_refs(entries)
+    check_block_float(entries, meta, what)
     _check_snapshot(entries, meta, what)
     check_partial(meta, entries, what)
     check_source_files(meta, what)
+
+
+def check_block_float(entries: dict, meta: dict, what: str) -> None:
+    """The rules of block-scaled exact records (``fitq.format.block_float.check``)."""
+    from fitq.format.block_float import check
+    check(entries, meta, what)
 
 
 def check_required_features(meta: dict, what: str, *, version: int = FORMAT_VERSION_20) -> list[str]:

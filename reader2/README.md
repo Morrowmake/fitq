@@ -42,5 +42,5 @@ Exit codes: `0` pass, `1` `--check` failure or unknown `--dump` name, `2` format
 | `plain8` | `u [N, K]` u8 (`0..255`, `q = u - 128`) | §1.3 | §1.3 (fp64, rounded once) |
 | `int8row` | `u [R, d]` u8 (`0..255`, `q = u - 128`) | §1.3 | = rotated (no rotation) |
 | `packedrow` | `q [R, d]` u8 (`d % 32 == 0`; `d % 64 == 0` for `V=16`, zero tail pad bits) | §2 + §3 | = rotated (no rotation) |
-| `exact` | raw values in original `dtype` (`BF16`/`F8` as raw `u16`/`u8`) | converted to fp32 (RNE) | = rotated |
+| `exact` | raw values in original `dtype` (`BF16`/`F8` as raw `u16`/`u8`) | converted to fp32 (RNE); with `block_float`: `[N, K]` with the scale applied | = rotated |
 | `signs` | sign bits `[n]` u8 (`1` = −1, `0` = +1) | `±1.0` | = rotated |

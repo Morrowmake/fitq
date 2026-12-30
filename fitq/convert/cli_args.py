@@ -708,6 +708,17 @@ def effective_starts(a) -> int:
     return 1
 
 
+def record_exact_mtp(a, st) -> None:
+    """Without a drafting pass in the model settings the drafter is stored exact, whatever --mtp says: the recipe says so
+    too. A checkpoint without a drafter keeps its recipe."""
+    rules = [rx for role, rx, *_ in st.table if role == "mtp"] if st.drafting is None else []
+    if rules and a.mtp not in ("asshipped", "exact", "omit") and not a.mtp_experts:   # given: refused later, by its name
+        from fitq.convert.ckpt import Checkpoint
+        with Checkpoint(a.model) as ck:
+            if any(rx.search(k) for k in ck.map for rx in rules):
+                a.mtp, a.mtp_code = "exact", None
+
+
 def recipe_of(a, choice, st=None) -> dict:
     defaults = dict(model_defaults(st))
     defaults["rot_in_max"] = resolve_rot_in_max(defaults.get("rot_in_max"), fitq_fmt="2.0")

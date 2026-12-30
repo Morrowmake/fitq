@@ -20,6 +20,7 @@ from fitq.convert import dead_neurons, expert_fired
 from fitq.convert.cli_args import effective_starts, exact_stored, fp32_ieee, vision_records
 from fitq.convert.runtime.version import deploy_record, version as converter_version
 from fitq.convert.sources import pathfree
+from fitq.format import block_float
 from fitq.format.codes import CodeChoice
 from fitq.format.container import (
     MANIFEST_NAME,
@@ -42,6 +43,23 @@ PREFLIGHT_LOW_DISK_RATIO = 2.1
 SHM_STREAMS_HEADROOM_BYTES = 8 << 30       # 8 GiB free headroom on /dev/shm
 SHM_STREAMS_RAM_HEADROOM_BYTES = 16 << 30  # 16 GiB host RAM headroom above 2-parity streams
 SHM_STREAMS_PREFIX = "fitq-streams-"
+
+
+def _block_float_streams(ck, key, role) -> list:
+    """The shipped bytes of a block-scaled weight and of its scale; [] for a weight stored as values (BF16 / FP32)."""
+    src = ck.blockfp(key) if hasattr(ck, "blockfp") else None
+    if src is None:
+        return []
+    done = ck.__dict__.setdefault("_block_float", {})   # shipped() reads the tensor; both passes ask
+    if key not in done:
+        done[key] = block_float.shipped(src)
+    return block_float.records(src, role, done[key])
+
+
+def _as_shipped(ck, records):
+    """``records`` with every exact tensor of a block-scaled weight replaced by its shipped bytes and scale."""
+    for r in records:
+        yield from (isinstance(r, ExactTensor) and _block_float_streams(ck, r.name, r.role)) or (r,)
 
 
 def _exact_stream(ck, key, role, budget=64 << 20):
@@ -286,7 +304,9 @@ def estimate_planned_fitq_bytes(arch, st, choice, *, prot=None) -> int:
         for s in (info.get("shape") or ()):
             n *= int(s)
         _role, kind = st.classify(k)
-        if kind == "exact":
+        if kind == "exact" and info.get("blockfp") and block_float.describe(src := arch.ck.blockfp(k)):
+            total += sum(h["data_offsets"][1] - h["data_offsets"][0] for h in src.raw.values())
+        elif kind == "exact":
             dt = str(info.get("dtype", "BF16"))
             eb = 4 if dt in ("F32", "I32") else (8 if dt in ("F64", "I64") else (1 if dt in ("U8", "I8", "BOOL") else 2))
             total += n * eb
@@ -1175,6 +1195,7 @@ def assemble_and_write(
                 atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
                 if on_head_done is not None:
                     on_head_done()
+    ends["records"] = list(_as_shipped(arch.ck, ends["records"]))
     from fitq.convert.enc.pmvit import clear_workspaces
     clear_workspaces()
     if dev.startswith("cuda"):
@@ -1360,9 +1381,9 @@ def assemble_and_write(
                     names_done.add(k)
                     if role == "vision" and a.vision != "exact":
                         if k in vision_cache:
-                            yield from vision_cache.get(
+                            yield from _as_shipped(arch.ck, vision_cache.get(
                                 k, verify_bytes=(not w.verify_prepacked), consume=True,
-                            )
+                            ))
                         else:
                             raw_v = pre_vision.pop(k)
                             if raw_v is None:
@@ -1373,9 +1394,13 @@ def assemble_and_write(
                                 raw_v = vision_records(
                                     k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
                                 )
-                            yield from vision_cache.store(k, raw_v)
+                            yield from _as_shipped(arch.ck, vision_cache.store(k, raw_v))
                     else:
                         exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role
+                        if shipped := _block_float_streams(arch.ck, k, exact_role):
+                            names_done.update(r.name for r in shipped)
+                            yield from shipped
+                            continue
                         stream = _exact_stream(arch.ck, k, exact_role)
                         if stream is not None:
                             yield stream

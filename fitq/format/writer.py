@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from fitq.format.block_float import with_feature
 from fitq.format.header import (
     FILE_EXT,
     FORMAT_VERSION_20,
@@ -307,12 +308,12 @@ def encode_record(rec, names: Names = NAMES_01) -> tuple[str, dict, dict]:
             raise HxFormatError(
                 f"{name}: a tensor with zero elements cannot be stored (shape {list(rec.tensor.shape)})"
             )
-        return (
-            name,
-            dict(kind="exact", shape=list(rec.tensor.shape), dtype=dnames[rec.tensor.dtype],
-                 layer=names.layer_of(name), role=rec.role),
-            {"data": _as_bytes(rec.tensor)},
-        )
+        e = dict(kind="exact", shape=list(rec.tensor.shape), dtype=rec.dtype or dnames[rec.tensor.dtype],
+                 layer=names.layer_of(name), role=rec.role, **({"block_float": rec.block_float} if rec.block_float else {}))
+        data = _as_bytes(rec.tensor)
+        if data.nbytes != part_sizes(e)["data"]:
+            raise HxFormatError(f"{name}: {data.nbytes} bytes are not {e['dtype']} {e['shape']}")
+        return name, e, {"data": data}
     elif isinstance(rec, SignVector):
         name = rec.key
         n = rec.neg.numel()
@@ -738,6 +739,7 @@ class Writer:
     def close(self, meta: dict) -> dict:
         """Write the FITQ 2.0 safetensors folder; return output summary dict."""
         self._require(_WriterPhase.ADDING, "close")
+        meta = with_feature(meta, self.entries)
         _close_checks(self.entries, meta, str(self.path), self.names)
         container_version_for_snapshot(meta.get("snapshot"))
         sizes = {n: {p: nb for p, (_, nb) in loc.items()} for n, loc in self.spool.items()}
@@ -972,6 +974,7 @@ class ExactStream:
     shape: tuple
     source: object
     dtype: str | None = None
+    block_float: dict | None = None   # with a dtype only: fitq.format.block_float
 
     def scan(self, names, dst=None, planned=None):
         from fitq.format.exact_stream import resolve_exact_workers, scan_exact_stream
@@ -1107,6 +1110,7 @@ class DirectWriter:
     def begin(self, meta: dict, *, journal=None) -> dict:
         """Plan FITQ 2.0 safetensors shards, preallocate shard ``.partial`` files, and write header prefixes."""
         self._require(_DirectPhase.PLANNING, "begin")
+        meta = with_feature(meta, self.entries)
         _close_checks(self.entries, meta, str(self.path), self.names)
         container_version_for_snapshot(meta.get("snapshot"))
         folder, manifest_path, stem = _v2_target_paths(self.path)

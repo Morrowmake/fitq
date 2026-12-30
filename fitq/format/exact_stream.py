@@ -194,6 +194,14 @@ def _scan_disk_part_pipelined_put(
     return count, h.hexdigest()
 
 
+def stream_entry(rec, names) -> dict:
+    """The manifest entry of an ``ExactStream``, without its parts and shard."""
+    e = dict(kind="exact", shape=list(rec.shape), dtype=rec.dtype or "F32", layer=names.layer_of(rec.name), role=rec.role)
+    if rec.block_float is not None:
+        e["block_float"] = rec.block_float
+    return e
+
+
 def scan_exact_stream(
     rec,
     names,
@@ -210,13 +218,7 @@ def scan_exact_stream(
     from fitq.format.writer import _iter_disk_part_chunks
 
     writing = (dst is not None) or (dst_fd is not None)
-    entry = dict(
-        kind="exact",
-        shape=list(rec.shape),
-        dtype=rec.dtype or "F32",
-        layer=names.layer_of(rec.name),
-        role=rec.role,
-    )
+    entry = stream_entry(rec, names)
     limit = part_sizes(entry)["data"]
     if limit <= 0 or any(d <= 0 for d in rec.shape):
         raise HxFormatError(f"{rec.name}: invalid exact shape {rec.shape}")
