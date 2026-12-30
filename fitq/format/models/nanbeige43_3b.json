@@ -188,7 +188,7 @@
     "think_max_len": 131072
   },
   "memory": {
-    "kv_bytes_per_token": "num_hidden_layers * get('num_loops', 1) * 2 * num_key_value_heads * head_dim * 2",
+    "kv_bytes_per_token": "num_hidden_layers * get('num_loops', 1) * 2 * (get('num_key_value_heads', 0) if get('num_key_value_heads', 0) > 0 else num_attention_heads) * (get('head_dim', 0) if get('head_dim', 0) > 0 else (hidden_size // num_attention_heads)) * 2",
     "kv_bytes_per_token_check": {
       "bytes": 180224,
       "source": "Nanbeige4.3-3B (22 physical layers x 2 loops = 44 KV caches x 2 x 8 KV heads x 128 head_dim x 2 B = 180,224 B/tok BF16 KV)."

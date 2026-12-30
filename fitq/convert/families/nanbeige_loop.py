@@ -23,23 +23,20 @@ from fitq.convert.families.registry import register_family
 
 def _get_num_loops(tc) -> int:
     raw = getattr(tc, "num_loops", None)
-    if isinstance(raw, bool):
+    if raw is not None and (type(raw) is not int or raw < 1):
         raise ValueError(f"nanbeige_loop: num_loops must be an integer >= 1, got {raw!r}")
-    n = None if raw is None else int(raw)
-    if n is not None and n < 1:
-        raise ValueError(f"nanbeige_loop: num_loops must be >= 1, got {n}")
     loop_weights = getattr(tc, "loop_loss_weights", None)
     if loop_weights:
         if not isinstance(loop_weights, (list, tuple)):
             raise ValueError(f"nanbeige_loop: loop_loss_weights must be a list/tuple, got {loop_weights!r}")
         expected = len(loop_weights) + 1
-        if n is None or n != expected:
+        if raw is None or raw != expected:
             raise ValueError(
                 f"nanbeige_loop: loop_loss_weights has {len(loop_weights)} entries (implying {expected} loops), "
                 f"but num_loops={raw!r}; set num_loops={expected} so adapter, planner, and KV accounting agree"
             )
         return expected
-    return 1 if n is None else n
+    return 1 if raw is None else raw
 
 
 def _parse_rope_scaling(rope_scaling: dict | None) -> tuple[str, float]:
@@ -124,9 +121,14 @@ class NanbeigeRotaryEmbedding(nn.Module):
                 )
         inv_freq_expanded = inv_freq[None, :, None].expand(pos.shape[0], -1, 1)
         pos_expanded = pos[:, None, :]
-        freqs = (inv_freq_expanded @ pos_expanded).transpose(1, 2)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
+        device_type = position_ids.device.type
+        device_type = device_type if isinstance(device_type, str) and device_type != "mps" else "cpu"
+        with torch.autocast(device_type=device_type, enabled=False):
+            freqs = (inv_freq_expanded.float() @ pos_expanded.float()).transpose(1, 2)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos()
+            sin = emb.sin()
+        return cos.to(dtype=dtype), sin.to(dtype=dtype)
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -222,7 +224,8 @@ class NanbeigeDecoderLayer(nn.Module):
 
     def __init__(self, tc, layer_idx: int):
         super().__init__()
-        eps = float(getattr(tc, "rms_norm_eps", 1e-6))
+        raw_eps = getattr(tc, "rms_norm_eps", None)
+        eps = 1e-6 if raw_eps is None else float(raw_eps)
         self.self_attn = NanbeigeSdpaAttention(tc, layer_idx)
         self.mlp = NanbeigeMLP(tc)
         self.input_layernorm = NanbeigeRMSNorm(int(tc.hidden_size), eps=eps)
@@ -274,16 +277,22 @@ class NanbeigeLoopArch(FamilyAdapter):
         head_dim = getattr(self.tc, "head_dim", None)
         if head_dim is None:
             head_dim = int(self.tc.hidden_size) // int(self.tc.num_attention_heads)
+        raw_max_pos = getattr(self.tc, "max_position_embeddings", None)
+        raw_theta = getattr(self.tc, "rope_theta", None)
         self.rotary = NanbeigeRotaryEmbedding(
             dim=int(head_dim),
-            max_position_embeddings=int(getattr(self.tc, "max_position_embeddings", 2048)),
-            base=float(getattr(self.tc, "rope_theta", 10000.0)),
+            max_position_embeddings=2048 if raw_max_pos is None else int(raw_max_pos),
+            base=10000.0 if raw_theta is None else float(raw_theta),
             rope_scaling=getattr(self.tc, "rope_scaling", None),
         ).to(self.dev)
 
     @property
     def schedule(self) -> list[tuple[int, int]]:
         return self._schedule
+
+    @property
+    def has_history(self) -> bool:
+        return self.is_looped
 
     def identity(self) -> dict:
         d = super().identity()

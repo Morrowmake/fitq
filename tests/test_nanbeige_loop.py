@@ -27,14 +27,14 @@ from fitq.convert.capture import HessianHooks, merge_results
 from fitq.convert.families import load_arch
 from fitq.convert.families.nanbeige_loop import NanbeigeLoopArch, NanbeigeRotaryEmbedding
 from fitq.convert.roles import UnknownRole
-from fitq.convert.runner import arch_schedule_info
+from fitq.convert.runner import arch_schedule_info, has_history_arch
 from fitq.convert.sources import ids_sha256
 
 LAYERS = 3
 NUM_LOOPS = 2
 HIDDEN = 64
 INTER = 128
-HEADS = 4
+HEADS = 6
 KV_HEADS = 2
 HEAD_DIM = 16
 VOCAB = 128
@@ -329,6 +329,16 @@ def test_profile_classification_kv_and_carry_spec():
     assert spec.carry_mult == 1
     assert st.kv_bytes_per_token(real_cfg) == st.memory["kv_bytes_per_token_check"]["bytes"] == 180224
 
+    # Fallback KV formula when optional head_dim / num_key_value_heads are omitted
+    minimal_cfg = {
+        "model_type": "nanbeige",
+        "num_hidden_layers": 4,
+        "num_loops": 2,
+        "hidden_size": 256,
+        "num_attention_heads": 8,
+    }
+    assert st.kv_bytes_per_token(minimal_cfg) == 4 * 2 * 2 * 8 * 32 * 2
+
 
 def test_rope_scaling_variants_and_loud_refusals(tmp_path: Path):
     pos = torch.arange(LENGTH).unsqueeze(0)
@@ -370,6 +380,13 @@ def test_rope_scaling_variants_and_loud_refusals(tmp_path: Path):
     got = arch.final(_run_trunk(arch, ids))
     want = model.ref.double().forward_hidden(ids)
     torch.testing.assert_close(got, want, rtol=1e-11, atol=1e-11)
+
+    # Autocast safety: FP32 trig math must be preserved under bfloat16 autocast (matching upstream)
+    c_ref_bf16, s_ref_bf16 = base_rot(pos, torch.bfloat16)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        c_ac_bf16, s_ac_bf16 = base_rot(pos, torch.bfloat16)
+    torch.testing.assert_close(c_ac_bf16, c_ref_bf16, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(s_ac_bf16, s_ref_bf16, rtol=0.0, atol=0.0)
 
     # Unsupported / malformed rope_scaling MUST raise ValueError loudly
     for bad_rs in (
@@ -431,9 +448,68 @@ def test_loop_loss_weights_and_num_loops_consistency(tmp_path: Path):
         with pytest.raises(settings.SettingsError):
             is_looped_architecture(None, st=st, model_dir=bad_dir)
         with pytest.raises(settings.SettingsError):
+            is_looped_architecture(None, st=None, model_dir=bad_dir)
+        with pytest.raises(settings.SettingsError):
             cli_args.kind_defaults(SimpleNamespace(model=str(bad_dir)), st, [])
         with pytest.raises(ValueError):
             load_arch(bad_dir, device="cpu", dtype=torch.float32)
+
+    # Missing num_hidden_layers must still reject mismatched loop_loss_weights
+    no_layers_dir = tmp_path / "no_layers_bad"
+    no_layers_dir.mkdir()
+    (no_layers_dir / "config.json").write_text(
+        json.dumps({"model_type": "nanbeige", "num_loops": 1, "loop_loss_weights": [0.5]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(settings.SettingsError):
+        is_looped_architecture(None, st=st, model_dir=no_layers_dir)
+
+    # Invalid / non-integer num_loops (0, <0, bool, float, str) MUST fail loudly everywhere (even with empty loop_loss_weights)
+    for idx, bad_nl in enumerate((0, -2, False, True, 2.5, "2")):
+        inv_dir = tmp_path / f"bad_nl_{idx}"
+        _make_model(inv_dir, num_loops=2, dtype=torch.float32)
+        inv_cfg = json.loads((inv_dir / "config.json").read_text(encoding="utf-8"))
+        inv_cfg["num_loops"] = bad_nl
+        inv_cfg["loop_loss_weights"] = []
+        (inv_dir / "config.json").write_text(json.dumps(inv_cfg), encoding="utf-8")
+
+        with pytest.raises(settings.SettingsError):
+            settings.compute_carry_spec(inv_cfg, st, LAYERS)
+        with pytest.raises(settings.SettingsError):
+            st.kv_bytes_per_token(inv_cfg)
+        with pytest.raises(settings.SettingsError):
+            is_looped_architecture(None, st=st, model_dir=inv_dir)
+        with pytest.raises(settings.SettingsError):
+            is_looped_architecture(None, st=None, model_dir=inv_dir)
+        with pytest.raises(ValueError):
+            load_arch(inv_dir, device="cpu", dtype=torch.float32)
+
+    # Blast-radius guard: VLM settings with text_config key on minimal config missing text_config must not KeyError
+    vlm_st = settings.load(settings.DIR / "qwen3_5.json")
+    vlm_dir = tmp_path / "vlm_missing_tc"
+    vlm_dir.mkdir()
+    (vlm_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}), encoding="utf-8")
+    assert is_looped_architecture(None, st=vlm_st, model_dir=vlm_dir) is False
+
+
+def test_single_loop_has_no_history_and_supports_segmented_hout(tmp_path: Path):
+    """When num_loops=1, adapter must agree with compute_carry_spec (is_looped=False, has_history=False)."""
+    model = _make_model(tmp_path / "single_loop", num_loops=1, skip_loop_final_norm=False, dtype=torch.float32)
+    st = settings.for_config(model.cfg)
+    carry = settings.compute_carry_spec(model.cfg, st, LAYERS)
+    assert carry.loop_passes == {} and carry.has_history is False and carry.n_apps == LAYERS
+    assert is_looped_architecture(None, st=st, model_dir=model.path) is False
+
+    arch = load_arch(model.path, device="cpu", dtype=torch.float32)
+    assert arch.is_looped is False
+    assert arch.has_history is False
+    assert has_history_arch(arch) is False
+
+    ids = torch.randint(0, VOCAB, (ROWS, LENGTH), generator=torch.Generator().manual_seed(41))
+    hout_dir = tmp_path / "hout_seg2"
+    hout.build(arch, ids, hout_dir, text=_calib_dir(tmp_path / "calib_seg2", ids), segment=2, experts="off")
+    for l in range(LAYERS):
+        assert (hout_dir / f"layer{l:03d}.pt").is_file()
 
 
 @pytest.mark.parametrize("skip_loop_final_norm", [False, True])
@@ -588,7 +664,13 @@ def test_end_to_end_inspect_convert_verify_and_eval(tmp_path: Path):
     from fitq import verify as fq_verify
     from fitq.eval import evaluate_checkpoint
 
-    model = _make_model(tmp_path / "model", num_loops=2, skip_loop_final_norm=False, dtype=torch.bfloat16)
+    model = _make_model(
+        tmp_path / "model",
+        num_loops=2,
+        skip_loop_final_norm=False,
+        attention_bias=True,
+        dtype=torch.bfloat16,
+    )
     ids = torch.randint(0, VOCAB, (ROWS, LENGTH), generator=torch.Generator().manual_seed(23))
     calib = tmp_path / "calib"
     _calib_dir(calib, ids)
@@ -617,7 +699,8 @@ def test_end_to_end_inspect_convert_verify_and_eval(tmp_path: Path):
     plan = json.loads(dry.stdout[dry.stdout.index("{") :])
     assert plan["looped"] is True
 
-    # Real end-to-end conversion on CPU -> verify -> eval
+    # Real end-to-end conversion on CPU with attention_bias=True -> verify -> eval (a8)
+    # (FITQ 2.0 Viterbi trellis codes require CUDA/ROCm/MPS; CPU uses rotated plain8 + block-128 a8 eval.)
     out_dir = tmp_path / "fitq_out"
     cmd = [
         sys.executable, "-c",
@@ -655,10 +738,17 @@ def test_end_to_end_inspect_convert_verify_and_eval(tmp_path: Path):
     rep = fq_verify.verify_target(out_dir)
     assert rep["ok"] is True
 
+    manifest = json.loads((out_dir / "fitq_manifest.json").read_text(encoding="utf-8"))
+    by_name = manifest["tensors"]
+    assert by_name["model.layers.0.self_attn.q_proj.weight"]["kind"] == "plain8"
+    for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        b_ent = by_name[f"model.layers.0.self_attn.{proj}.bias"]
+        assert b_ent["kind"] == "exact" and b_ent["role"] == "exact_misc"
+
     ev = evaluate_checkpoint(
         model.path, out_dir, [str(calib)],
         rows=ROWS, seq_len=LENGTH, device="cpu",
-        activation="a16", batch_size=1, quiet=True, ref_cache=None,
+        activation="a8", batch_size=1, quiet=True, ref_cache=None,
     )
     assert ev["layers_evaluated"] == LAYERS * 2
-    assert ev["metrics"]["kl_mean"] < 0.05
+    assert math.isfinite(ev["metrics"]["kl_mean"]) and ev["metrics"]["kl_mean"] < 0.05
