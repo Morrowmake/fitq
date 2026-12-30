@@ -35,6 +35,7 @@ from fitq.convert.runner import (
     candidate_param_keys,
 )
 from fitq.eval_text import EvalError
+from fitq.format import block_float
 from fitq.format.container import HxFile
 from fitq.format.hadamard import RHT, hadamard_matrix, is_tp_col_sharded, unrotate_weight
 from fitq.format.header import (
@@ -567,8 +568,9 @@ def _apply_hx_layer(
     tx_rules = getattr(getattr(st_obj, "caps", None), "checkpoint_transposes", ()) or ()
     tx_names = {str(m) for m, _ in tx_rules}
     layer_re = re.compile(rf"(?:^|\.)layers\.{int(layer_idx)}\.(.+)$") if layer_pfx is None else None
+    scales = block_float.scales(getattr(hx, "tensors", None) or {}, skipped_set)   # hx.weight() has them applied
     for tname in sorted(getattr(hx, "tensors", ()) or ()):
-        if tname in applied_tnames or tname in skipped_set:
+        if tname in applied_tnames or tname in skipped_set or tname in scales:
             continue
         ent_ex = hx.tensors[tname]
         if ent_ex.get("kind") != "exact":
@@ -1199,7 +1201,7 @@ class HxTableRowCache:
 
     def _decode_unique(self, tname: str, uniq_ids: np.ndarray) -> torch.Tensor:
         ent = self.hx.entry(tname)
-        num_rows, dim = int(ent["shape"][0]), int(ent["shape"][1])
+        num_rows, dim = block_float.shape_of(ent)
         n = int(uniq_ids.size)
         if n == 0:
             return torch.empty((0, dim), dtype=self.dtype)
@@ -1239,7 +1241,7 @@ class HxTableRowCache:
         if flat.size == 0:
             return 0
         ent = self.hx.entry(tname)
-        dim = int(ent["shape"][1])
+        dim = block_float.shape_of(ent)[1]
         row_b = max(1, dim * self._elem_bytes)
         cap_b = self.max_bytes if max_shard_bytes is None else min(self.max_bytes, max(0, int(max_shard_bytes)))
         if self._per_shard_cap_bytes is not None:
@@ -1270,7 +1272,7 @@ class HxTableRowCache:
         """Fetch decoded rows ``[len(local_ids), d]`` in ``self.dtype``, decoding only cache misses."""
         flat = np.asarray(local_ids, dtype=np.int64).reshape(-1)
         ent = self.hx.entry(tname)
-        dim = int(ent["shape"][1])
+        dim = block_float.shape_of(ent)[1]
         if flat.size == 0:
             return torch.empty((0, dim), dtype=self.dtype)
         uniq, inv = np.unique(flat, return_inverse=True)
@@ -1390,9 +1392,10 @@ def _layer_quant_table_names(arch, hx: HxFile, layer_idx: int) -> list[str]:
         else (st_obj.layer_prefix(layer_idx) if (st_obj is not None and hasattr(st_obj, "layer_prefix")) else None)
     )
     skipped = getattr(hx, "skipped", ())
+    scales = block_float.scales(getattr(hx, "tensors", None) or {}, skipped)   # part of their table
     out: list[str] = []
     for tname in sorted(getattr(hx, "tensors", ()) or ()):
-        if tname in skipped:
+        if tname in skipped or tname in scales:
             continue
         ent = hx.tensors[tname]
         if ent.get("role") != "table" or ent.get("kind") not in (*TABLE_KINDS, "exact"):

@@ -543,3 +543,44 @@ def test_exact_vision_weights_are_converted_as_shipped(tmp_path, monkeypatch, mo
     assert size == inspect_model(model, str(profile))["vision_bytes_by_mode"][mode]
     assert verify_target(out)["ok"]
     r2.FitqFile(str(out))
+
+
+# --------------------------------------------------------------------------------------------------------- evaluation
+def _table(tmp_path, fmt, rows=10, k=64) -> tuple[Path, str]:
+    """A folder with one block-scaled table [rows, k] in layer 0, and the table's name."""
+    name, scale = "model.layers.0.engram.embed.weight", "model.layers.0.engram.embed.scale"
+    raw = torch.from_numpy(_bytes(rows * (k // 2 if fmt == "fp4" else k), 7)).reshape(rows, -1)
+    w = Writer(tmp_path / "out", tmp_path / "spool", names=NAMES)
+    w.add(ExactTensor(name, raw, "table", "U8" if fmt == "fp4" else "F8_E4M3", {"format": fmt, "block": [1, 32], "scale": scale}))
+    w.add(ExactTensor(scale, _scale("F8_E8M0", [rows, 2], 1), "table", "F8_E8M0"))
+    w.close({"snapshot": "2.0", "names": NAMES.as_dict(), "partial": None})
+    return tmp_path / "out", name
+
+
+@pytest.mark.parametrize("fmt", ["fp4", "fp8"])
+def test_eval_does_not_take_a_table_scale_for_a_table(tmp_path, fmt):
+    from fitq.eval_weights import _apply_hx_layer, _layer_quant_table_names
+
+    out, name = _table(tmp_path, fmt)
+    arch = SimpleNamespace(layer_prefix=lambda i: f"model.layers.{i}.")
+    with fitq_read(out) as f:
+        skipped: list[str] = []
+        _apply_hx_layer(arch, torch.nn.Module(), 0, f, {}, skipped_tables=skipped)
+        assert skipped == [name] == _layer_quant_table_names(arch, f, 0)
+
+
+@pytest.mark.parametrize("fmt", ["fp4", "fp8"])
+def test_row_cache_of_a_block_scaled_table_uses_its_logical_width(tmp_path, fmt):
+    from fitq.eval_weights import HxTableRowCache
+
+    out, name = _table(tmp_path, fmt)
+    with fitq_read(out) as f:
+        want = f.weight(name)
+        rows, k = want.shape
+        cache = HxTableRowCache(f, dtype=torch.float32, decode_chunk_rows=2, max_bytes=6 * k * 4)
+        for ids in ([1, 3], [7, 1, 9, 0, 3, 3], [2, 4, 5, 6, 8, 1]):   # chunks, then hits and misses together
+            assert torch.equal(cache.fetch(name, np.array(ids)), want[ids])
+        assert cache.cache_hits and cache.cache_misses and cache.peak_bytes <= 6 * k * 4
+        cache.clear()
+        assert cache.preload(name, np.arange(rows)) == 6            # as many decoded rows as fit
+        assert tuple(cache.fetch(name, np.array([], dtype=np.int64)).shape) == tuple(f.table_rows(name, []).shape) == (0, k)

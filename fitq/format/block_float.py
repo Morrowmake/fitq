@@ -32,9 +32,9 @@ def _grid(e: dict) -> tuple[int, int]:
     return -(-n // br), -(-k // bc)
 
 
-def scales(tensors: dict) -> dict[str, str]:
-    """{scale record: its weight} of a manifest's block-scaled exact records."""
-    return {e[KEY]["scale"]: n for n, e in tensors.items() if isinstance(e, dict) and KEY in e}
+def scales(tensors: dict, skipped=()) -> dict[str, str]:
+    """{scale record: its weight} of a manifest's block-scaled exact records, without the ``skipped`` ones."""
+    return {e[KEY]["scale"]: n for n, e in tensors.items() if isinstance(e, dict) and KEY in e and n not in skipped}
 
 
 def with_feature(meta: dict, entries: dict) -> dict:
@@ -87,7 +87,7 @@ def _scale_values(dtype: str, raw: np.ndarray) -> np.ndarray:
 def values(name: str, e: dict, s: dict, data: np.ndarray, scale: np.ndarray) -> np.ndarray:
     """fp32 [n, K] of n rows: ``data`` their stored bytes [n, S], ``scale`` the bytes of each row's scale row [n, *]."""
     if e[KEY]["format"] == "fp4":
-        v = np.stack((E2M1[data & 15], E2M1[data >> 4]), axis=-1).reshape(len(data), -1)
+        v = np.stack((E2M1[data & 15], E2M1[data >> 4]), axis=-1).reshape(len(data), 2 * data.shape[1])
     else:
         v = ELEM[ELEM_DTYPE[e["dtype"]]][data]
     f = np.repeat(_scale_values(s["dtype"], np.ascontiguousarray(scale)), e[KEY]["block"][1], axis=1)[:, :v.shape[1]]
