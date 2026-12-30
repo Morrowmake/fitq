@@ -106,7 +106,7 @@ def test_plain8_uncertain_reduction_replays_full_reference(monkeypatch):
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_nvidia_sm80)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_nvidia_cuda)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_plain8_autocast_refit_uses_reference(monkeypatch, device, dtype):
     from fitq.convert.dense_row_shard import mm_row_invariant

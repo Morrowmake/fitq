@@ -497,9 +497,11 @@ def gather_seq_sum(
     D = int(y.shape[-1])
     if T == 0 or K == 0:
         return torch.zeros((T, D), dtype=out_dtype, device=y.device)
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
     if (
         _TRITON_OK
         and y.is_cuda
+        and triton_cuda_arch_ok(y.device)
         and pos.is_cuda
         and y.device == pos.device
         and y.dtype in (torch.bfloat16, torch.float16, torch.float32)

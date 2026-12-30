@@ -86,7 +86,8 @@ def _segmented_sum_f64(
     if w_all.numel() == 0 or E == 0:
         return torch.zeros(E, dtype=torch.float64, device=w_all.device)
     if w_all.is_cuda:
-        if _TRITON_OK:
+        from fitq.convert.runtime.compat import triton_cuda_arch_ok
+        if _TRITON_OK and triton_cuda_arch_ok(w_all.device):
             w_c = w_all.contiguous()
             ends = torch.cumsum(counts_t, dim=0)
             starts = (ends - counts_t).contiguous()

@@ -132,7 +132,8 @@ if HAS_TRITON:
 
 def u8_to_bf16_dequant(q_u8: torch.Tensor, centre: float, unit: float) -> torch.Tensor:
     """Fast single-pass ``((q_u8.float() - centre) * unit).bfloat16()``."""
-    if HAS_TRITON and q_u8.is_cuda and q_u8.is_contiguous():
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
+    if HAS_TRITON and q_u8.is_cuda and triton_cuda_arch_ok(q_u8.device) and q_u8.is_contiguous():
         out = torch.empty(q_u8.shape, dtype=torch.bfloat16, device=q_u8.device)
         n = int(q_u8.numel())
         if n > 0:
@@ -148,7 +149,8 @@ def u8_to_bf16_dequant_batched(
     q_u8: torch.Tensor, centre: torch.Tensor, unit: torch.Tensor
 ) -> torch.Tensor:
     """Single-launch 3D batched ``[E, N, K] uint8 -> bf16`` with per-expert ``centre/unit``."""
-    if HAS_TRITON and q_u8.is_cuda and q_u8.is_contiguous():
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
+    if HAS_TRITON and q_u8.is_cuda and triton_cuda_arch_ok(q_u8.device) and q_u8.is_contiguous():
         E = int(q_u8.shape[0])
         n_per_e = int(q_u8.numel() // max(1, E))
         out = torch.empty(q_u8.shape, dtype=torch.bfloat16, device=q_u8.device)
@@ -175,9 +177,11 @@ def a8_block_quantize_rescale(
     k_dim = int(x_rot.shape[-1])
     b_eff = _resolve_a8_block_size(k_dim, block_size)
     blk_k = k_dim if b_eff is None else int(b_eff)
+    from fitq.convert.runtime.compat import triton_cuda_arch_ok
     if (
         HAS_TRITON
         and x_rot.is_cuda
+        and triton_cuda_arch_ok(x_rot.device)
         and blk_k > 0
         and (blk_k & (blk_k - 1)) == 0
         and blk_k <= 2048

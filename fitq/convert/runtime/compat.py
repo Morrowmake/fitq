@@ -44,6 +44,8 @@ _OPTIN_SMEM_BY_CC: dict[tuple[int, int], int] = {
 _MM_OUT_DTYPE_OK: bool | None = None
 _BMM_OUT_DTYPE_OK: bool | None = None
 _UNIFIED_MEM_CACHE: dict[int, bool] = {}
+_CUDA_CC_CACHE: dict[int, tuple[int, int]] = {}
+_CUDA_CC_QUERY_FN: Any = None
 
 UNIFIED_CUDA_MEM_FRACTION_DEFAULTS: dict[str, float] = {
     "fisher_sens": 0.55,
@@ -356,6 +358,36 @@ def restore_fp32_state(saved: dict[str, object]) -> None:
         torch.backends.cudnn.allow_tf32 = bool(saved["cudnn"])
 
 
+def _cuda_device_capability(dev=None) -> tuple[int, int]:
+    """Cached ``torch.cuda.get_device_capability`` per device index (auto-invalidates if monkeypatched)."""
+    global _CUDA_CC_QUERY_FN
+    fn = torch.cuda.get_device_capability
+    if fn is not _CUDA_CC_QUERY_FN:
+        _CUDA_CC_CACHE.clear()
+        _CUDA_CC_QUERY_FN = fn
+    if dev is None:
+        try:
+            idx = int(torch.cuda.current_device())
+        except Exception:
+            return tuple(fn(None))
+    elif isinstance(dev, int):
+        idx = dev
+    else:
+        d = torch.device(dev)
+        if d.index is not None:
+            idx = int(d.index)
+        else:
+            try:
+                idx = int(torch.cuda.current_device())
+            except Exception:
+                return tuple(fn(dev))
+    cc = _CUDA_CC_CACHE.get(idx)
+    if cc is None:
+        cc = tuple(fn(idx))
+        _CUDA_CC_CACHE[idx] = cc
+    return cc
+
+
 def triton_cuda_arch_ok(dev=None) -> bool:
     """True when Triton kernels may be auto-dispatched on ``dev`` (AMD HIP or NVIDIA sm_80+).
 
@@ -364,7 +396,7 @@ def triton_cuda_arch_ok(dev=None) -> bool:
     if getattr(torch.version, "hip", None):
         return True
     try:
-        return torch.cuda.get_device_capability(dev)[0] >= 8
+        return _cuda_device_capability(dev)[0] >= 8
     except Exception:
         return False
 
@@ -381,7 +413,7 @@ def mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.mm(a, b)
     if (
         a.is_cuda and b.is_cuda and a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16)
-        and (getattr(torch.version, "hip", None) or torch.cuda.get_device_capability(a.device)[0] >= 8)
+        and (getattr(torch.version, "hip", None) or _cuda_device_capability(a.device)[0] >= 8)
     ):
         if _MM_OUT_DTYPE_OK is not False:
             try:
@@ -407,7 +439,7 @@ def bmm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.bmm(a, b)
     if (
         a.is_cuda and b.is_cuda and a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16)
-        and (getattr(torch.version, "hip", None) or torch.cuda.get_device_capability(a.device)[0] >= 8)
+        and (getattr(torch.version, "hip", None) or _cuda_device_capability(a.device)[0] >= 8)
     ):
         if _BMM_OUT_DTYPE_OK is not False:
             try:
