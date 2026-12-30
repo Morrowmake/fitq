@@ -237,8 +237,8 @@ def test_r2_c1_c2_driver_ends_too_scoping_and_finish_layer_down_proj():
     text = src.read_text(encoding="utf-8")
     tree = ast.parse(text)
 
-    # C1: ends_too must be assigned in main() before its first Load
-    main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    # C1: ends_too must be assigned in _main() before its first Load
+    main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_main")
     first_store, first_load = None, None
     for node in ast.walk(main_fn):
         if isinstance(node, ast.Name) and node.id == "ends_too":
