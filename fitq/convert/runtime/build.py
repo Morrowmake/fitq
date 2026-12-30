@@ -321,7 +321,7 @@ def flags(name: str, arch: tuple, pmap: list) -> tuple:
     """(host C++ flags, nvcc/hipcc flags) of kernel `name` for `arch` with the prefix map `pmap`."""
     host = [f"-ffile-prefix-map={old}={new}" for old, new in pmap]
     if is_hip():
-        return host, [*NVCC, f"--offload-arch={rocm_arch()}", *host, *kernel_entry(name)[1]]
+        return host, [*NVCC, f"--offload-arch={rocm_arch()}", "-DOCML_BASIC_ROUNDED_OPERATIONS", *host, *kernel_entry(name)[1]]
     sm12x = ["-DFITQ2_SM12X"] if name in SM12X_KERNELS and tuple(arch) in ((12, 0), (12, 1)) else []
     return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *sm12x, *(x for h in host for x in ("-Xcompiler", h)),
                   *kernel_entry(name)[1]]

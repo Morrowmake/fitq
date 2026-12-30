@@ -5,6 +5,7 @@
 Compares a candidate FITQ evaluation report against a baseline report evaluated on the
 exact same document set, refusing loudly on any missing ``per_row`` records, document-count
 mismatch, row/domain/token mismatch, or ``trimmed_ids_sha256`` mismatch.
+When both reports include a score mask fingerprint, the scored positions must also match.
 
 Reported statistics:
   - Pooled (token-weighted) and equal-row macro forward KL delta (%) and ratio (cand / base)
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -80,6 +82,16 @@ def _extract_sha(report: dict[str, Any]) -> str | None:
         if isinstance(sha, str) and sha.strip():
             return sha.strip()
     return None
+
+
+def _extract_mask_sha(report: dict[str, Any], label: str) -> str | None:
+    txt = report.get("text")
+    if not isinstance(txt, dict) or "score_mask_sha256" not in txt:
+        return None  # Older reports did not record scored positions.
+    sha = txt["score_mask_sha256"]
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+        raise EvalCompareError(f"{label} has invalid score_mask_sha256: expected 64 hex digits")
+    return sha.lower()
 
 
 def _extract_score_mode(report: dict[str, Any]) -> str | None:
@@ -161,6 +173,11 @@ def _validate_and_align(
         raise EvalCompareError(
             f"kl_mask_mode mismatch: base={b_km!r} != cand={c_km!r}"
         )
+
+    b_mask = _extract_mask_sha(base, "Baseline")
+    c_mask = _extract_mask_sha(cand, "Candidate")
+    if b_mask is not None and c_mask is not None and b_mask != c_mask:
+        raise EvalCompareError("score_mask_sha256 mismatch: reports scored different token positions")
 
     if len(b_rows) != len(c_rows):
         raise EvalCompareError(
