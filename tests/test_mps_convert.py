@@ -63,8 +63,10 @@ def _stage_device(stage: str, device: str, monkeypatch) -> str:
 
 
 @pytest.mark.parametrize("stage", ["fisher_sens", "looped_hybrid_sens", "hout", "hout_run"])
-def test_stages_run_mps_maths_on_cpu_and_say_so(stage, monkeypatch, capsys):
-    assert _stage_device(stage, "mps", monkeypatch) == "cpu"
+@pytest.mark.parametrize("device", ["mps", "MPS:0"])
+def test_stages_run_mps_maths_on_cpu_and_say_so(stage, device, monkeypatch, capsys):
+    monkeypatch.setattr(pmvit, "_use_metal_backend", lambda dev=None: True)
+    assert _stage_device(stage, device, monkeypatch) == "cpu"
     assert "float64" in capsys.readouterr().err
     assert not pmvit._cpu_tiles_on_metal
 
@@ -76,12 +78,38 @@ def test_other_devices_are_unchanged_and_silent(device, capsys):
     assert capsys.readouterr().err == ""
 
 
-def test_only_device_mps_opts_the_driver_in(capsys):
-    _start_driver("mps")
-    assert pmvit._cpu_tiles_on_metal
+def test_only_device_mps_opts_the_driver_in(monkeypatch, capsys):
+    from fitq.convert import driver
+    from fitq.convert.runner import driver_device as _real_driver_device
+
+    monkeypatch.setattr(pmvit, "_use_metal_backend", lambda dev=None: True)
+    seen_opt_in: list[bool] = []
+
+    def _spy_driver_device(dev: str) -> str:
+        out = _real_driver_device(dev)
+        seen_opt_in.append(bool(pmvit._cpu_tiles_on_metal))
+        return out
+
+    monkeypatch.setattr(driver, "driver_device", _spy_driver_device)
+    _start_driver("MPS")
+    assert seen_opt_in == [True]
+    assert not pmvit._cpu_tiles_on_metal   # driver.main() always resets global opt-in on exit
     assert "float64" in capsys.readouterr().err
-    _start_driver("cpu")   # a later run in the same process must not inherit the opt-in
+    _start_driver("cpu")
+    assert seen_opt_in == [True, False]
     assert not pmvit._cpu_tiles_on_metal
+
+
+def test_mps_device_fails_fast_without_metal_backend(monkeypatch):
+    from fitq.convert.runner import driver_device, maths_device
+
+    monkeypatch.setattr(pmvit, "_use_metal_backend", lambda dev=None: False)
+    for bad in ("mps", "MPS", "MPS:0"):
+        with pytest.raises(RuntimeError, match="Metal"):
+            maths_device(bad)
+        with pytest.raises(RuntimeError, match="Metal"):
+            driver_device(bad)
+        assert not pmvit._cpu_tiles_on_metal
 
 
 @pytest.mark.parametrize("opted_in, metal", [(False, True), (False, False), (True, False)])

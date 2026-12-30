@@ -388,8 +388,13 @@ def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
 def maths_device(device: str) -> str:
     """``--device`` of a conversion stage: ``mps`` keeps the maths on the CPU, because MPS has no float64.
     Only the trellis encoder runs on the Metal GPU (``fitq.convert.enc.pmvit``)."""
-    if device.split(":")[0] != "mps":
+    if device.split(":")[0].lower() != "mps":
         return device
+    from fitq.convert.enc.pmvit import _use_metal_backend
+    if not _use_metal_backend():
+        raise RuntimeError(
+            "--device mps requires an Apple Silicon host with the Metal encoder backend available (not CUDA)"
+        )
     print("[fitq] --device mps: MPS has no float64, so the maths runs on the CPU and only the trellis encoder "
           "on the Metal GPU", file=sys.stderr, flush=True)
     return "cpu"
@@ -398,8 +403,9 @@ def maths_device(device: str) -> str:
 def driver_device(device: str) -> str:
     """:func:`maths_device` for the convert driver, the stage that encodes: only ``mps`` opts in to CPU tiles on Metal."""
     from fitq.convert.enc.pmvit import encode_cpu_tiles_on_metal
+    is_mps = device.split(":")[0].lower() == "mps"
     out = maths_device(device)
-    encode_cpu_tiles_on_metal(out != device)
+    encode_cpu_tiles_on_metal(is_mps)
     return out
 
 

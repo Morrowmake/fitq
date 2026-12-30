@@ -199,6 +199,14 @@ def _resolve_default_tap_chunk(a, st, argv, *, total_vram_bytes: int | None = No
 
 def main(argv=None):
     """CLI entry for the low-level FITQ converter driver."""
+    from fitq.convert.enc.pmvit import encode_cpu_tiles_on_metal
+    try:
+        return _main(argv)
+    finally:
+        encode_cpu_tiles_on_metal(False)
+
+
+def _main(argv=None):
     a = parser().parse_args(argv)
     a.device = driver_device(a.device)
     if getattr(a, "low_disk", False) and a.keep_work:
@@ -2007,20 +2015,9 @@ def main(argv=None):
     # Reclaim streams (+ capture + remaining internal hout) BEFORE encode_tables writes TABLE.parts/.
     if not a.keep_work and not partial and not a.record_to and not a.round_from:
         _reclaim_pre_assembly_scratch(
-            work=work,
-            tdir=tdir,
-            capd=capd,
-            folder=folder,
-            model_dir=Path(a.model),
-            streams=streams,
-            hsrc=hsrc,
-            hout_dir=hdir,
-            hout_internal=hout_internal,
-            round_from=getattr(a, "round_from", None),
-            record_to=getattr(a, "record_to", None),
-            keep_work=bool(a.keep_work),
-            partial=bool(partial),
-            log=log,
+            work=work, tdir=tdir, capd=capd, folder=folder, model_dir=Path(a.model), streams=streams, hsrc=hsrc,
+            hout_dir=hdir, hout_internal=hout_internal, round_from=getattr(a, "round_from", None),
+            record_to=getattr(a, "record_to", None), keep_work=bool(a.keep_work), partial=bool(partial), log=log,
         )
 
     tbl_unique_leaf = encode_tables(arch, st, tables, a, dev, clock, ChunkStore, log) if ends_too else (
