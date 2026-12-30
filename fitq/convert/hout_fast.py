@@ -329,7 +329,6 @@ if _TRITON_OK:
 
 
 _CPU_TRIU_DTYPES = (torch.float32, torch.float64, torch.float16, torch.bfloat16)
-_CPU_TRIU_MIN_DIM = 1024
 
 
 def _cpu_triu_view(t: torch.Tensor):
@@ -337,7 +336,7 @@ def _cpu_triu_view(t: torch.Tensor):
 
 
 def _use_cpu_triu_view(t: torch.Tensor, n: int) -> bool:
-    return t.device.type == "cpu" and n >= _CPU_TRIU_MIN_DIM and t.dtype in _CPU_TRIU_DTYPES and not t.is_neg()
+    return t.device.type == "cpu" and n >= 1024 and t.dtype in _CPU_TRIU_DTYPES and not t.is_neg()
 
 
 def pack_sym_triu_fast(t: torch.Tensor) -> torch.Tensor:
@@ -360,7 +359,20 @@ def pack_sym_triu_fast(t: torch.Tensor) -> torch.Tensor:
         r, c = torch.triu_indices(n, n, device=tc.device)
         return tc[r, c].contiguous()
     out = torch.empty((n * (n + 1) // 2,), dtype=tc.dtype, device=tc.device)
-    src, dst = (_cpu_triu_view(tc), _cpu_triu_view(out)) if use_view else (tc, out)
+    if use_view:
+        # Both buffers are contiguous. Step along the diagonal and copy each
+        # row suffix as raw bytes without creating a NumPy array per row.
+        src = memoryview(_cpu_triu_view(tc)).cast("B")
+        dst = memoryview(_cpu_triu_view(out)).cast("B")
+        item = tc.element_size()
+        width = n * item
+        off = 0
+        for start in range(0, len(src), (n + 1) * item):
+            dst[off : off + width] = src[start : start + width]
+            off += width
+            width -= item
+        return out
+    src, dst = tc, out
     off = 0
     for i in range(n):
         k = n - i
