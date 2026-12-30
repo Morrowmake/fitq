@@ -444,8 +444,13 @@ class CodeChoice:
         from fitq.convert.enc.pmvit import qbytes_ref
         n = states.shape[-1]
         out = torch.empty(*states.shape, self.V, dtype=torch.long, device=states.device)
-        for ph in range(self.pm.phases):
-            idx = torch.arange(ph, n, self.pm.phases, device=states.device)
+        phases = self.pm.phases
+        # Basic slices avoid both the state gather and indexed output scatter.
+        # Keep arange bounds and indexed assignment dtype checks for other inputs.
+        use_views = (states.device.type == "cpu" and states.dtype == torch.long
+                     and states.layout == torch.strided and n >= phases)
+        for ph in range(phases):
+            idx = slice(ph, n, phases) if use_views else torch.arange(ph, n, phases, device=states.device)
             out[..., idx, :] = qbytes_ref(states[..., idx], ph, self.pm)
         return out
 
