@@ -126,7 +126,7 @@ def test_plan_convert_and_driver_refuse_at_the_start(tmp_path, capsys):
             fq.build_plan(fq.parser().parse_args(_convert_argv(model, profile, out, opt, value)))
     with pytest.raises(fq.QuantizeError, match="--mtp-code fq5"):
         fq.build_plan(fq.parser().parse_args(_convert_argv(model, profile, out, "--mtp-code", "fq5")))
-    for opts in (["--mtp", "fq6"], ["--mtp=packed4"], ["--mtp-code", "fq5"]):
+    for opts in (["--mtp", "fq6"], ["--mtp=packed4"], ["--mtp-code", "fq5"], ["--mtp-experts", "fq3"]):
         argv = _driver_argv(model, calib, out, profile, *opts)
         with pytest.raises(SystemExit, match="no drafting pass"):
             _run_driver(argv)

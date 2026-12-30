@@ -607,17 +607,21 @@ def kind_defaults(a, st, argv) -> None:
 
 
 def resolve_mtp(a, st, argv) -> None:
-    """Refuse an --mtp / --mtp-code value that the model settings can't apply; ``keep`` becomes the default code."""
+    """Refuse an --mtp / --mtp-code / --mtp-experts value that the model settings can't apply; ``keep`` becomes the
+    default code. Without a drafting pass the drafter (every ``mtp*`` role) is stored exact, and ``a.mtp``, so the
+    recipe too, says so. A checkpoint without a drafter keeps its value."""
     given = any(str(g).partition("=")[0] == "--mtp" for g in (sys.argv[1:] if argv is None else argv))
-    if (given or a.mtp_code) and st.drafting is None:
+    if st is not None and st.drafting is None and any(role.startswith("mtp") for role, *_ in st.table):
         from fitq.budget.inspect_model import AutoMapError, resolve_drafter_mode
         from fitq.convert.ckpt import Checkpoint
         with Checkpoint(a.model) as ck:
             has_drafter = any(st.classify(k)[0].startswith("mtp") for k in ck.map)
         try:
-            resolve_drafter_mode(a.mtp if given else None, st, has_drafter, code=a.mtp_code)
+            mode = resolve_drafter_mode(a.mtp if given else None, st, has_drafter, code=a.mtp_code, experts=a.mtp_experts)
         except AutoMapError as e:
             raise SystemExit(str(e)) from None
+        if has_drafter and mode == "exact" and a.mtp not in ("asshipped", "omit"):
+            a.mtp = "exact"
     if a.mtp == "keep":
         from fitq.budget.rules import DRAFTER_DEFAULT
         a.mtp = DRAFTER_DEFAULT
@@ -706,17 +710,6 @@ def effective_starts(a) -> int:
     if raw is not None:
         return int(raw)
     return 1
-
-
-def record_exact_mtp(a, st) -> None:
-    """Without a drafting pass in the model settings the drafter is stored exact, whatever --mtp says: the recipe says so
-    too. A checkpoint without a drafter keeps its recipe."""
-    rules = [rx for role, rx, *_ in st.table if role == "mtp"] if st.drafting is None else []
-    if rules and a.mtp not in ("asshipped", "exact", "omit") and not a.mtp_experts:   # given: refused later, by its name
-        from fitq.convert.ckpt import Checkpoint
-        with Checkpoint(a.model) as ck:
-            if any(rx.search(k) for k in ck.map for rx in rules):
-                a.mtp, a.mtp_code = "exact", None
 
 
 def recipe_of(a, choice, st=None) -> dict:

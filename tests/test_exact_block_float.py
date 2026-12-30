@@ -382,7 +382,7 @@ def test_recipe_says_exact_for_a_drafter_without_a_drafting_pass(tmp_path, monke
     a = SimpleNamespace(model=str(with_drafter), mtp=cli_args.DEFAULTS["mtp"], mtp_code=None, mtp_experts=None)
     calibrated = settings.load(settings.DIR / "qwen3_5_moe.json")
     assert calibrated.drafting is not None
-    cli_args.record_exact_mtp(a, calibrated)
+    cli_args.resolve_mtp(a, calibrated, [])
     assert a.mtp == cli_args.DEFAULTS["mtp"]   # calibrated drafters keep their code
 
 
@@ -451,3 +451,29 @@ def test_standalone_drafter_keeps_shipped_bytes(tmp_path):
     with fitq_read(tmp_path / "drafter") as f:
         assert {e["dtype"] for n, e in f.tensors.items() if n.endswith(".weight") and e["shape"][-1] < 64} <= {"I8", "F8_E4M3"}
         assert sum("block_float" in e for e in f.tensors.values()) == 13
+
+
+# ------------------------------------------------------------------------------------- the drafter's record, plan sizes
+@pytest.mark.parametrize("role", ["mtp", "mtp_experts", "mtp_fc"])
+def test_every_drafter_role_without_a_drafting_pass_is_recorded_exact_or_refused(tmp_path, role):
+    from fitq.convert import cli_args, settings
+    from tests.test_drafter_option import _model
+
+    model, profile = _model(tmp_path)
+    doc = json.loads(profile.read_text())
+    doc["roles"][0]["role"] = role
+    profile.write_text(json.dumps(doc))
+    st = settings.for_model(model, str(profile))
+
+    def resolved(*argv, **opts):
+        a = SimpleNamespace(**{"model": str(model), "mtp": cli_args.DEFAULTS["mtp"], "mtp_code": None, "mtp_experts": None, **opts})
+        cli_args.resolve_mtp(a, st, list(argv))
+        return a.mtp
+
+    assert resolved() == resolved("--mtp", "keep", mtp="keep") == "exact"
+    assert [resolved("--mtp", v, mtp=v) for v in ("exact", "asshipped", "omit")] == ["exact", "asshipped", "omit"]
+    for argv, opts, named in ((["--mtp", "fq6"], {"mtp": "fq6"}, "--drafter fq6"),
+                              (["--mtp-code", "fq5"], {"mtp_code": "fq5"}, "--mtp-code fq5"),
+                              (["--mtp-experts", "fq3"], {"mtp_experts": "fq3"}, "--mtp-experts fq3")):
+        with pytest.raises(SystemExit, match=f"{named}: .*no drafting pass"):
+            resolved(*argv, **opts)
