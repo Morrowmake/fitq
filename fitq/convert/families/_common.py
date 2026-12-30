@@ -729,9 +729,9 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
                         if s0 == s1:
                             continue
                         t = tok[s0:s1]
-                        x_e = hidden_states[t]
+                        x_e = hidden_states.index_select(0, t) if dev.type == "cpu" else hidden_states[t]
                         w_e = wts[s0:s1]
-                        gy_e = grad_out[t]
+                        gy_e = grad_out.index_select(0, t) if dev.type == "cpu" else grad_out[t]
                         gu_w, dn_w = gu_c[e - c0], dn_c[e - c0]
                         g, u = F.linear(x_e, gu_w).chunk(2, dim=-1)
                         gf = g.float()
