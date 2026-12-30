@@ -577,7 +577,7 @@ def write_and_cleanup_layer_commit(
     else:
         atomic_torch_save_fn({"records": records, "stats": stats}, layer_out_p)
     from fitq.convert.runtime.atomic import evict_page_cache
-    evict_page_cache(layer_out_p)
+    evict_page_cache(layer_out_p, sync=True)
     if shared_expert_store is not None:
         shared_expert_store.unlink_layer(name)
     enc_total_fn(name)

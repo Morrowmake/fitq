@@ -882,7 +882,7 @@ class SpilledCalls:
         data = buf.getbuffer()
         out_p = self.dir / name
         atomic_write_bytes(out_p, data)
-        evict_page_cache(out_p)
+        evict_page_cache(out_p, sync=True)
         alg = _default_shard_digest_algo()
         entry = {"file": name, "bytes": data.nbytes, alg: shard_digest(data, algo=alg), "parts": _parts(call)}
         if extra_meta:

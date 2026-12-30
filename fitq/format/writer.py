@@ -621,7 +621,7 @@ def save_prepacked_source(
     if write_sidecar:
         write_plan_sidecar(src, packed, names)
     from fitq.convert.runtime.atomic import evict_page_cache
-    evict_page_cache(src)
+    evict_page_cache(src, sync=True)
     return src
 
 

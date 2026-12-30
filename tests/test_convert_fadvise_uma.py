@@ -18,56 +18,64 @@ def test_evict_page_cache_linux_opt_out_and_platform_guard(tmp_path: Path, monke
     f = tmp_path / "artifact.pt"
     f.write_bytes(b"fitq-artifact-bytes")
 
-    calls: list[tuple[int, int, int, int]] = []
+    events: list[tuple] = []
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(os, "posix_fadvise", lambda fd, off, ln, adv: calls.append((fd, off, ln, adv)), raising=False)
+    monkeypatch.setattr(os, "fdatasync", lambda fd: events.append(("fdatasync", fd)), raising=False)
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, off, ln, adv: events.append(("fadvise", fd, off, ln, adv)), raising=False)
     monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
     monkeypatch.delenv("FITQ_CONVERT_FADVISE_DONTNEED", raising=False)
 
     assert atomic.evict_page_cache(f) is True
-    assert len(calls) == 1 and calls[0][1:] == (0, 0, 4)
+    assert len(events) == 1 and events[0][0] == "fadvise" and events[0][2:] == (0, 0, 4)
+
+    # Write-side sync=True calls fdatasync before posix_fadvise so dirty pages are actually evicted
+    events.clear()
+    assert atomic.evict_page_cache(f, sync=True) is True
+    assert [e[0] for e in events] == ["fdatasync", "fadvise"]
+    assert events[1][2:] == (0, 0, 4)
 
     # Explicit env opt-out disables eviction
+    events.clear()
     monkeypatch.setenv("FITQ_CONVERT_FADVISE_DONTNEED", "0")
-    assert atomic.evict_page_cache(f) is False
-    assert len(calls) == 1
+    assert atomic.evict_page_cache(f, sync=True) is False
+    assert len(events) == 0
 
     # Non-Linux platforms are clean no-ops
     monkeypatch.setenv("FITQ_CONVERT_FADVISE_DONTNEED", "1")
     monkeypatch.setattr(sys, "platform", "darwin")
-    assert atomic.evict_page_cache(f) is False
-    assert len(calls) == 1
+    assert atomic.evict_page_cache(f, sync=True) is False
+    assert len(events) == 0
 
     # Missing file returns False without raising
     monkeypatch.setattr(sys, "platform", "linux")
-    assert atomic.evict_page_cache(tmp_path / "missing.pt") is False
+    assert atomic.evict_page_cache(tmp_path / "missing.pt", sync=True) is False
 
 
 def test_phase3_artifacts_evict_page_cache_on_write_and_read(tmp_path: Path, monkeypatch):
     """Part saves/reads, dense task saves, assembled layer commits, and SpilledCalls all issue best-effort eviction."""
-    evicted: list[Path] = []
-    monkeypatch.setattr(atomic, "evict_page_cache", lambda p: (evicted.append(Path(p)) or True))
+    evicted: list[tuple[Path, bool]] = []
+    monkeypatch.setattr(atomic, "evict_page_cache", lambda p, *, sync=False: (evicted.append((Path(p), bool(sync))) or True))
 
     # 1. workers.save_part
     part_p = tmp_path / "L000.parts" / "e0000.pt"
     part_p.parent.mkdir(parents=True)
     assert workers.save_part(part_p, {"records": [], "stats": {}}) == "saved"
-    assert part_p in evicted
+    assert (part_p, True) in evicted
 
-    # 2. writer.load_layer_part: mapped=False evicts; mapped=True does NOT evict while tensors stay mapped
+    # 2. writer.load_layer_part: mapped=False evicts (sync=False); mapped=True does NOT evict while tensors stay mapped
     evicted.clear()
     writer.load_layer_part(part_p, names=None, mapped=False)
-    assert part_p in evicted
+    assert (part_p, False) in evicted
     evicted.clear()
     writer.load_layer_part(part_p, names=None, mapped=True)
-    assert part_p not in evicted
+    assert not evicted
 
     # 3. workers.save_dense_task
     evicted.clear()
     dense_p = tmp_path / "capture" / "L000.dense.pt"
     dense_p.parent.mkdir(parents=True)
     workers.save_dense_task(dense_p, {"H": {"q": torch.eye(4)}, "n": {"q": 1}})
-    assert dense_p in evicted
+    assert (dense_p, True) in evicted
 
     # 4. moe_pipe.write_and_cleanup_layer_commit (non-prepacked path)
     evicted.clear()
@@ -95,9 +103,9 @@ def test_phase3_artifacts_evict_page_cache_on_write_and_read(tmp_path: Path, mon
         fingerprint=False,
         arch_dtype=torch.bfloat16,
     )
-    assert (work / "layers" / "L000.pt") in evicted
+    assert (work / "layers" / "L000.pt", True) in evicted
 
-    # 5. capture.SpilledCalls write + iterate (both unverified read_file path and verified mmap path)
+    # 5. capture.SpilledCalls write (sync=True) + iterate (sync=False)
     evicted.clear()
     sdir = tmp_path / "spill"
     sc = capture.SpilledCalls(sdir)
@@ -108,17 +116,17 @@ def test_phase3_artifacts_evict_page_cache_on_write_and_read(tmp_path: Path, mon
     )
     sc.append(call_tuple, behind=False)
     shard_p = sdir / "c000000.pt"
-    assert shard_p in evicted
+    assert (shard_p, True) in evicted
 
     evicted.clear()
     got1 = list(sc)
     assert len(got1) == 1
-    assert shard_p in evicted
+    assert (shard_p, False) in evicted
 
     evicted.clear()
     got2 = list(sc)  # second pass takes verified mmap=True branch
     assert len(got2) == 1
-    assert shard_p in evicted
+    assert (shard_p, False) in evicted
 
 
 def test_uma_safe_avail_and_prefetch_can_fit_cap_against_sticky_active_file(tmp_path: Path, monkeypatch):
@@ -132,12 +140,13 @@ def test_uma_safe_avail_and_prefetch_can_fit_cap_against_sticky_active_file(tmp_
         f"MemFree:        {10 * 1024 * 1024} kB\n"
         f"MemAvailable:   {60 * 1024 * 1024} kB\n"
         f"Active(file):   {22 * 1024 * 1024} kB\n"
-        f"Inactive(file): {18 * 1024 * 1024} kB\n",
+        f"Inactive(file): {16 * 1024 * 1024} kB\n"
+        f"SReclaimable:   {2 * 1024 * 1024} kB\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(runner, "_PROC_MEMINFO_PATH", mi)
     monkeypatch.delenv("FITQ_UMA_EXCLUDE_ACTIVE_FILE", raising=False)
-    assert runner.meminfo_reclaimable_free_bytes() == 28 << 30
+    assert runner.meminfo_reclaimable_free_bytes() == 28 << 30  # 10 MemFree + 16 Inactive(file) + 2 SReclaimable
 
     tot = int(121.6 * (1 << 30))
     # UMA unified_safe_avail_bytes caps 60 GiB cudaMemGetInfo down to 28 GiB (MemFree + Inactive(file)),

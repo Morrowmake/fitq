@@ -435,7 +435,7 @@ def save_part(path: Path, obj) -> str:
             return "conflict"
         tmp.unlink(missing_ok=True)
         from fitq.convert.runtime.atomic import evict_page_cache
-        evict_page_cache(path)
+        evict_page_cache(path, sync=True)
         return "saved"
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -467,7 +467,7 @@ def save_dense_task(p: Path, hres: dict) -> None:
         torch.save({"hres": payload}, tmp)
         os.replace(tmp, p)
         from fitq.convert.runtime.atomic import evict_page_cache
-        evict_page_cache(p)
+        evict_page_cache(p, sync=True)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

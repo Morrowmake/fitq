@@ -17,8 +17,12 @@ def fadvise_dontneed_enabled() -> bool:
     return raw not in ("0", "off", "false", "no")
 
 
-def evict_page_cache(path: str | Path) -> bool:
-    """Best-effort Linux ``POSIX_FADV_DONTNEED`` hint to drop read-once/write-once artifact page cache."""
+def evict_page_cache(path: str | Path, *, sync: bool = False) -> bool:
+    """Best-effort Linux ``POSIX_FADV_DONTNEED`` hint to drop read-once/write-once artifact page cache.
+
+    When ``sync=True`` (write-side paths), calls ``os.fdatasync(fd)`` first so dirty pages are
+    flushed before ``POSIX_FADV_DONTNEED`` rather than being silently skipped by the kernel.
+    """
     if (
         sys.platform != "linux"
         or not fadvise_dontneed_enabled()
@@ -30,6 +34,11 @@ def evict_page_cache(path: str | Path) -> bool:
     except OSError:
         return False
     try:
+        if sync:
+            if hasattr(os, "fdatasync"):
+                os.fdatasync(fd)
+            else:
+                os.fsync(fd)
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         return True
     except OSError:
