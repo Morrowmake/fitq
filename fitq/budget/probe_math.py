@@ -144,8 +144,11 @@ def _rotated_standin_2d_multi(
         Wf = W2[r0:r1].float()
         Wr_in = Ui.fwd(Wf) if Ui is not None else Wf
         Uo_c = None if Uo is None else (Uo if (r0 == 0 and r1 == N) else RHT.from_signs(Uo.signs[r0:r1] < 0, b_out, device=dev))
-        Wr = Uo_c.fwd(Wr_in.T).T.contiguous() if Uo_c is not None else Wr_in
+        # Pack the CPU transpose while it is still 2D, before RHT splits it into blocks.
+        pack = dev.type == "cpu" and not W2.requires_grad and Uo_c is not None and r1 - r0 > b_out
+        Wr = Wr_in
         if Uo_c is not None:
+            Wr = Uo_c.fwd(Wr_in.T.contiguous() if pack else Wr_in.T).T.contiguous()
             Wr_in = None
         norm_acc += Wf.pow(2).sum(dtype=torch.float64)
         row_amax = Wr.abs().amax(dim=-1, keepdim=True)
@@ -153,7 +156,9 @@ def _rotated_standin_2d_multi(
         for j, (eff_qmax, clip_sigma) in enumerate(specs):
             scale = _standin_scale_from_stats(row_amax, row_std, float(eff_qmax), clip_sigma)
             Qr = (Wr / scale).round().clamp(-float(eff_qmax), float(eff_qmax)) * scale
-            Q_in = Uo_c.inv(Qr.T).T if Uo_c is not None else Qr
+            Q_in = Qr
+            if Uo_c is not None:
+                Q_in = Uo_c.inv(Qr.T.contiguous() if pack else Qr.T).T
             Q = Ui.inv(Q_in) if Ui is not None else Q_in
             err_accs[j] += (Q - Wf).pow(2).sum(dtype=torch.float64)
             outs[j][r0:r1] = Q.to(orig_dtype)
