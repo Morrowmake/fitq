@@ -18,6 +18,7 @@ import hashlib
 import mmap
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 from typing import Any
@@ -33,6 +34,7 @@ from fitq.format.header import (
     SAFETENSORS_EXT,
     check_shards_meta,
     header10_text,
+    header_weights_sha256,
     index_name_for_shards,
     is_v2_manifest_path,
     read_manifest_text,
@@ -565,11 +567,13 @@ def save_srow_rollback_sidecar(
     if not src_manifest.is_file() or not is_v2_manifest_path(src_manifest):
         raise PatchFitq2Error(f"{src_manifest}: FITQ 2.0 manifest not found for rollback sidecar")
     src_folder = src_manifest.parent
-    _h, hdr, _raw = read_manifest_text(src_manifest)
+    _h, hdr, raw = read_manifest_text(src_manifest)
     meta = hdr["meta"]
     tensors_meta = hdr.get("tensors") or {}
     shards_meta = meta.get("shards") or [{"file": meta.get("weights_file", f"model{SAFETENSORS_EXT}")}]
-    base_wsha = str(meta.get("weights_sha256") or "")
+    base_wsha = meta.get("weights_sha256")
+    if not isinstance(meta.get("tensor_sha256"), dict) or base_wsha != header_weights_sha256(hdr, raw):
+        raise PatchFitq2Error(f"{src_manifest}: missing or inconsistent weights_sha256 for rollback")
 
     shard_st_headers: list[dict[str, Any]] = []
     shard_data_offsets: list[int] = []
@@ -650,7 +654,9 @@ def revert_srow_rollback_sidecar(
         md = sf.metadata() or {}
         if md.get("format") != "fitq2-srow-rollback/1":
             raise PatchFitq2Error(f"{sc_p}: unexpected rollback sidecar format {md.get('format')!r}")
-        want_wsha = str(md.get("base_weights_sha256") or "")
+        want_wsha = md.get("base_weights_sha256", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", want_wsha):
+            raise PatchFitq2Error(f"{sc_p}: rollback base_weights_sha256 must be 64 lowercase hex digits")
         for k in sf.keys():
             srows[k] = sf.get_tensor(k).float().contiguous()
 
@@ -664,10 +670,10 @@ def revert_srow_rollback_sidecar(
         in_place=True,
         write_sha256=write_sha256,
         workers=workers,
-        expected_weights_sha256=want_wsha or None,
+        expected_weights_sha256=want_wsha,
     )
     got_wsha = str(receipt.get("weights_sha256") or "")
     receipt["reverted_from"] = str(sc_p)
-    receipt["restored_exact_sha256"] = bool(want_wsha and got_wsha == want_wsha)
+    receipt["restored_exact_sha256"] = got_wsha == want_wsha
     return receipt
 

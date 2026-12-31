@@ -379,6 +379,44 @@ def _build_synthetic_fitq2_checkpoint(
     return out_dir, orig_scales
 
 
+@pytest.mark.parametrize("digest", [None, "", "g" * 64, "0" * 64], ids=["missing", "empty", "malformed", "wrong"])
+def test_rollback_revert_refuses_invalid_weights_digest(tmp_path: Path, digest: str | None):
+    from safetensors.torch import save_file
+
+    src, scales = _build_synthetic_fitq2_checkpoint(tmp_path / "src")
+    rollback = tmp_path / "rollback.safetensors"
+    md = {"format": "fitq2-srow-rollback/1", "tensor_count": str(len(scales))}
+    if digest is not None:
+        md["base_weights_sha256"] = digest
+    save_file({n: s * 1.07 for n, s in scales.items()}, str(rollback), metadata=md)
+    before = {p.name: p.read_bytes() for p in src.iterdir()}
+    reason = "weights_sha256 mismatch" if digest == "0" * 64 else "base_weights_sha256"
+    with pytest.raises(PatchFitq2Error, match=reason):
+        revert_srow_rollback_sidecar(src, rollback)
+    assert {p.name: p.read_bytes() for p in src.iterdir()} == before
+
+
+@pytest.mark.parametrize("digest", [None, "", "g" * 64, "0" * 64], ids=["missing", "empty", "malformed", "wrong"])
+def test_rollback_save_refuses_invalid_weights_digest(tmp_path: Path, digest: str | None):
+    from fitq.format.header import canonical_json
+
+    # A bad source manifest must not replace a previously valid recovery file.
+    src, _ = _build_synthetic_fitq2_checkpoint(tmp_path / "src", sharded=True)
+    rollback = tmp_path / "rollback.safetensors"
+    save_srow_rollback_sidecar(src, rollback)
+    saved = rollback.read_bytes()
+    manifest = src / hx.MANIFEST_NAME
+    hdr = json.loads(manifest.read_bytes())
+    if digest is None:
+        del hdr["meta"]["weights_sha256"]
+    else:
+        hdr["meta"]["weights_sha256"] = digest
+    manifest.write_bytes(canonical_json(hdr).encode("ascii"))
+    with pytest.raises(PatchFitq2Error, match="weights_sha256"):
+        save_srow_rollback_sidecar(src, rollback)
+    assert rollback.read_bytes() == saved
+
+
 @pytest.mark.parametrize("sharded", [False, True])
 def test_zero_byte_patcher_single_and_sharded_and_planted_corrupt_red(tmp_path: Path, sharded: bool):
     src_dir, orig_scales = _build_synthetic_fitq2_checkpoint(tmp_path / f"src_sh{int(sharded)}", sharded=sharded)
