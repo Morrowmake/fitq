@@ -16,6 +16,7 @@ import gc
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -31,7 +32,7 @@ import numpy as np
 _MAGIC = b"FQH1"
 _HDR_FMT = "!4sIIQ"
 _HDR_SIZE = struct.calcsize(_HDR_FMT)
-_OP_HELLO, _OP_ACK, _OP_BARRIER, _OP_JSON, _OP_BYTES, _OP_GRAD_F32 = 1, 2, 3, 4, 5, 6
+_OP_HELLO, _OP_ACK, _OP_BARRIER, _OP_JSON, _OP_BYTES, _OP_GRAD_F32, _OP_ERR = 1, 2, 3, 4, 5, 6, 7
 _SOCK_BUF_BYTES = 16 << 20
 
 
@@ -59,15 +60,66 @@ def _atomic_write_text_host_tagged(path: Path, text: str) -> None:
         raise
 
 
+def _scales_dict_sha256(scales: dict[str, Any]) -> str:
+    """Deterministic SHA-256 over exported FP32 ``s_row`` scale tensors in sorted key order."""
+    h = hashlib.sha256()
+    for k in sorted(scales.keys()):
+        t = scales[k].detach().cpu().float().contiguous()
+        h.update(k.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(tuple(t.shape)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()
+
+
 def _quant_checkpoint_digest(quant_p: Path) -> str:
+    """Content-bound digest of manifest, config, and manifest-referenced shards only.
+
+    Ignores unrelated ``*.safetensors`` sidecars (such as rank-0 rollback files written for
+    ``--personalize --in-place``) so non-shared hosts do not hit false step-0 mismatches.
+    """
     from fitq.heal.teacher import _path_content_fingerprint
 
-    h = hashlib.sha256()
-    h.update(_path_content_fingerprint(quant_p).encode("utf-8"))
     man_p = quant_p / "fitq_manifest.json"
-    if man_p.is_file():
-        h.update(b"\0manifest:")
-        h.update(man_p.read_bytes())
+    if not man_p.is_file():
+        return _path_content_fingerprint(quant_p)
+    h = hashlib.sha256()
+    man_bytes = man_p.read_bytes()
+    h.update(b"manifest:")
+    h.update(man_bytes)
+    for extra in ("config.json", "model.safetensors.index.json"):
+        ep = quant_p / extra
+        if ep.is_file():
+            h.update(f"\0{extra}:".encode("utf-8"))
+            h.update(ep.read_bytes())
+    shard_names: list[str] = []
+    try:
+        man_doc = json.loads(man_bytes.decode("utf-8"))
+        meta_obj = man_doc.get("meta") if isinstance(man_doc, dict) else None
+        shards = meta_obj.get("shards") if isinstance(meta_obj, dict) else None
+        if isinstance(shards, list):
+            shard_names = sorted(
+                str(s["file"]) for s in shards if isinstance(s, dict) and isinstance(s.get("file"), str)
+            )
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        shard_names = []
+    if shard_names:
+        for sname in shard_names:
+            sf = quant_p / sname
+            if not sf.is_file():
+                h.update(f"\0missing:{sname}".encode("utf-8"))
+                continue
+            sz = int(sf.stat().st_size)
+            h.update(f"\0st:{sname}:{sz}\0".encode("utf-8"))
+            with open(sf, "rb") as f:
+                h.update(f.read(65536))
+                if sz > 65536:
+                    f.seek(max(0, sz - 65536))
+                    h.update(f.read(65536))
+    else:
+        h.update(b"\0fallback:")
+        h.update(_path_content_fingerprint(quant_p).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -122,13 +174,20 @@ def _send_frame(sock: socket.socket, op: int, tag: str = "", payload: memoryview
         _send_all(sock, mv)
 
 
-def _recv_frame_header(sock: socket.socket, expected_op: int | None = None) -> tuple[int, str, int]:
+def _recv_frame_header(
+    sock: socket.socket,
+    expected_op: int | None = None,
+    expected_tag: str | None = None,
+) -> tuple[int, str, int]:
     magic, op, tag_len, payload_len = struct.unpack(_HDR_FMT, _recv_exact_bytes(sock, _HDR_SIZE))
     if magic != _MAGIC:
         raise RuntimeError(f"TcpClusterLink protocol mismatch: bad magic {magic!r}")
     if expected_op is not None and op != int(expected_op):
         raise RuntimeError(f"TcpClusterLink unexpected op {op} (expected {expected_op})")
-    return op, (_recv_exact_bytes(sock, tag_len).decode("utf-8") if tag_len else ""), int(payload_len)
+    rtag = _recv_exact_bytes(sock, tag_len).decode("utf-8") if tag_len else ""
+    if expected_tag is not None and rtag != expected_tag:
+        raise RuntimeError(f"TcpClusterLink tag mismatch: {rtag!r} != {expected_tag!r}")
+    return op, rtag, int(payload_len)
 
 
 class TcpClusterLink:
@@ -141,6 +200,10 @@ class TcpClusterLink:
     ) -> None:
         if world_size < 2 or not (0 <= rank < world_size):
             raise ValueError(f"Invalid TcpClusterLink rank={rank}, world_size={world_size}")
+        if not (math.isfinite(float(connect_timeout_s)) and float(connect_timeout_s) > 0.0):
+            raise ValueError(f"Invalid connect_timeout_s={connect_timeout_s!r}; must be finite and > 0")
+        if not (math.isfinite(float(io_timeout_s)) and float(io_timeout_s) > 0.0):
+            raise ValueError(f"Invalid io_timeout_s={io_timeout_s!r}; must be finite and > 0")
         self.rank, self.world_size = int(rank), int(world_size)
         self.master_addr, self.master_port = str(master_addr), int(master_port)
         self.bind_addr = str(bind_addr).strip() if (bind_addr is not None and str(bind_addr).strip()) else "0.0.0.0"
@@ -154,33 +217,67 @@ class TcpClusterLink:
 
     def _init_master(self, connect_timeout_s: float) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.bind_addr, self.master_port))
-        srv.listen(self.world_size)
         self._server_sock = srv
-        deadline = time.time() + float(connect_timeout_s)
+        deadline = time.monotonic() + float(connect_timeout_s)
         try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.bind_addr, self.master_port))
+            srv.listen(self.world_size)
             while len(self._peer_socks) < self.world_size - 1:
-                rem = deadline - time.time()
+                rem = deadline - time.monotonic()
                 if rem <= 0:
-                    raise TimeoutError(f"Timed out waiting for peers on {self.bind_addr}:{self.master_port} (connected: {sorted(self._peer_socks)})")
+                    raise TimeoutError(
+                        f"Timed out waiting for peers on {self.bind_addr}:{self.master_port} "
+                        f"(connected: {sorted(self._peer_socks)})"
+                    )
                 srv.settimeout(min(5.0, rem))
                 try:
                     conn, addr = srv.accept()
                 except socket.timeout:
                     continue
-                _configure_socket(conn, self.io_timeout_s)
-                _, _, plen = _recv_frame_header(conn, expected_op=_OP_HELLO)
-                hello = json.loads(_recv_exact_bytes(conn, plen).decode("utf-8"))
-                p_rank, p_ws, p_tag = int(hello["rank"]), int(hello["world_size"]), str(hello.get("run_tag", ""))
-                if p_ws != self.world_size or p_tag != self.run_tag or not (1 <= p_rank < self.world_size):
-                    conn.close()
-                    raise RuntimeError(f"Peer handshake mismatch from {addr}: rank={p_rank}, ws={p_ws}, tag={p_tag!r}")
-                if p_rank in self._peer_socks:
-                    conn.close()
-                    raise RuntimeError(f"Duplicate connection for rank {p_rank} from {addr}")
-                self._peer_socks[p_rank] = conn
-                _send_frame(conn, _OP_ACK, "hello")
+                adopted = False
+                try:
+                    hs_rem = deadline - time.monotonic()
+                    if hs_rem <= 0:
+                        raise TimeoutError(
+                            f"Timed out during peer handshake on {self.bind_addr}:{self.master_port} "
+                            f"(connected: {sorted(self._peer_socks)})"
+                        )
+                    _configure_socket(conn, max(0.05, hs_rem))
+                    try:
+                        _, _, plen = _recv_frame_header(conn, expected_op=_OP_HELLO, expected_tag="hello")
+                        if plen > 65536:
+                            raise RuntimeError(f"Peer HELLO payload too large from {addr}: {plen} bytes")
+                        hello = json.loads(_recv_exact_bytes(conn, plen).decode("utf-8"))
+                    except socket.timeout as exc:
+                        raise TimeoutError(
+                            f"Timed out waiting for HELLO frame from {addr} on {self.bind_addr}:{self.master_port}"
+                        ) from exc
+                    p_rank, p_ws, p_tag = int(hello["rank"]), int(hello["world_size"]), str(hello.get("run_tag", ""))
+                    if p_ws != self.world_size or p_tag != self.run_tag or not (1 <= p_rank < self.world_size):
+                        err_msg = f"Peer handshake mismatch from {addr}: rank={p_rank}, ws={p_ws}, tag={p_tag!r}"
+                        try:
+                            _send_frame(conn, _OP_ERR, "handshake", err_msg.encode("utf-8"))
+                        except OSError:
+                            pass
+                        raise RuntimeError(err_msg)
+                    if p_rank in self._peer_socks:
+                        err_msg = f"Duplicate connection for rank {p_rank} from {addr}"
+                        try:
+                            _send_frame(conn, _OP_ERR, "handshake", err_msg.encode("utf-8"))
+                        except OSError:
+                            pass
+                        raise RuntimeError(err_msg)
+                    _send_frame(conn, _OP_ACK, "hello")
+                    conn.settimeout(self.io_timeout_s)
+                    self._peer_socks[p_rank] = conn
+                    adopted = True
+                finally:
+                    if not adopted:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
         except BaseException:
             self.close()
             raise
@@ -192,30 +289,44 @@ class TcpClusterLink:
             self._server_sock = None
 
     def _init_worker(self, connect_timeout_s: float) -> None:
-        deadline, last_err = time.time() + float(connect_timeout_s), None
+        deadline, last_err = time.monotonic() + float(connect_timeout_s), None
         while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Rank {self.rank} failed to connect to {self.master_addr}:{self.master_port}: {last_err}")
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            adopted = False
             try:
-                rem = deadline - time.time()
-                if rem <= 0:
-                    raise TimeoutError(f"Rank {self.rank} failed to connect to {self.master_addr}:{self.master_port}: {last_err}")
-                sock.settimeout(min(10.0, max(0.05, rem)))
+                _configure_socket(sock, min(10.0, max(0.05, rem)))
                 sock.connect((self.master_addr, self.master_port))
-                _configure_socket(sock, self.io_timeout_s)
+                sock.settimeout(max(0.05, deadline - time.monotonic()))
                 hello_b = json.dumps({"rank": self.rank, "world_size": self.world_size, "run_tag": self.run_tag}).encode("utf-8")
                 _send_frame(sock, _OP_HELLO, "hello", hello_b)
-                _recv_frame_header(sock, expected_op=_OP_ACK)
+                op, rtag, plen = _recv_frame_header(sock)
+                if op == _OP_ERR:
+                    msg = _recv_exact_bytes(sock, min(plen, 65536)).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"Master rejected handshake for rank {self.rank}: {msg}")
+                if op != _OP_ACK:
+                    raise RuntimeError(f"TcpClusterLink unexpected handshake op {op} (expected {_OP_ACK})")
+                if plen:
+                    _recv_exact_bytes(sock, plen)
+                if rtag != "hello":
+                    raise RuntimeError(f"TcpClusterLink handshake ACK tag mismatch: {rtag!r} != 'hello'")
+                sock.settimeout(self.io_timeout_s)
                 self._master_sock = sock
+                adopted = True
                 return
             except OSError as exc:
                 last_err = exc
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                if time.time() >= deadline:
+                if time.monotonic() >= deadline:
                     raise TimeoutError(f"Rank {self.rank} failed to connect to {self.master_addr}:{self.master_port}: {last_err}") from exc
-                time.sleep(min(0.25, max(0.02, deadline - time.time())))
+                time.sleep(min(0.25, max(0.02, deadline - time.monotonic())))
+            finally:
+                if not adopted:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
 
     def close(self) -> None:
         if self._closed:
@@ -265,7 +376,7 @@ class TcpClusterLink:
                 _send_frame(self._peer_socks[r], _OP_BYTES, tag, data)
             return data if isinstance(data, bytes) else bytes(data)
         assert self._master_sock is not None
-        _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_BYTES)
+        _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_BYTES, expected_tag=tag)
         return _recv_exact_bytes(self._master_sock, plen)
 
     def bcast_json(self, obj: Any | None = None, tag: str = "bcast_json") -> Any:
@@ -276,7 +387,7 @@ class TcpClusterLink:
         if self.rank == 0:
             items = [local_obj]
             for r in range(1, self.world_size):
-                _, _, plen = _recv_frame_header(self._peer_socks[r], expected_op=_OP_JSON)
+                _, _, plen = _recv_frame_header(self._peer_socks[r], expected_op=_OP_JSON, expected_tag=tag)
                 items.append(json.loads(_recv_exact_bytes(self._peer_socks[r], plen).decode("utf-8")))
             raw = json.dumps(items).encode("utf-8")
             for r in range(1, self.world_size):
@@ -284,7 +395,7 @@ class TcpClusterLink:
             return items
         assert self._master_sock is not None
         _send_frame(self._master_sock, _OP_JSON, tag, json.dumps(local_obj).encode("utf-8"))
-        _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_JSON)
+        _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_JSON, expected_tag=tag)
         return json.loads(_recv_exact_bytes(self._master_sock, plen).decode("utf-8"))
 
     def send_file_to_rank(self, dst_rank: int, file_path: Path, tag: str = "file") -> None:
@@ -310,7 +421,7 @@ class TcpClusterLink:
         ``dst_path`` already matched ``expected_sha256`` (preventing shared-NFS overwrites).
         """
         assert self.rank != 0 and self._master_sock is not None
-        _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_BYTES)
+        _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_BYTES, expected_tag=tag)
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst_path.with_name(f".{dst_path.name}.{_host_tag()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         rem, buf = plen, bytearray(min(plen, 16 << 20))
@@ -351,7 +462,7 @@ class TcpClusterLink:
             if self._grad_recv_buf is None or self._grad_recv_buf.shape != arr.shape:
                 self._grad_recv_buf = np.empty_like(arr)
             for r in range(1, self.world_size):
-                _, _, plen = _recv_frame_header(self._peer_socks[r], expected_op=_OP_GRAD_F32)
+                _, _, plen = _recv_frame_header(self._peer_socks[r], expected_op=_OP_GRAD_F32, expected_tag=tag)
                 if plen != nbytes:
                     raise RuntimeError(f"Gradient byte-size mismatch from rank {r}: {plen} != {nbytes}")
                 _recv_into_exact(self._peer_socks[r], memoryview(self._grad_recv_buf))
@@ -361,7 +472,7 @@ class TcpClusterLink:
             return arr
         assert self._master_sock is not None
         _send_frame(self._master_sock, _OP_GRAD_F32, tag, memoryview(arr))
-        _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_GRAD_F32)
+        _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_GRAD_F32, expected_tag=tag)
         if plen != nbytes:
             raise RuntimeError(f"Broadcast gradient byte-size mismatch: {plen} != {nbytes}")
         _recv_into_exact(self._master_sock, memoryview(arr))
@@ -397,12 +508,17 @@ def _teacher_cache_matches_master(
         if isinstance(local_doc, dict):
             want_meta = expected_meta_doc.get("meta")
             got_meta = local_doc.get("meta")
+            try:
+                c_sz = int(local_doc.get("cache_size_bytes", -1))
+                c_mt = int(local_doc.get("cache_mtime_ns", -1))
+            except (TypeError, ValueError):
+                c_sz, c_mt = -1, -1
             meta_valid = bool(
                 got_meta == want_meta
                 and bool(local_doc.get("has_guard_val", False)) == bool(expected_meta_doc.get("has_guard_val", False))
                 and local_doc.get("train_seq_len") == expected_meta_doc.get("train_seq_len")
-                and int(local_doc.get("cache_size_bytes", -1)) == int(st.st_size)
-                and int(local_doc.get("cache_mtime_ns", -1)) == int(st.st_mtime_ns)
+                and c_sz == int(st.st_size)
+                and c_mt == int(st.st_mtime_ns)
             )
             want_fp = want_meta.get("fingerprint") if isinstance(want_meta, dict) else None
             got_fp = got_meta.get("fingerprint") if isinstance(got_meta, dict) else None
@@ -432,8 +548,19 @@ def _sync_teacher_cache_tcp(
     rank, ws = link.rank, link.world_size
     need_build, inp = False, None
     if rank == 0:
-        reuse = explicit_teacher_cache and tcache_p.is_file() and teacher_cache_is_current(
-            tcache_p, expected_orig_dir=orig_p, expected_train_rows=cfg.train_rows, expected_val_rows=cfg.val_rows,
+        reuse = (
+            explicit_teacher_cache
+            and text_path is None
+            and val_path is None
+            and guard_text_path is None
+            and tcache_p.is_file()
+            and teacher_cache_is_current(
+                tcache_p,
+                expected_orig_dir=orig_p,
+                expected_seq_len=cfg.seq_len,
+                expected_train_rows=cfg.train_rows,
+                expected_val_rows=cfg.val_rows,
+            )
         )
         if not reuse:
             tr_src, va_src = prepare_train_val_splits(text_path, val_path, work_p, train_rows=cfg.train_rows, val_rows=cfg.val_rows, seed=42)
@@ -490,7 +617,7 @@ def _sync_teacher_cache_tcp(
             parts, meta_st = ([ref_sh] if r1 > r0 else []), (dict(st_sh) if r1 > r0 else {})
             for k in range(1, ws):
                 mk = sh_meta[k]
-                _, _, plen = _recv_frame_header(link._peer_socks[k], expected_op=_OP_BYTES)
+                _, _, plen = _recv_frame_header(link._peer_socks[k], expected_op=_OP_BYTES, expected_tag=f"tc_ref_{k}")
                 raw_k = _recv_exact_bytes(link._peer_socks[k], plen)
                 if int(mk["r1"]) > int(mk["r0"]):
                     parts.append(torch.from_numpy(np.frombuffer(raw_k, dtype=np.uint16).reshape(tuple(mk["shape"])).copy()).view(torch.bfloat16))
@@ -584,13 +711,19 @@ def _sync_teacher_cache_tcp(
                 st = tcache_p.stat()
                 local_meta["cache_size_bytes"] = int(st.st_size)
                 local_meta["cache_mtime_ns"] = int(st.st_mtime_ns)
-                _atomic_write_text_host_tagged(meta_p, json.dumps(local_meta, sort_keys=True, indent=2) + "\n")
+                try:
+                    _atomic_write_text_host_tagged(meta_p, json.dumps(local_meta, sort_keys=True, indent=2) + "\n")
+                except OSError:
+                    pass
         elif not meta_ok and not shared_dir and tc_info.get("meta_doc") is not None:
             local_meta = dict(tc_info["meta_doc"])
             st = tcache_p.stat()
             local_meta["cache_size_bytes"] = int(st.st_size)
             local_meta["cache_mtime_ns"] = int(st.st_mtime_ns)
-            _atomic_write_text_host_tagged(meta_p, json.dumps(local_meta, sort_keys=True, indent=2) + "\n")
+            try:
+                _atomic_write_text_host_tagged(meta_p, json.dumps(local_meta, sort_keys=True, indent=2) + "\n")
+            except OSError:
+                pass
         link.barrier("tc_ready")
     finally:
         if probe_p is not None:
@@ -622,7 +755,11 @@ def heal_checkpoint_multi_host(
     eff_cfg = cfg if cfg is not None else HealConfig()
     if eff_cfg.trust_remote_code:
         os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
-    orig_p, quant_p = Path(orig_dir), Path(quant_dir)
+    orig_p = Path(orig_dir)
+    if not orig_p.is_dir():
+        from fitq.plan import resolve_model_dir
+        orig_p = resolve_model_dir(orig_dir)
+    quant_p = Path(quant_dir)
     work_p = Path(work_dir) if work_dir is not None else (quant_p.parent / f".{quant_p.name}_heal_work")
     work_p.mkdir(parents=True, exist_ok=True)
     tcache_p = Path(teacher_cache_path) if teacher_cache_path is not None else (work_p / "teacher_cache.pt")
@@ -643,18 +780,35 @@ def heal_checkpoint_multi_host(
             orig_p, quant_p, device=dev, local_batch_rows=local_batch,
             seq_len=int(tcache["train"]["ids"].shape[1]), cfg=eff_cfg, world_size=world_size,
         )
-        healer = Fitq2SRowHealer(
+        healer: Any = Fitq2SRowHealer(
             orig_p, quant_p, device=dev, offload_q=vplan["offload_q"], stream_packed=vplan["stream_packed"],
             pin_offload_q=vplan["pin_offload_q"], ckpt_mask=vplan["ckpt_mask"], quiet=(rank != 0),
         )
         try:
             ps = healer.srow_parameters()
             n_params = sum(p.numel() for p in ps)
+            init_scales = healer.export_all_scales_fp32()
+            init_srow_sha = _scales_dict_sha256(init_scales)
+            del init_scales
             step0_id = {
                 "orig_fp": _path_content_fingerprint(orig_p),
                 "quant_fp": _quant_checkpoint_digest(quant_p),
                 "n_params": int(n_params),
-                "srow_sha": healer.srow_param_checksum(ps),
+                "srow_sha": init_srow_sha,
+                "cfg": {
+                    "steps": int(eff_cfg.steps),
+                    "batch_rows": int(eff_cfg.batch_rows),
+                    "eval_every": int(eff_cfg.eval_every),
+                    "early_stop_patience": int(eff_cfg.early_stop_patience),
+                    "seed": int(eff_cfg.seed),
+                    "lr_max": float(eff_cfg.lr_max),
+                    "lr_min": float(eff_cfg.lr_min),
+                    "warmup_steps": int(eff_cfg.warmup_steps),
+                    "weight_decay": float(eff_cfg.weight_decay),
+                    "alpha_candidates": [float(a) for a in eff_cfg.alpha_candidates],
+                    "guard_max_regress_pct": float(eff_cfg.guard_max_regress_pct),
+                    "run_controls": bool(eff_cfg.run_controls),
+                },
             }
             all_step0 = link.allgather_json(step0_id, tag="step0_parity")
             ref0 = all_step0[0]
@@ -675,18 +829,20 @@ def heal_checkpoint_multi_host(
             guard_val_cache = tcache.get("guard_val")
             my_gval_rows = list(range(*_row_ranges(int(guard_val_cache["ids"].shape[0]), world_size)[rank])) if guard_val_cache is not None else []
             eb = max(1, int(vplan["eval_bs"]))
+            local_layer_sync = os.environ.get("FITQ_HEAL_LAYER_SYNC", "1").strip().lower() not in ("0", "false", "no", "off")
             peer_plans = link.allgather_json({
                 "stream": bool(vplan["stream_packed"]), "micro_bs": int(vplan["micro_bs"]),
                 "ckpt": [bool(c) for c in vplan["ckpt_mask"]],
                 "val_iters": (len(my_val_rows) + eb - 1) // eb if my_val_rows else 0,
                 "gval_iters": (len(my_gval_rows) + eb - 1) // eb if my_gval_rows else 0,
+                "layer_sync_enabled": bool(local_layer_sync),
             }, tag="vplan_sync")
             tr_sm = tcache["train"]["score_mask"]
             tr_sync, va_sync, gv_sync = _compute_stream_layer_sync_flags(
                 peer_plans, batch_rows=eff_cfg.batch_rows, world_size=world_size,
                 n_train_rows=int(tr_sm.shape[0]), all_train_rows_nonempty=bool((tr_sm.sum(dim=1) > 0).all().item()) if int(tr_sm.shape[0]) > 0 else False,
             )
-            if os.environ.get("FITQ_HEAL_LAYER_SYNC", "1").strip().lower() in ("0", "false", "no", "off"):
+            if not all(bool(p.get("layer_sync_enabled", True)) for p in peer_plans):
                 tr_sync = va_sync = gv_sync = False
             if tr_sync or va_sync or gv_sync:
                 healer.attach_layer_sync_barrier(link)
@@ -743,9 +899,12 @@ def heal_checkpoint_multi_host(
                 raise RuntimeError(f"Multi-host parameter sync mismatch across ranks: {all_shas}")
             peak_vram = max(float(x) for x in link.allgather_json(float(summary["peak_vram_gib"]), tag="peak_vram"))
             healed_scales = healer.export_all_scales_fp32() if rank == 0 else None
+            healer.close()
+            healer = None
             link.barrier("scales_verified")
         finally:
-            healer.close()
+            if healer is not None:
+                healer.close()
 
     patch_rcpt = (
         patch_fitq2_srow(quant_p, Path(out_dir) if out_dir is not None else None, healed_scales, in_place=in_place, write_sha256=True)

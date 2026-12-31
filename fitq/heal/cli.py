@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -211,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if not (1 <= int(a.master_port) <= 65535):
             print(f"fitq heal: invalid --master-port {a.master_port}", file=sys.stderr)
+            return 2
+        if not (math.isfinite(float(a.connect_timeout)) and float(a.connect_timeout) > 0.0):
+            print(f"fitq heal: --connect-timeout must be finite and > 0, got {a.connect_timeout}", file=sys.stderr)
             return 2
     if a.out is None and not a.in_place and not a.dry_run and rank == 0:
         a.out = str(Path(a.quant).with_name(Path(a.quant).name + "-healed"))
