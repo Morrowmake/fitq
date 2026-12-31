@@ -1504,3 +1504,38 @@ def test_multi_output_expert_workers_lead_plus_worker_0bit_parity(tmp_path: Path
     verify_target(mg2, check_payloads=True)
     _assert_checkpoints_0bit_identical(ref4, mg4)
     _assert_checkpoints_0bit_identical(ref2, mg2)
+
+
+def test_shared_cholesky_cache_no_stale_id_reuse_after_delete() -> None:
+    """Deleting a cached Hessian tensor must never return its stale factor to a new tensor reusing id()."""
+    g = torch.Generator().manual_seed(123)
+    cache = mr.SharedCholeskyCache(0.01)
+
+    def _spd(n: int, scale: float) -> torch.Tensor:
+        A = torch.randn(n, n, generator=g, dtype=torch.float64)
+        return (A @ A.T) / float(n) + scale * torch.eye(n, dtype=torch.float64)
+
+    # Same-shape and mismatched-shape allocations after del Hop (matching round_dense_multi two-sided batch loop).
+    for idx, (n, scale) in enumerate([(32, 0.1), (32, 5.0), (64, 0.2), (32, 2.5), (48, 0.5), (64, 8.0)]):
+        Hop = _spd(n, scale)
+        got = cache.get_out_chol(Hop, f"hop_{idx}")
+        ref = fq_rounding.hinv_chol(Hop, f"ref_{idx}", out_dtype=torch.float32)
+        assert tuple(got.shape) == (n, n), f"stale shape mismatch at idx={idx}: {tuple(got.shape)} vs {(n, n)}"
+        assert torch.equal(got, ref), f"stale factor reused at idx={idx} (same-shape silent corruption)"
+        # Calling again while Hop is still alive hits cache.
+        assert cache.get_out_chol(Hop, f"hop_{idx}_hit") is got
+        del Hop
+        assert len(cache._out_chol) == 0 and len(cache._refs) == 0
+
+    # Same protection for input Hessian cache (_base / get_ldlq / get_twosided_in).
+    for idx, (n, scale) in enumerate([(32, 0.1), (32, 4.0), (64, 0.2), (32, 9.0)]):
+        H = _spd(n, scale).float()
+        dead_g, u_g, ub_g = cache.get_ldlq(H, 16, f"h_{idx}")
+        dead_r, u_r, ub_r = fq_rounding.precompute_ldlq(H, 0.01, d=16, what=f"href_{idx}")
+        assert tuple(u_g.shape) == (n, n)
+        assert torch.equal(dead_g, dead_r) and torch.equal(u_g, u_r) and torch.equal(ub_g, ub_r)
+        del H
+        assert len(cache._base) == 0 and len(cache._ubinv) == 0 and len(cache._refs) == 0
+
+    cache.clear()
+    assert len(cache._refs) == 0 and len(cache._finalizers) == 0 and len(cache._out_chol) == 0

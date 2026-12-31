@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import time
+import weakref
 from typing import Any
 
 import torch
@@ -98,17 +99,51 @@ def choice_dedup_key(c, ctx: LayerCtx) -> tuple:
 
 
 class SharedCholeskyCache:
-    """Shares one ``hinv_chol`` factorization per input/output Hessian across one-sided & two-sided outputs."""
+    """Shares one ``hinv_chol`` factorization per input/output Hessian across one-sided & two-sided outputs.
+
+    Every tensor-identity entry is guarded by a weakref identity check and evicted automatically via
+    ``weakref.finalize`` when the tensor is freed, preventing stale ``id(tensor)`` reuse across allocations
+    without retaining extra VRAM.
+    """
 
     def __init__(self, damp: float):
         self.damp = float(damp)
+        self._refs: dict[int, weakref.ReferenceType[torch.Tensor]] = {}
+        self._finalizers: dict[int, weakref.finalize] = {}
         self._base: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._ubinv: dict[tuple[int, int], torch.Tensor | None] = {}
         self._two_in: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._out_chol: dict[int, torch.Tensor] = {}
 
+    def _evict_tid(self, tid: int, ref: weakref.ReferenceType[torch.Tensor] | None = None) -> None:
+        if ref is not None and self._refs.get(tid) is not ref:
+            return
+        self._refs.pop(tid, None)
+        fin = self._finalizers.pop(tid, None)
+        if fin is not None:
+            fin.detach()
+        self._base.pop(tid, None)
+        self._out_chol.pop(tid, None)
+        for k in [k for k in self._ubinv if k[0] == tid]:
+            self._ubinv.pop(k, None)
+        for k in [k for k in self._two_in if k[0] == tid]:
+            self._two_in.pop(k, None)
+
+    def _ensure_live(self, t: torch.Tensor) -> int:
+        tid = id(t)
+        ref = self._refs.get(tid)
+        if ref is not None:
+            if ref() is t:
+                return tid
+            # Recycled object address whose previous finalizer had not yet detached.
+            self._evict_tid(tid)
+        new_ref = weakref.ref(t)
+        self._refs[tid] = new_ref
+        self._finalizers[tid] = weakref.finalize(t, self._evict_tid, tid, new_ref)
+        return tid
+
     def _get_base(self, H: torch.Tensor, what: str) -> tuple[torch.Tensor, torch.Tensor]:
-        hid = id(H)
+        hid = self._ensure_live(H)
         got = self._base.get(hid)
         if got is not None:
             return got
@@ -146,12 +181,12 @@ class SharedCholeskyCache:
         if len(Hs) < 2 or Hs[0].device.type != "cuda":
             return
         n = int(Hs[0].shape[0])
-        if any(id(h) in self._base or tuple(h.shape) != (n, n) for h in Hs):
+        hids = [self._ensure_live(h) for h in Hs]
+        if any(hid in self._base or tuple(h.shape) != (n, n) for hid, h in zip(hids, Hs)):
             return
         d_eff = d if (d > 1 and n % d == 0) else 1
         pres = precompute_ldlq_batch(Hs, self.damp, d_eff, whats)
-        for h, (dead, U, ubinv) in zip(Hs, pres):
-            hid = id(h)
+        for hid, (dead, U, ubinv) in zip(hids, pres):
             self._base[hid] = (dead, U)
             self._ubinv[(hid, d_eff)] = ubinv
 
@@ -175,7 +210,8 @@ class SharedCholeskyCache:
     def get_twosided_in(
         self, H: torch.Tensor, d: int, what: str
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        key = (id(H), int(d))
+        hid = self._ensure_live(H)
+        key = (hid, int(d))
         got = self._two_in.get(key)
         if got is not None:
             return got
@@ -196,7 +232,7 @@ class SharedCholeskyCache:
         return res
 
     def get_out_chol(self, Hop: torch.Tensor, what: str) -> torch.Tensor:
-        oid = id(Hop)
+        oid = self._ensure_live(Hop)
         got = self._out_chol.get(oid)
         if got is None:
             got = hinv_chol(Hop, what, out_dtype=torch.float32)
@@ -204,6 +240,10 @@ class SharedCholeskyCache:
         return got
 
     def clear(self) -> None:
+        for fin in self._finalizers.values():
+            fin.detach()
+        self._finalizers.clear()
+        self._refs.clear()
         self._base.clear()
         self._ubinv.clear()
         self._two_in.clear()
@@ -501,7 +541,7 @@ def round_dense_multi(
                         hoq_saved = Hoq
                     else:
                         del Hoq
-                    uo_pre = chol_cache.get_out_chol(Hop, f"{name}: output factor")
+                    uo_pre = hinv_chol(Hop, f"{name}: output factor", out_dtype=torch.float32)
                     if uo_pre.device != Wq.device:
                         uo_pre = uo_pre.to(Wq.device)
                     hop_keep = Hop.to(device=Wq.device, dtype=torch.float32) if (use_srow_refit and m_full <= 16384) else None
