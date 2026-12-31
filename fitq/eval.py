@@ -1171,7 +1171,8 @@ def _run_eval_passes(
             orig_h_s = quant_h_s = None
             try:
                 score_mask_np = ps["score_mask"].cpu().numpy().astype(np.bool_)
-                if not bool(score_mask_np.any()):
+                # A shard can contain entirely masked rows. The merge checks the full pass.
+                if num_shards <= 1 and not bool(score_mask_np.any()):
                     raise EvalError("Zero scored tokens evaluated")
                 cached_ref_act = ps.get("cached_ref_act")
                 want_save_ref = bool(

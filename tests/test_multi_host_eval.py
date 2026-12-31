@@ -26,6 +26,44 @@ def _metrics_sha256(report: dict) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def test_multihost_eval_allows_fully_masked_shard_but_not_empty_suite(tmp_path: Path):
+    """One shard owns a prompt-only row. Only the other shard contributes predictions."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import torch
+
+    orig, quant = _make_tiny_qwen3_pair(tmp_path)
+    packed = tmp_path / "packed"
+    packed.mkdir()
+    torch.save(torch.arange(16).reshape(2, 8), packed / "tokens.pt")
+    mask = torch.zeros((2, 8), dtype=torch.bool)
+    suites = {"chat": str(packed)}
+    opts = dict(device="cpu", dtype="fp32", quiet=True, ref_cache="off")
+
+    def run_sharded(shard_dir: Path) -> dict:
+        kwargs = dict(**opts, shard_dir=shard_dir, poll_interval_s=0.02, timeout_s=30)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            peer = pool.submit(evaluate_suites_multihost, orig, quant, None, shard_spec="1/2", **kwargs)
+            lead = evaluate_suites_multihost(orig, quant, suites, shard_spec="0/2", **kwargs)
+            assert peer.result() is None
+        return lead["suites"]["chat"]
+
+    torch.save(mask, packed / "kl_mask.pt")
+    with pytest.warns(UserWarning, match="0 masked assistant tokens"), pytest.raises(EvalError, match="Zero scored tokens"):
+        run_sharded(tmp_path / "empty")
+
+    mask[1, -3:] = True
+    torch.save(mask, packed / "kl_mask.pt")
+    with pytest.warns(UserWarning, match="0 masked assistant tokens"):
+        ref = evaluate_suites(orig, quant, suites, **opts)["suites"]["chat"]
+        merged = run_sharded(tmp_path / "mixed")
+    assert merged["tokens_evaluated"] == 3
+    assert merged["kl_mask_summary"]["empty_masked_rows"] == 1
+    assert [r["row"] for r in merged["per_row"]] == [1]
+    assert merged["per_row"] == ref["per_row"]
+    assert merged["metrics"] == ref["metrics"]
+
+
 def test_multihost_eval_bit_exact_sha256_parity_with_different_orig_symlink(tmp_path: Path):
     """2-host eval (with different host symlink paths for orig_model) matches 1-host bit-for-bit by SHA-256."""
     orig, quant = _make_tiny_qwen3_pair(tmp_path)
