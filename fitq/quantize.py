@@ -345,7 +345,15 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
                 f"use a fresh --work directory or match the original options"
             )
         return state_path, prev
+    # Record eligibility before writing the first checkpoint. Resumes always see a populated directory.
+    try:
+        work_was_empty = not any(state_path.parent.iterdir())
+    except FileNotFoundError:
+        work_was_empty = True
+    except OSError:
+        work_was_empty = False
     state = {
+        "work_was_empty": work_was_empty,
         "format": PIPELINE_STATE_FORMAT,
         "signature": sig,
         "signature_fields": _signature_fields_for_plan(plan),
@@ -2027,7 +2035,9 @@ def main(argv: list[str] | None = None) -> int:
         for opt_p in (a.coverage if a.coverage not in (None, "none", "auto") else None, a.model_settings):
             if opt_p and Path(opt_p).exists():
                 protected_inputs.append(opt_p)
-        if _is_safe_work_dir_to_delete(work_dir, out_dir, protected_paths=protected_inputs):
+        if state.get("work_was_empty") is not True or work_dir.is_symlink():
+            print(f"[fitq quantize] warning: skipping work dir cleanup because {work_dir} was not confirmed as empty scratch", file=sys.stderr)
+        elif _is_safe_work_dir_to_delete(work_dir, out_dir, protected_paths=protected_inputs):
             shutil.rmtree(work_dir)
             print(f"[fitq quantize] cleaned up verified work dir {work_dir} (pass --keep-work to retain)", flush=True)
         else:

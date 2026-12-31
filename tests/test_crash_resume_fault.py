@@ -224,6 +224,7 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
     base_env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
     # 1. Clean uninterrupted baseline conversion -> out_clean/model.fitq
+    work_clean.mkdir()  # Pre-existing empty scratch is eligible for cleanup.
     r_clean = subprocess.run(
         _quantize_cmd(model_dir, calib_dir, out_clean, work_clean, device=device, bpw=bpw, seed=0),
         env=base_env,
@@ -231,6 +232,7 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
         text=True,
     )
     assert r_clean.returncode == 0, f"clean baseline failed:\nSTDOUT:\n{r_clean.stdout}\nSTDERR:\n{r_clean.stderr}"
+    assert not work_clean.exists()
     assert (out_clean / "fitq_manifest.json").is_file()
     assert (out_clean / "model.safetensors").is_file()
     v_clean = verify_target(out_clean)
@@ -299,6 +301,7 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
     )
     assert r_resume.returncode == 0, f"resumed run failed:\nSTDOUT:\n{r_resume.stdout}\nSTDERR:\n{r_resume.stderr}"
     assert "resuming at layer 1" in r_resume.stdout, f"expected driver resume log:\n{r_resume.stdout}"
+    assert not work_resumed.exists()
     assert (out_resumed / "fitq_manifest.json").is_file()
     assert (out_resumed / "model.safetensors").is_file()
 
@@ -317,3 +320,35 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
         assert fc.header["meta"]["tensor_sha256"] == fr.header["meta"]["tensor_sha256"]
     assert _file_sha256(out_clean / "fitq_manifest.json") == _file_sha256(out_resumed / "fitq_manifest.json")
     assert _file_sha256(out_clean / "model.safetensors") == _file_sha256(out_resumed / "model.safetensors")
+
+
+@pytest.mark.parametrize("explicit_work", [False, True])
+def test_preserve_nonempty_work_dir(tmp_path: Path, explicit_work: bool):
+    model = _make_tiny_multilayer_qwen3(tmp_path)
+    calib = _make_prebuilt_calib(tmp_path)
+    out = tmp_path / "converted"
+    work = tmp_path / ("scratch" if explicit_work else "converted.work")
+    work.mkdir()
+    note = work / "notes.txt"
+    note.write_text("unrelated project notes", encoding="utf-8")
+    cmd = _quantize_cmd(model, calib, out, work, device="cpu", bpw="8.0")
+    if explicit_work:
+        subprocess.run(cmd + ["--keep-work"], capture_output=True, text=True, check=True)
+    else:
+        index = cmd.index("--work")
+        del cmd[index:index + 2]
+
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    assert note.read_text(encoding="utf-8") == "unrelated project notes"
+    assert "skipping work dir cleanup" in result.stderr
+    assert verify_target(out)["ok"] is True
+
+    if explicit_work:
+        # Legacy checkpoints still resume, but cannot establish original directory contents.
+        path = work / "pipeline_state.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        del state["work_was_empty"]
+        path.write_text(json.dumps(state), encoding="utf-8")
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        assert note.read_text(encoding="utf-8") == "unrelated project notes"
+        assert "skipping work dir cleanup" in result.stderr
