@@ -23,16 +23,29 @@ class AutoSensitivityError(ValueError):
     """Hard refusal for invalid sensitivity inputs, unmatched units, or non-finite measurements."""
 
 
+def _cpu_bool_rows(mask: torch.Tensor) -> bool:
+    return (type(mask) is torch.Tensor and mask.device.type == "cpu" and mask.dtype == torch.bool
+            and mask.layout == torch.strided and not mask.is_nested and mask.ndim == 2
+            and not mask.is_neg() and not any(getattr(mask, "names", ())))
+
+
+def _row_counts(mask: torch.Tensor) -> torch.Tensor:
+    if _cpu_bool_rows(mask):
+        return mask.count_nonzero(dim=1)
+    return mask.bool().sum(dim=1)
+
+
 def _sens_kl_mask_tiers(full_kl_mask: torch.Tensor | None, n_pool: int, seq: int, min_pref: int) -> list[int] | None:
     """3-tier priority (0: >=256 scored tokens, 1: >=min_pref, 2: fallback) for sensitivity row selection."""
     if full_kl_mask is None:
         return None
     rich_pref = min(SENS_RICH_SCORED_TOKENS, max(int(min_pref), int(seq) // 4))
-    tiers: list[int] = []
-    for i in range(int(n_pool)):
-        n = int(full_kl_mask[i].bool().sum().item())
-        tiers.append(0 if n >= rich_pref else (1 if n >= int(min_pref) else 2))
-    return tiers
+    pool = int(n_pool)
+    if _cpu_bool_rows(full_kl_mask) and 0 < pool <= full_kl_mask.shape[0]:
+        counts = _row_counts(full_kl_mask[:pool]).tolist()
+    else:
+        counts = (int(full_kl_mask[i].bool().sum().item()) for i in range(pool))
+    return [0 if n >= rich_pref else (1 if n >= int(min_pref) else 2) for n in counts]
 
 
 def _resolve_sens_max_rows(
@@ -44,7 +57,7 @@ def _resolve_sens_max_rows(
     req = min(max(1, int(max_rows)), max(1, int(n_pool)))
     if valid_mask is None or int(n_pool) <= req or int(seq) <= 0:
         return req
-    act = torch.clamp(valid_mask[: int(n_pool)].bool().sum(dim=1), max=int(seq)).float()
+    act = torch.clamp(_row_counts(valid_mask[: int(n_pool)]), max=int(seq)).float()
     mean_frac = float(act.mean().item()) / float(seq)
     if mean_frac >= SENS_ACTIVE_FRAC_THRESHOLD:
         return req
@@ -52,7 +65,7 @@ def _resolve_sens_max_rows(
     scaled = int(math.ceil(float(req) / max(0.25, mean_frac)))
     if kl_mask is not None and domains and int(seq) >= 256:
         dom_scored: dict[str, list[int]] = {}
-        km_cnts = torch.clamp(kl_mask[: int(n_pool)].bool().sum(dim=1), max=int(seq)).tolist()
+        km_cnts = torch.clamp(_row_counts(kl_mask[: int(n_pool)]), max=int(seq)).tolist()
         for d, c in zip(domains[: int(n_pool)], km_cnts):
             dom_scored.setdefault(d, []).append(int(c))
         n_doms = max(1, len(dom_scored))
