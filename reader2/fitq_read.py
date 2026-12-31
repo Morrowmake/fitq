@@ -230,6 +230,8 @@ class FitqFile:
         try:
             stext = text.decode("utf-8")
             hdr = json.loads(stext, object_pairs_hook=_pairs_no_dup, parse_constant=_bad_constant)
+            if json.dumps(hdr, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) != stext:
+                refuse("manifest JSON", "not in canonical form")
         except (UnicodeDecodeError, ValueError) as e:
             refuse("manifest JSON", str(e))
         if type(hdr) is not dict:
@@ -454,7 +456,9 @@ class FitqFile:
                 idx_doc = json.load(fi)
         except (OSError, ValueError) as e:
             refuse("index", f"unreadable index JSON: {e}")
-        if type(idx_doc) is not dict or idx_doc.get("weight_map") != expected_wm:
+        if type(idx_doc) is not dict or type(idx_doc.get("metadata")) is not dict:
+            refuse("index", "safetensors index must contain a metadata object")
+        if idx_doc.get("weight_map") != expected_wm:
             refuse("index", "safetensors index weight_map does not match manifest")
 
     def _check_v2_meta(self, *, allow_trim: bool = False):

@@ -281,15 +281,14 @@ class HxFile:
         self.base = 0
         self.tensors = tensors = hdr["tensors"]
         meta = hdr["meta"]
-        from fitq.format.codes import snapshot_of
         self.legacy = False
-        self.snapshot = snapshot_of(meta)
+        self.required_features = check_required_features(meta, what, version=self.version)
+        self.snapshot = meta.get("snapshot", "2.0")
         if self.snapshot not in WRITE_SNAPSHOTS:
             raise HxFormatError(
                 f"{what}: unsupported snapshot {self.snapshot!r} (expected one of {WRITE_SNAPSHOTS}; "
                 f"FITQ 1.0 is archived separately)"
             )
-        self.required_features = check_required_features(meta, what, version=self.version)
         self.shards = check_shards_meta(
             meta, tensors, what, required_features=self.required_features, version=self.version
         )

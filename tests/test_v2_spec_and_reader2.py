@@ -323,6 +323,57 @@ def test_v2_meta_trim_partial_and_a8_block_size_rules(tmp_path: Path):
         r2_read.FitqFile(str(p_bad_a8))
 
 
+@pytest.mark.parametrize("snapshot", ["2.0", "2.0-dev", None])
+def test_v2_readers_accept_known_or_omitted_snapshot(tmp_path: Path, snapshot):
+    meta = {"snapshot": snapshot or "2.0", "optional_extensions": {"label": "café", "ratio": 1e-5}}
+    path = _write_minimal_v2_packed(tmp_path / "good", tmp_path, extra_meta=meta)
+    if snapshot is None:
+        path = _rewrite_v2_manifest(path, tmp_path / "omitted", lambda h: h["meta"].pop("snapshot"))
+    with fitq_read(path) as prod:
+        assert prod.snapshot == r2_read.FitqFile(str(path)).snapshot == (snapshot or "2.0")
+
+
+@pytest.mark.parametrize("snapshot", ["2.1", None, []])
+def test_v2_readers_refuse_invalid_explicit_snapshot(tmp_path: Path, snapshot):
+    good = _write_minimal_v2_packed(tmp_path / "good", tmp_path)
+    path = _rewrite_v2_manifest(good, tmp_path / "bad", lambda h: h["meta"].update(snapshot=snapshot))
+    with pytest.raises(HxFormatError, match="snapshot"):
+        fitq_read(path)
+    with pytest.raises(r2_read.Refused, match="snapshot"):
+        r2_read.FitqFile(str(path))
+
+
+@pytest.mark.parametrize("probe", [b" 1.0", b"1.00", b"1e999"])
+def test_v2_readers_refuse_noncanonical_manifest_with_valid_signature(tmp_path: Path, probe):
+    path = _write_minimal_v2_packed(tmp_path / "model", tmp_path, extra_meta={"optional_extensions": {"probe": 1.0}})
+    manifest = path / "fitq_manifest.json"
+    raw = manifest.read_bytes()
+    signature = json.loads(raw)["meta"]["signature"].encode("ascii")
+    # Re-sign the exact modified bytes so the only fault is the JSON encoding.
+    raw = raw.replace(b'"probe":1.0', b'"probe":' + probe).replace(signature, b"0" * 64)
+    manifest.write_bytes(raw.replace(b"0" * 64, hashlib.sha256(raw).hexdigest().encode("ascii")))
+    with pytest.raises(HxFormatError, match="canonical"):
+        fitq_read(path)
+    with pytest.raises(r2_read.Refused, match="manifest JSON"):
+        r2_read.FitqFile(str(path))
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_v2_readers_require_index_metadata_object(tmp_path: Path, missing):
+    path = _write_minimal_v2_packed(tmp_path / "model", tmp_path)
+    index = path / "model.safetensors.index.json"
+    doc = json.loads(index.read_bytes())
+    if missing:
+        del doc["metadata"]
+    else:
+        doc["metadata"] = []
+    index.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(HxFormatError, match="metadata"):
+        fitq_read(path)
+    with pytest.raises(r2_read.Refused, match="metadata"):
+        r2_read.FitqFile(str(path))
+
+
 # ---------------------------------------------------------------------------------------------------- #2.3
 def test_vectors_v2_zero_diff_parity_between_fitq_and_independent_reader2():
     """Verify frozen vectors_v2/ (single/ & sharded/) pass reader2 --vectors-v2, fitq verify,
