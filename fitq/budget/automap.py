@@ -982,6 +982,7 @@ def generate(
     calib_rows: int | None = None,
     gpu_free_vram_bytes: int | None = None,
     unified_memory: bool = False,
+    itemsize: int = 2,
 ) -> dict:
     """Generate a deterministic FITQ 2.0 mixed-width (or uniform-bits) map + size plan from headers only."""
     if (
@@ -1726,6 +1727,7 @@ def generate(
         unified_memory=bool(unified_memory),
         fused_hout=eff_fused_hout,
         gpu_free_vram_bytes=gpu_free_vram_bytes,
+        itemsize=itemsize,
     )
 
     code_shares = {

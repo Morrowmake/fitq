@@ -329,6 +329,11 @@ def _layer_needs_dense_hout(arch, layer_idx: int, wm_groups: dict[str, str] | No
     return False
 
 
+def manifest_signature(man: dict) -> dict:
+    """A statistics manifest's signature. Older merged manifests do not record ``dtype``: every build was bf16 then."""
+    return {"dtype": "torch.bfloat16", **(man.get("signature") or {})}
+
+
 def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: int,
                   kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
                   domain_scales: torch.Tensor | None = None) -> None:
@@ -349,6 +354,10 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
         if m.get("arith") != mans[0].get("arith"):
             raise HoutError(f"{p}: arithmetic {m.get('arith')!r} differs from the first block's {mans[0].get('arith')!r} "
                             f"(--experts / DeltaNet kernels: every block of a build the same)")
+        dt, dt0 = manifest_signature(m)["dtype"], manifest_signature(mans[0])["dtype"]
+        if dt != dt0:
+            raise HoutError(f"{p}: dtype {dt} differs from the first block's {dt0} (CUDA builds use bf16, CPU builds fp32: "
+                            f"build every block on the same kind of device)")
         if m.get("position_weights") != mans[0].get("position_weights"):
             raise HoutError(f"{p}: position weights {m.get('position_weights')!r} differ from the first block's "
                             f"{mans[0].get('position_weights')!r} (every block of a build takes the same weights file)")
@@ -549,7 +558,7 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
                      kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
                      domain_scales: torch.Tensor | None = None, extra_fields: dict | None = None) -> None:
     N, S = ids.shape
-    sig = {k: mans[0]["signature"][k] for k in ("builder", "version", "model", "seq_len", "seed")}
+    sig = {k: manifest_signature(mans[0])[k] for k in ("builder", "version", "model", "seq_len", "seed", "dtype")}
     sig.update(text=dict(text), rows=N, rows_sha256=ids_sha256(ids))
     man = dict(builder=BUILDER, version=VERSION, model=mans[0]["model"], text=dict(text), rows=N, seq_len=S, seed=seed,
                rows_sha256=ids_sha256(ids), files=files, row0=0,

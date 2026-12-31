@@ -427,9 +427,14 @@ def maths_device(device: str) -> str:
         raise RuntimeError(
             "--device mps requires an Apple Silicon host with the Metal encoder backend available (not CUDA)"
         )
-    print("[fitq] --device mps: MPS has no float64, so the maths runs on the CPU and only the trellis encoder "
+    print("[fitq] --device mps: MPS has no float64, so the maths runs on the CPU (in fp32) and only the trellis encoder "
           "on the Metal GPU", file=sys.stderr, flush=True)
     return "cpu"
+
+
+def maths_dtype(device: str | torch.device) -> torch.dtype:
+    """``load_arch`` dtype of a conversion stage: bf16 on CUDA / ROCm, else fp32 (bf16 is slow on CPUs), as in ``fisher_sens``."""
+    return torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
 
 
 def driver_device(device: str) -> str:

@@ -65,7 +65,7 @@ from fitq.convert.hout_plan import (
     _mem_available,
     _merge_files,
     _merge_one,
-    _merged_manifest,
+    _merged_manifest, manifest_signature,
     _needs_shared_down_hout,
     _next_hout_step,
     _resolve_chunk_dir,
@@ -84,7 +84,7 @@ from fitq.convert.runner import (
     available_host_ram_bytes,
     free_cuda_mem,
     has_history_arch as _has_history,
-    is_looped_arch as _is_looped, maths_device,
+    is_looped_arch as _is_looped, maths_device, maths_dtype,
 )
 from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, load_valid_mask, pathfree
 from fitq.convert.runtime.streamio import _read_threads
@@ -103,7 +103,7 @@ EXPERT_PEND = 32768             # tokens per expert-statistics call (hout_moe.py
 SEED_MUL = 1000003              # label generator of row r: seed * SEED_MUL + r (hout.py)
 GRAD_BLOCK = 4096               # tokens per softmax / multinomial block of the sampled-label gradient (see sampled_grad)
 PKG = Path(__file__).resolve().parent
-DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "rows_sha256",
+DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "rows_sha256", "dtype",
              "position_weights",     # --position-weights (fitq.convert.posw): recorded only when given; absent = unweighted
              "kl_mask_sha256",       # assistant-only Fisher mask (--kl-mask auto): recorded only when active; absent = unmasked
              "valid_mask_sha256",    # right-padded single-doc valid-token mask: recorded only when active; absent = all valid
@@ -953,7 +953,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     if man_p.exists():
         man = json.loads(man_p.read_text())
         want = {k: pathfree(sig.get(k)) for k in DATA_KEYS}
-        have = {k: pathfree(man.get("signature", {}).get(k)) for k in DATA_KEYS}
+        have = {k: pathfree(manifest_signature(man).get(k)) for k in DATA_KEYS}
         if want != have:
             raise HoutError(f"{out}: holds the statistics of another run ({_sig_diff(have, want)})")
         if sorted(man.get("files", {})) != sorted(all_files):
@@ -2008,7 +2008,7 @@ def _main_impl(argv=None) -> int:
         valid_mask = valid_mask[row0:r1].contiguous() if valid_mask is not None else None
         domain_scales = domain_scales[row0:r1].contiguous() if domain_scales is not None else None
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
-    arch = load_arch(a.model, a.device, settings=a.model_settings,
+    arch = load_arch(a.model, a.device, maths_dtype(a.device), settings=a.model_settings,
                      offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
                      expert_source=a.expert_source)
     arch.offload_log = log

@@ -46,6 +46,7 @@ from fitq.convert.hout_plan import (
     _atomic_json,
     _load_verified_torch,
     _merged_manifest,
+    manifest_signature,
     _sig_diff,
     text_rows,
 )
@@ -1102,6 +1103,8 @@ class SharedHoutReducer:
             for opt in ("arith", "position_weights", "width_map_sha256"):
                 if m.get(opt) != ref.get(opt):
                     raise HoutError(f"rank {r}: {opt} differs from rank 0")
+            if manifest_signature(m)["dtype"] != manifest_signature(ref)["dtype"]:
+                raise HoutError(f"rank {r}: dtype differs from rank 0")
             from fitq.convert.sources import _mask_sha256
             from fitq.text.kl_mask import (
                 hout_domain_scales_sha256 as _hout_domain_scales_sha256,

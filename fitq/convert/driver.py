@@ -86,7 +86,7 @@ from fitq.convert.pipe_accel import (
     run_bg_sharded_capture_and_publish,
     should_use_bg_capture_merge,
 )
-from fitq.convert.runner import arch_schedule_info, driver_device, free_cuda_mem
+from fitq.convert.runner import arch_schedule_info, driver_device, free_cuda_mem, maths_dtype
 from fitq.convert.runtime import capshard
 from fitq.convert.runtime import prof
 from fitq.convert.runtime.subprocess_orch import run_stage as _run_stage_subprocess
@@ -324,7 +324,7 @@ def _main(argv=None):
     banner(rec)
     dev = a.device
     arch = load_arch(
-        a.model, dev, settings=st, offload_experts=a.offload_experts,
+        a.model, dev, maths_dtype(dev), settings=st, offload_experts=a.offload_experts,
         offload_expert_chunk=a.offload_expert_chunk, expert_source=a.expert_source, tap_chunk=a.tap_chunk,
     )
     arch.offload_log = log
@@ -510,6 +510,7 @@ def _main(argv=None):
                          if isinstance(a.embedding_choice, CodeChoice) else {}),
                       model=model_id, model_files=model_files, text=pathfree(text), coverage=pathfree(cov),
                       calib_n=calib_n, mode="streamed", chunk_layers=None,
+                      **({"dtype": str(arch.dtype)} if arch.dtype != torch.bfloat16 else {}),   # bf16 (CUDA) keeps its signature
                       **({"hout_kl_mask_sha256": _exp_km_sha} if _exp_km_sha is not None else {}),
                       **({"hout_valid_mask_sha256": _exp_vm_sha} if _exp_vm_sha is not None else {}),
                       **({"hout_domain_weight_sha256": _exp_dw_sha} if _exp_dw_sha is not None else {}),
@@ -567,8 +568,8 @@ def _main(argv=None):
         old = json.loads(state_p.read_text())
         if old["sig"] != sig:
             new_in, old_in = json.loads(json.dumps(sig_inputs, default=str)), old.get("inputs", {})
-            diff = {k: "differs" for k in sig_inputs if json.dumps(old_in.get(k), sort_keys=True, default=str)
-                    != json.dumps(sig_inputs[k], sort_keys=True, default=str)}
+            diff = {k: "differs" for k in {**old_in, **sig_inputs} if json.dumps(old_in.get(k), sort_keys=True, default=str)
+                    != json.dumps(sig_inputs.get(k), sort_keys=True, default=str)}
             raise SystemExit(f"--work {work} was written by another configuration / converter version: {diff}")
         old_had_phase = "phase" in old
         state.update(old)

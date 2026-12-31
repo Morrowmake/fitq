@@ -399,6 +399,7 @@ def build_automap_kwargs(
     calib_rows: int | None = None,
     gpu_free_vram_bytes: int | None = None,
     unified_memory: bool | None = None,
+    itemsize: int | None = None,
 ) -> dict[str, Any]:
     """Build canonical keyword arguments for ``automap.generate(...)`` from normalized targeting ``opts``."""
     kw: dict[str, Any] = {
@@ -449,4 +450,7 @@ def build_automap_kwargs(
     eff_unified = unified_memory if unified_memory is not None else opts.get("unified_memory")
     if eff_unified:
         kw["unified_memory"] = True
+    eff_itemsize = itemsize if itemsize is not None else opts.get("itemsize")
+    if eff_itemsize is not None:
+        kw["itemsize"] = int(eff_itemsize)
     return kw

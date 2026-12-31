@@ -454,8 +454,12 @@ def estimate_conversion_resources(
     fused_hout: bool = False,
     hout_segment: int | None = None,
     gpu_free_vram_bytes: int | None = None,
+    itemsize: int = 2,
 ) -> dict:
-    """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and phase-peak transient scratch disk (GB)."""
+    """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and phase-peak transient scratch disk (GB).
+
+    ``itemsize``: bytes per loaded weight and hidden-state value (:func:`stage_itemsize`)."""
+    item_b = float(itemsize)
     eff_calib_rows = int(calib_rows) if calib_rows is not None else 256
     eff_apps = max(int(n_layers), int(n_apps)) if n_apps is not None else int(n_layers)
     eff_hc = max(1, int(hc_mult))
@@ -504,30 +508,30 @@ def estimate_conversion_resources(
         eff_seg = estimate_hout_segment_from_vram(
             max(1, int(n_layers)),
             int(gpu_free_vram_bytes),
-            max(1, int(max_layer_params) * 2),
+            max(1, int(max_layer_params) * int(itemsize)),
             hout_acc_bytes=int(round(per_layer_hout_acc_bytes)),
             max_gram_dim=int(max_linear_dim),
         )
     else:
         eff_seg = 1
 
-    layer_bf16_gib = (max_layer_params * 2.0) / float(GIB)
+    layer_gib = (max_layer_params * item_b) / float(GIB)
     hess_gib = (max_linear_dim * max_linear_dim * 8.0 * 3.0) / float(GIB)
-    act_gib = (calib_bs * seq_len * eff_hidden * 16.0 * 2.0) / float(GIB)
+    act_gib = (calib_bs * seq_len * eff_hidden * 16.0 * item_b) / float(GIB)
     cuda_base_gib = 1.5
     moe_fisher_vram_gib = 6.0 if (is_moe and eff_fused_hout) else 0.0
-    layer_work_gib = max(layer_bf16_gib * 2.2, layer_bf16_gib * 1.25 + per_layer_hout_acc_gib * 1.10)
+    layer_work_gib = max(layer_gib * 2.2, layer_gib * 1.25 + per_layer_hout_acc_gib * 1.10)
     min_gpu_vram_gib = cuda_base_gib + layer_work_gib + hess_gib + act_gib + moe_fisher_vram_gib
     if eff_seg > 1 and not eff_fused_hout:
-        per_layer_seg_gib = max(layer_bf16_gib * 2.5, layer_bf16_gib * 1.25 + per_layer_hout_acc_gib)
+        per_layer_seg_gib = max(layer_gib * 2.5, layer_gib * 1.25 + per_layer_hout_acc_gib)
         seg_hout_vram_gib = cuda_base_gib + float(eff_seg) * per_layer_seg_gib + act_gib
         peak_gpu_vram_gib = max(min_gpu_vram_gib, seg_hout_vram_gib)
     else:
         peak_gpu_vram_gib = min_gpu_vram_gib
 
-    hidden_stream_gib = (eff_calib_rows * seq_len * carry_width * 2.0) / float(GIB)
+    hidden_stream_gib = (eff_calib_rows * seq_len * carry_width * item_b) / float(GIB)
     loop_sens_extra = 2.0 if is_looped else 0.0
-    per_rank_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
+    per_rank_ram_gib = 3.0 + layer_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
     if is_moe and eff_fused_hout and n_gpus_i > 1:
         # Multi-GPU fused Fisher+H_out runs n_gpus independent worker ranks with per-rank CPU staging.
         host_ram_gib = (per_rank_ram_gib + 12.0) * float(n_gpus_i)
@@ -546,19 +550,19 @@ def estimate_conversion_resources(
         # Fused 1-bwd sensitivity + H_out accumulates output gradients per-layer without an all-layer activation spool
         hout_act_gb = 0.0
     elif uses_history:
-        hout_act_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * eff_calib_rows * seq_len * 2.0 * 1.25) / float(GB)
+        hout_act_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * eff_calib_rows * seq_len * item_b * 1.25) / float(GB)
     else:
         n_act_files = math.ceil(eff_apps / eff_seg) + 3
-        hout_act_gb = (n_act_files * eff_calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
+        hout_act_gb = (n_act_files * eff_calib_rows * seq_len * eff_hidden * item_b * 1.25) / float(GB)
     if use_shared_reduce:
         per_layer_hout_gb = hout_matrix_gb / float(max(1, int(n_layers)))
         hout_peak_gb = hout_matrix_gb + float(1 + 2 * n_gpus_i) * per_layer_hout_gb + hout_act_gb
     else:
         hout_peak_gb = (float(n_gpus_i) * hout_matrix_gb) + hout_act_gb
 
-    conv_stream_gb = (2.0 * eff_calib_rows * seq_len * carry_width * 2.0) / float(GB)
+    conv_stream_gb = (2.0 * eff_calib_rows * seq_len * carry_width * item_b) / float(GB)
     loop_early_gb = (
-        (max(0, eff_apps - int(n_layers)) * eff_calib_rows * seq_len * base_hidden * 2.0) / float(GB)
+        (max(0, eff_apps - int(n_layers)) * eff_calib_rows * seq_len * base_hidden * item_b) / float(GB)
         if is_looped
         else 0.0
     )
@@ -827,6 +831,11 @@ def hout_scratch_per_row_bytes(
     return max(1, int(raw))
 
 
+def stage_itemsize(device: str) -> int:
+    """Bytes per weight / activation of a conversion stage on ``device``: bf16 on CUDA / ROCm, else fp32 (``runner.maths_dtype``)."""
+    return 2 if str(device).split(":")[0].lower() == "cuda" else 4
+
+
 def select_hout_row_chunk(
     work_dir: Path,
     *,
@@ -840,6 +849,7 @@ def select_hout_row_chunk(
     carry_mult: int | None = None,
     n_apps: int | None = None,
     segment: int = 1,
+    itemsize: int = 2,
     free_disk_fn=None,
 ) -> str:
     """Prefer ``--row-chunk off`` (enabling ``--segment auto``) when disk space suffices for one-pass H_out work files."""
@@ -856,6 +866,7 @@ def select_hout_row_chunk(
         carry_mult=carry_mult,
         segment=segment,
         safety_margin=1.0,
+        itemsize=itemsize,
     )
     est_bytes = max(1, per_row * int(n_rows))
     if free_disk_fn is None:

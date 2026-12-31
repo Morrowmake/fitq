@@ -105,12 +105,13 @@ def add_targeting_arguments(
 def _resolve_plan_hw(
     gpus_spec: str | None,
     device_spec: str | None = None,
-) -> tuple[int, int | None, bool]:
-    """Resolve planned ``(n_gpus, min_gpu_free_vram_bytes, unified_memory)`` without importing torch."""
+) -> tuple[int, int | None, bool, int]:
+    """Resolve planned ``(n_gpus, min_gpu_free_vram_bytes, unified_memory, stage_itemsize)`` without importing torch."""
     dev_lo = str(device_spec or "").strip().lower()
     if dev_lo == "cpu":
-        return 1, None, False
+        return 1, None, False, mem.stage_itemsize("cpu")
     raw = str(gpus_spec or "auto").strip()
+    named_dev = dev_lo if dev_lo not in ("", "auto") else ("cuda" if raw.lower() != "auto" else None)
     sel_ids: list[str] | None = None
     if raw and raw.lower() != "auto":
         sel_ids = [p.strip() for p in raw.split(",") if p.strip()]
@@ -119,15 +120,15 @@ def _resolve_plan_hw(
             if env_k in os.environ:
                 ev = os.environ[env_k].strip()
                 if not ev or ev in ("-1", "none", "NoDevFiles"):
-                    return 1, None, False
+                    return 1, None, False, mem.stage_itemsize(named_dev or "cpu")
                 sel_ids = [p.strip() for p in ev.split(",") if p.strip()]
                 break
     try:
-        from fitq.probe import probe_hardware
+        from fitq.probe import detect_best_device, probe_hardware
 
         hw = probe_hardware(target_path=".")
     except Exception:
-        return max(1, len(sel_ids) if sel_ids else 1), None, False
+        return max(1, len(sel_ids) if sel_ids else 1), None, False, mem.stage_itemsize(named_dev or "cuda")
     gpus = hw.get("gpus") or []
     is_unified = bool(hw.get("unified_memory"))
     if sel_ids:
@@ -145,7 +146,7 @@ def _resolve_plan_hw(
         if isinstance(v, (int, float)) and v > 0:
             free_vals.append(float(v))
     free_b = int(min(free_vals) * float(mem.GIB)) if (free_vals and not is_unified) else None
-    return n_gpus, free_b, is_unified
+    return n_gpus, free_b, is_unified, mem.stage_itemsize(named_dev or detect_best_device(probe=hw))
 
 
 def _resolve_plan_n_gpus(gpus_spec: str | None) -> int:
@@ -189,7 +190,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     embedding_mode = normalize_embedding_mode(getattr(a, "embedding", "int8"))
     table_mode = normalize_table_mode(getattr(a, "table", None))
 
-    n_gpus_hw, free_vram_b, is_unified_hw = _resolve_plan_hw(
+    n_gpus_hw, free_vram_b, is_unified_hw, itemsize_hw = _resolve_plan_hw(
         getattr(a, "gpus", None), getattr(a, "device", None),
     )
     raw_calib_rows = getattr(a, "calib_rows", None)
@@ -220,6 +221,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         **({"calib_rows": int(raw_calib_rows)} if raw_calib_rows is not None else {}),
         **({"gpu_free_vram_bytes": free_vram_b} if free_vram_b is not None else {}),
         **({"unified_memory": True} if is_unified_hw else {}),
+        **({"itemsize": itemsize_hw} if itemsize_hw != 2 else {}),
         "model_settings": a.model_settings,
         "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
     }

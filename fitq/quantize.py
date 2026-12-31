@@ -52,6 +52,7 @@ from fitq.budget.memory import (
     hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes,
     linear_attention_dependency_warning as _linear_attention_dependency_warning,
     select_hout_row_chunk as _select_hout_row_chunk,
+    stage_itemsize as _stage_itemsize,
 )
 from fitq.budget.solver import build_automap_kwargs, validate_targeting_opts
 from fitq.cli_ux import (
@@ -837,7 +838,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             opts,
             bpw=eff_bpw,
             per_expert=per_expert_opt if (opts["sensitivity"] is not None or per_expert_opt is False) else None,
-            n_gpus=max(1, len(gpus)),
+            n_gpus=max(1, len(gpus)), itemsize=_stage_itemsize(stage_device),
             fused_hout=(True if opts.get("personalize") else None),
         )
         try:
@@ -1148,7 +1149,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         hout_row_chunk = _select_hout_row_chunk(
             work_dir, n_layers=n_layers_i, hidden_size=h_dim_i, n_rows=n_est_rows, seq_len=eff_seq_len,
             is_looped=is_looped, has_history=has_history, hc_mult=hc_mult, carry_mult=carry_mult,
-            n_apps=n_apps_i, segment=est_hout_seg,
+            n_apps=n_apps_i, segment=est_hout_seg, itemsize=_stage_itemsize(stage_device),
         )
         hout_no_mtp = driver_drafter_val in ("omit", "exact")
         hout_argv = _hout_cmd(
@@ -1317,7 +1318,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         eff_carry_i = max(1, int(carry_mult)) if carry_mult is not None else max(hc_mult, 9)
         h_dim_l = int(info.get("hidden_size") or 4096)
         long_tok_est = (eff_long_rows * eff_long_seq_len) if eff_long_rows > 0 else 0
-        tok_x_d2 = (n_est_rows * eff_seq_len + long_tok_est) * h_dim_l * 2
+        tok_x_d2 = (n_est_rows * eff_seq_len + long_tok_est) * h_dim_l * _stage_itemsize(stage_device)
         loop_work_b = int(max(0, n_apps_i - n_layers_i) * tok_x_d2)
         loop_streams_b = int((2 * eff_carry_i) * tok_x_d2)
         conv_stage["looped_work_bytes"] = loop_work_b

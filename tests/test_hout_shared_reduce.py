@@ -23,6 +23,7 @@ from fitq.convert import hout_reduce as fq_reduce
 from fitq.convert.families import load_arch
 from fitq.convert.runtime.compat import restore_fp32_state, save_fp32_state, set_ieee_fp32
 from fitq.convert.runtime.subprocess_orch import compute_row_ranges, run_parallel_shard_merge
+from fitq.convert.runner import maths_dtype
 from fitq.convert.sources import file_sha256, ids_sha256
 from fitq.format import container as hx
 from fitq.format.records import ExactTensor, Plain8Tensor, SignVector
@@ -489,7 +490,7 @@ def test_shared_reduce_real_subprocess_orchestration_e2e(tmp_path: Path):
         sub_text = dict(text_meta, rows=r1 - r0, base_ids_sha256=ids_sha256(sub_ids))
         dev_r = f"cuda:{gpus[r]}" if has_2_cuda else "cpu"
         fq_hout.build(
-            load_arch(mdir, device=dev_r), sub_ids, sdir, seed=0, text=sub_text,
+            load_arch(mdir, device=dev_r, dtype=maths_dtype(dev_r)), sub_ids, sdir, seed=0, text=sub_text,
             work_dir=tmp_path / f"e2e_ref_work_{r}", row0=r0, experts="off", sums="split",
             log=lambda *_: None,
         )

@@ -21,7 +21,7 @@ from pathlib import Path
 
 
 def main():
-    from fitq.convert.runner import maths_device
+    from fitq.convert.runner import maths_device, maths_dtype
     p = argparse.ArgumentParser()
     p.add_argument("--model", required=True)
     p.add_argument("--model-settings", default=None, help="the model's settings file (default: matched by model_type)")
@@ -78,6 +78,7 @@ def main():
     arch = load_arch(
         a.model,
         a.device,
+        maths_dtype(a.device),
         settings=a.model_settings,
         offload_experts=a.offload_experts,
         offload_expert_chunk=a.offload_expert_chunk,

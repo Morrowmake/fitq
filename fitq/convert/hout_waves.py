@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 from typing import Any, Callable
 
-from fitq.budget.memory import hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes
+from fitq.budget.memory import hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes, stage_itemsize
 from fitq.convert.runtime.subprocess_orch import compute_row_ranges
 
 
@@ -52,6 +52,7 @@ def build_hout_waves_plan(
         per_row_b = _hout_scratch_per_row_bytes(
             n_apps=n_apps, seq_len=seq_len, hidden_size=hidden_size, hc_mult=hc_mult,
             is_looped=is_looped, has_history=has_history, carry_mult=carry_mult, segment=segment,
+            itemsize=stage_itemsize("cuda" if gpus else stage_device),
         )
         free_b = free_disk_bytes_fn(work_dir) if free_bytes_override is None else int(free_bytes_override)
         if free_b is not None:
