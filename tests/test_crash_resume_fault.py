@@ -196,6 +196,36 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def test_resume_rechecks_completed_outputs_before_work_cleanup(tmp_path: Path):
+    """A completed pipeline is resumable even when a published shard later disappears."""
+    model = _make_tiny_multilayer_qwen3(tmp_path)
+    calib = _make_prebuilt_calib(tmp_path)
+    out, other, work = (tmp_path / name for name in ("out", "other", "work"))
+    cmd = _quantize_cmd(model, calib, out, work, device="cpu", bpw="8.0")
+    cmd += ["--also-out", f"{other}=plain8"]
+    initial = subprocess.run([*cmd, "--keep-work"], capture_output=True, text=True)
+    assert initial.returncode == 0, initial.stdout + initial.stderr
+    state_path = work / "pipeline_state.json"
+    digests = [verify_target(folder)["weights_sha256"] for folder in (out, other)]
+
+    for folder, stage in ((other, "verify_also_0"), (out, "verify")):
+        assert json.loads(state_path.read_text())["stages"][stage]["state"] == "done"
+        shard = folder / "model.safetensors"
+        moved = shard.rename(tmp_path / "missing.safetensors")
+        failed = subprocess.run(cmd, capture_output=True, text=True)
+        assert failed.returncode != 0, failed.stdout + failed.stderr
+        stages = json.loads(state_path.read_text())["stages"]
+        assert stages[stage]["state"] == "failed"
+        assert stages["convert"]["state"] == "done"
+        moved.rename(shard)
+
+    retry = subprocess.run(cmd, capture_output=True, text=True)
+    assert retry.returncode == 0, retry.stdout + retry.stderr
+    assert "stage=convert state=done (skipping)" in retry.stdout
+    assert not work.exists()
+    assert [verify_target(folder)["weights_sha256"] for folder in (out, other)] == digests
+
+
 @pytest.mark.parametrize(
     ("device", "bpw", "mutated_bpw"),
     [

@@ -1906,7 +1906,9 @@ def main(argv: list[str] | None = None) -> int:
     with shm_signal_guard():
         for idx, stage in enumerate(stages):
             sname = stage["name"]
-            if ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value:
+            # Published files may have changed since the last run. Recheck every output before cleanup.
+            done = ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value
+            if done and stage["module"] != "fitq.verify":
                 print(f"[fitq quantize] stage={sname} state=done (skipping)", flush=True)
                 continue
             state.setdefault("stages", {})[sname] = {"state": StageState.RUNNING.value, "rc": None}
