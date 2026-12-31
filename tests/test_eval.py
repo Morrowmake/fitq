@@ -1173,6 +1173,41 @@ def test_eval_compare_rejects_different_scored_positions(tmp_path: Path):
     assert compare_eval_reports(base, same, n_boot=10)["tokens_evaluated"] == 3
 
 
+def test_eval_compare_rejects_matching_truncated_reports():
+    from fitq.eval_compare import EvalCompareError, compare_eval_reports
+
+    def report(values):
+        return {
+            "text": {"rows": 3, "trimmed_ids_sha256": "a" * 64},
+            "tokens_evaluated": 20, "scored_tokens": 20, "metrics": {"doc_count": 2},
+            "per_row": [{"row": r, "tokens": 10, "kl_mean": v} for r, v in zip((0, 2), values)],
+        }
+
+    # Row 1 has no scored tokens. Omitting scored row 2 as well reverses the apparent result.
+    base, cand = report([1.0, 1.0]), report([0.5, 2.0])
+    assert compare_eval_reports(base, cand, n_boot=10)["pooled"]["delta_pct"] == 25.0
+    for rep in (base, cand):
+        rep["per_row"].pop()
+    with pytest.raises(EvalCompareError, match="per_row"):
+        compare_eval_reports(base, cand, n_boot=10)
+
+
+@pytest.mark.parametrize("field", ["tokens_evaluated", "scored_tokens", "doc_count"])
+@pytest.mark.parametrize("side", ["base", "cand"])
+def test_eval_compare_checks_declared_counts(field, side):
+    from fitq.eval_compare import EvalCompareError, compare_eval_reports
+
+    reports = {name: {"per_row": [{"row": 0, "tokens": 1, "kl_mean": 0.5}]} for name in ("base", "cand")}
+    # Missing counters in legacy reports are allowed.
+    assert compare_eval_reports(**reports, n_boot=10)["tokens_evaluated"] == 1
+    report = reports[side]
+    counts = report.setdefault("metrics", {}) if field == "doc_count" else report
+    for invalid in (2, -1, True, 1.0, None):
+        counts[field] = invalid
+        with pytest.raises(EvalCompareError, match=field):
+            compare_eval_reports(**reports, n_boot=10)
+
+
 def test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults(tmp_path: Path, capsys):
     """fitq eval-compare computes exact paired stats/CI/Wilcoxon/worst-3/domains and refuses all mismatches."""
     import numpy as np

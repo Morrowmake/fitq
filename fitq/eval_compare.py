@@ -298,6 +298,19 @@ def _validate_and_align(
         domains = [canonical_compare_domain(d) for d in domains]
 
     n = len(row_ids)
+    # Both reports can omit the same rows. Only scored documents contribute to per_row.
+    n_tokens = sum(tokens_l)
+    for label, report in (("base", base), ("cand", cand)):
+        for node, key, expected in (
+            (report, "tokens_evaluated", n_tokens),
+            (report, "scored_tokens", n_tokens),
+            (report.get("metrics"), "doc_count", n),
+        ):
+            if isinstance(node, dict) and key in node:
+                count = node[key]
+                if type(count) is not int or count != expected:
+                    raise EvalCompareError(f"{label} {key}={count!r} disagrees with per_row total {expected}")
+
     if 0 < b_rev_present < n:
         raise EvalCompareError(f"base per_row has partial 'rev_kl' ({b_rev_present}/{n} rows)")
     if 0 < c_rev_present < n:
