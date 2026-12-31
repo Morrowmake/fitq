@@ -190,7 +190,7 @@ def _quantize_grouped_a8(
     or ``(a_bf16, None, scale_f32)`` when ``block_size is None`` (FITQ 1.0 whole-token scaling).
     """
     k_dim = int(x.shape[-1])
-    xf = x.float().clone() if x.dtype == torch.float32 else x.float()
+    xf = x.reshape(-1, k_dim).to(dtype=torch.float32, copy=True, memory_format=torch.contiguous_format)
     if rot_b > 1 and signs_all is not None:
         if signs_all.ndim == 2:
             assert exp_ids is not None
@@ -208,10 +208,11 @@ def _quantize_grouped_a8(
         x_blk = x_rot.reshape(-1, k_dim // b_eff, b_eff)
         amax = x_blk.abs().amax(dim=-1, keepdim=True).clamp_min_(1e-8)
         x_blk.mul_(127.0 / amax).round_().clamp_(-127.0, 127.0).mul_(amax / 127.0)
-        hi = x_rot.to(torch.bfloat16)
-        x_rot.sub_(hi.float())
-        lo = x_rot.to(torch.bfloat16)
-        del x_rot, x_blk, amax
+        x_q = x_blk.reshape(-1, k_dim)
+        hi = x_q.to(torch.bfloat16)
+        x_q.sub_(hi.float())
+        lo = x_q.to(torch.bfloat16)
+        del x_rot, x_blk, x_q, amax
         return hi, lo, None
     amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp_min_(1e-8)
     a_bf16 = x_rot.mul_(127.0 / amax).round_().clamp_(-127.0, 127.0).to(torch.bfloat16)
@@ -776,8 +777,10 @@ def bind_a8_experts(
             h_all = torch.cat([h_c for _, h_c, _, _ in non_empty], dim=0).to(target_dev, non_blocking=True)
             idx_all = torch.cat([idx_c for _, _, idx_c, _ in non_empty], dim=0).to(target_dev, non_blocking=True)
             wts_all = torch.cat([wts_c for _, _, _, wts_c in non_empty], dim=0).to(target_dev, non_blocking=True)
-            y_all = _fwd_grouped(self, h_all, idx_all, wts_all).cpu()
-            clear_a8_memo()
+            try:
+                y_all = _fwd_grouped(self, h_all, idx_all, wts_all).cpu()
+            finally:
+                clear_a8_memo()
             del h_all, idx_all, wts_all
             pos = 0
             for r_i, h_c, _, _ in non_empty:

@@ -521,5 +521,464 @@ def test_bind_a8_experts_cuda_grouped_mm_matches_loop():
         y_loop = ex(x, idx, wts)
         ex._force_loop = False
         y_grp = ex(x, idx, wts)
-    max_diff = (y_grp.float() - y_loop.float()).abs().max().item()
-    assert max_diff <= 2e-2, f"CUDA Triton grouped A8 drifted from loop: max_diff={max_diff:.3e}"
+    yl_f, yg_f = y_loop.float().reshape(-1), y_grp.float().reshape(-1)
+    mean_diff = (yg_f - yl_f).abs().mean().item()
+    cos = F.cosine_similarity(yl_f.unsqueeze(0), yg_f.unsqueeze(0)).item()
+    assert cos >= 0.99999, f"CUDA Triton grouped A8 cosine drift: cos={cos:.8f}"
+    assert mean_diff <= 1e-3, f"CUDA Triton grouped A8 mean_diff={mean_diff:.3e}"
+    assert torch.allclose(yg_f, yl_f, rtol=2e-2, atol=2e-2), (
+        f"CUDA Triton grouped A8 drifted from loop: max_diff={(yg_f - yl_f).abs().max().item():.3e}"
+    )
+
+
+# ----------------------------------------------------------------------------------------------------
+# 4. Review regression coverage: ROCm LDS ceiling, CUDA device guard, non-contiguous A8, OOM memo cleanup,
+#    _CompactHiddenBuffer indexing & flat spill, grouped_mlp_eval_or_torch, and _eval_exact_by_layer
+# ----------------------------------------------------------------------------------------------------
+def test_grouped_gemm_tile_config_rocm_lds_ceiling(monkeypatch):
+    """ROCm/HIP tile selector caps BK=32 whenever a_lo or w_lo is active so pipelined LDS stays < 64 KiB."""
+    # Simulate AMD ROCm / HIP
+    monkeypatch.setattr(torch.version, "hip", "6.2.0", raising=False)
+    for bm in (32, 64):
+        for n, k in ((256, 128), (190, 150), (64, 64), (32, 32)):
+            for has_a_lo in (False, True):
+                for has_w_lo in (False, True):
+                    bn, bk, warps, stages = fq_ggt._select_grouped_gemm_tile_config(
+                        bm, n, k, has_a_lo=has_a_lo, has_w_lo=has_w_lo,
+                    )
+                    assert bn <= 64
+                    if has_a_lo or has_w_lo:
+                        assert bk == 32
+                    a_tiles = 2 if has_a_lo else 1
+                    w_tiles = 2 if has_w_lo else 1
+                    lds_bytes = stages * (a_tiles * bm + w_tiles * bn) * bk * 2
+                    assert lds_bytes < 64 * 1024, (
+                        f"HIP LDS overflow: bm={bm} bn={bn} bk={bk} stages={stages} "
+                        f"a_lo={has_a_lo} w_lo={has_w_lo} -> {lds_bytes} B"
+                    )
+                    assert warps == 4
+
+    # Simulate NVIDIA CUDA (non-HIP)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    assert fq_ggt._select_grouped_gemm_tile_config(64, 256, 128, has_a_lo=False, has_w_lo=False) == (128, 64, 4, 2)
+    assert fq_ggt._select_grouped_gemm_tile_config(64, 256, 128, has_a_lo=True, has_w_lo=True) == (64, 64, 4, 2)
+    assert fq_ggt._select_grouped_gemm_tile_config(64, 32, 32, has_a_lo=True, has_w_lo=False) == (32, 32, 4, 2)
+
+
+def test_grouped_hilo_mm_zero_guards_and_cuda_device_context(monkeypatch):
+    """grouped_hilo_mm never launches a 0-width grid and always enters torch.cuda.device(a_hi.device)."""
+    launches: list[tuple[tuple[int, int], dict]] = []
+    dev_events: list[tuple[str, object]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(*_args, **kwargs):
+                launches.append((tuple(grid), dict(kwargs)))
+            return _launch
+
+    class _FakeDeviceCtx:
+        def __init__(self, dev):
+            self._dev = dev
+
+        def __enter__(self):
+            dev_events.append(("enter", self._dev))
+            return self
+
+        def __exit__(self, *_exc):
+            dev_events.append(("exit", self._dev))
+            return False
+
+    monkeypatch.setattr(fq_ggt, "_grouped_hilo_gemm_kernel", _FakeKernel(), raising=False)
+    monkeypatch.setattr(fq_ggt, "triton", types.SimpleNamespace(cdiv=lambda x, y: (x + y - 1) // y), raising=False)
+    monkeypatch.setattr(torch.cuda, "device", _FakeDeviceCtx)
+
+    empty_i32 = torch.empty((0,), dtype=torch.int32)
+    # m == 0
+    y0 = fq_ggt.grouped_hilo_mm(
+        torch.empty((0, 64), dtype=torch.bfloat16), None,
+        torch.empty((2, 32, 64), dtype=torch.bfloat16), None,
+        (empty_i32, empty_i32, empty_i32, 0), bm=32, out_dtype=torch.float32,
+    )
+    assert y0.shape == (0, 32) and y0.dtype == torch.float32
+    # n == 0 (with non-empty tiles!)
+    t_one = (torch.tensor([0], dtype=torch.int32), torch.tensor([0], dtype=torch.int32), torch.tensor([4], dtype=torch.int32), 1)
+    y1 = fq_ggt.grouped_hilo_mm(
+        torch.randn((4, 64), dtype=torch.bfloat16), None,
+        torch.empty((2, 0, 64), dtype=torch.bfloat16), None,
+        t_one, bm=32, out_dtype=torch.bfloat16,
+    )
+    assert y1.shape == (4, 0) and y1.dtype == torch.bfloat16
+    # total_m_tiles == 0 (with m > 0, n > 0) -> returns exact zeros without launching
+    y2 = fq_ggt.grouped_hilo_mm(
+        torch.randn((4, 64), dtype=torch.bfloat16), None,
+        torch.randn((2, 32, 64), dtype=torch.bfloat16), None,
+        (empty_i32, empty_i32, empty_i32, 0), bm=32, out_dtype=torch.float32,
+    )
+    assert y2.shape == (4, 32) and y2.dtype == torch.float32 and torch.equal(y2, torch.zeros((4, 32), dtype=torch.float32))
+    assert launches == [] and dev_events == []
+
+    # Non-empty launch enters torch.cuda.device(a_hi.device) around the kernel launch
+    a = torch.randn((4, 64), dtype=torch.bfloat16)
+    w = torch.randn((2, 32, 64), dtype=torch.bfloat16)
+    fq_ggt.grouped_hilo_mm(a, None, w, None, t_one, bm=32, out_dtype=torch.float32)
+    assert len(launches) == 1
+    assert dev_events == [("enter", a.device), ("exit", a.device)]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", ["transposed", "strided"])
+@pytest.mark.parametrize("block_size", [128, None])
+def test_quantize_grouped_a8_noncontiguous_inputs(dtype: torch.dtype, layout: str, block_size: int | None):
+    """Non-contiguous inputs with rot_b == 1 / signs_all=None must quantize identically to contiguous inputs."""
+    torch.manual_seed(314)
+    M, K = 13, 128
+    if layout == "transposed":
+        # Non-contiguous transposed view with large dynamic range so quantization error is obvious
+        base = torch.randn((K, M), dtype=dtype)
+        base[0, :] = 12.0  # force coarse INT8 step ~ 12/127 ~ 0.0945 so sub-step values round visibly
+        x = base.T
+    else:
+        base = torch.randn((M, 2 * K), dtype=dtype)
+        base[:, 0] = 12.0
+        x = base[:, ::2]
+    assert not x.is_contiguous()
+    x_orig = x.clone()
+    x_contig = x.contiguous()
+
+    hi_nc, lo_nc, sc_nc = fq_a8._quantize_grouped_a8(x, None, None, 1, block_size)
+    hi_c, lo_c, sc_c = fq_a8._quantize_grouped_a8(x_contig, None, None, 1, block_size)
+
+    assert torch.equal(x, x_orig), "_quantize_grouped_a8 must not mutate caller tensor"
+    assert hi_nc.is_contiguous()
+    assert torch.equal(hi_nc, hi_c)
+    if block_size is not None:
+        assert lo_nc is not None and lo_c is not None and sc_nc is None and sc_c is None
+        assert lo_nc.is_contiguous()
+        assert torch.equal(lo_nc, lo_c)
+        # Must differ loudly from raw unquantized x (buggy reshape-copy returned raw unquantized x!)
+        recon = hi_nc.float() + lo_nc.float()
+        raw_err = (recon - x_contig.float()).abs().max().item()
+        assert raw_err > 1e-2, f"output appears unquantized (max diff from raw x is only {raw_err:.3e})"
+        # Must match quantize_activation_a8 + _split_activation with identity RHT (b=1)
+        u_id = RHT(K, seed=0, max_block=1)
+        u_id.signs.fill_(1.0)
+        a_ref, s_ref = fq_a8.quantize_activation_a8(x_contig, u_id, block_size=block_size)
+        hi_ref, lo_ref = fq_a8._split_activation(a_ref, s_ref)
+        assert torch.equal(hi_nc, hi_ref) and torch.equal(lo_nc, lo_ref)
+    else:
+        assert lo_nc is None and sc_nc is not None and sc_c is not None
+        assert torch.equal(sc_nc, sc_c)
+
+
+def test_a8_batch_fwd_oom_clears_a8_memo(monkeypatch):
+    """If _fwd_grouped raises mid-sweep (e.g. OOM), _batch_fwd clears _A8_MEMO via finally."""
+    torch.manual_seed(17)
+    E, D, I, T, K = 4, 32, 128, 6, 2
+    ex = _TestExperts(E, D, I, gated=True)
+    u_gu = RHT(D, seed=7, max_block=32)
+    u_dn = [RHT(I, seed=30 + e, max_block=128) for e in range(E)]
+    fq_a8.bind_a8_experts(ex, [u_gu] * E, u_dn, u_gu, block_size=128)
+
+    memo_seen = [False]
+
+    def _oom_grouped_hilo_mm(*_args, **_kwargs):
+        memo_seen[0] = getattr(fq_a8._A8_MEMO, "entry", None) is not None
+        raise RuntimeError("simulated CUDA out of memory")
+
+    monkeypatch.setattr(fq_ggt, "can_triton_grouped_gemm", lambda _dev=None: True)
+    monkeypatch.setattr(fq_ggt, "grouped_hilo_mm", _oom_grouped_hilo_mm)
+    monkeypatch.delenv("FITQ_A8_GROUPED_MM", raising=False)
+
+    x = torch.randn(T, D, dtype=torch.bfloat16)
+    idx = torch.randint(0, E, (T, K))
+    wts = F.softmax(torch.randn(T, K), dim=-1).to(torch.bfloat16)
+    with torch.no_grad():
+        with pytest.raises(RuntimeError, match="simulated CUDA out of memory"):
+            ex._fitq_eval_batch_fn(ex, [(x, idx, wts)], dev="cpu")
+    assert memo_seen[0], "quantize_activation_a8 should have populated _A8_MEMO before failure"
+    assert getattr(fq_a8._A8_MEMO, "entry", None) is None, "_batch_fwd must clear _A8_MEMO in finally on OOM"
+
+
+def test_compact_hidden_buffer_getitem_and_flat_spill_edge_cases(tmp_path):
+    """_CompactHiddenBuffer.__getitem__ handles 0/1/2/3-tuples, int key[0], ellipsis, and flat-mode spill."""
+    torch.manual_seed(99)
+    row_lens = [3, 12, 5, 2, 7, 4]
+    n, s_max, d = len(row_lens), 12, 10
+    sample = torch.empty((1, 1, d), dtype=torch.bfloat16)
+    buf = fq_ew._hidden_buffer(n, s_max, sample, "cpu", row_lens, batch_size=2, compact=True)
+    assert isinstance(buf, fq_ew._CompactHiddenBuffer)
+
+    dense = torch.zeros((n, s_max, d), dtype=torch.bfloat16)
+    for r, w in enumerate(row_lens):
+        v = torch.randn((w, d), dtype=torch.bfloat16)
+        buf.write_slice_(r, r + 1, w, v.unsqueeze(0))
+        dense[r, :w].copy_(v)
+
+    keys = [
+        (),
+        (0,),
+        (1,),
+        (-1,),
+        (slice(1, 4),),
+        (0, slice(0, 3)),
+        (0, slice(0, s_max)),
+        (0, slice(0, 3), slice(2, 7)),
+        (0, slice(0, s_max), 4),
+        (1, 5),
+        (1, 5, slice(1, 6)),
+        (1, 5, 3),
+        (0, 10, slice(1, 6)),  # beyond row 0 active width -> zeros
+        (-1, -1, 2),
+        (slice(0, 2), slice(0, 6), slice(1, 8)),
+        (slice(1, 5), slice(0, 8), 3),
+        (slice(1, 4), 2, slice(0, 5)),
+        (Ellipsis, slice(2, 6)),
+        (1, Ellipsis, 4),
+        (None, 0, slice(0, 3)),
+    ]
+    for k in keys:
+        got = buf[k]
+        want = dense[k]
+        assert got.shape == want.shape, f"shape mismatch for key={k!r}: {got.shape} vs {want.shape}"
+        assert torch.equal(got, want), f"value mismatch for key={k!r}"
+
+    with pytest.raises(IndexError):
+        _ = buf[n]
+    with pytest.raises(IndexError):
+        _ = buf[0, s_max]
+
+    # HiddenStateSpillStore.save() with row_lens=None (flat_mode=True) on a _CompactHiddenBuffer must not crash
+    store = fq_ms.HiddenStateSpillStore(base_dir=tmp_path)
+    try:
+        store.save("flat_from_compact", buf, row_lens=None, eff_bs=1)
+        loaded = store.load("flat_from_compact", row_lens=None)
+        assert isinstance(loaded, torch.Tensor)
+        assert torch.equal(loaded, dense)
+    finally:
+        store.close()
+
+
+def test_grouped_mlp_eval_or_torch_routing_and_tap_hook(monkeypatch):
+    """grouped_mlp_eval_or_torch routes no-grad preferred calls to Triton and grad/disabled calls to F.grouped_mm."""
+    torch.manual_seed(55)
+    E, D, I, M = 4, 16, 32, 10
+    x = torch.randn((M, D), dtype=torch.bfloat16)
+    w_gu = torch.randn((E, 2 * I, D), dtype=torch.bfloat16) * 0.1
+    w_dn = torch.randn((E, D, I), dtype=torch.bfloat16) * 0.1
+    counts_list = [4, 0, 3, 3]
+    counts_t = torch.tensor(counts_list, dtype=torch.int64)
+    offs = torch.cumsum(counts_t, 0).to(torch.int32)
+
+    def _gate(gu):
+        g, u = gu.chunk(2, -1)
+        return F.silu(g) * u
+
+    triton_calls = [0]
+    torch_calls = [0]
+    tap_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def _spy_hilo(a_hi, a_lo, w_hi, w_lo, tiles, *, bm, out_dtype):
+        triton_calls[0] += 1
+        assert a_lo is None and w_lo is None
+        return _ref_grouped_hilo_mm(a_hi, a_lo, w_hi, w_lo, tiles, bm=bm, out_dtype=out_dtype)
+
+    def _fake_f_grouped_mm(a, b_t, *, offs):
+        torch_calls[0] += 1
+        out = torch.empty((a.shape[0], b_t.shape[2]), dtype=a.dtype, device=a.device)
+        s0 = 0
+        for e, s1 in enumerate(offs.tolist()):
+            if s1 > s0:
+                out[s0:s1] = torch.mm(a[s0:s1].float(), b_t[e].float()).to(a.dtype)
+            s0 = s1
+        return out
+
+    monkeypatch.setattr(fq_ggt, "grouped_hilo_mm", _spy_hilo)
+    monkeypatch.setattr(F, "grouped_mm", _fake_f_grouped_mm)
+
+    # 1. Triton path (no_grad + prefer_triton_plain_grouped_mm=True)
+    monkeypatch.setattr(fq_ggt, "prefer_triton_plain_grouped_mm", lambda _dev=None: True)
+    with torch.no_grad():
+        y_tri = fq_ggt.grouped_mlp_eval_or_torch(
+            x, w_gu, w_dn, counts_t, offs, _gate, counts_list=counts_list,
+            tap_hook=lambda x_, h_: tap_shapes.append((tuple(x_.shape), tuple(h_.shape))),
+        )
+    assert triton_calls[0] == 2 and torch_calls[0] == 0
+    assert tap_shapes == [((M, D), (M, I))]
+
+    # 2. Autograd enabled -> falls back to F.grouped_mm even when prefer_triton_plain_grouped_mm=True
+    triton_calls[0] = torch_calls[0] = 0
+    tap_shapes.clear()
+    y_grad = fq_ggt.grouped_mlp_eval_or_torch(
+        x, w_gu, w_dn, counts_t, offs, _gate, counts_list=counts_list,
+        tap_hook=lambda x_, h_: tap_shapes.append((tuple(x_.shape), tuple(h_.shape))),
+    )
+    assert triton_calls[0] == 0 and torch_calls[0] == 2
+    assert tap_shapes == [((M, D), (M, I))]
+    assert torch.equal(y_tri, y_grad)
+
+    # 3. prefer_triton_plain_grouped_mm=False -> falls back to F.grouped_mm under no_grad
+    monkeypatch.setattr(fq_ggt, "prefer_triton_plain_grouped_mm", lambda _dev=None: False)
+    triton_calls[0] = torch_calls[0] = 0
+    with torch.no_grad():
+        y_fb = fq_ggt.grouped_mlp_eval_or_torch(x, w_gu, w_dn, counts_t, offs, _gate)
+    assert triton_calls[0] == 0 and torch_calls[0] == 2
+    assert torch.equal(y_tri, y_fb)
+
+
+def test_apply_hx_layer_exact_index_neg1_sentinel_and_block_float_scales(tmp_path):
+    """_apply_hx_layer loads layer==-1 sentinel exact tensors, skips block_float scales, and never bakes skipped_set."""
+    import json
+    from fitq.format.container import ExactTensor, Names, Writer, read as fitq_read
+
+    names = Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight")
+    out_dir = tmp_path / "bf_exact"
+    w = Writer(out_dir, tmp_path / "bf_exact.spool", names=names)
+
+    norm_w = torch.linspace(0.5, 1.5, 8, dtype=torch.bfloat16)
+    sent_w = torch.linspace(2.0, 3.0, 8, dtype=torch.bfloat16)
+    fp8_raw = torch.full((8, 16), 0x38, dtype=torch.uint8)  # FP8 E4M3 1.0
+    fp8_scale = torch.full((1, 1), 2.5, dtype=torch.float32)
+
+    w.add(ExactTensor("model.layers.0.norm.weight", norm_w, "norms"))
+    w.add(ExactTensor("model.layers.0.sentinel_norm.weight", sent_w, "norms"))
+    w.add(ExactTensor(
+        "model.layers.0.fp8_proj.weight", fp8_raw, "attn", "F8_E4M3",
+        {"format": "fp8", "block": [8, 16], "scale": "model.layers.0.fp8_proj.weight_scale_inv"},
+    ))
+    w.add(ExactTensor("model.layers.0.fp8_proj.weight_scale_inv", fp8_scale, "attn", "F32"))
+    w.close({
+        "snapshot": "2.0", "names": names.as_dict(), "partial": None, "a8_block_size": 128,
+        "model": {"model_type": "fitq_synthetic_v2", "config_sha256": "a" * 64},
+    })
+
+    class _LayerMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = nn.Module()
+            self.norm.weight = nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
+            self.sentinel_norm = nn.Module()
+            self.sentinel_norm.weight = nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
+            self.fp8_proj = nn.Module()
+            self.fp8_proj.weight = nn.Parameter(torch.zeros((8, 16), dtype=torch.bfloat16))
+            self.fp8_proj.weight_scale_inv = nn.Parameter(torch.zeros((1, 1), dtype=torch.float32))
+
+    class _Arch:
+        st = None
+
+        def layer_prefix(self, idx: int) -> str:
+            return f"model.layers.{int(idx)}."
+
+    with fitq_read(out_dir) as hx:
+        # Simulate an unattributed exact tensor carrying the -1 layer sentinel (built before _eval_exact_by_layer)
+        hx.tensors["model.layers.0.sentinel_norm.weight"]["layer"] = -1
+        layer = _LayerMod()
+        applied, _ = fq_ew._apply_hx_layer(_Arch(), layer, 0, hx, {}, activation="a16")
+        assert applied == 0
+        assert torch.equal(layer.norm.weight.data, norm_w)
+        assert torch.equal(layer.sentinel_norm.weight.data, sent_w)
+        # fp8_proj weight decoded with scale (1.0 * 2.5 = 2.5), while companion scale tensor was skipped
+        assert torch.allclose(layer.fp8_proj.weight.data.float(), torch.full((8, 16), 2.5))
+        assert torch.equal(layer.fp8_proj.weight_scale_inv.data, torch.zeros((1, 1), dtype=torch.float32))
+        assert hasattr(hx, "_eval_exact_by_layer")
+
+        # Mutate hx.skipped after _eval_exact_by_layer is cached: skipped_set must NOT be baked in
+        hx.skipped = frozenset({"model.layers.0.sentinel_norm.weight"})
+        layer2 = _LayerMod()
+        applied2, _ = fq_ew._apply_hx_layer(_Arch(), layer2, 0, hx, {}, activation="a16")
+        assert applied2 == 0
+        assert torch.equal(layer2.sentinel_norm.weight.data, torch.zeros(8, dtype=torch.bfloat16))
+        assert torch.equal(layer2.norm.weight.data, norm_w)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for live Triton grouped_hilo_mm tests")
+@pytest.mark.parametrize("bm", [32, 64])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("has_a_lo,has_w_lo", [(False, False), (True, False), (False, True), (True, True)])
+def test_grouped_hilo_mm_cuda_nondivisible_bm_and_lo_sensitivity(
+    bm: int, out_dtype: torch.dtype, has_a_lo: bool, has_w_lo: bool,
+):
+    """Direct CUDA grouped_hilo_mm test covering non-divisible M/N/K, BM=32/64, FP32/BF16 output, empty experts,
+    and non-trivial a_lo/w_lo sensitivity where dropping lo terms or boundary masks fails loudly."""
+    dev = torch.device("cuda")
+    if not fq_ggt.can_triton_grouped_gemm(dev):
+        pytest.skip("Triton grouped GEMM unsupported on this CUDA build")
+    torch.manual_seed(700 + bm + int(has_a_lo) * 3 + int(has_w_lo) * 5)
+
+    counts_list = [0, 73, 0, 19, 65, 0, 31, 0]  # non-divisible per-expert counts, >64 rows, empty start/mid/end
+    E = len(counts_list)
+    M, N, K = sum(counts_list), 190, 150  # all non-multiples of 64
+    counts_t = torch.tensor(counts_list, dtype=torch.int64, device=dev)
+    offs_t = torch.cumsum(counts_t, 0).to(torch.int32)
+    tiles = fq_ggt.build_grouped_gemm_tiles(counts_t, offs_t, bm, counts_list=counts_list)
+
+    a_hi = torch.randn((M, K), device=dev, dtype=torch.bfloat16)
+    a_lo = (torch.randn((M, K), device=dev, dtype=torch.bfloat16) * 0.4) if has_a_lo else None
+    w_hi = torch.randn((E, N, K), device=dev, dtype=torch.bfloat16) * 0.25
+    w_lo = (torch.randn((E, N, K), device=dev, dtype=torch.bfloat16) * 0.2) if has_w_lo else None
+
+    got = fq_ggt.grouped_hilo_mm(a_hi, a_lo, w_hi, w_lo, tiles, bm=bm, out_dtype=out_dtype)
+    ref = _ref_grouped_hilo_mm(a_hi, a_lo, w_hi, w_lo, tiles, bm=bm, out_dtype=out_dtype)
+    assert got.shape == (M, N) and got.dtype == out_dtype
+
+    max_diff = (got.float() - ref.float()).abs().max().item()
+    tol = 5e-3 if out_dtype == torch.float32 else 5e-2
+    assert max_diff <= tol, f"grouped_hilo_mm drift too large: max_diff={max_diff:.3e} > {tol}"
+
+    if has_a_lo:
+        ref_no_alo = _ref_grouped_hilo_mm(a_hi, None, w_hi, w_lo, tiles, bm=bm, out_dtype=out_dtype)
+        assert (got.float() - ref_no_alo.float()).abs().max().item() > 1.0, "a_lo contribution was not accumulated"
+    if has_w_lo:
+        ref_no_wlo = _ref_grouped_hilo_mm(a_hi, a_lo, w_hi, None, tiles, bm=bm, out_dtype=out_dtype)
+        assert (got.float() - ref_no_wlo.float()).abs().max().item() > 1.0, "w_lo contribution was not accumulated"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for live grouped_mlp_eval_or_torch test")
+def test_grouped_mlp_eval_or_torch_cuda_parity_and_zero_guards(monkeypatch):
+    """Live CUDA parity for grouped_mlp_eval_or_torch (forced Triton vs F.grouped_mm) + CUDA zero-size guards."""
+    dev = torch.device("cuda", torch.cuda.current_device())
+    if not fq_ggt.can_triton_grouped_gemm(dev):
+        pytest.skip("Triton grouped GEMM unsupported on this CUDA build")
+    torch.manual_seed(808)
+
+    # 16-aligned for PyTorch F.grouped_mm, yet non-divisible by 64 (144, 208) and >64 tokens/expert
+    counts_list = [0, 73, 0, 19, 65, 0]
+    E, M, D, I = len(counts_list), sum(counts_list), 144, 208
+    counts_t = torch.tensor(counts_list, dtype=torch.int64, device=dev)
+    offs = torch.cumsum(counts_t, 0).to(torch.int32)
+    x = torch.randn((M, D), device=dev, dtype=torch.bfloat16)
+    w_gu = torch.randn((E, 2 * I, D), device=dev, dtype=torch.bfloat16) * 0.1
+    w_dn = torch.randn((E, D, I), device=dev, dtype=torch.bfloat16) * 0.1
+
+    def _gate(gu):
+        g, u = gu.chunk(2, -1)
+        return F.silu(g) * u
+
+    tap_hits = [0]
+    monkeypatch.setenv("FITQ_TRITON_GROUPED_GEMM", "force")
+    with torch.no_grad():
+        y_tri = fq_ggt.grouped_mlp_eval_or_torch(
+            x, w_gu, w_dn, counts_t, offs, _gate, counts_list=counts_list,
+            tap_hook=lambda _x, _h: tap_hits.__setitem__(0, tap_hits[0] + 1),
+        )
+    assert tap_hits[0] == 1
+
+    monkeypatch.setenv("FITQ_TRITON_GROUPED_GEMM", "0")
+    with torch.no_grad():
+        y_ref = fq_ggt.grouped_mlp_eval_or_torch(x, w_gu, w_dn, counts_t, offs, _gate, counts_list=counts_list)
+    max_diff = (y_tri.float() - y_ref.float()).abs().max().item()
+    assert max_diff <= 3e-2, f"CUDA grouped_mlp_eval_or_torch drifted from F.grouped_mm: max_diff={max_diff:.3e}"
+
+    # CUDA zero-size guards
+    empty_i32 = torch.empty((0,), dtype=torch.int32, device=dev)
+    y_m0 = fq_ggt.grouped_hilo_mm(
+        torch.empty((0, D), device=dev, dtype=torch.bfloat16), None,
+        w_dn, None, (empty_i32, empty_i32, empty_i32, 0), bm=32, out_dtype=torch.float32,
+    )
+    assert y_m0.shape == (0, D) and y_m0.device == dev
+    y_n0 = fq_ggt.grouped_hilo_mm(
+        x[:4], None, torch.empty((E, 0, D), device=dev, dtype=torch.bfloat16), None,
+        fq_ggt.build_grouped_gemm_tiles(torch.tensor([4, 0, 0, 0, 0, 0], device=dev), torch.tensor([4, 4, 4, 4, 4, 4], dtype=torch.int32, device=dev), 32),
+        bm=32, out_dtype=torch.bfloat16,
+    )
+    assert y_n0.shape == (4, 0) and y_n0.device == dev
+

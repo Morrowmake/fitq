@@ -212,6 +212,30 @@ if _HAS_TRITON:
             tl.store(y_ptrs, acc.to(Y_ptr.dtype.element_ty), mask=out_mask)
 
 
+def _select_grouped_gemm_tile_config(
+    bm: int,
+    n: int,
+    k: int,
+    *,
+    has_a_lo: bool,
+    has_w_lo: bool,
+) -> tuple[int, int, int, int]:
+    """Select ``(bn, bk, num_warps, num_stages)`` keeping per-CTA SMEM/LDS within hardware limits.
+
+    On AMD ROCm/HIP (64 KiB LDS ceiling), cap ``bk = 32`` whenever ``has_a_lo`` or ``has_w_lo``
+    is active so pipelined tile storage stays at <= 32 KiB (leaving headroom for swizzle/epilogue).
+    """
+    _ = bm
+    is_hip = bool(getattr(torch.version, "hip", None))
+    if has_a_lo or has_w_lo:
+        bn = 64 if n >= 64 else 32
+        bk = 32 if (is_hip or k < 64) else 64
+    else:
+        bn = 128 if (n >= 128 and not is_hip) else (64 if n >= 64 else 32)
+        bk = 64 if k >= 64 else 32
+    return bn, bk, 4, 2
+
+
 def grouped_hilo_mm(
     a_hi: torch.Tensor,
     a_lo: torch.Tensor | None,
@@ -230,45 +254,42 @@ def grouped_hilo_mm(
     m, k = int(a_hi.shape[0]), int(a_hi.shape[1])
     n = int(w_hi.shape[1])
     tile_exp, tile_m0, tile_m1, total_m_tiles = tiles
-    if m == 0 or total_m_tiles == 0:
-        return torch.empty((m, n), dtype=out_dtype, device=a_hi.device)
+    if m == 0 or n == 0 or total_m_tiles == 0:
+        return torch.zeros((m, n), dtype=out_dtype, device=a_hi.device)
 
     has_a_lo = a_lo is not None
     has_w_lo = w_lo is not None
     out_fp32 = out_dtype == torch.float32
     y = torch.empty((m, n), dtype=out_dtype, device=a_hi.device)
 
-    # Keep per-CTA SMEM <= 64 KiB across SM80/SM86/SM89/SM90/SM100/SM120/SM121 and ROCm LDS.
-    if has_a_lo or has_w_lo:
-        bn = 64 if n >= 64 else 32
-        bk = 64 if k >= 64 else 32
-    else:
-        bn = 128 if (n >= 128 and not getattr(torch.version, "hip", None)) else (64 if n >= 64 else 32)
-        bk = 64 if k >= 64 else 32
+    bn, bk, num_warps, num_stages = _select_grouped_gemm_tile_config(
+        bm, n, k, has_a_lo=has_a_lo, has_w_lo=has_w_lo,
+    )
 
     a_lo_arg = a_lo if a_lo is not None else a_hi
     w_lo_arg = w_lo if w_lo is not None else w_hi
     grid = (triton.cdiv(n, bn), total_m_tiles)
-    _grouped_hilo_gemm_kernel[grid](
-        a_hi, a_lo_arg,
-        w_hi, w_lo_arg,
-        y,
-        tile_exp, tile_m0, tile_m1,
-        n, k,
-        a_hi.stride(0), a_hi.stride(1),
-        a_lo_arg.stride(0), a_lo_arg.stride(1),
-        w_hi.stride(0), w_hi.stride(1), w_hi.stride(2),
-        w_lo_arg.stride(0), w_lo_arg.stride(1), w_lo_arg.stride(2),
-        y.stride(0), y.stride(1),
-        HAS_A_LO=has_a_lo,
-        HAS_W_LO=has_w_lo,
-        OUT_FP32=out_fp32,
-        BM=bm,
-        BN=bn,
-        BK=bk,
-        num_warps=4,
-        num_stages=2,
-    )
+    with torch.cuda.device(a_hi.device):
+        _grouped_hilo_gemm_kernel[grid](
+            a_hi, a_lo_arg,
+            w_hi, w_lo_arg,
+            y,
+            tile_exp, tile_m0, tile_m1,
+            n, k,
+            a_hi.stride(0), a_hi.stride(1),
+            a_lo_arg.stride(0), a_lo_arg.stride(1),
+            w_hi.stride(0), w_hi.stride(1), w_hi.stride(2),
+            w_lo_arg.stride(0), w_lo_arg.stride(1), w_lo_arg.stride(2),
+            y.stride(0), y.stride(1),
+            HAS_A_LO=has_a_lo,
+            HAS_W_LO=has_w_lo,
+            OUT_FP32=out_fp32,
+            BM=bm,
+            BN=bn,
+            BK=bk,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
     return y
 
 

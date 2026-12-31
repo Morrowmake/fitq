@@ -162,7 +162,7 @@ class HiddenStateSpillStore:
                 raw = t_cpu._data.contiguous().reshape(-1).view(torch.uint8).numpy()
                 fh.write(memoryview(raw))
                 nbytes = int(raw.nbytes)
-            elif flat_mode:
+            elif flat_mode and not isinstance(t_cpu, _CompactHiddenBuffer):
                 raw = t_cpu.contiguous().reshape(-1).view(torch.uint8).numpy()
                 fh.write(memoryview(raw))
                 nbytes = int(raw.nbytes)

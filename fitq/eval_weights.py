@@ -604,7 +604,7 @@ def _apply_hx_layer(
                 )
                 ex_idx.setdefault(key_layer, []).append(tn_all)
             hx._eval_exact_by_layer = ex_idx
-        cand_exact_names = ex_idx.get(layer_idx, ())
+        cand_exact_names = ex_idx.get(int(layer_idx), ())
         if layer_pfx is not None and None in ex_idx:
             cand_exact_names = sorted((*cand_exact_names, *ex_idx[None]))
     else:

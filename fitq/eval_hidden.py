@@ -148,61 +148,79 @@ class _CompactHiddenBuffer:
                 off = self._offsets[r]
                 self._data[off : off + w].copy_(src[k, :w])
 
+    def _to_dense(self) -> torch.Tensor:
+        dense = torch.zeros(self.shape, dtype=self.dtype, device=self.device)
+        for r, w in enumerate(self._widths):
+            if w > 0:
+                off = self._offsets[r]
+                dense[r, :w].copy_(self._data[off : off + w])
+        return dense
+
     def __getitem__(self, key) -> torch.Tensor:
         if isinstance(key, tuple):
-            if len(key) > 2:
-                return self[key[:2]][(slice(None), slice(None), *key[2:])]
-            r_key, c_key = key[0], key[1]
+            if any(k is Ellipsis or k is None for k in key):
+                return self._to_dense()[key]
+            if len(key) == 0:
+                return self._to_dense()
+            if len(key) == 1:
+                r_key, c_key, tail_key = key[0], slice(None), ()
+            else:
+                r_key, c_key, tail_key = key[0], key[1], key[2:]
         else:
-            r_key, c_key = key, slice(None)
+            if key is Ellipsis or key is None:
+                return self._to_dense()[key]
+            r_key, c_key, tail_key = key, slice(None), ()
 
-        if isinstance(r_key, int):
+        if isinstance(r_key, int) and not isinstance(r_key, bool):
             r = r_key if r_key >= 0 else self._n + r_key
             if not (0 <= r < self._n):
                 raise IndexError(f"row index {r_key} out of range for {self._n}")
             w = self._widths[r]
             off = self._offsets[r]
+            if isinstance(c_key, int) and not isinstance(c_key, bool):
+                c = c_key if c_key >= 0 else self._s_max + c_key
+                if not (0 <= c < self._s_max):
+                    raise IndexError(f"col index {c_key} out of range for {self._s_max}")
+                sub = self._data[off + c] if c < w else torch.zeros(self._tail, dtype=self.dtype, device=self.device)
+                return sub[tail_key] if tail_key else sub
             if isinstance(c_key, slice):
                 c0, c1, cstep = c_key.indices(self._s_max)
-                if cstep == 1 and c1 <= w:
-                    return self._data[off + c0 : off + c1]
-                row_full = torch.zeros((self._s_max, *self._tail), dtype=self.dtype, device=self.device)
-                if w > 0:
-                    row_full[:w].copy_(self._data[off : off + w])
-                return row_full[c_key]
+                if cstep == 1 and (c0 >= c1 or c1 <= w):
+                    sub = self._data[off:off] if c0 >= c1 else self._data[off + c0 : off + c1]
+                    return sub[(slice(None), *tail_key)] if tail_key else sub
             row_full = torch.zeros((self._s_max, *self._tail), dtype=self.dtype, device=self.device)
             if w > 0:
                 row_full[:w].copy_(self._data[off : off + w])
-            return row_full[c_key]
+            return row_full[(c_key, *tail_key)] if tail_key else row_full[c_key]
 
         if isinstance(r_key, slice) and isinstance(c_key, slice):
             r0, r1, rstep = r_key.indices(self._n)
             c0, c1, cstep = c_key.indices(self._s_max)
             if rstep == 1 and cstep == 1:
                 if r0 >= r1 or c0 >= c1:
-                    return torch.empty((max(0, r1 - r0), max(0, c1 - c0), *self._tail), dtype=self.dtype, device=self.device)
-                if r1 - r0 == 1 and c1 <= self._widths[r0]:
+                    sub = torch.empty(
+                        (max(0, r1 - r0), max(0, c1 - c0), *self._tail),
+                        dtype=self.dtype,
+                        device=self.device,
+                    )
+                elif r1 - r0 == 1 and c1 <= self._widths[r0]:
                     off = self._offsets[r0]
-                    return self._data[off + c0 : off + c1].unsqueeze(0)
-                if self._is_uniform_span(r0, r1, c1):
+                    sub = self._data[off + c0 : off + c1].unsqueeze(0)
+                elif self._is_uniform_span(r0, r1, c1):
                     w = self._widths[r0]
                     blk = self._data[self._offsets[r0] : self._offsets[r1]].view(r1 - r0, w, *self._tail)
-                    return blk if (c0 == 0 and c1 == w) else blk[:, c0:c1]
-                out = torch.zeros((r1 - r0, c1 - c0, *self._tail), dtype=self.dtype, device=self.device)
-                for k, r in enumerate(range(r0, r1)):
-                    w = self._widths[r]
-                    hi = min(c1, w)
-                    if hi > c0:
-                        off = self._offsets[r]
-                        out[k, : hi - c0].copy_(self._data[off + c0 : off + hi])
-                return out
+                    sub = blk if (c0 == 0 and c1 == w) else blk[:, c0:c1]
+                else:
+                    sub = torch.zeros((r1 - r0, c1 - c0, *self._tail), dtype=self.dtype, device=self.device)
+                    for k, r in enumerate(range(r0, r1)):
+                        w = self._widths[r]
+                        hi = min(c1, w)
+                        if hi > c0:
+                            off = self._offsets[r]
+                            sub[k, : hi - c0].copy_(self._data[off + c0 : off + hi])
+                return sub[(slice(None), slice(None), *tail_key)] if tail_key else sub
 
-        dense = torch.zeros(self.shape, dtype=self.dtype, device=self.device)
-        for r, w in enumerate(self._widths):
-            if w > 0:
-                off = self._offsets[r]
-                dense[r, :w].copy_(self._data[off : off + w])
-        return dense[key]
+        return self._to_dense()[key]
 
 
 def _hidden_buffer(n, width, sample, device, lengths, *, batch_size: int | None = None, compact: bool = False):
