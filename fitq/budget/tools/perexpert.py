@@ -92,7 +92,7 @@ def _solve_capped_rank1(
         x_seed = seed_sub[solve(errs[:, seed_sub], ws[seed_sub], budget)]
         best = (float(errs[rows, x_seed].sum()), x_seed)
 
-    def _dual_lb(sub_tuple: tuple[int, ...]) -> float:
+    def _dual_lb(sub_tuple: tuple[int, ...], cutoff: float) -> float:
         hw: list[float] = []
         hm: list[float] = []
         for c in sub_tuple:
@@ -146,6 +146,9 @@ def _solve_capped_rank1(
             sp_hi, er_hi = _eval(hi)
         best_lb = er_hi + hi * (sp_hi - budget)
         for _ in range(52):
+            # The running maximum cannot fall back below the pruning threshold.
+            if best_lb > cutoff:
+                break
             mid = 0.5 * (lo + hi)
             if mid == lo or mid == hi:
                 break
@@ -165,8 +168,8 @@ def _solve_capped_rank1(
         if max_codes > 1 and ws_list[sub_t[-1]] * n_exp < budget - 1e-9:
             continue
         if best is not None:
-            lb = _dual_lb(sub_t)
-            if lb > best[0] * (1.0 + 1e-11) + 1e-12:
+            cutoff = best[0] * (1.0 + 1e-11) + 1e-12
+            if _dual_lb(sub_t, cutoff) > cutoff:
                 continue
         sub = np.array(sub_t)
         x = sub[solve(errs[:, sub], ws[sub], budget)]
