@@ -101,15 +101,14 @@ def choice_dedup_key(c, ctx: LayerCtx) -> tuple:
 class SharedCholeskyCache:
     """Shares one ``hinv_chol`` factorization per input/output Hessian across one-sided & two-sided outputs.
 
-    Every tensor-identity entry is guarded by a weakref identity check and evicted automatically via
-    ``weakref.finalize`` when the tensor is freed, preventing stale ``id(tensor)`` reuse across allocations
-    without retaining extra VRAM.
+    Every tensor-identity entry is guarded by a weakref identity check and evicted automatically via a
+    ``weakref.ref`` callback holding a weakref to the cache when the tensor is freed, preventing stale
+    ``id(tensor)`` reuse across allocations without pinning the cache or cached tensors in VRAM.
     """
 
     def __init__(self, damp: float):
         self.damp = float(damp)
         self._refs: dict[int, weakref.ReferenceType[torch.Tensor]] = {}
-        self._finalizers: dict[int, weakref.finalize] = {}
         self._base: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._ubinv: dict[tuple[int, int], torch.Tensor | None] = {}
         self._two_in: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -119,9 +118,6 @@ class SharedCholeskyCache:
         if ref is not None and self._refs.get(tid) is not ref:
             return
         self._refs.pop(tid, None)
-        fin = self._finalizers.pop(tid, None)
-        if fin is not None:
-            fin.detach()
         self._base.pop(tid, None)
         self._out_chol.pop(tid, None)
         for k in [k for k in self._ubinv if k[0] == tid]:
@@ -135,11 +131,20 @@ class SharedCholeskyCache:
         if ref is not None:
             if ref() is t:
                 return tid
-            # Recycled object address whose previous finalizer had not yet detached.
+            # Recycled object address whose previous callback had not yet run.
             self._evict_tid(tid)
-        new_ref = weakref.ref(t)
-        self._refs[tid] = new_ref
-        self._finalizers[tid] = weakref.finalize(t, self._evict_tid, tid, new_ref)
+        cache_ref = weakref.ref(self)
+
+        def _on_free(
+            dead_ref: weakref.ReferenceType[torch.Tensor],
+            _tid: int = tid,
+            _cache_ref: weakref.ReferenceType[SharedCholeskyCache] = cache_ref,
+        ) -> None:
+            cache = _cache_ref()
+            if cache is not None:
+                cache._evict_tid(_tid, dead_ref)
+
+        self._refs[tid] = weakref.ref(t, _on_free)
         return tid
 
     def _get_base(self, H: torch.Tensor, what: str) -> tuple[torch.Tensor, torch.Tensor]:
@@ -240,9 +245,6 @@ class SharedCholeskyCache:
         return got
 
     def clear(self) -> None:
-        for fin in self._finalizers.values():
-            fin.detach()
-        self._finalizers.clear()
         self._refs.clear()
         self._base.clear()
         self._ubinv.clear()
