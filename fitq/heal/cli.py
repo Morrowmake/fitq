@@ -119,8 +119,17 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--rollback-out", default=None, help=H("Save original scales to a reversible safetensors sidecar before patching"))
     g_adv.add_argument("--seed", type=int, default=123, help=H("Random seed (default: 123)"))
     g_adv.add_argument("--rank", type=int, default=0, help=H("Multi-host TCP DP rank in [0, world-size) (default: 0)"))
-    g_adv.add_argument("--world-size", type=int, default=1, help=H("Multi-host TCP DP world size (default: 1 = single host)"))
-    g_adv.add_argument("--master-addr", default=None, help=H("Master host IP/hostname for multi-host TCP DP (required when --world-size > 1)"))
+    g_adv.add_argument(
+        "--world-size",
+        type=int,
+        default=1,
+        help=H(
+            "Multi-host TCP DP world size (default: 1 = single host; in --weight-mode stream, "
+            "FITQ_HEAL_LAYER_SYNC=1 targets shared NFS page cache, while FITQ_HEAL_LAYER_SYNC=0 avoids straggler barriers on local NVMe)"
+        ),
+    )
+    g_adv.add_argument("--master-addr", default=None, help=H("Master host IP/hostname workers connect to in multi-host TCP DP (required when --world-size > 1)"))
+    g_adv.add_argument("--bind-addr", default=None, help=H("Bind IP for rank 0 TCP listener in multi-host TCP DP (default: 0.0.0.0)"))
     g_adv.add_argument("--master-port", type=int, default=29500, help=H("Master TCP port for multi-host TCP DP (default: 29500)"))
     g_adv.add_argument("--connect-timeout", type=float, default=300.0, help=H("Seconds to wait for TCP peers during multi-host handshake (default: 300)"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
@@ -275,7 +284,13 @@ def main(argv: list[str] | None = None) -> int:
             **({"guard_text": str(a.guard_text)} if a.guard_text else {}),
             **({"rollback_out": str(dry_rollback)} if dry_rollback else {}),
             **(
-                {"rank": rank, "world_size": ws, "master_addr": str(a.master_addr), "master_port": int(a.master_port)}
+                {
+                    "rank": rank,
+                    "world_size": ws,
+                    "master_addr": str(a.master_addr),
+                    "bind_addr": str(a.bind_addr or "0.0.0.0"),
+                    "master_port": int(a.master_port),
+                }
                 if ws > 1 else {}
             ),
         }
@@ -364,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
                 world_size=ws,
                 master_addr=str(a.master_addr),
                 master_port=int(a.master_port),
+                bind_addr=a.bind_addr,
                 out_dir=(a.out if rank == 0 else None),
                 in_place=(bool(a.in_place) if rank == 0 else False),
                 text_path=a.text,

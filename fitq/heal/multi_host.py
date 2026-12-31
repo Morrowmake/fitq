@@ -2,23 +2,29 @@
 # Copyright 2026 Morrowmake
 """Stdlib-only multi-host TCP data-parallel FITQ 2.0 FP32 ``s_row`` healing.
 
-Rank 0 listens on ``(master_addr, master_port)`` and coordinates ``world_size - 1`` peer hosts over
-plain TCP sockets (zero NCCL, zero GPU P2P, zero third-party dependencies). Shards BF16 TeacherCache
-extraction and validation/guard passes across hosts, reduces FP32 ``s_row`` gradients on CPU in
-deterministic rank order ``0 + 1 + ... + W-1`` for bit-exact parameter & AdamW parity against
-single-host runs, and verifies final parameter SHA-256 parity across all ranks before patching.
+Rank 0 listens on ``(bind_addr, master_port)`` (default ``0.0.0.0``) while peer hosts connect to
+``(master_addr, master_port)`` over plain TCP sockets (zero NCCL, zero GPU P2P, zero third-party
+dependencies). Shards BF16 TeacherCache extraction and validation/guard passes across hosts,
+verifies step-0 orig/quant digests and ``s_row`` parity before training, reduces FP32 ``s_row``
+gradients on CPU in deterministic rank order ``0 + 1 + ... + W-1`` for bit-exact parameter & AdamW
+parity against single-host runs, and verifies final parameter SHA-256 parity across all ranks
+before patching.
 """
 from __future__ import annotations
 
 import gc
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import platform
+import re
 import socket
 import struct
 import time
 from typing import Any
+import uuid
 
 import numpy as np
 
@@ -27,6 +33,42 @@ _HDR_FMT = "!4sIIQ"
 _HDR_SIZE = struct.calcsize(_HDR_FMT)
 _OP_HELLO, _OP_ACK, _OP_BARRIER, _OP_JSON, _OP_BYTES, _OP_GRAD_F32 = 1, 2, 3, 4, 5, 6
 _SOCK_BUF_BYTES = 16 << 20
+
+
+def _host_tag() -> str:
+    tag = re.sub(r"[^A-Za-z0-9_-]+", "_", str(platform.node() or "").strip()).strip("_")
+    return tag or "host"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while (chunk := f.read(16 << 20)):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_text_host_tagged(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{_host_tag()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _quant_checkpoint_digest(quant_p: Path) -> str:
+    from fitq.heal.teacher import _path_content_fingerprint
+
+    h = hashlib.sha256()
+    h.update(_path_content_fingerprint(quant_p).encode("utf-8"))
+    man_p = quant_p / "fitq_manifest.json"
+    if man_p.is_file():
+        h.update(b"\0manifest:")
+        h.update(man_p.read_bytes())
+    return h.hexdigest()
 
 
 def _configure_socket(sock: socket.socket, timeout_s: float) -> None:
@@ -94,12 +136,14 @@ class TcpClusterLink:
 
     def __init__(
         self, *, rank: int, world_size: int, master_addr: str, master_port: int,
+        bind_addr: str | None = None,
         run_tag: str = "fitq-heal", connect_timeout_s: float = 300.0, io_timeout_s: float = 3600.0,
     ) -> None:
         if world_size < 2 or not (0 <= rank < world_size):
             raise ValueError(f"Invalid TcpClusterLink rank={rank}, world_size={world_size}")
         self.rank, self.world_size = int(rank), int(world_size)
         self.master_addr, self.master_port = str(master_addr), int(master_port)
+        self.bind_addr = str(bind_addr).strip() if (bind_addr is not None and str(bind_addr).strip()) else "0.0.0.0"
         self.run_tag, self.io_timeout_s = str(run_tag), float(io_timeout_s)
         self._server_sock: socket.socket | None = None
         self._peer_socks: dict[int, socket.socket] = {}
@@ -111,7 +155,7 @@ class TcpClusterLink:
     def _init_master(self, connect_timeout_s: float) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.master_addr, self.master_port))
+        srv.bind((self.bind_addr, self.master_port))
         srv.listen(self.world_size)
         self._server_sock = srv
         deadline = time.time() + float(connect_timeout_s)
@@ -119,7 +163,7 @@ class TcpClusterLink:
             while len(self._peer_socks) < self.world_size - 1:
                 rem = deadline - time.time()
                 if rem <= 0:
-                    raise TimeoutError(f"Timed out waiting for peers on {self.master_addr}:{self.master_port} (connected: {sorted(self._peer_socks)})")
+                    raise TimeoutError(f"Timed out waiting for peers on {self.bind_addr}:{self.master_port} (connected: {sorted(self._peer_socks)})")
                 srv.settimeout(min(5.0, rem))
                 try:
                     conn, addr = srv.accept()
@@ -253,20 +297,47 @@ class TcpClusterLink:
             while (chunk := f.read(16 << 20)):
                 _send_all(sock, chunk)
 
-    def recv_file_from_master(self, dst_path: Path, tag: str = "file") -> None:
+    def recv_file_from_master(
+        self,
+        dst_path: Path,
+        tag: str = "file",
+        *,
+        expected_sha256: str | None = None,
+    ) -> bool:
+        """Stream a file from rank 0 into ``dst_path`` via a host-tagged temp file.
+
+        Returns ``True`` if ``dst_path`` was replaced, or ``False`` if an existing file at
+        ``dst_path`` already matched ``expected_sha256`` (preventing shared-NFS overwrites).
+        """
         assert self.rank != 0 and self._master_sock is not None
         _, _, plen = _recv_frame_header(self._master_sock, expected_op=_OP_BYTES)
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst_path.with_name(f".{dst_path.name}.{os.getpid()}.tmp")
+        tmp = dst_path.with_name(f".{dst_path.name}.{_host_tag()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         rem, buf = plen, bytearray(min(plen, 16 << 20))
+        h = hashlib.sha256()
         try:
             with open(tmp, "wb") as f:
                 while rem > 0:
                     mv = memoryview(buf)[: min(rem, len(buf))]
                     _recv_into_exact(self._master_sock, mv)
                     f.write(mv)
+                    h.update(mv)
                     rem -= len(mv)
+            if expected_sha256 is not None and h.hexdigest() != expected_sha256:
+                raise RuntimeError(
+                    f"Transferred file SHA-256 mismatch for {dst_path.name}: "
+                    f"{h.hexdigest()[:12]} != {expected_sha256[:12]}"
+                )
+            if (
+                expected_sha256 is not None
+                and dst_path.is_file()
+                and int(dst_path.stat().st_size) == plen
+                and _sha256_file(dst_path) == expected_sha256
+            ):
+                tmp.unlink(missing_ok=True)
+                return False
             os.replace(tmp, dst_path)
+            return True
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -295,6 +366,54 @@ class TcpClusterLink:
             raise RuntimeError(f"Broadcast gradient byte-size mismatch: {plen} != {nbytes}")
         _recv_into_exact(self._master_sock, memoryview(arr))
         return arr
+
+
+def _teacher_cache_matches_master(
+    tcache_p: Path,
+    meta_p: Path,
+    *,
+    expected_size: int,
+    expected_sha256: str,
+    expected_meta_doc: dict[str, Any] | None,
+) -> tuple[bool, bool]:
+    """Verify ``tcache_p`` by exact size, metadata fingerprint (when present), and SHA-256.
+
+    Returns ``(cache_valid, meta_valid)``. Never trusts file size alone.
+    """
+    if not tcache_p.is_file():
+        return False, False
+    try:
+        st = tcache_p.stat()
+    except OSError:
+        return False, False
+    if int(st.st_size) != int(expected_size):
+        return False, False
+    meta_valid = expected_meta_doc is None
+    if expected_meta_doc is not None and meta_p.is_file():
+        try:
+            local_doc = json.loads(meta_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            local_doc = None
+        if isinstance(local_doc, dict):
+            want_meta = expected_meta_doc.get("meta")
+            got_meta = local_doc.get("meta")
+            meta_valid = bool(
+                got_meta == want_meta
+                and bool(local_doc.get("has_guard_val", False)) == bool(expected_meta_doc.get("has_guard_val", False))
+                and local_doc.get("train_seq_len") == expected_meta_doc.get("train_seq_len")
+                and int(local_doc.get("cache_size_bytes", -1)) == int(st.st_size)
+                and int(local_doc.get("cache_mtime_ns", -1)) == int(st.st_mtime_ns)
+            )
+            want_fp = want_meta.get("fingerprint") if isinstance(want_meta, dict) else None
+            got_fp = got_meta.get("fingerprint") if isinstance(got_meta, dict) else None
+            if want_fp is not None and got_fp is not None and got_fp != want_fp:
+                return False, False
+    try:
+        if _sha256_file(tcache_p) != expected_sha256:
+            return False, False
+    except OSError:
+        return False, False
+    return True, meta_valid
 
 
 def _sync_teacher_cache_tcp(
@@ -392,26 +511,96 @@ def _sync_teacher_cache_tcp(
             torch.cuda.empty_cache()
 
     meta_p = teacher_cache_meta_path(tcache_p)
-    tc_info = link.bcast_json(
-        {"size": int(tcache_p.stat().st_size), "meta_text": meta_p.read_text(encoding="utf-8") if meta_p.is_file() else None}
-        if rank == 0 else None, tag="tc_sync",
-    )
-    has_tc = bool(tcache_p.is_file() and int(tcache_p.stat().st_size) == int(tc_info["size"]))
-    needs = link.allgather_json({"need": (not has_tc) if rank != 0 else False}, tag="tc_need")
-    if rank == 0:
-        for k in range(1, ws):
-            if needs[k]["need"]:
-                link.send_file_to_rank(k, tcache_p, tag=f"tc_file_{k}")
-    elif not has_tc:
-        link.recv_file_from_master(tcache_p, tag=f"tc_file_{rank}")
-        if tc_info.get("meta_text") is not None:
-            meta_p.write_text(str(tc_info["meta_text"]), encoding="utf-8")
+    probe_p: Path | None = None
+    try:
+        if rank == 0:
+            probe_name = f".tc_shared_probe.{_host_tag()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            probe_p = tcache_p.parent / probe_name
+            try:
+                probe_p.write_text("ok", encoding="utf-8")
+            except OSError:
+                probe_p = None
+                probe_name = None
+            meta_doc: dict[str, Any] | None = None
+            if meta_p.is_file():
+                try:
+                    parsed = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        meta_doc = parsed
+                except (OSError, json.JSONDecodeError):
+                    meta_doc = None
+            tc_payload = {
+                "size": int(tcache_p.stat().st_size),
+                "sha256": _sha256_file(tcache_p),
+                "meta_doc": meta_doc,
+                "probe_name": probe_name,
+            }
+        else:
+            tc_payload = None
+        tc_info = link.bcast_json(tc_payload, tag="tc_sync")
+
+        has_tc, meta_ok, shared_dir = True, True, False
+        if rank != 0:
+            probe_name = tc_info.get("probe_name")
+            if probe_name and tcache_p.parent.is_dir():
+                try:
+                    shared_dir = probe_name in os.listdir(tcache_p.parent)
+                except OSError:
+                    shared_dir = (tcache_p.parent / probe_name).is_file()
+            has_tc, meta_ok = _teacher_cache_matches_master(
+                tcache_p, meta_p,
+                expected_size=int(tc_info["size"]),
+                expected_sha256=str(tc_info["sha256"]),
+                expected_meta_doc=tc_info.get("meta_doc"),
+            )
+            if shared_dir and not has_tc:
+                # Shared NFS directory: revalidate directory/attributes briefly rather than overwriting rank 0's file.
+                deadline = time.time() + 5.0
+                while not has_tc and time.time() < deadline:
+                    time.sleep(0.1)
+                    try:
+                        os.listdir(tcache_p.parent)
+                    except OSError:
+                        pass
+                    has_tc, meta_ok = _teacher_cache_matches_master(
+                        tcache_p, meta_p,
+                        expected_size=int(tc_info["size"]),
+                        expected_sha256=str(tc_info["sha256"]),
+                        expected_meta_doc=tc_info.get("meta_doc"),
+                    )
+
+        needs = link.allgather_json({"need": (not has_tc) if rank != 0 else False}, tag="tc_need")
+        if rank == 0:
+            for k in range(1, ws):
+                if needs[k]["need"]:
+                    link.send_file_to_rank(k, tcache_p, tag=f"tc_file_{k}")
+        elif not has_tc:
+            replaced = link.recv_file_from_master(
+                tcache_p, tag=f"tc_file_{rank}", expected_sha256=str(tc_info["sha256"]),
+            )
+            meta_doc = tc_info.get("meta_doc")
+            if meta_doc is not None and (replaced or not meta_ok) and not shared_dir:
+                local_meta = dict(meta_doc)
+                st = tcache_p.stat()
+                local_meta["cache_size_bytes"] = int(st.st_size)
+                local_meta["cache_mtime_ns"] = int(st.st_mtime_ns)
+                _atomic_write_text_host_tagged(meta_p, json.dumps(local_meta, sort_keys=True, indent=2) + "\n")
+        elif not meta_ok and not shared_dir and tc_info.get("meta_doc") is not None:
+            local_meta = dict(tc_info["meta_doc"])
+            st = tcache_p.stat()
+            local_meta["cache_size_bytes"] = int(st.st_size)
+            local_meta["cache_mtime_ns"] = int(st.st_mtime_ns)
+            _atomic_write_text_host_tagged(meta_p, json.dumps(local_meta, sort_keys=True, indent=2) + "\n")
+        link.barrier("tc_ready")
+    finally:
+        if probe_p is not None:
+            probe_p.unlink(missing_ok=True)
     return load_teacher_cache(tcache_p)
 
 
 def heal_checkpoint_multi_host(
     orig_dir: Path | str, quant_dir: Path | str, *, rank: int, world_size: int, master_addr: str,
-    master_port: int = 29500, out_dir: Path | str | None = None, in_place: bool = False,
+    master_port: int = 29500, bind_addr: str | None = None, out_dir: Path | str | None = None, in_place: bool = False,
     text_path: Path | str | None = None, val_path: Path | str | None = None,
     guard_text_path: Path | str | None = None, teacher_cache_path: Path | str | None = None,
     work_dir: Path | str | None = None, device: str = "auto", cfg: Any = None,
@@ -426,6 +615,7 @@ def heal_checkpoint_multi_host(
     )
     from fitq.heal.multi_gpu import _compute_stream_layer_sync_flags, _row_ranges
     from fitq.heal.patcher import patch_fitq2_srow
+    from fitq.heal.teacher import _path_content_fingerprint
 
     t_total0 = time.time()
     disable_matmul_tf32()
@@ -442,7 +632,7 @@ def heal_checkpoint_multi_host(
 
     with TcpClusterLink(
         rank=rank, world_size=world_size, master_addr=master_addr, master_port=master_port,
-        connect_timeout_s=connect_timeout_s, io_timeout_s=io_timeout_s,
+        bind_addr=bind_addr, connect_timeout_s=connect_timeout_s, io_timeout_s=io_timeout_s,
     ) as link:
         tcache = _sync_teacher_cache_tcp(
             link, orig_p=orig_p, tcache_p=tcache_p, work_p=work_p, text_path=text_path, val_path=val_path,
@@ -460,6 +650,27 @@ def heal_checkpoint_multi_host(
         try:
             ps = healer.srow_parameters()
             n_params = sum(p.numel() for p in ps)
+            step0_id = {
+                "orig_fp": _path_content_fingerprint(orig_p),
+                "quant_fp": _quant_checkpoint_digest(quant_p),
+                "n_params": int(n_params),
+                "srow_sha": healer.srow_param_checksum(ps),
+            }
+            all_step0 = link.allgather_json(step0_id, tag="step0_parity")
+            ref0 = all_step0[0]
+            if any(d != ref0 for d in all_step0[1:]):
+                mismatches = [
+                    f"rank {r}: orig={d['orig_fp'][:12]} quant={d['quant_fp'][:12]} "
+                    f"n_params={d['n_params']} srow={d['srow_sha'][:12]}"
+                    for r, d in enumerate(all_step0)
+                    if d != ref0
+                ]
+                raise RuntimeError(
+                    "Step-0 multi-host checkpoint parity mismatch across ranks "
+                    f"(rank 0: orig={ref0['orig_fp'][:12]} quant={ref0['quant_fp'][:12]} "
+                    f"n_params={ref0['n_params']} srow={ref0['srow_sha'][:12]}; "
+                    + "; ".join(mismatches) + ")"
+                )
             my_val_rows = list(range(*_row_ranges(int(tcache["val"]["ids"].shape[0]), world_size)[rank]))
             guard_val_cache = tcache.get("guard_val")
             my_gval_rows = list(range(*_row_ranges(int(guard_val_cache["ids"].shape[0]), world_size)[rank])) if guard_val_cache is not None else []

@@ -268,4 +268,148 @@ def test_heal_cli_multihost_flags_validation_and_dry_run(tmp_path: Path, capsys)
     assert rc == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["rank"] == 0 and doc["world_size"] == 2
-    assert doc["master_addr"] == "127.0.0.1" and doc["master_port"] == 29512
+    assert doc["master_addr"] == "127.0.0.1" and doc["bind_addr"] == "0.0.0.0" and doc["master_port"] == 29512
+
+    # Help-all documents FITQ_HEAL_LAYER_SYNC for NFS vs local NVMe
+    help_text = heal_cli.parser(show_all=True).format_help()
+    assert "FITQ_HEAL_LAYER_SYNC=0" in help_text and "--bind-addr" in help_text
+
+
+def test_tcp_cluster_link_bind_addr_defaults_to_all_interfaces():
+    """Rank 0 defaults bind_addr to 0.0.0.0 even when master_addr is a hostname/IP, avoiding 127.0.1.1 lockouts."""
+    port = _free_tcp_port()
+    bound: dict[int, str] = {}
+    errors: list[BaseException] = []
+
+    def _run(r: int):
+        try:
+            with TcpClusterLink(rank=r, world_size=2, master_addr="127.0.0.1", master_port=port, connect_timeout_s=10.0) as link:
+                bound[r] = link.bind_addr
+                link.barrier("bind_ok")
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run, args=(r,), daemon=True) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert not errors, f"unexpected error: {errors!r}"
+    assert bound[0] == "0.0.0.0"
+
+
+def test_teacher_cache_validation_rejects_same_size_stale_cache_and_guards_shared_overwrite(tmp_path: Path):
+    """Size-only matches with different content/fingerprint are rejected; recv_file_from_master skips overwriting valid cache."""
+    from fitq.heal.multi_host import _sha256_file, _teacher_cache_matches_master
+
+    good = tmp_path / "good.pt"
+    stale = tmp_path / "stale.pt"
+    good.write_bytes(b"A" * 4096)
+    stale.write_bytes(b"B" * 4096)  # identical byte size, different content!
+    good_sha = _sha256_file(good)
+    good_meta = {
+        "meta": {"fingerprint": "fp_good_123", "orig_fp": "orig_1"},
+        "has_guard_val": False,
+        "train_seq_len": 16,
+        "cache_size_bytes": 4096,
+        "cache_mtime_ns": int(good.stat().st_mtime_ns),
+    }
+    stale_meta_p = tmp_path / "stale.pt.meta.json"
+    stale_meta_p.write_text(json.dumps({**good_meta, "meta": {"fingerprint": "fp_stale_999", "orig_fp": "orig_1"}}))
+
+    ok, _ = _teacher_cache_matches_master(
+        stale, stale_meta_p, expected_size=4096, expected_sha256=good_sha, expected_meta_doc=good_meta,
+    )
+    assert ok is False
+
+    # Even if sidecar metadata is copied/matching, SHA-256 mismatch still rejects the stale file
+    stale_meta_p.write_text(json.dumps({**good_meta, "cache_mtime_ns": int(stale.stat().st_mtime_ns)}))
+    ok2, _ = _teacher_cache_matches_master(
+        stale, stale_meta_p, expected_size=4096, expected_sha256=good_sha, expected_meta_doc=good_meta,
+    )
+    assert ok2 is False
+
+    # recv_file_from_master preserves an existing valid shared file (same inode, not overwritten)
+    port = _free_tcp_port()
+    dst = tmp_path / "shared_dst.pt"
+    dst.write_bytes(b"A" * 4096)
+    orig_ino = dst.stat().st_ino
+    replaced_flag: list[bool] = []
+    errors: list[BaseException] = []
+
+    def _sender():
+        try:
+            with TcpClusterLink(rank=0, world_size=2, master_addr="127.0.0.1", master_port=port, connect_timeout_s=10.0) as link:
+                link.send_file_to_rank(1, good, tag="tc")
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _receiver():
+        try:
+            with TcpClusterLink(rank=1, world_size=2, master_addr="127.0.0.1", master_port=port, connect_timeout_s=10.0) as link:
+                replaced_flag.append(link.recv_file_from_master(dst, tag="tc", expected_sha256=good_sha))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t0 = threading.Thread(target=_sender, daemon=True)
+    t1 = threading.Thread(target=_receiver, daemon=True)
+    t0.start()
+    t1.start()
+    t0.join(timeout=10.0)
+    t1.join(timeout=10.0)
+    assert not errors, f"unexpected error: {errors!r}"
+    assert replaced_flag == [False]
+    assert dst.stat().st_ino == orig_ino
+
+
+def test_multihost_step0_parity_fails_fast_on_mismatched_quant_checkpoint(tmp_path: Path):
+    """Mismatched quant checkpoints across ranks fail loudly at step 0 before training starts."""
+    from fitq.heal.engine import Fitq2SRowHealer
+    from fitq.heal.patcher import patch_fitq2_srow
+
+    orig_dir, quant_dir, _tcache = _build_tiny_moe_mixed_pair(tmp_path)
+    quant_bad = tmp_path / "quant_bad"
+    # Build a valid +0 B patched copy with one perturbed s_row tensor so step-0 quant digest & srow checksum diverge
+    with Fitq2SRowHealer(orig_dir, quant_dir, device=torch.device("cpu"), quiet=True) as h_tmp:
+        scales = h_tmp.export_all_scales_fp32()
+    first_key = sorted(scales)[0]
+    scales[first_key] = scales[first_key] * 1.05
+    patch_fitq2_srow(quant_dir, quant_bad, scales, in_place=False, write_sha256=False)
+
+    cfg_json = json.loads((orig_dir / "config.json").read_text(encoding="utf-8"))
+    vocab = int(cfg_json["vocab_size"])
+    g = torch.Generator().manual_seed(202)
+    tr_dir = _write_packed_calib_dir(tmp_path / "tr_step0", torch.randint(0, vocab, (4, 16), generator=g))
+    va_dir = _write_packed_calib_dir(tmp_path / "va_step0", torch.randint(0, vocab, (4, 16), generator=g))
+    cfg_dict = dict(
+        steps=2, batch_rows=4, lr_max=1e-3, lr_min=1e-4, warmup_steps=1,
+        seq_len=16, train_rows=4, val_rows=4, eval_every=2, seed=77,
+        weight_mode="stream", micro_bs=2, ckpt_every=2, logit_chunk=64, eval_bs=2,
+    )
+
+    port = _free_tcp_port()
+    ctx = mp.get_context("spawn")
+    out_q = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_run_host_rank,
+            args=(
+                0, 2, port, str(orig_dir), str(quant_dir), str(tmp_path / "out_bad"),
+                str(tmp_path / "work_shared"), str(tr_dir), str(va_dir), str(va_dir), cfg_dict, out_q,
+            ),
+        ),
+        ctx.Process(
+            target=_run_host_rank,
+            args=(
+                1, 2, port, str(orig_dir), str(quant_bad), str(tmp_path / "out_bad"),
+                str(tmp_path / "work_shared"), str(tr_dir), str(va_dir), str(va_dir), cfg_dict, out_q,
+            ),
+        ),
+    ]
+    for p in procs:
+        p.start()
+    msgs = [out_q.get(timeout=120.0) for _ in range(2)]
+    for p in procs:
+        p.join(timeout=30.0)
+    assert all(not m["ok"] for m in msgs)
+    assert all("Step-0 multi-host checkpoint parity mismatch" in m["error"] for m in msgs)
