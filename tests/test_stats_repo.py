@@ -461,6 +461,54 @@ def test_stats_repo_export_and_standalone_root_only_load_no_hout_no_silent_mode_
     assert automap._collect_sensitivity_files(stats_dir) == []
 
 
+@pytest.mark.parametrize("layout", ["view", "parent", "alias", "inside", "ancestor"])
+def test_stats_export_refuses_overlapping_prepared_paths(tmp_path: Path, monkeypatch, layout: str):
+    model = tmp_path / "model"
+    _make_tiny_dense_model(model)
+    sp, _ = _make_tiny_sensitivity(model, tmp_path / "sens")
+    calib = _make_tiny_calib_dir(tmp_path / "calib", model, rows=8, seq_len=32)
+    opts = dict(model_repo="org/tiny", model_dir=model, calib_dir=calib, include_hout=False)
+    repo = tmp_path / "repo"
+    stats_repo.export_stats_repo(sp, repo, prepared_render_id="view", **opts)
+    view = repo / "prepared" / "view"
+    src, dest = view, repo
+    if layout == "parent":
+        src = view.parent
+    elif layout == "alias":
+        src = tmp_path / "view"
+        src.symlink_to(view, target_is_directory=True)
+    elif layout == "inside":
+        dest = view / "nested"
+    elif layout == "ancestor":
+        src = view / "view"
+        src.mkdir()
+        for path in view.iterdir():
+            if path.is_file():
+                shutil.copyfile(path, src / path.name)
+
+    # Make even a premature rewrite of the root sensitivity file observable.
+    with (repo / "sensitivity.json").open("ab") as f:
+        f.write(b"\n")
+
+    def snapshot():
+        return {p.relative_to(repo): p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    with monkeypatch.context() as mp:
+        if layout == "inside":
+            # Avoid recursive copying on an implementation without the guard.
+            mp.setattr(shutil, "copytree", lambda *a, **kw: pytest.fail("started recursive copy"))
+        with pytest.raises(stats_repo.StatsRepoError, match="overlap"):
+            stats_repo.export_stats_repo(sp, dest, prepared_dir=src, **opts)
+    assert snapshot() == before
+    assert not (view / "nested").exists()
+
+    retry = tmp_path / "retry"
+    stats_repo.export_stats_repo(sp, retry, prepared_dir=src, **opts)
+    assert stats_repo.verify_stats_repo(retry, model_dir=model, require_prepared=True)["prepared_manifest"]["rows"] == 8
+    assert snapshot() == before
+
+
 def test_full_stats_repo_with_hout_prepared_reexport_hf_mock_and_refusals(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

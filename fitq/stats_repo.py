@@ -923,6 +923,33 @@ def export_stats_repo(
     mdir = Path(model_dir) if model_dir is not None else None
     cdir = Path(calib_dir) if calib_dir is not None else None
     out = Path(out_dir)
+    # Resolve both supported input layouts before writing any part of the repository.
+    # Replacing a destination containing the source would delete the view being exported.
+    p_src = None
+    if prepared_dir is not None:
+        p_src = Path(prepared_dir)
+        if not p_src.is_dir():
+            raise StatsRepoError(f"prepared_dir not found: {p_src}")
+        if (p_src / "manifest.json").is_file():
+            rid = _validate_single_segment(prepared_render_id or p_src.name, "prepared_render_id")
+        else:
+            subdirs = [d for d in p_src.iterdir() if d.is_dir() and (d / "manifest.json").is_file()]
+            if len(subdirs) != 1:
+                raise StatsRepoError(f"{p_src}: expected manifest.json or a single <render-id>/ subdir")
+            p_src = subdirs[0]
+            rid = _validate_single_segment(p_src.name, "prepared_render_id")
+        dst_sub = out / "prepared" / rid
+
+        def contains(root: Path, path: Path) -> bool:
+            # Compare directory identities to handle links and case-insensitive filesystems.
+            resolved = path.resolve()
+            return root.exists() and any(
+                p.exists() and root.samefile(p) for p in (resolved, *resolved.parents, *path.absolute().parents)
+            )
+
+        if contains(dst_sub, p_src) or contains(p_src, dst_sub) or contains(p_src, out):
+            raise StatsRepoError(f"prepared input {p_src} and export destination {dst_sub} overlap")
+
     out.mkdir(parents=True, exist_ok=True)
     (out / "meta").mkdir(parents=True, exist_ok=True)
 
@@ -949,28 +976,11 @@ def export_stats_repo(
 
     prepared_rec: dict[str, Any] = {"included": False}
     prepared_manifest: dict[str, Any] | None = None
-    if prepared_dir is not None:
-        p_src = Path(prepared_dir)
-        if not p_src.is_dir():
-            raise StatsRepoError(f"prepared_dir not found: {p_src}")
-        rid = _validate_single_segment(prepared_render_id or p_src.name, "prepared_render_id")
-        if (p_src / "manifest.json").is_file():
-            dst_sub = out / "prepared" / rid
-            if dst_sub.exists():
-                shutil.rmtree(dst_sub)
-            shutil.copytree(p_src, dst_sub)
-            pm_rel = f"prepared/{rid}/manifest.json"
-        else:
-            # Copy prepared/ tree preserving its single <render_id>/ subdir
-            subdirs = sorted(d for d in p_src.iterdir() if d.is_dir() and (d / "manifest.json").is_file())
-            if len(subdirs) != 1:
-                raise StatsRepoError(f"{p_src}: expected manifest.json or a single <render-id>/ subdir")
-            rid = _validate_single_segment(subdirs[0].name, "prepared_render_id")
-            dst_sub = out / "prepared" / rid
-            if dst_sub.exists():
-                shutil.rmtree(dst_sub)
-            shutil.copytree(subdirs[0], dst_sub)
-            pm_rel = f"prepared/{rid}/manifest.json"
+    if p_src is not None:
+        if dst_sub.exists():
+            shutil.rmtree(dst_sub)
+        shutil.copytree(p_src, dst_sub)
+        pm_rel = f"prepared/{rid}/manifest.json"
         prepared_manifest = json.loads((out / pm_rel).read_text(encoding="utf-8"))
         prepared_rec = {
             "included": True,
