@@ -165,3 +165,39 @@ def test_checkpoint_env_max_open_shards_and_truncated_header_red_control(tmp_pat
         read_header(bad_shard)
     with pytest.raises(AutoMapError, match="truncated safetensors header"):
         read_safetensors_headers(bad_dir)
+
+
+@pytest.mark.parametrize("load,error", [(Checkpoint, ValueError), (read_safetensors_headers, AutoMapError)])
+def test_duplicate_tensor_in_unindexed_shards_is_ambiguous(tmp_path: Path, load, error):
+    key = "model.norm.weight"
+    first = tmp_path / "model.safetensors"
+    second = tmp_path / "stale.safetensors"
+    save_file({key: torch.ones(8)}, str(first))
+    save_file({key: torch.zeros(4)}, str(second))
+
+    with pytest.raises(error, match="duplicate tensor") as exc:
+        load(tmp_path)
+    for detail in (key, first.name, second.name):
+        assert detail in str(exc.value)
+
+
+def test_disjoint_shards_and_explicit_tensor_selection(tmp_path: Path):
+    key, other = "model.norm.weight", "lm_head.weight"
+    first, second = tmp_path / "model.safetensors", tmp_path / "other.safetensors"
+    weights = torch.ones(8)
+    save_file({key: weights}, str(first))
+    save_file({other: torch.zeros(4)}, str(second))
+    assert set(read_safetensors_headers(tmp_path)) == {key, other}
+    with Checkpoint(tmp_path) as ck:
+        assert torch.equal(ck.get(key), weights)
+        assert torch.equal(ck.get(other), torch.zeros(4))
+
+    # A leftover shard has no effect when the caller selects a file or provides an index.
+    save_file({key: torch.zeros(4)}, str(second))
+    with Checkpoint(second) as ck:
+        assert torch.equal(ck.get(key), torch.zeros(4))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {key: first.name}}))
+    assert read_safetensors_headers(tmp_path)[key]["shape"] == [8]
+    with Checkpoint(tmp_path) as ck:
+        assert ck.cached_header_count == ck.open_shard_count == 0
+        assert torch.equal(ck.get(key), weights)

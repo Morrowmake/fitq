@@ -304,8 +304,11 @@ def read_safetensors_headers(model_dir: Path) -> dict[str, dict]:
                     if not fp.is_file():
                         raise AutoMapError(f"safetensors shard listed in index not found: {fp}")
                     files.append(fp)
+    # Without an index, no file has priority over another for the same tensor.
+    owners: dict[str, str] | None = None
     if not files:
         files = sorted(model_dir.glob("*.safetensors"))
+        owners = {}
     if not files:
         hdr_cache = model_dir / ".fitq_safetensors_headers.json"
         if hdr_cache.is_file():
@@ -331,6 +334,10 @@ def read_safetensors_headers(model_dir: Path) -> dict[str, dict]:
         for k, meta in hdr.items():
             if k == "__metadata__":
                 continue
+            if owners is not None:
+                if k in owners:
+                    raise AutoMapError(f"{model_dir}: duplicate tensor {k!r} in {owners[k]} and {fp.name}")
+                owners[k] = fp.name
             shape = [int(d) for d in (meta.get("shape") or [])]
             dtype = str(meta.get("dtype") or "BF16")
             tensors[k] = {"shape": shape, "dtype": dtype}

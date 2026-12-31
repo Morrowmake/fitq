@@ -117,6 +117,8 @@ class Checkpoint:
                 self.map = {}
                 for f in sorted(self.path.glob("*.safetensors")):
                     for k in read_header(f):
+                        if k in self.map:
+                            raise ValueError(f"{raw_path}: duplicate tensor {k!r} in {self.map[k]} and {f.name}")
                         self.map[k] = f.name
         if not self.map:
             raise FileNotFoundError(f"{raw_path}: no safetensors tensors found")
