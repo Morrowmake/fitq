@@ -601,7 +601,7 @@ class DeepSeekV41Attention(nn.Module):
         return self.wo_b(self.wo_a(o.view(bsz, seqlen, self.n_groups, -1))), out_shared_kv, out_shared_ik, out_lo, out_hi
 
 
-@register_router("deepseek_v41_sqrtsoftplus")
+@register_router("deepseek_v41_sqrtsoftplus", contract={"kind": "score_func_bias"})
 def _route_deepseek_v41(self, hidden_states: torch.Tensor):
     x = hidden_states.reshape(-1, self.dim)
     logits = F.linear(x.float(), self.weight.float()) / self.gate_temp

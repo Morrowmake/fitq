@@ -1002,6 +1002,7 @@ def build_chunk_ckpt_signature(
     unit_uids: list[str],
     has_head: bool,
     emit_hout_sig: dict[str, Any] | None = None,
+    router_jacobian_sig: dict[str, Any] | None = None,
     split_meta: dict[str, Any] | None = None,
     content_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1038,6 +1039,8 @@ def build_chunk_ckpt_signature(
     }
     if emit_hout_sig is not None:
         sig["emit_hout"] = emit_hout_sig
+    if router_jacobian_sig is not None:
+        sig["router_jacobian"] = router_jacobian_sig
     if split_meta is not None:
         del sig["model"], sig["text_path"]
         sig.update({k: v for k, v in split_meta.items() if k != "shards_here"})

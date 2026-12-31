@@ -132,7 +132,7 @@ class ErgoExpertNorm(nn.Module):
         return (normed * self.weight[expert_idx].float()).to(hidden_states.dtype)
 
 
-@register_router("ergo_sigmoid_topk")
+@register_router("ergo_sigmoid_topk", contract={"kind": "sigmoid_score_bias", "norm_topk_prob": True})
 def _route_ergo_sigmoid_topk(self, hidden_states: torch.Tensor):
     """Pinned ErgoTopkRouter forward: fp32 logits, sigmoid scores, top-k of (scores + router_bias)."""
     x = hidden_states.reshape(-1, self.hidden_size)

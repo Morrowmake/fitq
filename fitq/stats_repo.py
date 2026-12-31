@@ -57,6 +57,7 @@ _NUMERIC_SENS_SECTIONS = frozenset({
     "domain_signed_diagnostics",
     "domain_scored_tokens",
     "expert_errors",
+    "router_jacobian",
 })
 _ABS_LOCAL_PATH_RE = re.compile(
     r"(?:^|[\s'\"])(?:/" + r"Users/|/home/|/mnt/|/var/|/tmp/|/data/|/srv/|/opt/|[A-Za-z]:\\)"

@@ -12,6 +12,7 @@ from typing import Any, Callable
 CODE_PATHS: dict[str, tuple[str, str]] = {}
 _FAMILY_CLASSES: dict[str, type] = {}
 ROUTER_FUNCTIONS: dict[str, Callable] = {}
+ROUTER_CONTRACTS: dict[str, dict[str, Any]] = {}
 _FAMILIES_SCANNED = False
 _ENTRYPOINTS_LOADED = False
 
@@ -21,10 +22,14 @@ def register_code_path(code_path: str, module: str, cls_name: str) -> None:
     CODE_PATHS[str(code_path)] = (str(module), str(cls_name))
 
 
-def register_router(name: str):
+def register_router(name: str, *, contract: dict[str, Any] | None = None):
     """Decorator registering a pinned MoE router function under ``ROUTER_FUNCTIONS[name]``."""
     def _wrap(fn):
         ROUTER_FUNCTIONS[str(name)] = fn
+        if contract is not None:
+            meta = dict(contract)
+            ROUTER_CONTRACTS[str(name)] = meta
+            setattr(fn, "_router_choice_contract", meta)
         return fn
     return _wrap
 

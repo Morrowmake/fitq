@@ -129,7 +129,7 @@ class _Attention(DeepSeekV41Attention):
         return self.wo_b(self.wo_a(o))
 
 
-@register_router("deepseek_v4_pro_sqrtsoftplus")
+@register_router("deepseek_v4_pro_sqrtsoftplus", contract={"kind": "score_func_bias", "default_score_func": "sqrtsoftplus", "norm_topk_prob": True, "norm_when_k1": True})
 def _route(self, hidden_states, fixed_indices=None):
     logits = F.linear(hidden_states.float(), self.weight.float())
     scores = F.softplus(logits).sqrt()

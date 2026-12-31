@@ -501,6 +501,8 @@ def build_fisher_sensitivity_stages(
             cmd += ["--model-settings", str(opts["model_settings"])]
         if opts.get("scratch_dir"):
             cmd += ["--scratch-dir", str(opts["scratch_dir"])]
+        if opts.get("router_jacobian_argv"):
+            cmd += list(opts["router_jacobian_argv"])
         if extra:
             cmd += list(extra)
         return cmd + list(offload_argv)

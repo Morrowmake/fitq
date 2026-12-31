@@ -33,7 +33,7 @@ def _unfuse_mlp(mod: nn.Module) -> nn.Module:
     return mod
 
 
-@register_router("minimax_m3_sigmoid")
+@register_router("minimax_m3_sigmoid", contract={"kind": "sigmoid_score_bias", "norm_topk_prob": True, "router_scale_override": 1.0})
 def _route(self, hidden_states):
     x = hidden_states.reshape(-1, self.weight.shape[1])
     logits = F.linear(x.to(self.weight.dtype), self.weight)

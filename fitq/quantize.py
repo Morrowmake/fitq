@@ -32,7 +32,7 @@ import sys
 import time
 from pathlib import Path
 
-from fitq.budget import automap, rules
+from fitq.budget import automap, router_jacobian, rules
 from fitq.budget.fisher_stage import (
     is_looped_architecture as _is_looped_architecture,
     relativize_argv_for_work_dir as _relativize_argv_for_work_dir,
@@ -732,15 +732,14 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             max_host_ram_bytes = parse_byte_size(raw_max_host_ram)
         except ValueError as e:
             raise QuantizeError(f"--max-host-ram: {e}") from None
-    offload_argv: list[str] = []
     if getattr(a, "scratch_dir", None):
         opts["scratch_dir"] = str(a.scratch_dir)
-    if offload_mode != "auto":
-        offload_argv += ["--offload-experts", offload_mode]
-    if offload_chunk is not None:
-        offload_argv += ["--offload-expert-chunk", str(int(offload_chunk))]
-    if expert_source != "auto":
-        offload_argv += ["--expert-source", expert_source]
+    opts["router_jacobian_argv"] = router_jacobian.router_jacobian_argv_from_namespace(a, error_cls=QuantizeError)
+    offload_argv: list[str] = [
+        *(["--offload-experts", offload_mode] if offload_mode != "auto" else []),
+        *(["--offload-expert-chunk", str(int(offload_chunk))] if offload_chunk is not None else []),
+        *(["--expert-source", expert_source] if expert_source != "auto" else []),
+    ]
 
     parsed_text, text_is_prebuilt, used_default_text, used_bundled_default = _validate_text_inputs(a.text, a.domain_weights)
 
@@ -1549,6 +1548,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--expert-source", default="auto", choices=("auto", "mmap", "copy"), help=argparse.SUPPRESS)
     p.add_argument("--write-procs", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--write-threads", type=int, default=None, help=argparse.SUPPRESS)
+    router_jacobian.add_router_jacobian_cli_args(p, suppress_help=True)
     return p
 
 

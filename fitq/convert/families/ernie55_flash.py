@@ -199,7 +199,7 @@ class _Experts(nn.Module):
         return dispatch_grouped_experts(self, x, ids, weights, accum_dtype=torch.float32)
 
 
-@register_router("ernie_split")
+@register_router("ernie_split", contract={"kind": "split_dual_sigmoid"})
 def _route(self, x, correction=None):
     scores = F.linear(x.float(), self.weight).sigmoid() + F.linear(x.float(), self.weight_1).sigmoid()
     ids = topk_lowest(scores if correction is None else scores + correction, self.top_k)[1]

@@ -90,7 +90,7 @@ def config_from_params(params: dict) -> dict:
     )
 
 
-@register_router("nemochonk_sigmoid_logit_bias")
+@register_router("nemochonk_sigmoid_logit_bias", contract={"kind": "sigmoid_logit_bias", "bias_attr": "router_biases", "norm_topk_prob": True})
 def _route(self, hidden_states):
     """FP32 logits, top-k of logits + bias, renormalised sigmoid weights times the routed scale."""
     x = hidden_states.reshape(-1, self.weight.shape[1])
@@ -101,6 +101,8 @@ def _route(self, hidden_states):
 
 
 class NemoChonkRouter(nn.Module):
+    _router_choice_contract = {"kind": "sigmoid_logit_bias", "bias_attr": "router_biases", "norm_topk_prob": True}
+
     def __init__(self, tc):
         super().__init__()
         self.top_k, self.routed_scaling_factor = tc.num_experts_per_tok, tc.routed_scaling_factor
@@ -114,7 +116,7 @@ class NemoChonkRouter(nn.Module):
         return logits, scores * (self.routed_scaling_factor / scores.sum(-1, keepdim=True)), ids
 
 
-@register_router("nemochonk_sigmoid_score_bias")
+@register_router("nemochonk_sigmoid_score_bias", contract={"kind": "sigmoid_score_bias", "bias_attr": "router_biases", "norm_topk_prob": True})
 def _route_score(self, hidden_states):
     """FP32 logits, top-k of sigmoid(logits) + bias, renormalised sigmoid weights times the routed scale."""
     x = hidden_states.reshape(-1, self.weight.shape[1])
@@ -126,6 +128,8 @@ def _route_score(self, hidden_states):
 
 
 class NemoChonkScoreRouter(nn.Module):
+    _router_choice_contract = {"kind": "sigmoid_score_bias", "bias_attr": "router_biases", "norm_topk_prob": True}
+
     def __init__(self, tc):
         super().__init__()
         self.top_k, self.routed_scaling_factor = tc.num_experts_per_tok, tc.routed_scaling_factor

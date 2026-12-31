@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from fitq.convert.families import DecoderArch, register_family, register_router, topk_lowest
 
 
-@register_router("muse_spark_sigmoid")
+@register_router("muse_spark_sigmoid", contract={"kind": "sigmoid_score_bias", "norm_topk_prob": True})
 def _route_spark(self, hidden_states):
     x = hidden_states.reshape(-1, self.hidden_dim).float()
     logits = F.linear(x, self.weight.float()) * self.output_multiplier

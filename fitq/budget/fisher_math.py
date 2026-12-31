@@ -629,6 +629,7 @@ def _finalize_fisher_document(
     row_session_ids: list[str] | None = None,
     a_shrink_by_uid: dict[str, np.ndarray] | None = None,
     shrink_gated_uids: set[str] | list[str] | None = None,
+    router_jacobian: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-row signed Fisher scores + per-expert Fisher + EB shrinkage into ``fitq-sensitivity/2``."""
     use_session = str(domain_weighting).strip().lower() == "session"
@@ -885,6 +886,7 @@ def _finalize_fisher_document(
         **({"route_counts": route_counts} if route_counts else {}),
         **({"routed_energy": routed_energy} if routed_energy else {}),
         **({"expert_fisher": expert_fisher_out} if expert_fisher_out is not None else {}),
+        **({"router_jacobian": router_jacobian} if router_jacobian else {}),
     }
 
 
@@ -1036,6 +1038,8 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
 
     dummy_units = [AllocUnit(uid, 0, "mlp", (uid,), 1, 1, 1.0) for uid in unit_uids]
     dummy_head = AllocUnit("head", -1, "lm_head", ("lm_head",), 1, 1, 1.0) if has_head else None
+    from fitq.budget.router_jacobian import merge_shard_router_jacobian
+    router_jacobian_merged = merge_shard_router_jacobian(docs) if is_moe else None
     merged = _finalize_fisher_document(
         model_path=str(ref["model"]),
         units_meta=dummy_units,
@@ -1066,6 +1070,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         row_session_ids=row_session_ids_merged,
         a_shrink_by_uid=a_shrink_by_uid,
         shrink_gated_uids=shrink_gated_uids,
+        router_jacobian=router_jacobian_merged,
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)

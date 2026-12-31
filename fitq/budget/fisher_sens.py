@@ -263,6 +263,7 @@ def _say(m: str) -> None:
 
 
 from fitq.convert import dead_neurons, expert_fired
+from fitq.budget import router_jacobian
 from fitq.budget.sens_fast import (
     _det_scatter_add_1d_f64,
     _det_scatter_add_2d_f64,
@@ -628,6 +629,12 @@ def run_fisher_sensitivity(
     scratch_dir: Path | str | None = None,
     act_spill_dir: Path | str | None = None,
     hout_carry_dir: Path | str | None = None, chunk_rows: int | str | None = None, act_spill: bool | str | None = None,
+    router_jacobian_r: int = router_jacobian.DEFAULT_ROUTER_JACOBIAN_R,
+    router_jacobian_tau_mode: str | float = router_jacobian.DEFAULT_ROUTER_JACOBIAN_TAU_MODE,
+    router_jacobian_eps: float = router_jacobian.DEFAULT_ROUTER_JACOBIAN_EPS,
+    router_jacobian_tau_scale: float = router_jacobian.DEFAULT_ROUTER_JACOBIAN_TAU_SCALE,
+    router_jacobian_gate: float = router_jacobian.DEFAULT_ROUTER_JACOBIAN_GATE,
+    router_jacobian_weight: float = router_jacobian.DEFAULT_ROUTER_JACOBIAN_WEIGHT,
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
@@ -650,6 +657,10 @@ def run_fisher_sensitivity(
         )
     if int(n_probes) < 1:
         raise FisherSensitivityError(f"--probes must be >= 1, got {n_probes!r}")
+    rj_cfg = router_jacobian.RouterJacobianConfig.from_args(
+        r=router_jacobian_r, tau_mode=router_jacobian_tau_mode, eps=router_jacobian_eps,
+        tau_scale=router_jacobian_tau_scale, gate=router_jacobian_gate, weight=router_jacobian_weight,
+    )
     explicit_cr, explicit_sp = _parse_chunk_rows_opt(chunk_rows, error_cls=FisherSensitivityError), _parse_act_spill_opt(act_spill, error_cls=FisherSensitivityError)
     specs = list(dict.fromkeys(multi_specs)) if multi_specs else [ref_spec]
     if ref_spec not in specs:
@@ -790,6 +801,7 @@ def run_fisher_sensitivity(
     has_routed_energy = False
     dead = dead_neurons.Report(_say, quiet=sh_num == 1)   # one run over every row: the lines come at the end
     fired: dict | None = {}   # layer -> expert_fired.FiredAccum (None: resumed from a checkpoint without flags)
+    rj_col = router_jacobian.RouterJacobianCollector(rj_cfg) if (is_moe and rj_cfg.enabled) else None
 
     eff_exp_accum = expert_accum_mode
     if eff_exp_accum == "auto":
@@ -967,6 +979,7 @@ def run_fisher_sensitivity(
                 dtype=dtype, n_layers=n_layers, n_experts=n_experts, domains=domains, my_pos=my_pos,
                 unit_uids=[u.uid for u in units_meta], has_head=bool(head_unit is not None),
                 emit_hout_sig=(hout_acc.ckpt_signature() if hout_acc is not None else None),
+                router_jacobian_sig=(rj_cfg.to_dict() if rj_cfg.enabled else None),
                 split_meta=(shard_meta if sh_here < sh_num else None),
                 content_meta=run_id,
             )
@@ -999,6 +1012,8 @@ def run_fisher_sensitivity(
                         if isinstance(_ex_ckpt.get("shrink_gated_uids"), list):
                             shrink_gated_uids = {str(x) for x in _ex_ckpt["shrink_gated_uids"]}
                     fired = expert_fired.resume(_ex_ckpt.get("fired") if isinstance(_ex_ckpt, dict) else None, dead)
+                    if rj_col is not None and isinstance(_ex_ckpt, dict) and isinstance(_ex_ckpt.get("router_jacobian"), dict):
+                        rj_col = router_jacobian.RouterJacobianCollector.from_state(_ex_ckpt["router_jacobian"])
                     if hout_acc is not None:
                         hout_acc.restore_from_ckpt(done_rows, _ex_ckpt)
                     if here_idx == 0:
@@ -1271,6 +1286,9 @@ def run_fisher_sensitivity(
                                 ex_cap: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
                                 g_ex_mb: list[torch.Tensor] = []
                                 routed = []
+                                rj_rtr_m = arch.router(lmod) if (rj_col is not None and has_fused_ex and ex_mod is not None and hasattr(arch, "router")) else None
+                                rj_rtr_cap: list[tuple[torch.Tensor, torch.Tensor | None, tuple[Any, ...]]] = []
+                                rj_ex_out: list[torch.Tensor] = []
 
                                 for _mid, (mod_l, entries_l) in dense_mod_map.items():
                                     def _make_dense_hook(loc_e: list[tuple[str, int]]):
@@ -1307,10 +1325,14 @@ def run_fisher_sensitivity(
                                         if out.requires_grad:
                                             if getattr(_m, "independent_probe_tail", False):
                                                 routed.append(out)
+                                            if rj_rtr_m is not None:
+                                                rj_ex_out.append(out)
                                             out.register_hook(
                                                 lambda g: g_ex_mb.append(g.detach()) if cur_p_box[0] >= 0 else None
                                             )
                                     handles.append(ex_mod.register_forward_hook(_ex_fh, with_kwargs=True))
+                                if rj_rtr_m is not None:
+                                    handles.append(router_jacobian.attach_router_capture_hook(rj_rtr_m, rj_rtr_cap))
                                 if hout_acc is not None:
                                     handles.extend(hout_acc.attach_microbatch_hooks(
                                         cur_p_box, c_vm_dev[i:j, :Si], has_pad=not bool(c_vm[i:j, :Si].all().item()),
@@ -1334,22 +1356,41 @@ def run_fisher_sensitivity(
                                     )
                                     next_group = 0
                                     G_mb = G_cur[i:j, :, :Si].to(dev).transpose(0, 1).contiguous() if g_cur_cpu else G_cur[:, i:j, :Si]
+                                    rj_logits_live, rj_delta_z = (
+                                        rj_col.prepare_microbatch_vjp(
+                                            layer_idx=l_i, rtr_mod=rj_rtr_m, ex_mod=ex_mod, yb=yb, G_mb=G_mb,
+                                            n_probes=n_probes, cur_p_box=cur_p_box, rj_rtr_cap=rj_rtr_cap,
+                                            rj_ex_out=rj_ex_out, ex_cap=ex_cap,
+                                            valid_mask=c_vm_dev[i:j, :Si], chunk_size=ex_chk,
+                                        )
+                                        if (rj_col is not None and ex_mod is not None) else (None, None)
+                                    )
                                     for p_idx in range(n_probes):
                                         if p_idx == next_group and len(routed) == 1 and n_probes - p_idx > 1:
                                             cur_p_box[0] = -1
                                             next_group += prepare_group(routed[0], yb, G_mb[p_idx:])
                                         cur_p_box[0] = p_idx
                                         g_ex_mb.clear()
-                                        (dx,) = torch.autograd.grad(
-                                            yb, (xb,), grad_outputs=G_mb[p_idx],
-                                            retain_graph=(p_idx < n_probes - 1),
-                                        )
+                                        if rj_delta_z is not None and rj_logits_live is not None:
+                                            (dx,) = torch.autograd.grad(
+                                                (yb, rj_logits_live), (xb,),
+                                                grad_outputs=(G_mb[p_idx], rj_delta_z[p_idx]),
+                                                retain_graph=(p_idx < n_probes - 1),
+                                            )
+                                        else:
+                                            (dx,) = torch.autograd.grad(
+                                                yb, (xb,), grad_outputs=G_mb[p_idx],
+                                                retain_graph=(p_idx < n_probes - 1),
+                                            )
                                         G_mb[p_idx].copy_(dx)
                                         if g_ex_all is not None and g_ex_mb:
                                             g_ex_all[p_idx].copy_(g_ex_mb[0].reshape(bs_cur, Si, -1))
                                         del dx
                                 finally:
                                     routed.clear()
+                                    rj_rtr_cap.clear()
+                                    rj_ex_out.clear()
+                                    rj_delta_z = rj_logits_live = None
                                     if dev.type == "cuda":
                                         torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
                                     for h in handles:
@@ -1488,6 +1529,8 @@ def run_fisher_sensitivity(
                         _ckpt_extra["shrink_gated_uids"] = sorted(shrink_gated_uids)
                     if fired is not None:   # with the scanned layers: a resume after the last chunk scans none
                         _ckpt_extra["fired"] = expert_fired.checkpoint(fired, dead)
+                    if rj_col is not None and rj_col.layers:
+                        _ckpt_extra["router_jacobian"] = rj_col.to_state()
                     _save_chunk_ckpt(
                         out_path, sh_idx=sh_idx, sh_num=sh_num, signature=ckpt_sig, done_rows=c1,
                         a_unit_by_spec=a_unit_by_spec, a_head_by_spec=a_head_by_spec,
@@ -1614,6 +1657,8 @@ def run_fisher_sensitivity(
                 if is_moe else None
             ),
             **({"emit_hout_dir": str(Path(emit_hout).resolve())} if emit_hout is not None else {}),
+            **({"router_jacobian_config": rj_cfg.to_dict()} if rj_cfg.enabled else {}),
+            **({"_router_jacobian_raw": rj_col.to_state()} if (rj_col is not None and rj_col.layers) else {}),
         }
         sp_path = out_path / result_name
         atomic_write_json(sp_path, shard_doc, indent=2, sort_keys=True, trailing_newline=True)
@@ -1653,7 +1698,11 @@ def run_fisher_sensitivity(
         row_session_ids=row_session_ids,
         a_shrink_by_uid=a_shrink_by_uid if a_shrink_by_uid else None,
         shrink_gated_uids=shrink_gated_uids if shrink_gated_uids else None,
+        router_jacobian=(rj_col.summarize() if (rj_col is not None and rj_col.layers) else None),
     )
+    if rj_col is not None and rj_col.layers:
+        for _rjl in router_jacobian.format_summary_lines(doc.get("router_jacobian")):
+            print(f"[fitq router_jacobian] {_rjl}", flush=True)
     target_p = out_path / result_name
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
     _remove_chunk_ckpt(out_path, sh_idx, sh_num)
@@ -1694,6 +1743,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--single-node", action="store_true")
     p.add_argument("--chunk-rows", default="auto", help="Override Fisher chunk rows (positive int or 'auto')")
     p.add_argument("--act-spill", default="auto", choices=["auto", "on", "off"], help="Activation disk spill policy")
+    router_jacobian.add_router_jacobian_cli_args(p)
     add_fisher_hout_cli_args(p)
     return p
 
@@ -1727,11 +1777,15 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
             scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir, chunk_rows=a.chunk_rows, act_spill=a.act_spill,
+            router_jacobian_r=a.router_jacobian_r, router_jacobian_tau_mode=a.router_jacobian_tau_mode,
+            router_jacobian_eps=a.router_jacobian_eps, router_jacobian_tau_scale=a.router_jacobian_tau_scale,
+            router_jacobian_gate=a.router_jacobian_gate, router_jacobian_weight=a.router_jacobian_weight,
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
 
     out_p, n_g = Path(a.out), len(gpus)
+    rj_av = router_jacobian.router_jacobian_argv_from_namespace(a, error_cls=FisherSensitivityError)
     base_av = [
         "--model", str(a.model), "--text", str(a.text), "--device", "cuda:0",
         "--max-rows", str(a.max_rows), "--max-tokens", str(a.max_tokens), "--probes", str(a.probes),
@@ -1754,6 +1808,8 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--expert-source", str(a.expert_source)]
     if a.single_node:
         base_av.append("--single-node")
+    if rj_av:
+        base_av += rj_av
 
     shards, shard_dirs = [], []
     for idx_g, gid in enumerate(gpus):
@@ -1778,6 +1834,8 @@ def main(argv: list[str] | None = None) -> int:
         if a.merge:
             res = merge_fisher_shards(a.merge, a.out)
             expert_fired.merge(a.merge, _say)
+            for _rjl in router_jacobian.format_summary_lines(res["document"].get("router_jacobian")):
+                print(f"[fitq router_jacobian] {_rjl}", flush=True)
             doc = res["document"]
             if a.emit_hout:
                 from fitq.budget.fisher_hout import merge_fisher_hout_shards
@@ -1800,6 +1858,9 @@ def main(argv: list[str] | None = None) -> int:
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
             scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir, chunk_rows=a.chunk_rows, act_spill=a.act_spill,
+            router_jacobian_r=a.router_jacobian_r, router_jacobian_tau_mode=a.router_jacobian_tau_mode,
+            router_jacobian_eps=a.router_jacobian_eps, router_jacobian_tau_scale=a.router_jacobian_tau_scale,
+            router_jacobian_gate=a.router_jacobian_gate, router_jacobian_weight=a.router_jacobian_weight,
         )
         doc = res["document"]
         print(f"[fitq fisher_sens] saved {res['path']} ({doc['rows']} rows, P={doc['probes']}, ref={doc['ref_spec']})", flush=True)

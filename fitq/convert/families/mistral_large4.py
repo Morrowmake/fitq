@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from fitq.convert.families import CarryStreamLayout, DecoderArch, register_family, register_router, topk_lowest
 
 
-@register_router("mistral_large4_softmax")
+@register_router("mistral_large4_softmax", contract={"kind": "softmax", "norm_topk_prob": True})
 def _route(self, hidden_states):
     x = hidden_states.reshape(-1, self.weight.shape[1])
     logits = F.linear(x.float(), self.weight.float())
