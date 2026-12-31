@@ -9,11 +9,13 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from fitq.convert.a8 import quantize_activation_a8
 from fitq.format.codes import CODES_20
 from fitq.format.hadamard import RHT
+from fitq.format.header import header10_text
 from fitq.format.reader import read as fitq_read
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -70,3 +72,39 @@ def test_e2e_256x512_planted_fault_goes_red(tmp_path: Path):
     arrs["dot_u8__fq4"][0, 0, 0] += 1
     np.savez_compressed(npz_p, **arrs)
     assert r2_golden.check_e2e_256x512(str(dst)) != 0
+
+
+@pytest.mark.parametrize("block, effective", [(64, 64), (None, 512), (1024, 512), ("omitted", 128)])
+def test_e2e_checks_manifest_a8_profile(tmp_path: Path, capsys, block, effective):
+    """Valid activation profiles share a weights digest but can require different golden outputs."""
+    dst = shutil.copytree(REPO_ROOT / "vectors_v2" / "e2e_256x512", tmp_path / "e2e")
+    path = dst / "fitq_manifest.json"
+    doc = json.loads(path.read_bytes())
+    meta = doc["meta"]
+    del meta["signature"]
+    digest = meta.pop("weights_sha256")
+    if block == "omitted":
+        del meta["a8_block_size"]
+    else:
+        meta["a8_block_size"] = block
+    path.write_bytes(header10_text(meta, doc["tensors"]))
+    with fitq_read(dst) as fq:
+        assert fq.weights_sha256 == digest
+
+    rc = r2_golden.check_e2e_256x512(str(dst))
+    if effective == 128:
+        assert rc == 0
+    else:
+        assert rc == 1
+        assert f"a8_block_size mismatch: manifest resolves to {effective}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("invalid", ["128", 128.5, None])
+def test_e2e_rejects_invalid_expected_a8_block_size(tmp_path: Path, capsys, invalid):
+    dst = shutil.copytree(REPO_ROOT / "vectors_v2" / "e2e_256x512", tmp_path / "e2e")
+    path = dst / "e2e_expected.json"
+    exp = json.loads(path.read_bytes())
+    exp["a8_block_size"] = invalid
+    path.write_text(json.dumps(exp), encoding="utf-8")
+    assert r2_golden.check_e2e_256x512(str(dst)) == 1
+    assert "a8_block_size" in capsys.readouterr().out

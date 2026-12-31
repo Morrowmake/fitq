@@ -540,7 +540,13 @@ def check_e2e_256x512(e2e_dir: str) -> int:
     M = int(exp["batch"])
     B_ROT = int(exp["rot_in"])
     B_OUT = int(exp["rot_out"])
-    A8_B = int(exp["a8_block_size"])
+    # The weights digest excludes the activation profile. Resolve the manifest width per FORMAT.md §4.
+    block = fq.meta.get("a8_block_size", 128)
+    A8_B = K if block is None else min(block, K & -K)
+    expected_block = exp.get("a8_block_size")
+    if type(expected_block) is not int or expected_block <= 0 or expected_block != A8_B:
+        print(f"FAIL e2e_256x512: a8_block_size mismatch: manifest resolves to {A8_B}, expected {expected_block!r}")
+        return 1
     sig_in = fq._signs(exp["sign_in"])
     s_in_f64 = np.where(sig_in, -1.0, 1.0)
 
