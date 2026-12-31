@@ -248,7 +248,10 @@ def resolve_hout_persist_carry(
         return True
     if not ckpt_on:
         return False
-    if os.environ.get("FITQ_FISHER_CHUNK_CKPT", "").strip() != "":
+    raw_cc = os.environ.get("FITQ_FISHER_CHUNK_CKPT", "").strip().lower()
+    if raw_cc in ("0", "off", "false", "no"):
+        return False
+    if raw_cc != "":
         return True
     if has_existing_ckpt:
         return True

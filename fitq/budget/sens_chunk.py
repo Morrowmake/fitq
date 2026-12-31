@@ -980,6 +980,7 @@ def choose_spill_chunk_rows(
             and target > ram_cr
             and int(ckpt_bytes) > 0
             and avail_ram is not None
+            and int(avail_ram) > 0
             and int(ckpt_bytes) > int(avail_ram)
         ):
             n_chunks_ram = int(math.ceil(int(B) / ram_cr))

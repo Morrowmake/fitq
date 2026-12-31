@@ -145,10 +145,17 @@ def test_auto_spill_negative_controls_small_models_tight_disk_and_overrides(
     assert choose_spill_chunk_rows(**{**base, "disk_free_override": 64 * _GIB}) == (False, 12)
     assert choose_spill_chunk_rows(**{**base, "disk_free_override": 80 * _GIB}) == (False, 12)
 
-    # 5. Compact-history non-huge, CPU device, and legacy ckpt_bytes=0 callers stay off.
+    # 5. Compact-history non-huge, CPU device, legacy ckpt_bytes=0, and exhausted-cgroup avail_ram=0 stay off.
     assert choose_spill_chunk_rows(**{**base, "compact_history": True}) == (False, 12)
     assert choose_spill_chunk_rows(**{**base, "dev": torch.device("cpu")}) == (False, 12)
     assert choose_spill_chunk_rows(**{**base, "ckpt_bytes": 0}) == (False, 12)
+    assert choose_spill_chunk_rows(**{**base, "avail_host_ram_bytes": 0}) == (False, 12)
+    assert choose_spill_chunk_rows(
+        **{**base, "vram_total_bytes": 64 * _GIB, "avail_host_ram_bytes": 0}
+    ) == (False, 12)
+    assert choose_spill_chunk_rows(
+        **{**base, "avail_host_ram_bytes": 0, "unified_override": True}
+    ) == (False, 12)
 
     # 6. Explicit CLI / env overrides always win.
     assert choose_spill_chunk_rows(**base, explicit_act_spill=False) == (False, 12)
@@ -230,6 +237,20 @@ def test_resolve_hout_persist_carry_matrix_and_overrides(monkeypatch: pytest.Mon
             ckpt_on=True, huge_layer_vram=True, mem_carry_budget=0,
             ckpt_bytes=410 * _GIB, avail_host_ram_bytes=90 * _GIB, n_chunks=5,
         ) is False
+    with monkeypatch.context() as mp:
+        for falsy in ("0", "off", "false", "no", " OFF ", "False"):
+            mp.setenv("FITQ_FISHER_CHUNK_CKPT", falsy)
+            assert resolve_hout_persist_carry(
+                ckpt_on=True, huge_layer_vram=True, mem_carry_budget=0,
+                ckpt_bytes=410 * _GIB, avail_host_ram_bytes=90 * _GIB, n_chunks=5,
+                use_act_spill=True, has_existing_ckpt=True,
+            ) is False
+        mp.setenv("FITQ_FISHER_CHUNK_CKPT", "0")
+        mp.setenv("FITQ_FISHER_HOUT_DISK_CARRY", "1")
+        assert resolve_hout_persist_carry(
+            ckpt_on=True, huge_layer_vram=False, mem_carry_budget=16 * _GIB,
+            ckpt_bytes=16 * _GIB, avail_host_ram_bytes=64 * _GIB, n_chunks=4,
+        ) is True
     with monkeypatch.context() as mp:
         mp.setenv("FITQ_FISHER_HOUT_DISK_CARRY", "1")
         assert resolve_hout_persist_carry(
@@ -403,3 +424,19 @@ def test_fisher_hout_accumulator_direct_init_forwards_ckpt_and_chunk_policy(
         tmp_path / "h_small", **common, ckpt_bytes=16 * _GIB, n_chunks=5,
     )
     assert acc_small.persist_carry is False
+
+    # Explicit falsy FITQ_FISHER_CHUNK_CKPT disables persist_carry even for direct persist_carry=None init.
+    for idx, falsy in enumerate(("0", "off", "false", "no")):
+        with monkeypatch.context() as mp:
+            mp.setenv("FITQ_FISHER_CHUNK_CKPT", falsy)
+            acc_off = FisherHoutAccumulator(
+                tmp_path / f"h_off_{idx}", **common, persist_carry=None, ckpt_bytes=410 * _GIB, n_chunks=5,
+            )
+            assert acc_off.persist_carry is False
+
+    with monkeypatch.context() as mp:
+        mp.setenv("FITQ_FISHER_CHUNK_CKPT", "1")
+        acc_on = FisherHoutAccumulator(
+            tmp_path / "h_on", **common, persist_carry=None, ckpt_bytes=16 * _GIB, n_chunks=5,
+        )
+        assert acc_on.persist_carry is True
