@@ -589,6 +589,15 @@ def build_looped_hybrid_sensitivity_stages(
     """Build FITQ 2.0-dev looped-architecture QBG-16 direct + 1-Bwd Fisher hybrid sensitivity + ``plan_map`` stages."""
     from fitq.budget.solver import build_automap_kwargs
 
+    if opts.get("router_jacobian_argv"):
+        from fitq.quantize import QuantizeError
+
+        raise QuantizeError(
+            "--router-jacobian-r > 0 is not supported with looped hybrid sensitivity "
+            "(fitq.budget.looped_hybrid_sens); pass --sensitivity-method fisher to run "
+            "1-backward-pass Fisher sensitivity with --router-jacobian-r"
+        )
+
     sens_dir = work_dir / "sensitivity"
     max_rows, n_probes = fisher_rows_probes(quality, fast_conversion=bool(opts.get("fast_conversion", False)))
 

@@ -734,7 +734,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError(f"--max-host-ram: {e}") from None
     if getattr(a, "scratch_dir", None):
         opts["scratch_dir"] = str(a.scratch_dir)
-    opts["router_jacobian_argv"] = router_jacobian.router_jacobian_argv_from_namespace(a, error_cls=QuantizeError)
+    rj_argv = router_jacobian.router_jacobian_argv_from_namespace(a, error_cls=QuantizeError)
+    if rj_argv:
+        opts["router_jacobian_argv"] = rj_argv
     offload_argv: list[str] = [
         *(["--offload-experts", offload_mode] if offload_mode != "auto" else []),
         *(["--offload-expert-chunk", str(int(offload_chunk))] if offload_chunk is not None else []),

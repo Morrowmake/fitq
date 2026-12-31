@@ -780,6 +780,15 @@ def build_personal_calibration_stages(
     import json
     from fitq.budget.fisher_stage import DEFAULT_LOOPED_HYBRID_DEPTH_BETA, fisher_rows_probes
 
+    if uses_looped_hybrid and opts.get("router_jacobian_argv"):
+        from fitq.quantize import QuantizeError
+
+        raise QuantizeError(
+            "--router-jacobian-r > 0 is not supported with looped hybrid sensitivity "
+            "(fitq.budget.looped_hybrid_sens); pass --sensitivity-method fisher to run "
+            "1-backward-pass Fisher sensitivity with --router-jacobian-r"
+        )
+
     stages: list[dict[str, Any]] = []
     if is_prebuilt:
         personal_text_dir = Path(personal_data)
@@ -839,6 +848,8 @@ def build_personal_calibration_stages(
             cmd += ["--model-settings", str(opts["model_settings"])]
         if (not uses_looped_hybrid) and opts.get("scratch_dir"):
             cmd += ["--scratch-dir", str(opts["scratch_dir"])]
+        if (not uses_looped_hybrid) and opts.get("router_jacobian_argv"):
+            cmd += list(opts["router_jacobian_argv"])
         if extra:
             cmd += list(extra)
         return cmd + list(offload_argv)
@@ -964,6 +975,7 @@ def build_all_sensitivity_stages(
             "fixed --bits or --width-map without --sensitivity DIR)"
         )
     pm_opts = dict(opts)
+    pm_opts.pop("router_jacobian_argv", None)
     if not any(pm_opts.get(k) is not None for k in ("target_gb", "bpw", "bits")) and not pm_opts.get("role_widths"):
         pm_opts["bpw"] = 4.0
     pm_cfg = {

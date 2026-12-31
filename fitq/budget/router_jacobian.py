@@ -321,12 +321,9 @@ def router_jacobian_cli_argv(cfg: RouterJacobianConfig | None) -> list[str]:
 
 def router_jacobian_argv_from_namespace(a: Any, *, error_cls: type[Exception] = FisherSensitivityError) -> list[str]:
     """Validate and build CLI argv for ``--router-jacobian-*`` flags on an argparse Namespace."""
-    r = getattr(a, "router_jacobian_r", DEFAULT_ROUTER_JACOBIAN_R)
-    if not r:
-        return []
     try:
         cfg = RouterJacobianConfig.from_args(
-            r=r,
+            r=getattr(a, "router_jacobian_r", DEFAULT_ROUTER_JACOBIAN_R),
             tau_mode=getattr(a, "router_jacobian_tau_mode", DEFAULT_ROUTER_JACOBIAN_TAU_MODE),
             eps=getattr(a, "router_jacobian_eps", DEFAULT_ROUTER_JACOBIAN_EPS),
             tau_scale=getattr(a, "router_jacobian_tau_scale", DEFAULT_ROUTER_JACOBIAN_TAU_SCALE),
@@ -404,6 +401,25 @@ def _lookup_bias_tensor(rtr_mod: Any, contract: dict[str, Any]) -> torch.Tensor 
     return None
 
 
+def _is_softmax_callable(fn: Any) -> bool:
+    """Detect softmax callables safely (plain functions, ``functools.partial``, ``nn.Softmax``, etc.)."""
+    seen: set[int] = set()
+    cur = fn
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        name = getattr(cur, "__name__", None)
+        if isinstance(name, str) and "softmax" in name.lower():
+            return True
+        cls_name = type(cur).__name__
+        if isinstance(cls_name, str) and "softmax" in cls_name.lower():
+            return True
+        inner = getattr(cur, "func", None)
+        if inner is None:
+            break
+        cur = inner
+    return False
+
+
 def _apply_group_mask(
     choice_raw: torch.Tensor,
     n_group: int,
@@ -471,7 +487,8 @@ def extract_router_choice_spec(
         scores = logits.sigmoid()
         choice_raw = logits + bias_t.detach().float().to(dev) if bias_t is not None else logits
         norm_p = bool(contract["norm_topk_prob"]) if "norm_topk_prob" in contract else bool(getattr(rtr_mod, "norm_topk_prob", False))
-        scale = float(contract.get("router_scale_override", getattr(rtr_mod, "routed_scaling_factor", 1.0)))
+        default_scale = 1.0 if reg_name == "sigmoid_bias_topk" else getattr(rtr_mod, "routed_scaling_factor", 1.0)
+        scale = float(contract.get("router_scale_override", default_scale))
         return RouterChoiceSpec(
             choice_raw=choice_raw, choice_sel=choice_raw, scores=scores,
             space="logit_bias", top_k=k, n_experts=E, n_eligible=E,
@@ -520,8 +537,7 @@ def extract_router_choice_spec(
         scores = score_fn(logits).float()
         bias_t = _lookup_bias_tensor(rtr_mod, contract)
         choice_raw = scores + bias_t.detach().float().to(dev) if bias_t is not None else scores
-        fn_name = getattr(score_fn, "__name__", "").lower()
-        dkind = "softmax" if "softmax" in fn_name else "sigmoid"
+        dkind = "softmax" if _is_softmax_callable(score_fn) else "sigmoid"
         scale = float(getattr(rtr_mod, "routed_scaling_factor", 1.0))
         return RouterChoiceSpec(
             choice_raw=choice_raw, choice_sel=choice_raw, scores=scores,
@@ -560,7 +576,12 @@ def extract_router_choice_spec(
         norm_p = True
     else:
         norm_p = bool(getattr(rtr_mod, "norm_topk_prob", True))
-    scale = float(contract.get("router_scale_override", getattr(rtr_mod, "routed_scaling_factor", 1.0)))
+    default_scale = (
+        1.0
+        if reg_name in ("softmax_topk", "softmax_topk_renorm", "softmax_topk_renorm_f32")
+        else getattr(rtr_mod, "routed_scaling_factor", 1.0)
+    )
+    scale = float(contract.get("router_scale_override", default_scale))
     return RouterChoiceSpec(
         choice_raw=logits, choice_sel=logits, scores=scores,
         space="softmax_logit", top_k=k, n_experts=E, n_eligible=E,

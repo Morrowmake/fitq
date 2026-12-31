@@ -61,6 +61,7 @@ _MANIFEST_MIRROR_KEYS: tuple[str, ...] = (
     "valid_mask_sha256",
     "domain_weight_sha256",
     "width_map_sha256",
+    "router_jacobian",
     "estimator",
     "probes",
     "ce_sampled",

@@ -258,6 +258,24 @@ def _scale_packed_record_inplace(rec: dict[str, Any], denom: float) -> dict[str,
     return rec
 
 
+def _normalize_router_jacobian_meta(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Canonicalize router-Jacobian config for H_out manifests and checkpoints (None when disabled / r == 0)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise FisherSensitivityError(
+            f"invalid router_jacobian metadata: expected dict or None, got {type(raw).__name__}"
+        )
+    r_val = raw.get("r", 0)
+    if isinstance(r_val, bool) or not isinstance(r_val, int) or r_val < 0:
+        raise FisherSensitivityError(f"invalid router_jacobian.r: {r_val!r}")
+    if r_val == 0:
+        return None
+    from fitq.budget.router_jacobian import RouterJacobianConfig
+
+    return RouterJacobianConfig.from_dict(raw).to_dict()
+
+
 class FisherHoutAccumulator:
     """Layer-streamed fused ``H_out`` accumulator attached to ``run_fisher_sensitivity``."""
 
@@ -282,6 +300,7 @@ class FisherHoutAccumulator:
         persist_carry: bool | None = None,
         huge_layer_vram: bool = False,
         carry_dir: Path | str | None = None,
+        router_jacobian: dict[str, Any] | None = None,
     ) -> None:
         if sums not in SUM_MODES:
             raise FisherSensitivityError(f"--hout-sums must be one of {SUM_MODES}, got {sums!r}")
@@ -304,6 +323,7 @@ class FisherHoutAccumulator:
         self.spike_cap = resolve_hout_spike_cap(spike_cap)
         self.arith = arith_record("off", self.sums)
         self.wm_groups, self.wm_sha = _load_width_map_groups(width_map)
+        self.router_jacobian: dict[str, Any] | None = _normalize_router_jacobian_meta(router_jacobian)
 
         ids_cpu = ids_all.detach().cpu().contiguous()
         self.full_rows_sha = ids_sha256(ids_cpu)
@@ -358,13 +378,16 @@ class FisherHoutAccumulator:
 
     def ckpt_signature(self) -> dict[str, Any]:
         """Immutable content-based signature embedded inside ``fisher_sens`` chunk checkpoints."""
-        return {
+        sig: dict[str, Any] = {
             "sums": self.sums,
             "width_map_sha256": self.wm_sha,
             "n_probes": self.n_probes,
             "spike_cap": self.spike_cap,
             "rows_sha256": self.shard_rows_sha,
         }
+        if self.router_jacobian is not None:
+            sig["router_jacobian"] = dict(self.router_jacobian)
+        return sig
 
     def restore_from_ckpt(self, done_rows: int, ckpt_extra: dict[str, Any] | None) -> None:
         """Restore committed carry or final file SHAs from a verified chunk checkpoint; purge stale uncommitted carries."""
@@ -813,6 +836,8 @@ class FisherHoutAccumulator:
                     sig[k] = man[k] = v
             if self.arith:
                 sig["arith"] = man["arith"] = dict(self.arith)
+            if self.router_jacobian is not None:
+                sig["router_jacobian"] = man["router_jacobian"] = dict(self.router_jacobian)
             target = self.out_dir / "manifest.json"
             atomic_write_json(target, man, indent=1)
         else:
@@ -826,6 +851,8 @@ class FisherHoutAccumulator:
                 "kl_mask_sha256": self.full_kl_sha, "valid_mask_sha256": self.full_vm_sha,
                 "width_map_sha256": self.wm_sha,
             }
+            if self.router_jacobian is not None:
+                shard_man["router_jacobian"] = dict(self.router_jacobian)
             target = self.out_dir / SHARD_MANIFEST_NAME
             atomic_write_json(target, shard_man, indent=1)
 
@@ -847,11 +874,13 @@ def finalize_empty_shard_hout(
     width_map: Path | str | None = None,
     kl_mask_all: torch.Tensor | None = None,
     valid_mask_all: torch.Tensor | None = None,
+    router_jacobian: dict[str, Any] | None = None,
 ) -> Path:
     """Write a valid zero-row shard manifest when a multi-GPU shard receives 0 rows."""
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     _, wm_sha = _load_width_map_groups(width_map)
+    rj_meta = _normalize_router_jacobian_meta(router_jacobian)
     ids_cpu = ids_all.detach().cpu().contiguous()
     doc: dict[str, Any] = {
         "builder": FISHER_HOUT_BUILDER,
@@ -883,6 +912,8 @@ def finalize_empty_shard_hout(
         ),
         "width_map_sha256": wm_sha,
     }
+    if rj_meta is not None:
+        doc["router_jacobian"] = dict(rj_meta)
     target = out_p / SHARD_MANIFEST_NAME
     atomic_write_json(target, doc, indent=1)
     return target
@@ -999,6 +1030,7 @@ def merge_fisher_hout_shards(
         for k in (
             "version", "estimator", "probes", "seq_len", "seed", "total_rows",
             "full_rows_sha256", "arith", "kl_mask_sha256", "valid_mask_sha256", "width_map_sha256",
+            "router_jacobian",
         ):
             if pathfree(m.get(k)) != pathfree(ref.get(k)):
                 raise FisherSensitivityError(f"merge_fisher_hout_shards: {d} mismatch on {k!r}")
@@ -1129,6 +1161,8 @@ def merge_fisher_hout_shards(
             sig[opt] = man_out[opt] = ref[opt]
     if ref.get("arith"):
         sig["arith"] = man_out["arith"] = dict(ref["arith"])
+    if ref.get("router_jacobian") is not None:
+        sig["router_jacobian"] = man_out["router_jacobian"] = dict(ref["router_jacobian"])
 
     atomic_write_json(out_p / "manifest.json", man_out, indent=1)
     if prune_shards:
@@ -1363,7 +1397,7 @@ def blend_hout_dirs(
     ref = manifests[0]
     ref_files = sorted(ref["files"].keys())
     for p, m in zip(in_paths[1:], manifests[1:]):
-        for k in ("model", "estimator", "arith", "seed", "width_map_sha256"):
+        for k in ("model", "estimator", "arith", "seed", "width_map_sha256", "router_jacobian"):
             if pathfree(m.get(k)) != pathfree(ref.get(k)):
                 raise FisherSensitivityError(f"blend_hout_dirs: {p} mismatch on {k!r}")
         if sorted(m["files"].keys()) != ref_files:
@@ -1519,6 +1553,8 @@ def blend_hout_dirs(
             sig[k_opt] = man_out[k_opt] = v_opt
     if ref.get("arith"):
         sig["arith"] = man_out["arith"] = dict(ref["arith"])
+    if ref.get("router_jacobian") is not None:
+        sig["router_jacobian"] = man_out["router_jacobian"] = dict(ref["router_jacobian"])
 
     atomic_write_json(out_p / "manifest.json", man_out, indent=1)
     if prune_inputs:

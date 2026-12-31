@@ -162,7 +162,7 @@ def _route_softmax_flag(self, hidden_states):
     return logits, val.to(logits.dtype), idx
 
 
-@register_router("sigmoid_bias_topk")
+@register_router("sigmoid_bias_topk", contract={"kind": "sigmoid_logit_bias", "router_scale_override": 1.0})
 def _route_sigmoid_bias(self, hidden_states):
     """FP32 logits, top-k of ``logits + e_score_correction_bias`` (lowest-index tie-break), sigmoid weights."""
     x = hidden_states.reshape(-1, self.weight.shape[1])

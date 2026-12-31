@@ -848,6 +848,7 @@ def run_fisher_sensitivity(
                     max_host_ram_bytes=eff_max_host_ram,
                     persist_carry=(True if sh_here < sh_num and _chunk_ckpt_enabled() else (False if not _chunk_ckpt_enabled() else None)),
                     huge_layer_vram=huge_layer_vram, carry_dir=hout_carry_path,
+                    router_jacobian=(rj_cfg.to_dict() if (is_moe and rj_cfg.enabled) else None),
                 )
             # Multi-GPU sharded MoE sensitivity: share ONE read-only CPU expert store (W and stand-in q_t)
             # across all shards via SharedExpertStore so N GPUs hold 1x expert RAM instead of Nx.
@@ -1581,6 +1582,7 @@ def run_fisher_sensitivity(
             emit_hout, sh_idx=sh_idx, sh_num=sh_num, n_probes=n_probes, seed=seed, ids_all=ids_all,
             text_dir=text_path, n_layers=n_layers, sums=hout_sums, width_map=hout_width_map,
             kl_mask_all=km_all, valid_mask_all=vm_all,
+            router_jacobian=(rj_cfg.to_dict() if (is_moe and rj_cfg.enabled) else None),
         )
 
     # Finalize per-expert domain sums (squaring coherent exp_signed_coh ONLY AFTER all loop visits!)
@@ -1698,7 +1700,7 @@ def run_fisher_sensitivity(
         row_session_ids=row_session_ids,
         a_shrink_by_uid=a_shrink_by_uid if a_shrink_by_uid else None,
         shrink_gated_uids=shrink_gated_uids if shrink_gated_uids else None,
-        router_jacobian=(rj_col.summarize() if (rj_col is not None and rj_col.layers) else None),
+        router_jacobian=(rj_col.summarize() if rj_col is not None else None),
     )
     if rj_col is not None and rj_col.layers:
         for _rjl in router_jacobian.format_summary_lines(doc.get("router_jacobian")):

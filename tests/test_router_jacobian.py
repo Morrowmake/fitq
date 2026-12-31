@@ -1136,3 +1136,351 @@ def test_mistral_large4_softmax_moe_integration_cli_and_hout_reuse(tmp_path: Pat
     assert "--router-jacobian-r" in sens_stage["argv"] and "2" in sens_stage["argv"]
     assert "--emit-hout" not in sens_stage["argv"]
     assert all(s["name"] != "hout" for s in p_r2_reuse["stages"])
+
+
+# ---------------------------------------------------------------------------------------------------- Test 9: Personalize + sensitivity plan_signature parity, looped-hybrid refusal, and _pfisher_cmd forwarding
+def test_personalize_sensitivity_plan_signature_parity_and_forwarding(tmp_path: Path, monkeypatch):
+    """--personalize + --sensitivity preserves exact plan_signature at r=0 and forwards router_jacobian_argv at r>0."""
+    from fitq import quantize as fitq_quantize
+    from fitq.budget import automap as fitq_automap, modes as fitq_modes
+    from tests.test_architecture_invariants import _make_prebuilt_calib, _make_synthetic_archetype
+
+    mdir = _make_synthetic_archetype(tmp_path / "moe_pers", "moe")
+    cdir = _make_prebuilt_calib(tmp_path / "calib_gen")
+    pdir = _make_prebuilt_calib(tmp_path / "calib_pers")
+    sdir = tmp_path / "sens_existing"
+    sdir.mkdir(parents=True, exist_ok=True)
+    info = fitq_automap.inspect_model(mdir)
+    (sdir / "sensitivity.json").write_text(json.dumps({
+        "schema": "fitq-sensitivity/2",
+        "method": "fisher_1bwd",
+        "rows": 4,
+        "units": {u.uid: {"fq3": 1.0, "fq4": 0.5} for u in info["units"]},
+    }), encoding="utf-8")
+
+    q_parser = fitq_quantize.parser(show_all=True)
+    p_default = fitq_quantize.build_plan(q_parser.parse_args([
+        "--model", str(mdir), "--out", str(tmp_path / "out_p0"),
+        "--calib", str(cdir), "--sensitivity", str(sdir), "--personalize", str(pdir),
+        "--bpw", "4.0", "--dry-run", "--device", "cpu",
+    ]))
+    p_r0 = fitq_quantize.build_plan(q_parser.parse_args([
+        "--model", str(mdir), "--out", str(tmp_path / "out_p0"),
+        "--calib", str(cdir), "--sensitivity", str(sdir), "--personalize", str(pdir),
+        "--bpw", "4.0", "--dry-run", "--device", "cpu", "--router-jacobian-r", "0",
+    ]))
+    assert fitq_quantize.plan_signature(p_default) == fitq_quantize.plan_signature(p_r0)
+
+    pm_stage_0 = next(s for s in p_default["stages"] if s["name"] == "plan_map")
+    assert "router_jacobian_argv" not in pm_stage_0["config"]
+    pm_json_0 = json.loads(pm_stage_0["argv"][pm_stage_0["argv"].index("--json-config") + 1])
+    assert "router_jacobian_argv" not in pm_json_0
+
+    # Verify build_all_sensitivity_stages strips router_jacobian_argv from pm_opts even if passed explicitly.
+    base_opts = {"sensitivity": str(sdir), "bpw": 4.0, "target_gb": None, "bits": None}
+    stages_clean, _ = fitq_modes.build_all_sensitivity_stages(
+        uses_fisher_sens=False, uses_looped_hybrid=False,
+        personal_data=pdir, personal_is_prebuilt=True,
+        model_dir=mdir, effective_text_dir=cdir, work_dir=tmp_path / "w_cmp",
+        effective_width_map=None, stage_device="cpu", gpus=["0"],
+        opts=dict(base_opts), offload_argv=[], eff_seq_len=32, eff_calib_rows=4,
+        pack_mode="single", no_stitch=False, trust_remote_code=False,
+        seed_explicit=False, seed_val=0, max_host_ram_bytes=None, per_expert_opt=None,
+    )
+    stages_with_rj, _ = fitq_modes.build_all_sensitivity_stages(
+        uses_fisher_sens=False, uses_looped_hybrid=False,
+        personal_data=pdir, personal_is_prebuilt=True,
+        model_dir=mdir, effective_text_dir=cdir, work_dir=tmp_path / "w_cmp",
+        effective_width_map=None, stage_device="cpu", gpus=["0"],
+        opts={**base_opts, "router_jacobian_argv": ["--router-jacobian-r", "2"]},
+        offload_argv=[], eff_seq_len=32, eff_calib_rows=4,
+        pack_mode="single", no_stitch=False, trust_remote_code=False,
+        seed_explicit=False, seed_val=0, max_host_ram_bytes=None, per_expert_opt=None,
+    )
+    pm_clean = next(s for s in stages_clean if s["name"] == "plan_map")
+    pm_with_rj = next(s for s in stages_with_rj if s["name"] == "plan_map")
+    assert pm_clean["argv"] == pm_with_rj["argv"]
+    psens_with_rj = next(s for s in stages_with_rj if s["name"] == "sensitivity_personal")
+    assert "--router-jacobian-r" in psens_with_rj["argv"] and "2" in psens_with_rj["argv"]
+
+    # Both general sensitivity and sensitivity_personal forward router_jacobian_argv across multi-GPU shards.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    p_both_r2 = fitq_quantize.build_plan(q_parser.parse_args([
+        "--model", str(mdir), "--out", str(tmp_path / "out_p2"),
+        "--calib", str(cdir), "--personalize", str(pdir),
+        "--bpw", "4.0", "--dry-run", "--gpus", "0,1",
+        "--router-jacobian-r", "2", "--router-jacobian-eps", "0.05",
+    ]))
+    for st_name in ("sensitivity", "sensitivity_personal"):
+        st = next(s for s in p_both_r2["stages"] if s["name"] == st_name)
+        assert "--router-jacobian-r" in st["argv"] and "2" in st["argv"]
+        assert "--router-jacobian-eps" in st["argv"] and "0.05" in st["argv"]
+        for sh in st["multi_gpu"]["shards"]:
+            assert "--router-jacobian-r" in sh["argv"] and "2" in sh["argv"]
+            assert "--router-jacobian-eps" in sh["argv"] and "0.05" in sh["argv"]
+    pm_stage_2 = next(s for s in p_both_r2["stages"] if s["name"] == "plan_map")
+    assert "router_jacobian_argv" not in pm_stage_2["config"]
+
+
+def test_looped_hybrid_refuses_router_jacobian_with_quantize_error(tmp_path: Path):
+    """Looped hybrid sensitivity fails loudly with QuantizeError pointing to --sensitivity-method fisher."""
+    from fitq import quantize as fitq_quantize
+    from fitq.budget.fisher_stage import build_looped_hybrid_sensitivity_stages
+    from tests.test_architecture_invariants import _make_prebuilt_calib, _make_synthetic_archetype
+
+    mdir = _make_synthetic_archetype(tmp_path / "looped_moe", "looped_moe")
+    cdir = _make_prebuilt_calib(tmp_path / "calib_loop")
+    pdir = _make_prebuilt_calib(tmp_path / "pers_loop")
+    q_parser = fitq_quantize.parser(show_all=True)
+
+    with pytest.raises(fitq_quantize.QuantizeError, match="--sensitivity-method fisher"):
+        fitq_quantize.build_plan(q_parser.parse_args([
+            "--model", str(mdir), "--out", str(tmp_path / "out_lh"),
+            "--calib", str(cdir), "--bpw", "4.0", "--dry-run", "--device", "cpu",
+            "--router-jacobian-r", "2",
+        ]))
+
+    with pytest.raises(fitq_quantize.QuantizeError, match="--sensitivity-method fisher"):
+        fitq_quantize.build_plan(q_parser.parse_args([
+            "--model", str(mdir), "--out", str(tmp_path / "out_lh_p"),
+            "--calib", str(cdir), "--personalize", str(pdir),
+            "--bpw", "4.0", "--dry-run", "--device", "cpu",
+            "--router-jacobian-r", "2",
+        ]))
+
+    with pytest.raises(fitq_quantize.QuantizeError, match="--sensitivity-method fisher"):
+        build_looped_hybrid_sensitivity_stages(
+            model_dir=mdir, effective_text_dir=cdir, work_dir=tmp_path / "w_lh",
+            effective_width_map=None, stage_device="cpu", gpus=["0"],
+            opts={"bpw": 4.0, "target_gb": None, "router_jacobian_argv": ["--router-jacobian-r", "2"]},
+            offload_argv=[], eff_seq_len=32, seed_explicit=False, seed_val=0,
+            max_host_ram_bytes=None, per_expert_opt=None, eff_allow_lowbit=True, fitq_fmt="2.0",
+        )
+
+    # Explicit --sensitivity-method fisher works cleanly for both general and personal stages.
+    p_fisher = fitq_quantize.build_plan(q_parser.parse_args([
+        "--model", str(mdir), "--out", str(tmp_path / "out_lf"),
+        "--calib", str(cdir), "--personalize", str(pdir),
+        "--bpw", "4.0", "--sensitivity-method", "fisher", "--dry-run", "--device", "cpu",
+        "--router-jacobian-r", "2",
+    ]))
+    for st_name in ("sensitivity", "sensitivity_personal"):
+        st = next(s for s in p_fisher["stages"] if s["name"] == st_name)
+        assert st["module"] == "fitq.budget.fisher_sens"
+        assert "--router-jacobian-r" in st["argv"] and "2" in st["argv"]
+
+
+# ---------------------------------------------------------------------------------------------------- Test 10: Fused H_out metadata, ckpt_signature, resume mismatch, shard merge, blend, and stats_repo export/verify
+def test_fused_hout_router_jacobian_metadata_signature_resume_and_stats_repo(tmp_path: Path, monkeypatch):
+    """Fused --emit-hout preserves exact r=0 parity and records/validates router_jacobian across r>0, shards, resume, blend, and stats_repo."""
+    from fitq.budget.fisher_hout import (
+        FisherHoutAccumulator,
+        blend_hout_dirs,
+        merge_fisher_hout_shards,
+    )
+    from fitq.convert.families import load_arch
+    from tests.test_nemochonk_family import _calib
+
+    moe_dir = _make_tiny_mistral_large4_dir(tmp_path / "ml4_hout")
+    ids = torch.randint(0, 128, (4, 16), generator=torch.Generator().manual_seed(321))
+    cal_dir = tmp_path / "cal_hout"
+    _calib(cal_dir, ids)
+
+    # 1. r=0 vs r=2 single-process fused --emit-hout
+    sens_r0, hout_r0 = tmp_path / "sens_r0", tmp_path / "hout_r0"
+    sens_r2, hout_r2 = tmp_path / "sens_r2", tmp_path / "hout_r2"
+    fisher_sens.run_fisher_sensitivity(
+        moe_dir, cal_dir, sens_r0, device="cpu", max_rows=4, max_tokens=16, n_probes=2, seed=5,
+        emit_hout=hout_r0, router_jacobian_r=0,
+    )
+    fisher_sens.run_fisher_sensitivity(
+        moe_dir, cal_dir, sens_r2, device="cpu", max_rows=4, max_tokens=16, n_probes=2, seed=5,
+        emit_hout=hout_r2, router_jacobian_r=2,
+    )
+    man0 = json.loads((hout_r0 / "manifest.json").read_text(encoding="utf-8"))
+    man2 = json.loads((hout_r2 / "manifest.json").read_text(encoding="utf-8"))
+    want_rj = RouterJacobianConfig.from_args(r=2).to_dict()
+    assert "router_jacobian" not in man0
+    assert "router_jacobian" not in man0["signature"]
+    assert man2["router_jacobian"] == want_rj
+    assert man2["signature"]["router_jacobian"] == want_rj
+
+    # Fused H_out on upstream L0 actually reflects injected router-Jacobian gradients.
+    l0_r0 = torch.load(hout_r0 / "layer000.pt", map_location="cpu", weights_only=True)["dense"]
+    l0_r2 = torch.load(hout_r2 / "layer000.pt", map_location="cpu", weights_only=True)["dense"]
+    assert any(not torch.allclose(l0_r0[k], l0_r2[k]) for k in l0_r0)
+
+    # 2. FisherHoutAccumulator.ckpt_signature() parity at r=0 and distinctness at r>0
+    arch = load_arch(str(moe_dir), "cpu", torch.float32)
+    acc_none = FisherHoutAccumulator(
+        tmp_path / "acc0", arch=arch, ids_all=ids, text_dir=cal_dir, n_probes=2, seed=5,
+        sh_idx=0, sh_num=1, my_pos=[0, 1, 2, 3], router_jacobian=None,
+    )
+    acc_r0 = FisherHoutAccumulator(
+        tmp_path / "acc_r0", arch=arch, ids_all=ids, text_dir=cal_dir, n_probes=2, seed=5,
+        sh_idx=0, sh_num=1, my_pos=[0, 1, 2, 3], router_jacobian=RouterJacobianConfig.from_args(r=0).to_dict(),
+    )
+    acc_r2 = FisherHoutAccumulator(
+        tmp_path / "acc_r2", arch=arch, ids_all=ids, text_dir=cal_dir, n_probes=2, seed=5,
+        sh_idx=0, sh_num=1, my_pos=[0, 1, 2, 3], router_jacobian=want_rj,
+    )
+    assert acc_none.ckpt_signature() == acc_r0.ckpt_signature()
+    assert "router_jacobian" not in acc_r0.ckpt_signature()
+    assert acc_r2.ckpt_signature()["router_jacobian"] == want_rj
+    assert acc_r2.ckpt_signature() != acc_r0.ckpt_signature()
+    del arch
+
+    # 3. Fused --emit-hout chunk-checkpoint resume fails closed on r mismatch and succeeds on match
+    monkeypatch.setenv("FITQ_FISHER_CHUNK_CKPT", "1")
+    res_sens, res_hout = tmp_path / "res_sens", tmp_path / "res_hout"
+    orig_commit = FisherHoutAccumulator.commit_chunk_after_ckpt
+    calls = [0]
+
+    def _crash_after_chunk0(self):
+        orig_commit(self)
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("simulated mid-run crash after chunk 0")
+
+    monkeypatch.setattr(FisherHoutAccumulator, "commit_chunk_after_ckpt", _crash_after_chunk0)
+    with pytest.raises(RuntimeError, match="simulated mid-run crash"):
+        fisher_sens.run_fisher_sensitivity(
+            moe_dir, cal_dir, res_sens, device="cpu", max_rows=4, max_tokens=16, n_probes=2, seed=5,
+            chunk_rows=2, emit_hout=res_hout, router_jacobian_r=2,
+        )
+    monkeypatch.setattr(FisherHoutAccumulator, "commit_chunk_after_ckpt", orig_commit)
+
+    with pytest.raises(FisherSensitivityError, match="signature mismatch"):
+        fisher_sens.run_fisher_sensitivity(
+            moe_dir, cal_dir, res_sens, device="cpu", max_rows=4, max_tokens=16, n_probes=2, seed=5,
+            chunk_rows=2, emit_hout=res_hout, router_jacobian_r=0,
+        )
+    with pytest.raises(FisherSensitivityError, match="signature mismatch"):
+        fisher_sens.run_fisher_sensitivity(
+            moe_dir, cal_dir, res_sens, device="cpu", max_rows=4, max_tokens=16, n_probes=2, seed=5,
+            chunk_rows=2, emit_hout=res_hout, router_jacobian_r=1,
+        )
+    # Matching r=2 resumes cleanly and writes matching router_jacobian manifest
+    fisher_sens.run_fisher_sensitivity(
+        moe_dir, cal_dir, res_sens, device="cpu", max_rows=4, max_tokens=16, n_probes=2, seed=5,
+        chunk_rows=2, emit_hout=res_hout, router_jacobian_r=2,
+    )
+    man_res = json.loads((res_hout / "manifest.json").read_text(encoding="utf-8"))
+    assert man_res["router_jacobian"] == want_rj
+    monkeypatch.delenv("FITQ_FISHER_CHUNK_CKPT", raising=False)
+
+    # 4. Multi-shard fused H_out merge validates and preserves router_jacobian; mismatched shards fail closed
+    s0_r2, s1_r2 = tmp_path / "sh0_r2", tmp_path / "sh1_r2"
+    s1_r0 = tmp_path / "sh1_r0"
+    for idx_s, sdir, r_v in ((0, s0_r2, 2), (1, s1_r2, 2), (1, s1_r0, 0)):
+        fisher_sens.run_fisher_sensitivity(
+            moe_dir, cal_dir, sdir, device="cpu", max_rows=4, max_tokens=16, n_probes=2, seed=5,
+            shard=f"{idx_s}/2", emit_hout=sdir / "hout", router_jacobian_r=r_v,
+        )
+    merged_hout = tmp_path / "hout_merged_r2"
+    mres = merge_fisher_hout_shards([s0_r2 / "hout", s1_r2 / "hout"], merged_hout)
+    assert mres["manifest"]["router_jacobian"] == want_rj
+    assert mres["manifest"]["signature"]["router_jacobian"] == want_rj
+
+    with pytest.raises(FisherSensitivityError, match="router_jacobian"):
+        merge_fisher_hout_shards([s0_r2 / "hout", s1_r0 / "hout"], tmp_path / "hout_bad_merge")
+
+    # 5. blend_hout_dirs preserves matched router_jacobian and rejects r=0 vs r=2 mismatch
+    with pytest.raises(FisherSensitivityError, match="router_jacobian"):
+        blend_hout_dirs([hout_r0, hout_r2], [0.75, 0.25], tmp_path / "hout_bad_blend")
+    bres = blend_hout_dirs([hout_r2, merged_hout], [0.75, 0.25], tmp_path / "hout_good_blend")
+    assert bres["manifest"]["router_jacobian"] == want_rj
+    assert bres["manifest"]["signature"]["router_jacobian"] == want_rj
+
+    # 6. fitq stats export + verify --include-hout succeeds and preserves router_jacobian
+    stats_out = tmp_path / "stats_pkg_r2"
+    export_stats_repo(
+        sens_r2,
+        stats_out,
+        model_repo="example/tiny-ml4",
+        model_revision="main",
+        panel_repo="example/tiny-panel",
+        panel_revision="main",
+        model_dir=moe_dir,
+        calib_dir=cal_dir,
+        fisher_rows=["doc0", "doc1", "doc2", "doc3"],
+        hout_dir=hout_r2,
+        include_hout=True,
+    )
+    vres = verify_stats_repo(stats_out, model_dir=moe_dir, require_hout=True, verify_hout_tensors=True)
+    assert vres["hout_dir"] == str(stats_out / "hout")
+    exp_hout_man = json.loads((stats_out / "hout" / "manifest.json").read_text(encoding="utf-8"))
+    assert exp_hout_man["router_jacobian"] == want_rj
+
+
+# ---------------------------------------------------------------------------------------------------- Test 11: Non-blocking polish regressions
+def test_router_jacobian_nonblocking_polish():
+    """Validate r==0 flag checking, hash-routed single/multi-shard alignment, sigmoid_bias_topk scale, and score_fn detection."""
+    import functools
+    import types
+    from fitq.budget.router_jacobian import (
+        merge_shard_router_jacobian,
+        router_jacobian_argv_from_namespace,
+    )
+    from fitq.convert.families._common import _route_sigmoid_bias
+
+    # 1. Invalid flags must be rejected even when r == 0
+    ok_ns = SimpleNamespace(
+        router_jacobian_r=0, router_jacobian_tau_mode="auto",
+        router_jacobian_eps=0.04, router_jacobian_tau_scale=0.05,
+        router_jacobian_gate=4.0, router_jacobian_weight=1.0,
+    )
+    assert router_jacobian_argv_from_namespace(ok_ns) == []
+    for bad_kw in (
+        {"router_jacobian_eps": -0.01},
+        {"router_jacobian_tau_mode": "not_a_mode"},
+        {"router_jacobian_tau_scale": 0.0},
+        {"router_jacobian_gate": -1.0},
+        {"router_jacobian_weight": -0.5},
+        {"router_jacobian_r": False},
+    ):
+        ns = SimpleNamespace(**{**vars(ok_ns), **bad_kw})
+        with pytest.raises(ValueError):
+            router_jacobian_argv_from_namespace(ns, error_cls=ValueError)
+
+    # 2. Single-shard vs multi-shard alignment when all MoE layers are hash-routed/skipped
+    cfg = RouterJacobianConfig.from_args(r=2)
+    single_sum = RouterJacobianCollector(cfg).summarize()
+    multi_sum = merge_shard_router_jacobian([
+        {"shard": 0, "router_jacobian_config": cfg.to_dict()},
+        {"shard": 1, "router_jacobian_config": cfg.to_dict()},
+    ])
+    assert single_sum == multi_sum
+    assert single_sum is not None and single_sum["per_layer"] == {} and single_sum["total_valid_tokens"] == 0
+
+    # 3. sigmoid_bias_topk ignores stray routed_scaling_factor (matches _route_sigmoid_bias)
+    rtr_sb = nn.Module()
+    rtr_sb.top_k = 2
+    rtr_sb.norm_topk_prob = True
+    rtr_sb.routed_scaling_factor = 3.5
+    rtr_sb.weight = nn.Parameter(torch.randn(6, 8))
+    rtr_sb.e_score_correction_bias = nn.Parameter(torch.zeros(6))
+    rtr_sb.forward = types.MethodType(_route_sigmoid_bias, rtr_sb)
+    spec_sb = extract_router_choice_spec(rtr_sb, torch.randn(4, 6))
+    assert spec_sb.routed_scaling_factor == pytest.approx(1.0)
+
+    # 4. score_fn callable detection handles functools.partial, nn.Softmax, and __name__=None
+    class _WeirdSigmoidCallable:
+        __name__ = None
+
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.sigmoid(x)
+
+    for fn_obj, want_kind in (
+        (functools.partial(F.softmax, dim=-1), "softmax"),
+        (nn.Softmax(dim=-1), "softmax"),
+        (functools.partial(torch.sigmoid), "sigmoid"),
+        (_WeirdSigmoidCallable(), "sigmoid"),
+    ):
+        rtr_fn = SimpleNamespace(
+            top_k=2, routed_scaling_factor=1.25, score_fn=fn_obj,
+            e_score_correction_bias=torch.zeros(6),
+        )
+        sp = extract_router_choice_spec(rtr_fn, torch.randn(3, 6))
+        assert sp.dchoice_dlogits_kind == want_kind
+
