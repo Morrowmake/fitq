@@ -1632,14 +1632,14 @@ def assemble_and_write(
         _cleanup_work_after_verify(
             out, folder, work, tdir,
             keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.fingerprint),
-            log=log,
+            log=log, args=a,
         )
 
 
 def _cleanup_work_after_verify(out: Path, folder: Path, work: Path, tdir: Path | None = None,
-                               keep_work: bool = False, log=print) -> bool:
+                               keep_work: bool = False, log=print, *, args=None, extra_paths=()) -> bool:
     """Verify final FITQ 2.0 checkpoint is readable and complete, then remove the work directory unless keep_work is True.
-    Never removes work if verification fails, if work contains folder, or if keep_work is True. Returns True if removed."""
+    Retain work on verification failure or if it contains inputs or outputs. Returns True if removed."""
     if keep_work:
         return False
     target = (out / "fitq_manifest.json") if out.is_dir() else out
@@ -1648,12 +1648,20 @@ def _cleanup_work_after_verify(out: Path, folder: Path, work: Path, tdir: Path |
     with fitq_read(target) as verified:
         if not verified.tensors:
             raise RuntimeError(f"{out}: post-write verification failed (0 tensors); work dir {work} retained")
-    wres, fres = work.resolve(), folder.resolve()
-    if wres == fres or fres.is_relative_to(wres):
-        log(f"work dir {work} overlaps output {folder}; retained")
+    protected = [folder, *extra_paths]
+    for name in ("model", "text", "model_settings", "width_map", "round_from", "record_to"):
+        if path := getattr(args, name, None):
+            protected.append(Path(path))
+    if getattr(args, "coverage", None) not in (None, "auto", "none", "legacy-tail"):
+        protected.append(Path(args.coverage))
+    if getattr(args, "hout", None) and not getattr(args, "hout_internal", False):
+        protected.append(Path(args.hout))
+    if _path_overlaps(work, protected):
+        log(f"work dir {work} is unsafe to remove or contains inputs or outputs; retained")
         return False
+    clean_transient = tdir is not None and not _path_overlaps(tdir, protected + [work])
     shutil.rmtree(work)
-    if tdir is not None and tdir.resolve() != wres and tdir.resolve() != fres and not fres.is_relative_to(tdir.resolve()):
+    if clean_transient:
         tcs = tdir / "capshard"
         if tcs.is_dir():
             from fitq.convert.runtime import capshard as _capshard

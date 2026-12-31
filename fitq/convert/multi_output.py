@@ -811,22 +811,21 @@ def assemble_all_outputs(
     )
 
     # Verify every secondary output is readable before letting cleanup remove work dir.
-    wres = work.resolve()
-    overlaps_any = False
+    extra_paths = []
     for sec in plan.outputs:
         if not sec.out.is_file() or sec.out.stat().st_size < 16:
             raise RuntimeError(f"{sec.out}: post-write verification failed; work dir {work} retained")
         with fitq_read(sec.out) as verified:
             if not verified.tensors:
                 raise RuntimeError(f"{sec.out}: post-write verification failed (0 tensors); work dir {work} retained")
-        fres = sec.folder.resolve()
-        if wres == fres or fres.is_relative_to(wres):
-            overlaps_any = True
+        extra_paths.append(sec.folder)
+        if sec.spec.spec_path is not None:
+            extra_paths.append(sec.spec.spec_path)
 
     cleanup_fn(
         out, folder, work, tdir,
-        keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.fingerprint or overlaps_any),
-        log=log,
+        keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.fingerprint),
+        log=log, args=a, extra_paths=extra_paths,
     )
 
 

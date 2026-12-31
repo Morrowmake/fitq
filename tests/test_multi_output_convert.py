@@ -378,6 +378,30 @@ def _base_driver_argv(
     return argv
 
 
+@pytest.mark.parametrize("nested", ["model", "text", "alias", "none"])
+def test_driver_cleanup_preserves_inputs_under_work(tmp_path: Path, cpu_trellis, nested: str):
+    work = tmp_path / "work"
+    model = _make_tiny_moe_ling3((work if nested == "model" else tmp_path) / "model")
+    calib = _make_calib_dir((work if nested in ("text", "alias") else tmp_path) / "calib")
+    before = {p: p.read_bytes() for source in (model, calib) for p in source.iterdir() if p.is_file()}
+    if nested == "alias":
+        alias = tmp_path / "linked_calib"
+        alias.symlink_to(calib, target_is_directory=True)
+        calib = alias
+    out, other = tmp_path / "out", tmp_path / "other"
+    extra = ["--also-out", f"{other}=plain8"] if nested == "text" else []
+    argv = _base_driver_argv(model, calib, out, work, extra=extra)
+    argv.remove("--keep-work")
+    argv.remove("--allow-split-groups")
+    _run_driver(argv)
+
+    assert verify_target(out)["ok"]
+    if extra:
+        assert verify_target(other)["ok"]
+    assert before and all(p.is_file() and p.read_bytes() == data for p, data in before.items())
+    assert work.exists() == (nested != "none")
+
+
 def _assert_checkpoints_0bit_identical(dir_a: Path, dir_b: Path) -> None:
     """Assert 100% 0-bit tensor payload, sign-vector, scale, and code identity between two FITQ 2.0 folders."""
     with fitq_read(dir_a) as ra, fitq_read(dir_b) as rb:
