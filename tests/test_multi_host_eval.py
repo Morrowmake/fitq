@@ -9,8 +9,10 @@ from pathlib import Path
 import threading
 
 import pytest
+import torch
 
 from fitq import eval as fq_eval
+from fitq import eval_multisuite, eval_shards
 from fitq.eval_multisuite import (
     MULTISUITE_REPORT_FORMAT,
     evaluate_suites,
@@ -62,6 +64,69 @@ def test_multihost_eval_allows_fully_masked_shard_but_not_empty_suite(tmp_path: 
     assert [r["row"] for r in merged["per_row"]] == [1]
     assert merged["per_row"] == ref["per_row"]
     assert merged["metrics"] == ref["metrics"]
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_shard_worker_checks_loaded_tokens_before_evaluation(tmp_path: Path, monkeypatch, multi: bool):
+    orig, quant = _make_tiny_qwen3_pair(tmp_path)
+    ids = torch.tensor([[5, 6, 7, 0], [8, 9, 10, 0]])
+    mask = torch.tensor([[True, True, False]] * 2)
+    lengths = [3, 3]
+    ranges = [[1, 2], [0, 1], [2, 2]]
+    digests = [eval_shards.row_slice_sha256(ids, lengths, *r) for r in ranges]
+    p = dict(total_rows=2, seq_len=4, eff_bs=1, ranges=ranges, row_lengths=lengths,
+             sha256="a" * 64, trimmed_ids_sha256="b" * 64, row_token_sha256s=digests,
+             score_tokens_mode="all", unpacked_single_doc=False)
+    plan = dict(orig_model=str(orig.resolve()), quant_model=str(quant.resolve()), activation="a8",
+                dtype="bf16", num_shards=3, plan_signature="c" * 64, score_tokens_mode="all")
+    passes = dict(dual_pass=True, pass1=p, pass2=dict(p))
+    ids2 = ids.clone()
+    if multi:
+        worker = eval_multisuite.run_multisuite_shard_worker
+        plan.update(format=eval_multisuite.MULTISUITE_SHARD_PLAN_FORMAT,
+                    suites=[dict(passes, pass1_key="s0_p1", pass2_key="s0_p2")])
+        tensors = {"s0_p1_ids": ids, "s0_p1_mask": mask, "s0_p2_ids": ids2, "s0_p2_mask": mask}
+        meta = eval_multisuite._save_multisuite_shard_plan(tmp_path, plan_meta=plan, tensor_dict=tensors)
+    else:
+        worker = eval_shards.run_eval_shard_worker
+        plan.update(passes, format=eval_shards.EVAL_SHARD_PLAN_FORMAT)
+        meta = eval_shards.save_shard_plan(tmp_path, plan_meta=plan, ids_1=ids, score_mask_1=mask,
+                                          ids_2=ids2, score_mask_2=mask)
+    out = tmp_path / "shard.npz"
+
+    def run(k):
+        worker(shard_spec=f"{k}/3", shard_out=out, shard_plan=meta, orig_dir=orig, quant_path=quant,
+               activation="a8", dtype="bf16", dev=torch.device("cpu"), dt=torch.bfloat16,
+               dev_str="cpu", logit_chunk=32, model_settings=None, quiet=True, ref_cache="off",
+               run_passes_fn=fq_eval._run_eval_passes, check_overlap_fn=fq_eval._check_calib_overlap)
+
+    run(0)
+    previous = out.read_bytes()
+    path = tmp_path / "plan_tensors.pt"
+    loaded = torch.load(path, weights_only=True)
+    target = loaded["s0_p2_ids" if multi else "ids_2"]
+    target[1, 0] += 1
+    torch.save(loaded, path)
+    with monkeypatch.context() as mp:
+        mp.setattr("fitq.convert.families.load_arch", lambda *a, **kw: pytest.fail("loaded model before validation"))
+        with pytest.raises(EvalError, match="row_token_sha256 mismatch"):
+            run(0)
+        saved_meta = meta.read_bytes()
+        broken = json.loads(saved_meta)
+        first = broken["suites"][0] if multi else broken
+        del first["pass1"]["row_token_sha256s"]
+        meta.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(EvalError, match="missing or invalid row_token_sha256"):
+            run(0)
+        meta.write_bytes(saved_meta)
+    assert out.read_bytes() == previous
+    target[1, 0] -= 1
+    target[1, 3] += 1  # padding
+    target[0, 0] += 1  # another worker's row
+    torch.save(loaded, path)
+    for k in (0, 2):  # retry the repaired slice and an empty slice
+        run(k)
+        result, _ = eval_shards.load_shard_payload(out)
+        assert [v["row_token_sha256"] for v in result["passes"].values()] == [digests[k]] * 2
 
 
 def test_multihost_eval_bit_exact_sha256_parity_with_different_orig_symlink(tmp_path: Path):

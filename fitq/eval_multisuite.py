@@ -36,6 +36,7 @@ from fitq.eval_shards import (
     OOM_PASS2_WARNING,
     _reconstruct_pass_from_shards,
     _slice_optional_list,
+    _verify_shard_tokens,
     balance_cross_pass_ranges,
     compute_batch_aligned_ranges,
     load_shard_payload,
@@ -1062,6 +1063,13 @@ def run_multisuite_shard_worker(
     if dtype != str(plan_meta.get("dtype")):
         raise EvalError(f"Shard worker dtype mismatch: {dtype!r} != {plan_meta.get('dtype')!r}")
 
+    suite_plans = plan_meta["suites"]
+    row_shas: dict[str, str] = {}
+    for sp in suite_plans:
+        for name in ("pass1", "pass2") if sp.get("dual_pass") else ("pass1",):
+            key = str(sp[f"{name}_key"])
+            row_shas[key] = _verify_shard_tokens(sp[name], plan_tensors.get(f"{key}_ids"), k, key)
+
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
     arch.expert_taps_alloc = False
     if quiet:
@@ -1090,7 +1098,6 @@ def run_multisuite_shard_worker(
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 
-    suite_plans = plan_meta["suites"]
     suite_in_sample: list[bool] = []
     fused_specs: list[dict[str, Any]] = []
     pass_slot_map: dict[str, tuple[int, bool]] = {}  # pass_key -> (fused_idx, allow_oom)
@@ -1216,7 +1223,7 @@ def run_multisuite_shard_worker(
             trimmed_ids_sha256=str(p_plan["trimmed_ids_sha256"]),
             r0=r0,
             r1=r1,
-            row_token_sha256=str(p_plan["row_token_sha256s"][k]),
+            row_token_sha256=row_shas[p_key],
             row_lengths=[int(x) for x in p_plan["row_lengths"][r0:r1]],
             row_categories=_slice_optional_list(p_plan.get("row_categories"), r0, r1),
             row_sub_domains=_slice_optional_list(p_plan.get("row_sub_domains"), r0, r1),

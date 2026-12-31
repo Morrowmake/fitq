@@ -426,6 +426,29 @@ def row_slice_sha256(ids: torch.Tensor, row_lens: list[int], r0: int, r1: int) -
     return h.hexdigest()
 
 
+def _verify_shard_tokens(plan: dict[str, Any], ids: torch.Tensor | None, k: int, pass_key: str) -> str:
+    """Bind the worker receipt to the assigned, unpadded rows actually loaded."""
+    label = f"Eval shard {k} {pass_key}"
+    expected = plan.get("row_token_sha256s") if isinstance(plan, dict) else None
+    if not isinstance(expected, (list, tuple)) or k >= len(expected) or not isinstance(expected[k], str):
+        raise EvalError(f"{label} missing or invalid row_token_sha256 in shard plan")
+    if not isinstance(ids, torch.Tensor) or ids.ndim != 2 or ids.dtype not in (torch.int32, torch.int64):
+        raise EvalError(f"{label} missing or invalid token IDs in shard plan")
+    try:
+        r0, r1 = map(int, plan["ranges"][k])
+        lengths = plan["row_lengths"]
+        if not 0 <= r0 <= r1 <= min(len(lengths), ids.shape[0]):
+            raise ValueError("row range outside loaded token rows")
+        if any(not 0 <= int(n) <= ids.shape[1] for n in lengths[r0:r1]):
+            raise ValueError("row length outside loaded token width")
+        actual = row_slice_sha256(ids, lengths, r0, r1)
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
+        raise EvalError(f"{label} invalid token rows in shard plan: {exc}") from None
+    if actual != expected[k]:
+        raise EvalError(f"{label} row_token_sha256 mismatch for rows [{r0}, {r1}); regenerate the shard plan")
+    return actual
+
+
 def compute_plan_signature(
     *,
     orig_model: str | Path,
@@ -1271,9 +1294,12 @@ def run_eval_shard_worker(
 
     p1_plan = plan_meta["pass1"]
     p2_plan = plan_meta.get("pass2") if plan_meta.get("dual_pass") else None
-    ids_1 = plan_tensors["ids_1"]
+    ids_1 = plan_tensors.get("ids_1")
+    p1_sha = _verify_shard_tokens(p1_plan, ids_1, k, "pass1")
     score_mask_1 = plan_tensors["score_mask_1"]
     ids_2 = plan_tensors.get("ids_2") if p2_plan is not None else None
+    if p2_plan is not None:
+        p2_sha = _verify_shard_tokens(p2_plan, ids_2, k, "pass2")
     score_mask_2 = plan_tensors.get("score_mask_2") if p2_plan is not None else None
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
@@ -1408,7 +1434,7 @@ def run_eval_shard_worker(
         trimmed_ids_sha256=str(p1_plan["trimmed_ids_sha256"]),
         r0=r0_1,
         r1=r1_1,
-        row_token_sha256=str(p1_plan["row_token_sha256s"][k]),
+        row_token_sha256=p1_sha,
         row_lengths=[int(x) for x in p1_plan["row_lengths"][r0_1:r1_1]],
         row_categories=_slice_optional_list(p1_plan.get("row_categories"), r0_1, r1_1),
         row_sub_domains=_slice_optional_list(p1_plan.get("row_sub_domains"), r0_1, r1_1),
@@ -1429,7 +1455,7 @@ def run_eval_shard_worker(
             trimmed_ids_sha256=str(p2_plan["trimmed_ids_sha256"]),
             r0=r0_2,
             r1=r1_2,
-            row_token_sha256=str(p2_plan["row_token_sha256s"][k]),
+            row_token_sha256=p2_sha,
             row_lengths=[int(x) for x in p2_plan["row_lengths"][r0_2:r1_2]],
             row_categories=_slice_optional_list(p2_plan.get("row_categories"), r0_2, r1_2),
             row_sub_domains=_slice_optional_list(p2_plan.get("row_sub_domains"), r0_2, r1_2),
