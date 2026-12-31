@@ -4,6 +4,7 @@
 and sources.load_text/load_valid_mask."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,48 @@ class _ThinkChatMLTok:
 
 
 # -------------------------------------------------------------------------------------- 1. single-doc + sources
+@pytest.mark.parametrize("filename", ["tokens.pt", "valid_mask.pt", "kl_mask.pt"])
+def test_prebuilt_rejects_same_bytes_with_wrong_layout_and_rebuilds(tmp_path: Path, filename: str):
+    src = tmp_path / "input.jsonl"
+    src.write_text("".join(json.dumps({"category": "code", "text": str(i) * 140}) + "\n" for i in range(8)))
+    out = tmp_path / "cache"
+
+    def ingest_from(path):
+        return ingest.ingest_calibration_text(
+            [str(path)], tmp_path, out, rows=4, seq_len=160, target_tokens=0, tokenizer=_ThinkChatMLTok(),
+        )
+
+    ingest_from(src)
+    path = out / filename
+    original = torch.load(path, weights_only=True)
+    faults = [original.reshape(8, 80)]
+    if filename == "tokens.pt":
+        faults.append(original.view(torch.float64))
+    for bad in faults:
+        assert bad.numpy().tobytes() == original.numpy().tobytes()
+        torch.save(bad, path)
+        with pytest.raises(ingest.IngestError, match=filename):
+            ingest_from(out)
+        assert not ingest_from(src)["resumed"]
+        restored = torch.load(path, weights_only=True)
+        assert restored.dtype == original.dtype and torch.equal(restored, original)
+        assert ingest_from(src)["resumed"]
+
+
+def test_prebuilt_legacy_and_blended_shapes(tmp_path: Path):
+    ids = torch.arange(64, dtype=torch.int32).reshape(2, 32)
+    path = tmp_path / "tokens.pt"
+    torch.save(ids, path)
+    record = {"ids_sha256": hashlib.sha256(ids.numpy().tobytes()).hexdigest()}
+    manifest = tmp_path / "manifest.json"
+    for fields in ({}, {"shape": [2, 32]}):
+        manifest.write_text(json.dumps({"files": {"tokens.pt": {**record, **fields}}}))
+        assert ingest._verify_prebuilt_calib_dir(tmp_path)["files"]
+    torch.save(ids.reshape(4, 16), path)
+    with pytest.raises(ingest.IngestError, match="tokens.pt"):
+        ingest._verify_prebuilt_calib_dir(tmp_path)
+
+
 def test_single_doc_mode_zero_stitch_exact_lengths_masks_and_sources_roundtrip(tmp_path: Path):
     """pack_mode='single-doc' emits 0 stitched rows, exact row_lengths, right-padded pad_id,
     kl_mask[r, row_len:]==False, valid_mask.pt, resumable cache hit, and strict sources.load_text round-trip."""

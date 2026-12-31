@@ -823,8 +823,18 @@ def _verify_prebuilt_calib_dir(calib_dir: Path) -> dict:
                 raise IngestError(f"prebuilt calibration file {fp} is unreadable or corrupted: {e}") from e
             if not isinstance(t, torch.Tensor):
                 raise IngestError(f"prebuilt calibration file {fp} is not a Tensor")
+            # The byte digest alone cannot detect a reshape or a reinterpretation of token IDs.
+            # Personal blends record shape directly; older records may contain only a digest.
+            if (
+                ("shape" in rec and rec["shape"] != list(t.shape))
+                or ("rows" in rec and (t.ndim != 2 or rec["rows"] != t.shape[0]))
+                or ("seq_len" in rec and (t.ndim != 2 or rec["seq_len"] != t.shape[1]))
+            ):
+                raise IngestError(f"prebuilt calibration file {fp} shape {tuple(t.shape)} disagrees with manifest")
             arr = t.detach().cpu().contiguous()
             if fname in ("tokens.pt", "tokens_long.pt"):
+                if arr.is_floating_point() or arr.is_complex() or arr.dtype == torch.bool or arr.is_quantized:
+                    raise IngestError(f"prebuilt calibration file {fp} must contain integer token IDs, got {arr.dtype}")
                 actual = hashlib.sha256(arr.numpy().tobytes()).hexdigest()
             else:
                 actual = hashlib.sha256(arr.to(torch.bool).numpy().tobytes()).hexdigest()
