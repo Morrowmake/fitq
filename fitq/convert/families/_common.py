@@ -22,6 +22,7 @@ from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
 from fitq.convert.mapped_rows import gather_mapped_rows
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info, mm_f32
+from fitq.convert.runtime.grouped_gemm_triton import grouped_mlp_eval_or_torch
 
 _ROUTER_OK: dict = {}
 
@@ -817,49 +818,6 @@ class _DetTokenGatherFn(torch.autograd.Function):
         return buf.view(T, K, g.shape[-1]).sum(dim=1, dtype=torch.float32).to(g.dtype), None, None, None, None
 
 
-def _grouped_mm_eval_or_torch(
-    ex,
-    x: torch.Tensor,
-    w_gu: torch.Tensor,
-    w_dn: torch.Tensor,
-    counts_t: torch.Tensor,
-    offs: torch.Tensor,
-    *,
-    counts_list: list[int] | None = None,
-    tap_hook=None,
-    tap_args=None,
-) -> torch.Tensor:
-    """Run ``gate_up -> gate -> down`` grouped GEMMs using 1-launch Triton on non-SM90/100 CUDA inference,
-    else PyTorch ``F.grouped_mm``."""
-    from fitq.convert.runtime.grouped_gemm_triton import (
-        build_grouped_gemm_tiles,
-        choose_grouped_gemm_bm,
-        grouped_hilo_mm,
-        prefer_triton_plain_grouped_mm,
-    )
-
-    if not torch.is_grad_enabled() and prefer_triton_plain_grouped_mm(x.device):
-        if counts_list is not None:
-            active_e = sum(1 for c in counts_list if c > 0)
-        else:
-            active_e = int((counts_t > 0).sum().item())
-        bm = choose_grouped_gemm_bm(int(x.shape[0]), active_e)
-        tiles = build_grouped_gemm_tiles(counts_t, offs, bm, counts_list=counts_list)
-        gu = grouped_hilo_mm(x, None, w_gu, None, tiles, bm=bm, out_dtype=x.dtype)
-        h = apply_expert_gate(ex, gu)
-        del gu
-        if tap_hook is not None and tap_args is not None:
-            tap_hook(*tap_args, x, h)
-        return grouped_hilo_mm(h, None, w_dn, None, tiles, bm=bm, out_dtype=h.dtype)
-
-    gu = F.grouped_mm(x, w_gu.transpose(-2, -1), offs=offs)
-    h = apply_expert_gate(ex, gu)
-    del gu
-    if tap_hook is not None and tap_args is not None:
-        tap_hook(*tap_args, x, h)
-    return F.grouped_mm(h, w_dn.transpose(-2, -1), offs=offs)
-
-
 def _deterministic_scatter_sum(y: torch.Tensor, order: torch.Tensor, T: int, K: int, D: int) -> torch.Tensor:
     """Deterministically scatter expert outputs to ``[T, K, D]`` and sum in fixed slot order (no ``atomicAdd``)."""
     src = y.float() if (torch.is_grad_enabled() and y.dtype != torch.float32) else y
@@ -908,8 +866,9 @@ def offloaded_experts_forward(
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             tok_c = tok[s0:s1]
             x_c = hidden_states.index_select(0, tok_c)
-            y_c = _grouped_mm_eval_or_torch(
-                ex, x_c, gu_c, dn_c, counts_t[c0:c1], offs_c, counts_list=counts[c0:c1],
+            y_c = grouped_mlp_eval_or_torch(
+                x_c, gu_c, dn_c, counts_t[c0:c1], offs_c, lambda gu: apply_expert_gate(ex, gu),
+                counts_list=counts[c0:c1],
             ) * wts[s0:s1, None]
             buf.index_copy_(0, order[s0:s1], y_c.float())
             del gu_c, dn_c, offs_c, x_c, y_c
@@ -988,14 +947,10 @@ def dispatch_grouped_experts(
         offs = torch.cumsum(counts_t, 0).to(torch.int32)
         x = _DetTokenGatherFn.apply(hidden_states, tok, order, T, K) if torch.is_grad_enabled() else hidden_states.index_select(0, tok)
         tap_hook = getattr(ex, "_fitq_online_tap_hook", None)
-        if tap_hook is not None:
-            y_raw = _grouped_mm_eval_or_torch(
-                ex, x, ex.gate_up_proj, ex.down_proj, counts_t, offs,
-                tap_hook=(lambda hs_, tok_, wts_, ct_, of_, x_, h_: tap_hook(hs_, x_, h_, tok_, wts_, ct_, of_)),
-                tap_args=(hidden_states, tok, wts, counts_t, offs),
-            )
-        else:
-            y_raw = _grouped_mm_eval_or_torch(ex, x, ex.gate_up_proj, ex.down_proj, counts_t, offs)
+        y_raw = grouped_mlp_eval_or_torch(
+            x, ex.gate_up_proj, ex.down_proj, counts_t, offs, lambda gu: apply_expert_gate(ex, gu),
+            tap_hook=(lambda x_, h_: tap_hook(hidden_states, x_, h_, tok, wts, counts_t, offs)) if tap_hook is not None else None,
+        )
         y = (y_raw.float() * wts[:, None].float()) if torch.is_grad_enabled() else (y_raw * wts[:, None])
         out = _deterministic_scatter_sum(y, order, T, K, hidden_states.shape[-1])
         return out.to(hidden_states.dtype)
@@ -1118,8 +1073,9 @@ def offloaded_experts_batch_forward(
                 offs_c = torch.cumsum(p["counts_t"][c0:c1], 0).to(torch.int32)
                 tok_c = p["tok"][s0_c:s1_c]
                 x_c = p["h"].index_select(0, tok_c)
-                y_raw_c = _grouped_mm_eval_or_torch(
-                    ex, x_c, gu_c, dn_c, p["counts_t"][c0:c1], offs_c, counts_list=p["counts"][c0:c1],
+                y_raw_c = grouped_mlp_eval_or_torch(
+                    x_c, gu_c, dn_c, p["counts_t"][c0:c1], offs_c, lambda gu: apply_expert_gate(ex, gu),
+                    counts_list=p["counts"][c0:c1],
                 )
                 y_c = (y_raw_c * p["wts"][s0_c:s1_c, None]).float()
                 p["out"].index_copy_(0, p["order"][s0_c:s1_c], y_c)

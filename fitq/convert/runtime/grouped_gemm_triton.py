@@ -17,6 +17,7 @@ import os
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from fitq.convert.runtime import compat as _compat
 
@@ -269,3 +270,35 @@ def grouped_hilo_mm(
         num_stages=2,
     )
     return y
+
+
+def grouped_mlp_eval_or_torch(
+    x: torch.Tensor,
+    w_gu: torch.Tensor,
+    w_dn: torch.Tensor,
+    counts_t: torch.Tensor,
+    offs: torch.Tensor,
+    gate_fn,
+    *,
+    counts_list: list[int] | None = None,
+    tap_hook=None,
+) -> torch.Tensor:
+    """Run ``gate_up -> gate_fn -> down`` grouped GEMMs via 1-launch Triton on non-SM90/100 CUDA inference,
+    else PyTorch ``F.grouped_mm``."""
+    if not torch.is_grad_enabled() and prefer_triton_plain_grouped_mm(x.device):
+        active_e = sum(1 for c in counts_list if c > 0) if counts_list is not None else int((counts_t > 0).sum().item())
+        bm = choose_grouped_gemm_bm(int(x.shape[0]), active_e)
+        tiles = build_grouped_gemm_tiles(counts_t, offs, bm, counts_list=counts_list)
+        gu = grouped_hilo_mm(x, None, w_gu, None, tiles, bm=bm, out_dtype=x.dtype)
+        h = gate_fn(gu)
+        del gu
+        if tap_hook is not None:
+            tap_hook(x, h)
+        return grouped_hilo_mm(h, None, w_dn, None, tiles, bm=bm, out_dtype=h.dtype)
+
+    gu = F.grouped_mm(x, w_gu.transpose(-2, -1), offs=offs)
+    h = gate_fn(gu)
+    del gu
+    if tap_hook is not None:
+        tap_hook(x, h)
+    return F.grouped_mm(h, w_dn.transpose(-2, -1), offs=offs)
