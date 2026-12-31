@@ -112,6 +112,7 @@ from fitq.eval_weights import (
     build_eval_layer as _build_eval_layer,
     configure_eval_offload_budget as _configure_eval_offload_budget,
     make_eval_layer_skip_fn as _make_eval_layer_skip_fn,
+    reader_device,
     resolve_eval_orig_head as _resolve_eval_orig_head,
     restore_eval_offload_budget as _restore_eval_offload_budget,
     run_offloaded_moe_superbatched_layer as _run_offloaded_moe_superbatched_layer,
@@ -1763,7 +1764,7 @@ def evaluate_checkpoint(
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 
-    with HxFile(quant_path, device=dev) as hx:
+    with HxFile(quant_path, device=reader_device(dev)) as hx:
         in_sample_warning = _check_calib_overlap(
             quant_path, text_info_1["sha256"], ids_sha256=text_info_1.get("ids_sha256"),
             trimmed_ids_sha256=text_info_1.get("trimmed_ids_sha256"), hx_meta=hx.header.get("meta"),

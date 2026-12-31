@@ -1231,6 +1231,7 @@ def run_eval_shard_worker(
     """Execute one shard worker (Pass 1 + optional Pass 2) and save its compact ``.npz`` payload."""
     import inspect
     from fitq.convert.families import load_arch
+    from fitq.eval_weights import reader_device
     from fitq.format.container import HxFile
 
     disable_matmul_tf32()
@@ -1293,7 +1294,7 @@ def run_eval_shard_worker(
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 
-    with HxFile(quant_path, device=dev) as hx:
+    with HxFile(quant_path, device=reader_device(dev)) as hx:
         in_sample_warning = check_overlap_fn(
             quant_path,
             str(p1_plan["sha256"]),

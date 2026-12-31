@@ -210,6 +210,15 @@ def _maybe_offload_experts_before_a8_lo(
     return True
 
 
+def reader_device(dev: torch.device) -> torch.device:
+    """Device that decodes the FITQ weights for a model on ``dev``: the CPU for ``mps``, because MPS has no float64."""
+    if dev.type != "mps":
+        return dev
+    print("[fitq eval] --device mps: MPS has no float64, so the FITQ weights are decoded on the CPU; the model runs on "
+          "the Metal GPU", file=sys.stderr, flush=True)
+    return torch.device("cpu")
+
+
 def _input_rht(hx: HxFile, tname: str, device) -> RHT | None:
     """Return input RHT ``U`` for a packed/plain8 record with ``rot_in > 1``, else None (A16 route)."""
     e = hx.entry(tname)

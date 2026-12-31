@@ -56,7 +56,7 @@ from fitq.eval_text import (
     resolve_eval_mask_modes,
     split_mixed_length_eval_tensors,
 )
-from fitq.eval_weights import _hidden_buffer
+from fitq.eval_weights import _hidden_buffer, reader_device
 from fitq.format.container import HxFile, resolve_weights_path
 from fitq.plan import PlanError, resolve_model_dir
 from fitq.text.ingest import (
@@ -1111,7 +1111,7 @@ def run_multisuite_shard_worker(
             "allow_oom": allow_oom,
         }
 
-    with HxFile(quant_path, device=dev) as hx:
+    with HxFile(quant_path, device=reader_device(dev)) as hx:
         lin_names = hx.linear_names()
         for sp in suite_plans:
             p1_plan = sp["pass1"]
@@ -1405,7 +1405,7 @@ def evaluate_suites(
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 
-    with HxFile(quant_path, device=dev) as hx:
+    with HxFile(quant_path, device=reader_device(dev)) as hx:
         lin_names = hx.linear_names()
         suite_in_sample: list[bool] = []
         pass_specs: list[dict[str, Any]] = []

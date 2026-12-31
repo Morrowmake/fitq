@@ -3,13 +3,16 @@
 """``--device mps``: conversion maths runs on the CPU (MPS has no float64), the trellis encoder on Metal."""
 from __future__ import annotations
 
+import ast
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from fitq.convert.enc import pmvit
 from fitq.convert.enc.metal import is_mps_available
@@ -177,6 +180,53 @@ def _tiny_model(path, moe: bool) -> str:
     return str(path)
 
 
+@pytest.mark.parametrize("device, want", [
+    ("mps", "cpu"), ("mps:0", "cpu"), ("cpu", "cpu"), ("cuda", "cuda"), ("cuda:1", "cuda:1")])
+def test_eval_decodes_weights_on_cpu_only_for_mps_and_says_so(device, want, capsys):
+    from fitq.eval_weights import reader_device
+    assert reader_device(torch.device(device)) == torch.device(want)
+    out = capsys.readouterr()
+    assert out.out == ""  # stdout holds the report with --json
+    assert ("float64" in out.err) == device.startswith("mps")
+
+
+def _readers_on_the_model_device(src: str) -> tuple[int, list[int]]:
+    """Number of ``HxFile(...)`` calls in ``src``, and the lines of those that do not ask ``reader_device``."""
+    calls = [n for n in ast.walk(ast.parse(src))
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "HxFile"]
+    bad = [c.lineno for c in calls if not any(
+        k.arg == "device" and isinstance(k.value, ast.Call) and getattr(k.value.func, "id", "") == "reader_device"
+        for k in c.keywords)]
+    return len(calls), bad
+
+
+def test_every_eval_path_opens_the_weights_through_reader_device():
+    found = 0
+    for path in sorted((Path(__file__).resolve().parents[1] / "fitq").glob("eval*.py")):
+        n, bad = _readers_on_the_model_device(path.read_text(encoding="utf-8"))
+        assert not bad, f"{path.name}: lines {bad} decode on the model device"
+        found += n
+    assert found
+    assert _readers_on_the_model_device("HxFile(p, device=dev)") == (1, [1])  # planted fault
+
+
+def _eval_metrics(src, quant, report, device: str) -> dict:
+    r = subprocess.run(
+        [sys.executable, "-m", "fitq.cli", "eval", str(src), str(quant), "--rows", "4", "--seq-len", "256",
+         "--dtype", "fp32", "--device", device, "--ref-cache", "off", "--out", str(report)],
+        capture_output=True, text=True, env={**os.environ, "HF_HUB_OFFLINE": "1"}, timeout=600)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    return json.loads(report.read_text(encoding="utf-8"))["metrics"]
+
+
+def _negate_one_weight(src) -> None:
+    """Change one weight of the original model, so that the FITQ copy no longer matches it."""
+    tensors = load_file(src / "model.safetensors")
+    name = "model.layers.0.self_attn.o_proj.weight"
+    tensors[name] = -tensors[name]
+    save_file(tensors, src / "model.safetensors", metadata={"format": "pt"})
+
+
 @needs_metal
 @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
 def test_fitq_convert_on_mps_end_to_end(moe, tmp_path):
@@ -192,3 +242,13 @@ def test_fitq_convert_on_mps_end_to_end(moe, tmp_path):
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     assert "Verification Receipt — PASS" in r.stdout
     assert "float64" in r.stderr
+
+    # fitq eval on the same model: MPS must agree with the CPU, and must notice one wrong weight.
+    cpu = _eval_metrics(src, out, tmp_path / "cpu.json", "cpu")
+    mps = _eval_metrics(src, out, tmp_path / "mps.json", "mps")
+    for key in ("kl_mean", "rev_kl_mean"):
+        assert mps[key] == pytest.approx(cpu[key], rel=0.02)
+    _negate_one_weight(src)
+    bad = _eval_metrics(src, out, tmp_path / "bad.json", "mps")
+    print(f"KL cpu {cpu['kl_mean']:.6g} mps {mps['kl_mean']:.6g} wrong weight {bad['kl_mean']:.6g}")
+    assert bad["kl_mean"] > 1.2 * cpu["kl_mean"]
