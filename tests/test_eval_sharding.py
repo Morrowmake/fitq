@@ -386,6 +386,36 @@ def test_eval_multi_gpu_sharding_planted_faults_oom_and_zero_leak(tmp_path: Path
     assert list(fail_tmp.glob("fitq_eval_shards_*")) == []
 
 
+@pytest.mark.parametrize("fault", ["padding", "length", "oversize", "negative", "fractional"])
+def test_merge_rejects_invalid_row_lengths_and_padding_scores(fault):
+    import numpy as np
+    from fitq.eval_shards import EvalError, SCORED_ARRAY_SPECS, _reconstruct_pass_from_shards
+
+    # Reordered rows, each scored at its last valid next-token prediction.
+    plan = dict(total_rows=2, seq_len=5, eff_bs=1, trimmed_ids_sha256="abc", row_lengths=[3, 5])
+    pm = dict(plan, status="ok", orig_row_indices=[1, 0], row_lengths=[5, 3], scored_tokens=2)
+    meta = dict(passes={"pass1": pm}, tensors_applied=1, a8_matrices=0)
+    arrays = {f"p1_{key}": np.ones(2, dtype=dt) for key, dt in SCORED_ARRAY_SPECS}
+    arrays["p1_row_idx"] = np.array([1, 0])
+    arrays["p1_pos_idx"] = np.array([3, 1])
+
+    def merge(expected):
+        return _reconstruct_pass_from_shards([(meta, arrays)], pass_key="pass1", prefix="p1", expected_pass=expected)
+
+    for expected in (plan, None):
+        result, oom = merge(expected)
+        assert not oom and result["row_lens"] == [3, 5] and result["score_mask_np"].sum() == 2
+
+    if fault == "padding":
+        arrays["p1_pos_idx"][1] = 2  # within the padded width but predicts a pad token
+        with pytest.raises(EvalError, match="token positions"):
+            merge(None)
+    else:
+        pm["row_lengths"][1] = {"length": 4, "oversize": 6, "negative": -1, "fractional": 3.5}[fault]
+        with pytest.raises(EvalError, match="row_lengths"):
+            merge(plan if fault == "length" else None)
+
+
 def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: Path, monkeypatch):
     """Fix #3 contract: --kl-mask {auto,off} (default auto), </think>-aware windowing, zero-mask safe fallback,
     kl_mask_mode/kl_mask_summary reporting, planted prompt/assistant logit perturbation controls, and exact shard parity."""

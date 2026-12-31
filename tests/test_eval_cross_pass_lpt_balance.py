@@ -136,20 +136,22 @@ def test_merge_multisuite_reconstructs_permuted_shards_bit_exact_and_catches_tam
     )
     assert bal1 != raw1 or bal2 != raw2
 
-    def _make_full_arrays(n: int, seq_len: int, seed: int):
+    def _make_full_arrays(lengths: list[int], seq_len: int, seed: int):
         rng = np.random.default_rng(seed)
         pred_len = seq_len - 1
-        sm = np.ones((n, pred_len), dtype=np.bool_)
+        n = len(lengths)
+        sm = np.arange(pred_len) < np.asarray(lengths)[:, None] - 1
         scored = {}
         for k, dt in SCORED_ARRAY_SPECS:
             if dt == np.bool_:
                 scored[k] = rng.random((n, pred_len)) > 0.3
             else:
                 scored[k] = rng.random((n, pred_len)).astype(dt)
+            scored[k][~sm] = 0
         return sm, scored
 
-    sm1, sc1 = _make_full_arrays(n1, s1, 1)
-    sm2, sc2 = _make_full_arrays(n2, s2, 2)
+    sm1, sc1 = _make_full_arrays(rl1, s1, 1)
+    sm2, sc2 = _make_full_arrays(rl2, s2, 2)
 
     p1_plan = {
         "pass_name": "suiteA:standard_4k",
@@ -263,6 +265,8 @@ def test_merge_multisuite_reconstructs_permuted_shards_bit_exact_and_catches_tam
     assert r2_out is not None
     assert r1_out["row_lens"] == rl1
     assert r2_out["row_lens"] == rl2
+    np.testing.assert_array_equal(r1_out["score_mask_np"], sm1)
+    np.testing.assert_array_equal(r2_out["score_mask_np"], sm2)
     assert [f["row"] for f in r1_out["flips"]] == list(range(n1))
     for key, _dt in SCORED_ARRAY_SPECS:
         np.testing.assert_array_equal(r1_out["scored"][key], sc1[key])

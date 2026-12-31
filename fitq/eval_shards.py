@@ -681,10 +681,15 @@ def _reconstruct_pass_from_shards(
     expected_row_shas = (
         expected_pass.get("row_token_sha256s") if isinstance(expected_pass, dict) else None
     )
+    expected_lengths = expected_pass.get("row_lengths") if expected_pass is not None else None
+    if expected_lengths is not None and (
+        not isinstance(expected_lengths, (list, tuple)) or len(expected_lengths) != total_rows
+    ):
+        raise EvalError(f"Eval shard {pass_key} invalid row_lengths in plan")
     for s_idx, pm in enumerate(p_metas):
         orig_rows = [int(r) for r in (pm.get("orig_row_indices") or ())]
-        r_lens = [int(x) for x in (pm.get("row_lengths") or ())]
-        if len(r_lens) != len(orig_rows):
+        r_lens = pm.get("row_lengths", ())
+        if not isinstance(r_lens, (list, tuple)) or len(r_lens) != len(orig_rows):
             raise EvalError(f"Eval shard {s_idx} {pass_key} row_lengths count mismatch")
         if expected_row_shas is not None and s_idx < len(expected_row_shas):
             if str(pm.get("row_token_sha256")) != str(expected_row_shas[s_idx]):
@@ -697,6 +702,10 @@ def _reconstruct_pass_from_shards(
                 raise EvalError(f"Eval shard {s_idx} {pass_key} row index {r_g} out of range 0..{total_rows - 1}")
             if r_g in covered_rows:
                 raise EvalError(f"Duplicate row index {r_g} across eval shards in {pass_key}")
+            if type(r_l) is not int or not 1 <= r_l <= seq_len:
+                raise EvalError(f"Eval shard {s_idx} {pass_key} invalid row_lengths value {r_l!r} for row {r_g}")
+            if expected_lengths is not None and r_l != expected_lengths[r_g]:
+                raise EvalError(f"Eval shard {s_idx} {pass_key} row_lengths mismatch vs plan for row {r_g}")
             covered_rows.add(r_g)
             row_lens_full[r_g] = r_l
         if str(pm["status"]) == "empty" and orig_rows:
@@ -711,6 +720,8 @@ def _reconstruct_pass_from_shards(
             f"covered {len(covered_rows)}/{total_rows} rows (missing e.g. {missing})"
         )
 
+    # Position p predicts token p+1, which must be inside the unpadded row.
+    pred_lens = np.asarray(row_lens_full, dtype=np.int64) - 1
     score_mask_np = np.zeros((total_rows, pred_len), dtype=np.bool_)
     scored: dict[str, np.ndarray] = {
         key: np.zeros((total_rows, pred_len), dtype=dt) for key, dt in SCORED_ARRAY_SPECS
@@ -734,7 +745,7 @@ def _reconstruct_pass_from_shards(
         if n_tok > 0:
             if not set(r_vec.tolist()).issubset(owned_set):
                 raise EvalError(f"Eval shard {s_idx} {pass_key} emitted row indices outside its assigned slice")
-            if int(p_vec.min()) < 0 or int(p_vec.max()) >= pred_len:
+            if int(p_vec.min()) < 0 or np.any(p_vec >= pred_lens[r_vec]):
                 raise EvalError(f"Eval shard {s_idx} {pass_key} emitted out-of-range token positions")
             if bool(score_mask_np[r_vec, p_vec].any()):
                 raise EvalError(f"Eval shard {s_idx} {pass_key} has overlapping (row, pos) coordinates")
