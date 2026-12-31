@@ -115,6 +115,54 @@ def test_planted_other_source_is_refused_before_anything_is_written(packages, tm
     assert sorted(p.name for p in tmp_path.iterdir()) == ["other"]
 
 
+@pytest.mark.parametrize("is_input", [False, True])
+def test_repair_preserves_existing_partial_directory(packages, tmp_path, is_input):
+    source, old, new = packages
+    partial = tmp_path / "out.partial"
+    if is_input:
+        old = shutil.copytree(old, partial)
+    else:
+        partial.mkdir()
+        (partial / "keep.txt").write_text("unrelated data")
+    before = {p.name: p.read_bytes() for p in partial.iterdir()}
+    res = repair_exact.repair(old, source, tmp_path / "out")
+    assert {p.name: p.read_bytes() for p in partial.iterdir()} == before
+    with HxFile(new) as n:
+        assert res["weights_sha256"] == n.weights_sha256
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "out.partial"]
+
+
+def test_repair_rejects_output_inside_package_before_writing(packages, tmp_path, monkeypatch):
+    source, old, _ = packages
+    pkg = shutil.copytree(old, tmp_path / "pkg")
+    alias = tmp_path / "alias"
+    alias.symlink_to(pkg, target_is_directory=True)
+    monkeypatch.setattr(repair_exact, "_write_shard", lambda *args: pytest.fail("started writing"))
+    for parent in (pkg, alias):
+        with pytest.raises(repair_exact.RepairError, match="outside"):
+            repair_exact.repair(pkg, source, parent / "nested" / "out")
+        assert not (pkg / "nested").exists()
+
+
+def test_repair_rejects_link_to_staging_parent(packages, tmp_path, monkeypatch):
+    source, old, _ = packages
+    pkg = shutil.copytree(old, tmp_path / "pkg")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (pkg / "assets").symlink_to(dest, target_is_directory=True)
+    place = repair_exact._place
+
+    def guard(src, dst):
+        if src.resolve().is_relative_to(dest.resolve()):
+            pytest.fail("copying the staging directory into itself")
+        place(src, dst)
+
+    monkeypatch.setattr(repair_exact, "_place", guard)
+    with pytest.raises(repair_exact.RepairError, match="link"):
+        repair_exact.repair(pkg, source, dest / "out")
+    assert not list(dest.iterdir())
+
+
 def test_a_stopped_run_leaves_no_package_and_starts_again(packages, tmp_path, monkeypatch):
     source, old, new = packages
     real = repair_exact._write_shard
@@ -125,7 +173,7 @@ def test_a_stopped_run_leaves_no_package_and_starts_again(packages, tmp_path, mo
     monkeypatch.setattr(repair_exact, "_write_shard", crash)
     with pytest.raises(RuntimeError):
         repair_exact.repair(old, source, tmp_path / "out")
-    assert not (tmp_path / "out").exists()
+    assert not list(tmp_path.iterdir())
     monkeypatch.setattr(repair_exact, "_write_shard", real)
     res = repair_exact.repair(old, source, tmp_path / "out")
     with HxFile(new) as n:

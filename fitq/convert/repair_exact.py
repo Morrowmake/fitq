@@ -9,12 +9,14 @@ run. Only the shards that hold such tensors are written; every other file is lin
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 
 import numpy as np
 import torch
@@ -100,11 +102,13 @@ def repair(package: Path | str, source: Path | str, out: Path | str, *, dry_run:
     from fitq.verify import verify_target
 
     out = Path(out)
-    if out.exists():
+    if out.exists() or out.is_symlink():
         raise RepairError(f"{out}: exists; the repaired package goes to a new folder")
     log(f"opening {package}")
-    with HxFile(package) as pkg:
+    with HxFile(package) as pkg, ExitStack() as cleanup:
         folder, meta = pkg.folder, dict(pkg.header["meta"])
+        if out.resolve().is_relative_to(folder.resolve()):
+            raise RepairError(f"{out}: choose an output folder outside the input package")
         found = find(pkg, Checkpoint(source))
         entries = {n: dict(e) for n, e in pkg.tensors.items()}
         hashes, shards = dict(meta["tensor_sha256"]), [dict(s) for s in meta["shards"]]
@@ -127,9 +131,11 @@ def repair(package: Path | str, source: Path | str, out: Path | str, *, dry_run:
         log(f"{len(found)} exact tensor(s) are larger than shipped: {before / 1e9:.2f} GB -> {after / 1e9:.2f} GB")
         if dry_run or not found:
             return res
-        stage = out.with_name(out.name + ".partial")
-        shutil.rmtree(stage, ignore_errors=True)   # of a run that stopped; it holds only links and rewritten files
-        stage.mkdir(parents=True)
+        # Only remove a directory created by this run. Publish its child with normal folder permissions.
+        out.parent.mkdir(parents=True, exist_ok=True)
+        scratch = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=out.parent, prefix=".fitq-repair-")))
+        stage = scratch / "package"
+        stage.mkdir()
         for i in sorted({entries[n]["shard"] for n in found}):
             mine = {n: e for n, e in entries.items() if e["shard"] == i}
             sizes = {n: part_sizes(e, snapshot=pkg.snapshot) for n, e in mine.items()}
@@ -148,6 +154,8 @@ def repair(package: Path | str, source: Path | str, out: Path | str, *, dry_run:
         (stage / MANIFEST_NAME).write_bytes(header10_text(meta, entries))
         res["files"] += [index, MANIFEST_NAME]
         for d, dirs, files in os.walk(folder, followlinks=True):
+            if Path(d).is_symlink() and scratch.resolve().is_relative_to(Path(d).resolve()):
+                raise RepairError(f"{d}: package link leads to the repair staging folder")
             to = stage / Path(d).relative_to(folder)
             to.mkdir(exist_ok=True)
             if to == stage:   # .cache: the Hub client's download records of the old files
@@ -156,13 +164,13 @@ def repair(package: Path | str, source: Path | str, out: Path | str, *, dry_run:
             for n in files:
                 if not (to / n).exists():
                     _place(Path(d) / n, to / n)
-    log("verifying the repaired package")
-    had_sidecar = (folder / (MANIFEST_NAME + ".sha256")).is_file()
-    res["weights_sha256"] = verify_target(stage, write_sha256=had_sidecar)["weights_sha256"]
-    if had_sidecar:
-        res["files"].append(MANIFEST_NAME + ".sha256")
-    os.replace(stage, out)
-    return res
+        log("verifying the repaired package")
+        had_sidecar = (folder / (MANIFEST_NAME + ".sha256")).is_file()
+        res["weights_sha256"] = verify_target(stage, write_sha256=had_sidecar)["weights_sha256"]
+        if had_sidecar:
+            res["files"].append(MANIFEST_NAME + ".sha256")
+        os.replace(stage, out)
+        return res
 
 
 def main(argv=None) -> int:
