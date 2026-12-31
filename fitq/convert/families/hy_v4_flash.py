@@ -771,6 +771,107 @@ class HyV4FlashBlock(nn.Module):
         return h
 
 
+class _DFlyAttention(HyV4FlashAttention):
+    """Block-local causal attention. FITQ's MTP stream has no recalled target KV."""
+
+    def __init__(self, tc, stage, slots):
+        super().__init__(tc, stage, is_sliding=False)
+        self.compressed_indexer = None
+        self.slots = slots
+
+    def _attend_with_sinks(self, q, k, v, sel_mask):
+        # Preserve the [B, S-1] token layout for every linear hook, including a short last block.
+        b, n = q.shape[:2]
+        pad = -n % self.slots
+
+        def blocks(t):
+            return F.pad(t, (0, 0, 0, 0, 0, pad)).reshape(-1, self.slots, *t.shape[2:])
+
+        out = super()._attend_with_sinks(blocks(q), blocks(k), blocks(v), None)
+        return out.reshape(b, n + pad, *out.shape[2:])[:, :n]
+
+
+class _DFlyLayer(nn.Module):
+    def __init__(self, tc, stage, slots):
+        super().__init__()
+        self.input_layernorm = HyV4FlashRMSNorm(tc.hidden_size, tc.rms_norm_eps)
+        self.post_attention_layernorm = HyV4FlashRMSNorm(tc.hidden_size, tc.rms_norm_eps)
+        self.self_attn = _DFlyAttention(tc, stage, slots)
+        self.mlp = HyV4FlashDenseMLP(tc)
+        self.mlp.post_fc2_norm = nn.Identity()
+
+    def forward(self, x, freqs):
+        x = x + self.self_attn(self.input_layernorm(x), freqs)
+        return x + self.mlp(self.post_attention_layernorm(x))
+
+
+class _DFly21(nn.Module):
+    """Teacher-forced calibration of DFly2.1 using disjoint anchor + mask proposals.
+
+    The shared MTP stream supplies the final target states and token ids only. Use
+    block-local attention (no target-layer KV recall) and the true preceding token
+    for logit correction. This is a calibration surrogate, not speculative decoding.
+    """
+
+    def __init__(self, tc, cfg):
+        super().__init__()
+        d, eps = tc.hidden_size, cfg["dfly_rms_norm_eps"]
+        self.slots = cfg["dfly_block_size"] - 1
+        self.mask_id = cfg["dfly_mask_token_id"]
+        if (cfg["dfly_mtp_fusion"] != "fuse012" or not cfg["dfly_sample_from_anchor"]
+                or not cfg["dfly_attn_causal"] or not cfg["dfly_attn_post_proj_norm"]
+                or cfg["dfly_mlp_type"] != "dense" or cfg["dfly_enable_ihc"] or cfg["dfly_has_own_lm_head"]
+                or cfg["dfly_enable_hidden_correction"] or not cfg["dfly_confidence_head_with_lc"]
+                or self.slots < 3 or self.slots != cfg["dfly_logit_correction_num_slots"]):
+            raise ValueError("Unsupported DFly2.1 drafting configuration")
+        dt = types.SimpleNamespace(**dict(vars(tc), rms_norm_eps=eps, intermediate_size=cfg["dfly_intermediate_size"]))
+        self.depth = cfg["dfly_num_hidden_layers"]
+        for stage in range(self.depth):
+            self.add_module(str(stage), _DFlyLayer(dt, stage, self.slots))
+        self.final_norm = HyV4FlashRMSNorm(d, eps)
+        f = self.mtp_fusion = nn.Module()
+        f.enorm, f.hnorm = HyV4FlashRMSNorm(d, eps), HyV4FlashRMSNorm(d, eps)
+        f.eh_proj = nn.Linear(2 * d, d, bias=False)
+        for key in ("gate", "gate1", "gate2"):
+            f.register_parameter(key, nn.Parameter(torch.empty(d)))
+        c = self.logit_correction = nn.Module()
+        rank, width = cfg["dfly_logit_correction_rank"], cfg["dfly_logit_correction_intermediate_size"]
+        c.hidden_norm, c.embed_norm = HyV4FlashRMSNorm(d, eps), HyV4FlashRMSNorm(d, eps)
+        c.gate_proj = nn.Linear(2 * d, width, bias=False)
+        c.up_proj = nn.Linear(2 * d, width, bias=False)
+        c.down_proj = nn.Linear(width, rank, bias=False)
+        c.slot_scale = nn.Parameter(torch.empty(self.slots))
+        # Keep the vocabulary projection and confidence head exact. The former would
+        # require a vocab-square H_out and the latter does not contribute to logits.
+        c.out_proj = nn.Module()
+        c.out_proj.weight = nn.Parameter(torch.empty(tc.vocab_size, rank))
+        self.confidence_head = nn.Module()
+        self.confidence_head.proj = nn.Module()
+        self.confidence_head.proj.weight = nn.Parameter(torch.empty(1, d + rank))
+        self.confidence_head.proj.bias = nn.Parameter(torch.empty(1))
+
+    def forward(self, h, ids, embed_w, freqs):
+        prev = F.embedding(ids[:, 1:], embed_w)
+        pos = torch.arange(prev.shape[1], device=h.device)
+        slot = pos % self.slots
+        anchor = pos - slot
+        f = self.mtp_fusion
+        # Repeat anchors to preserve FITQ's token masks on the fusion linear.
+        joined = torch.cat((f.enorm(prev[:, anchor]), f.hnorm(h[:, anchor])), dim=-1)
+        fused = f.eh_proj(joined)
+        gates = torch.stack((f.gate, f.gate1, f.gate2))
+        x = torch.where((slot == 0)[:, None], prev, embed_w[self.mask_id])
+        x = x + fused * gates[slot.clamp_max(2)] * (slot < 3)[:, None]
+        for stage in range(self.depth):
+            x = self.get_submodule(str(stage))(x, freqs)
+        hidden = self.final_norm(x)
+        c = self.logit_correction
+        joined = torch.cat((c.hidden_norm(hidden), c.embed_norm(prev)), dim=-1)
+        gate, up = c.gate_proj(joined), c.up_proj(joined)
+        low = c.down_proj((F.silu(gate.float()) * up.float()).to(x.dtype))
+        return hidden, low * c.slot_scale[slot, None], c.out_proj.weight
+
+
 # ---------------------------------------------------------------------------------------------------- Model Adapter
 @register_family("hy_v4_flash")
 class HyV4FlashArch(FamilyAdapter):
@@ -805,7 +906,8 @@ class HyV4FlashArch(FamilyAdapter):
         self.Layer, self.Norm, self.Rot = HyV4FlashBlock, HyV4FlashRMSNorm, None
 
     def _configure_text_config(self) -> None:
-        pass
+        if self.st.drafting:
+            self.tc.dfly_num_hidden_layers = self.cfg["dfly_num_hidden_layers"]
 
     def _init_carry(self) -> None:
         self.hc_mult = int(getattr(self.tc, "hc_mult", 4))
@@ -1033,7 +1135,31 @@ class HyV4FlashArch(FamilyAdapter):
         h = x.to(self.dev).unflatten(-1, (self.hc_mult, self.D))
         return self.norm(self.hc_head(h))
 
-    def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+    def mtp_layer(self, m):
+        return m
+
+    @property
+    def mtp_records(self):
+        return -1, ""
+
+    def build_mtp(self):
+        pre = self.check_mtp()
+        with torch.device("meta"):
+            m = _DFly21(self.tc, self.cfg)
+        raw = read_layer_tensors(self.ck, pre, self.ck.names(pre), pool=self.read_pool)
+        return fill_module(self, m, raw, "MTP", plan_offload=False)[0]
+
+    def run_mtp(self, m, h_final, ids):
+        n = ids.shape[1] - 1
+        if n < 1:
+            raise ValueError("DFly2.1 calibration needs at least two tokens")
+        freqs = self._freqs_for(m.slots, is_sliding=False)[torch.arange(n, device=self.dev) % m.slots]
+        return m(h_final.to(self.dev, self.dtype), ids.to(self.dev), self.embed_w, freqs)
+
+    def logits(self, h, W: torch.Tensor) -> torch.Tensor:
+        if isinstance(h, tuple):
+            hidden, low, out = h
+            return F.linear(hidden.float(), W.float()) + F.linear(low.float(), out.float())
         return F.linear(h.float(), W.float())
 
     fp32_eval_logits = logits

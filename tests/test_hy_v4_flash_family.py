@@ -577,3 +577,93 @@ def test_hy_v4_flash_sensitivity_and_hout_e2e(tmp_path):
     hout_dir = tmp_path / "hout_hy4"
     fq_hout.build(arch, ids, hout_dir, seed=0, text=text_meta, experts="off", log=lambda *_: None)
     assert (hout_dir / "manifest.json").is_file()
+
+
+def test_dfly21_drafting_capture(tmp_path):
+    from types import SimpleNamespace
+
+    from safetensors.torch import load_file
+
+    from fitq.convert import hout, settings
+    from fitq.convert.capture import HessianHooks
+    from fitq.convert.families import load_arch
+    from fitq.convert.families.hy_v4_flash import _DFly21
+    from fitq.convert.hout import _Capture, _Ieee
+
+    from fitq.convert.layer import LayerCtx, plan_dense_tasks
+    from fitq.format.codes import CodeChoice
+
+    path = _make_synthetic_hy4_dir(tmp_path / "dfly")
+    cfg = json.loads((path / "config.json").read_text())
+    prefix = "model.dfly_layers."
+    old = settings.for_config(cfg)
+    assert old.drafting is None
+    assert old.classify(prefix + "0.mlp.gate_proj.weight") == ("mtp", "exact")
+    cfg.update(dfly_enable_logit_correction=True, dfly_rms_norm_eps=1e-5, dfly_block_size=8,
+               dfly_mask_token_id=127, dfly_mtp_fusion="fuse012", dfly_sample_from_anchor=True,
+               dfly_attn_causal=True, dfly_attn_post_proj_norm=True, dfly_mlp_type="dense",
+               dfly_enable_ihc=False, dfly_has_own_lm_head=False, dfly_enable_hidden_correction=False,
+               dfly_confidence_head_with_lc=True, dfly_logit_correction_num_slots=7,
+               dfly_intermediate_size=256, dfly_num_hidden_layers=5,
+               dfly_logit_correction_rank=32, dfly_logit_correction_intermediate_size=128)
+    (path / "config.json").write_text(json.dumps(cfg))
+    weights = load_file(str(path / "model.safetensors"))
+    g = torch.Generator().manual_seed(47)
+    with torch.device("meta"):
+        model = _DFly21(SimpleNamespace(**cfg["text_config"]), cfg)
+    for name, p in model.named_parameters():
+        w = torch.randn(p.shape, generator=g)
+        weights[prefix + name] = (w * (0.04 if w.ndim == 2 else 1)).bfloat16()
+    save_file(weights, str(path / "model.safetensors"))
+
+    arch = load_arch(path, device="cpu", dtype=torch.float32)
+    assert arch.has_mtp
+    m = arch.build_mtp()
+    assert arch.experts(arch.mtp_layer(m)) is None
+    packed = {n.removesuffix(".weight") for n, _ in m.named_parameters()
+              if arch.st.classify(prefix + n) == ("mtp", "packed")}
+    assert len(packed) == 49 and len(m.state_dict()) == 91
+    assert all(arch.st.linear_role(n, -1) == "mtp_fc" for n in packed)
+    assert arch.st.classify(prefix + "logit_correction.out_proj.weight") == ("mtp", "exact")
+    ids = torch.arange(17).view(1, -1)
+    h = arch.mtp_input(arch.embed(ids)).detach().requires_grad_(True)
+    hooks = HessianHooks(m)
+    hooks.valid_mask = torch.ones_like(ids[:, 1:], dtype=torch.bool)
+    hooks.reset_call()
+    prec = _Ieee()
+    try:
+        cap = _Capture(arch, m, m, prec, torch.device("cpu"), "MTP", row_masks=hooks.valid_mask)
+        cap.set_row(0)
+        result = arch.run_mtp(m, h, ids)
+        logits = arch.logits(result, arch.head_weight())
+        assert logits.shape == (1, 16, 128)
+        logits.square().mean().backward()
+        cap.row_done(0)
+        hooks.remove()
+        hres = hooks.result()
+        assert hres["leader"].keys() == packed
+        ctx = LayerCtx(CodeChoice("fq6", None, None, "auto"), None, "cpu", settings=arch.st)
+        plan = plan_dense_tasks(m, arch.mtp_records[0], prefix, "MTP", hres, cap.dense, ctx, lambda *_: None)
+        assert set(plan["order"]) == packed
+        assert cap.result()["dense"].keys() == packed
+        assert all(torch.isfinite(t).all() and t.abs().sum() > 0 for t in cap.dense.values())
+        assert torch.isfinite(h.grad).all()
+    finally:
+        prec.restore()
+
+    # Each block uses its own anchor. Teacher-forced tokens enter only the logit correction.
+    with torch.no_grad():
+        changed = ids.clone()
+        changed[:, 2] += 1
+        hidden, low, _ = arch.run_mtp(m, h, changed)
+        torch.testing.assert_close(hidden, result[0])
+        assert not torch.equal(low[:, 1], result[1][:, 1])
+        changed[:, 1] += 1
+        hidden, _, _ = arch.run_mtp(m, h, changed)
+        assert not torch.equal(hidden[:, :7], result[0][:, :7])
+        torch.testing.assert_close(hidden[:, 7:], result[0][:, 7:])
+
+    out = tmp_path / "hout"
+    text = dict(text_id="dfly", rows=1, ids_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest())
+    hout.build(arch, ids, out, seed=0, text=text, experts="off", log=lambda *_: None)
+    assert torch.load(out / "mtp.pt", weights_only=True)["dense"].keys() == packed
