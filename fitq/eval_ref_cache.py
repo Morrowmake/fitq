@@ -16,7 +16,9 @@ Writes are atomic (unique temp file + ``os.replace``, ``.pt`` committed before `
 Corrupt, truncated, or mismatched entries are ignored cleanly and recomputed — never silently
 producing wrong metrics. Default ``"auto"`` mode enforces a bounded LRU disk cap (default
 ``16 GiB``, configurable via ``FITQ_EVAL_REF_CACHE_MAX_GIB``) and skips writes gracefully
-when free disk space is low or the target directory is unwritable.
+when free disk space is low or the target directory is unwritable. The cap applies to
+identifiable cache pairs. Orphan payloads left by interrupted writes are preserved
+outside the budget until the same key is rewritten.
 """
 from __future__ import annotations
 
@@ -26,7 +28,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -49,7 +53,10 @@ ENV_REF_CACHE_MIN_FREE_GIB = "FITQ_EVAL_REF_CACHE_MIN_FREE_GIB"
 _SMALL_FILE_FULL_HASH_BYTES = 4 << 20   # 4 MiB: full SHA-256 for small weight files
 _SINGLE_READ_MAX_BYTES = 512 << 20      # 512 MiB: single-read BytesIO verify + load
 _SAMPLE_BYTES = 65536                   # 64 KiB head/mid/tail samples for large shards
-_ORPHAN_GRACE_SECONDS = 60.0            # Do not reap fresh orphan .pt/.tmp from parallel writers
+_ORPHAN_GRACE_SECONDS = 60.0            # Do not reap fresh temp files from parallel writers
+_MAX_SIDECAR_BYTES = 64 << 10
+_CACHE_KEY = re.compile(r"[0-9a-f]{64}")
+_TEMP_NAME = re.compile(_CACHE_KEY.pattern + r"\.(?:pt|meta\.json)(?:\.[0-9]+){3}\.tmp")
 
 _DTYPE_TO_STR: dict[torch.dtype, str] = {
     torch.bfloat16: "bf16",
@@ -303,37 +310,41 @@ class EvalRefCache:
             return []
         entries: list[tuple[int, str, Path, Path, int]] = []
         now = time.time()
-        known_pts: set[str] = set()
         try:
             dir_items = list(self.cache_dir.iterdir())
         except OSError:
             return []
+        # A user-selected directory may be shared. A bare .pt file, even one
+        # named after a SHA-256, cannot be identified as ours without its sidecar.
         for p in dir_items:
-            name = p.name
-            if name.endswith(".meta.json"):
-                key = name[: -len(".meta.json")]
-                pt_p = self.cache_dir / f"{key}.pt"
-                known_pts.add(pt_p.name)
-                try:
-                    mst = p.stat()
-                    m_sz = int(mst.st_size)
-                    mtime_ns = int(mst.st_mtime_ns)
-                except OSError:
-                    continue
-                try:
-                    p_sz = int(pt_p.stat().st_size) if pt_p.is_file() else 0
-                except OSError:
-                    p_sz = 0
-                entries.append((mtime_ns, key, p, pt_p, m_sz + p_sz))
-        # Best-effort cleanup of stale orphan .tmp / .pt files older than grace period
-        for p in dir_items:
-            name = p.name
-            if name.endswith(".tmp") or (name.endswith(".pt") and name not in known_pts):
-                try:
-                    if now - p.stat().st_mtime > _ORPHAN_GRACE_SECONDS:
+            try:
+                if _TEMP_NAME.fullmatch(p.name):
+                    st = p.lstat()
+                    if stat.S_ISREG(st.st_mode) and now - st.st_mtime > _ORPHAN_GRACE_SECONDS:
                         p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    continue
+                if not p.name.endswith(".meta.json"):
+                    continue
+                key = p.name.removesuffix(".meta.json")
+                if not _CACHE_KEY.fullmatch(key):
+                    continue
+                pt_p, _ = self._entry_paths(key)
+                mst, pst = p.lstat(), pt_p.lstat()
+                if not stat.S_ISREG(mst.st_mode) or not stat.S_ISREG(pst.st_mode):
+                    continue
+                # Generated sidecars are small. Avoid loading arbitrary large files during scans.
+                if mst.st_size > _MAX_SIDECAR_BYTES:
+                    continue
+                meta = json.loads(p.read_text(encoding="utf-8"))
+                if (
+                    isinstance(meta, dict)
+                    and meta.get("schema_version") == REF_CACHE_SCHEMA_VERSION
+                    and meta.get("key") == key
+                    and meta.get("payload_file") == pt_p.name
+                ):
+                    entries.append((mst.st_mtime_ns, key, p, pt_p, mst.st_size + pst.st_size))
+            except (OSError, ValueError, RecursionError):
+                continue
         entries.sort(key=lambda item: (item[0], item[1]))
         return entries
 
@@ -532,6 +543,10 @@ class EvalRefCache:
         est_entry_bytes = int(est_pt_size) + int(est_meta_size)
 
         if self.max_bytes is not None:
+            # Never evict for or commit an entry that _scan_entries cannot track.
+            if not _CACHE_KEY.fullmatch(key) or est_meta_size > _MAX_SIDECAR_BYTES:
+                self.skips += 1
+                return False
             if self.max_bytes <= 0 or est_entry_bytes > self.max_bytes:
                 print(
                     f"[fitq eval] ref-cache skip write: entry ({est_entry_bytes / (1 << 20):.2f} MiB) "
@@ -586,7 +601,9 @@ class EvalRefCache:
             meta_stub["file_sha256"] = actual_fsha
             meta_bytes = json.dumps(meta_stub, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
-            if self.max_bytes is not None and (actual_pt_size + len(meta_bytes) > self.max_bytes):
+            if self.max_bytes is not None and (
+                len(meta_bytes) > _MAX_SIDECAR_BYTES or actual_pt_size + len(meta_bytes) > self.max_bytes
+            ):
                 tmp_pt.unlink(missing_ok=True)
                 print(
                     f"[fitq eval] ref-cache skip write: serialized entry "

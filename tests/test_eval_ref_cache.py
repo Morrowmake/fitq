@@ -336,6 +336,67 @@ def test_ref_cache_planted_faults_invalidate_and_detect_corruption(tmp_path: Pat
     assert stats["teacher_calls"] > 0, "config.json mutation MUST trigger cache MISS"
 
 
+def test_ref_cache_bounded_save_preserves_unrelated_files(tmp_path: Path, monkeypatch):
+    """An auto cache in a shared directory must only evict identifiable FITQ entries."""
+    monkeypatch.setenv(fq_rc.ENV_REF_CACHE_DIR, str(tmp_path))
+    tensor = torch.ones(64, 32, dtype=torch.bfloat16)
+    key = "a" * 64
+    store = fq_rc.EvalRefCache(tmp_path, min_free_bytes=0)
+    assert store.save(key, {}, tensor)
+    entry_size = sum(p.stat().st_size for p in tmp_path.iterdir())
+    # Simulate interruption between payload and sidecar commits.
+    (tmp_path / f"{key}.meta.json").unlink()
+    foreign = {"tokens.pt": b"tokens", "scratch.tmp": b"working", f"{key}.pt.1.tmp": b"other"}
+    for stem, override in [
+        ("model", {}), ("b" * 64, {"schema_version": "other"}),
+        ("c" * 64, {"key": key}), ("d" * 64, {"payload_file": "other.pt"}),
+        ("e" * 64, None),
+    ]:
+        meta = dict(schema_version=fq_rc.REF_CACHE_SCHEMA_VERSION, key=stem, payload_file=f"{stem}.pt")
+        foreign[f"{stem}.meta.json"] = json.dumps(meta | override).encode() if override is not None else b"{"
+        foreign[f"{stem}.pt"] = bytes(entry_size * 2)
+    for name, data in foreign.items():
+        (tmp_path / name).write_bytes(data)
+    foreign[f"{key}.pt"] = (tmp_path / f"{key}.pt").read_bytes()
+    stale = [tmp_path / f"{key}.{suffix}.1.2.3.tmp" for suffix in ("pt", "meta.json")]
+    for p in stale:
+        p.touch()
+    for p in tmp_path.iterdir():
+        os.utime(p, (1, 1))
+    fresh = tmp_path / f"{key}.pt.1.2.4.tmp"
+    fresh.touch()
+
+    cache = fq_rc.resolve_ref_cache("auto", max_bytes=entry_size * 3 // 2, min_free_bytes=0)
+    assert cache.load(key, {}, expected_scored_tokens=64) is None
+    assert cache.save("f" * 64, {}, tensor)
+    assert all((tmp_path / name).is_file() for name in foreign)
+    assert all((tmp_path / name).read_bytes() == data for name, data in foreign.items())
+    assert cache.evictions == 0
+    assert fresh.is_file() and not any(p.exists() for p in stale)
+    assert cache.save(key, {}, tensor)
+    assert cache.evictions == 1
+    assert torch.equal(cache.load(key, {}, expected_scored_tokens=64), tensor)
+
+
+@pytest.mark.parametrize("case", ["noncanonical_key", "oversized_sidecar"])
+def test_ref_cache_bounded_save_skips_untrackable_entries(tmp_path: Path, case: str):
+    tensor = torch.ones(128, 128)
+    fp = {"tag": "x" * (64 << 10)} if case == "oversized_sidecar" else {}
+    keys = ["b" * 64, "c" * 64] if case == "oversized_sidecar" else ["one", "two"]
+    cap = (160 if case == "oversized_sidecar" else 96) << 10
+    store = fq_rc.EvalRefCache(tmp_path, max_bytes=cap, min_free_bytes=0)
+    assert store.save("a" * 64, {}, tensor)
+    # Each write fits alone, but two untracked writes would exceed the cap.
+    results = [store.save(key, fp, tensor) for key in keys]
+    assert sum(p.stat().st_size for p in tmp_path.iterdir()) <= cap
+    assert results == [False, False]
+    assert store.evictions == 0 and store.skips == 2
+    assert torch.equal(store.load("a" * 64, {}, expected_scored_tokens=128), tensor)
+    unbounded = fq_rc.EvalRefCache(tmp_path, min_free_bytes=0)
+    assert unbounded.save(keys[0], fp, tensor)
+    assert torch.equal(unbounded.load(keys[0], fp, expected_scored_tokens=128), tensor)
+
+
 def test_ref_cache_bounded_lru_eviction(tmp_path: Path):
     """Writing 4 entries under max_bytes = 2.5 * entry_size evicts oldest entries and preserves newest/touched."""
     cache_dir = tmp_path / "lru_cache"
