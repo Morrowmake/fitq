@@ -50,7 +50,7 @@ from fitq.heal.patcher import (
     revert_srow_rollback_sidecar,
     save_srow_rollback_sidecar,
 )
-from fitq.verify import verify_target
+from fitq.verify import VerifyError, verify_target
 
 
 def _device() -> torch.device:
@@ -377,6 +377,68 @@ def _build_synthetic_fitq2_checkpoint(
 
     verify_target(out_dir, write_sha256=True, check_payloads=True, require_folder_files=True)
     return out_dir, orig_scales
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_in_place_heal_rolls_back_failed_folder_verify_and_retries(tmp_path: Path, sharded: bool):
+    src, scales = _build_synthetic_fitq2_checkpoint(tmp_path / "src", sharded=sharded)
+    healed = {name: s * 1.07 for name, s in scales.items()}
+    tokenizer = src / "tokenizer.json"
+    original = tokenizer.read_bytes()
+    tokenizer.unlink()  # Only the final folder verification requires this file.
+    before = {p.name: p.read_bytes() for p in src.iterdir()}
+    with pytest.raises(VerifyError, match="missing tokenizer"):
+        patch_fitq2_srow(src, None, healed, in_place=True, write_sha256=sharded)
+    assert {p.name: p.read_bytes() for p in src.iterdir()} == before
+    tokenizer.write_bytes(original)
+    receipt = patch_fitq2_srow(src, None, healed, in_place=True, write_sha256=True)
+    assert verify_target(src)["weights_sha256"] == receipt["weights_sha256"]
+
+
+def test_in_place_heal_retry_keeps_unrestored_backup(tmp_path: Path, monkeypatch):
+    src, scales = _build_synthetic_fitq2_checkpoint(tmp_path / "src")
+    sidecar = src / (hx.MANIFEST_NAME + ".sha256")
+    original = sidecar.read_bytes()
+    tokenizer = src / "tokenizer.json"
+    saved = tokenizer.read_bytes()
+    tokenizer.unlink()
+    replace = os.replace
+
+    def fail_restore(old, new):
+        if new == sidecar:
+            raise OSError("planted rollback failure")
+        replace(old, new)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", fail_restore)
+        with pytest.raises(VerifyError, match="missing tokenizer"):
+            patch_fitq2_srow(src, None, {n: s * 1.07 for n, s in scales.items()}, in_place=True)
+    backup, = src.glob(f".fitq_heal_backup_*.partial/{sidecar.name}")
+    tokenizer.write_bytes(saved)
+    patch_fitq2_srow(src, None, scales, in_place=True)
+    assert backup.read_bytes() == original
+
+
+@pytest.mark.parametrize("had_sidecar", [False, True])
+def test_in_place_heal_interrupted_after_sidecar_write(tmp_path: Path, monkeypatch, had_sidecar: bool):
+    src, scales = _build_synthetic_fitq2_checkpoint(tmp_path / "src")
+    manifest = src / hx.MANIFEST_NAME
+    sidecar = src / (hx.MANIFEST_NAME + ".sha256")
+    if not had_sidecar:
+        sidecar.unlink()
+    before = {p.name: p.read_bytes() for p in src.iterdir()}
+
+    def interrupt(path, **kwargs):
+        result = verify_target(path, **kwargs)
+        if path == manifest:
+            assert sidecar.read_bytes() != before.get(sidecar.name)
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr("fitq.heal.patcher.verify_target", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        patch_fitq2_srow(manifest, None, {n: s * 1.07 for n, s in scales.items()}, in_place=True, write_sha256=True)
+    assert {p.name: p.read_bytes() for p in src.iterdir()} == before
 
 
 @pytest.mark.parametrize("sharded", [False, True])

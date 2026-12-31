@@ -19,6 +19,7 @@ import mmap
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import time
 from typing import Any
 
@@ -451,13 +452,12 @@ def patch_fitq2_srow(
 
         # Atomic publish ONLY after full verification passes
         if in_place:
-            backup_dir = src_folder / f".fitq_heal_backup_{os.getpid()}.partial"
-            if backup_dir.exists():
-                shutil.rmtree(backup_dir)
-            backup_dir.mkdir(parents=True, exist_ok=True)
+            # A failed rollback can leave a recovery copy behind, even in this process.
+            backup_dir = Path(tempfile.mkdtemp(dir=src_folder, prefix=".fitq_heal_backup_", suffix=".partial"))
             originals_to_backup = [final_sp for _tmp_sp, final_sp, _si in staged_shards] + [src_manifest]
             stale_sidecar = src_manifest.with_name(src_manifest.name + ".sha256")
-            if stale_sidecar.is_file():
+            had_sidecar = stale_sidecar.is_file()
+            if had_sidecar:
                 originals_to_backup.append(stale_sidecar)
             for orig_fp in originals_to_backup:
                 bak_fp = backup_dir / orig_fp.name
@@ -473,31 +473,31 @@ def patch_fitq2_srow(
                     swapped.append(final_sp)
                 os.replace(staged_manifest, src_manifest)
                 swapped.append(src_manifest)
+                # Verification can write a new sidecar before it fails or is interrupted.
+                if had_sidecar or write_sha256:
+                    swapped.append(stale_sidecar)
+                if had_sidecar:
+                    stale_sidecar.unlink()
+                final_root = src_p
+                if is_folder or write_sha256:
+                    verify_target(
+                        final_root if is_folder else src_manifest, write_sha256=write_sha256,
+                        check_payloads=False, require_folder_files=is_folder, workers=n_workers,
+                    )
             except BaseException:
+                keep_backup_for_recovery = True
                 rollback_ok = True
                 for swapped_p in swapped:
-                    bak_p = backup_dir / swapped_p.name
-                    if bak_p.exists():
-                        try:
-                            os.replace(bak_p, swapped_p)
-                        except OSError:
-                            rollback_ok = False
-                if not rollback_ok:
-                    keep_backup_for_recovery = True
+                    try:
+                        if swapped_p == stale_sidecar and not had_sidecar:
+                            swapped_p.unlink(missing_ok=True)
+                        else:
+                            os.replace(backup_dir / swapped_p.name, swapped_p)
+                    except OSError:
+                        rollback_ok = False
+                keep_backup_for_recovery = not rollback_ok
                 raise
 
-            if stale_sidecar.is_file():
-                stale_sidecar.unlink()
-            final_manifest = src_manifest
-            final_root = src_p
-            if is_folder:
-                verify_target(
-                    final_root, write_sha256=write_sha256, check_payloads=False, require_folder_files=True, workers=n_workers
-                )
-            elif write_sha256:
-                verify_target(
-                    final_manifest, write_sha256=True, check_payloads=False, require_folder_files=False, workers=n_workers
-                )
             shutil.rmtree(stage_dir, ignore_errors=True)
             shutil.rmtree(backup_dir, ignore_errors=True)
             backup_dir = None
