@@ -1394,3 +1394,45 @@ def test_legacy_hout_model_path_sanitized_missing_sha_refusals_and_weights_only(
     )
     with pytest.raises(HoutPackError, match="weights_only=True"):
         export_hout_to_safetensors(unsafe_dir, tmp_path / "unsafe_out")
+
+
+@pytest.mark.parametrize("fault", ["no_digest", "empty_digest", "no_path", "missing_folder", "missing_tokens", "empty"])
+def test_stats_prepared_verification_requires_pinned_tokens(tmp_path: Path, fault: str):
+    model = tmp_path / "model"
+    _make_tiny_dense_model(model)
+    sp, _ = _make_tiny_sensitivity(model, tmp_path / "sens")
+    calib = _make_tiny_calib_dir(tmp_path / "calib", model, rows=8, seq_len=32)
+    repo = tmp_path / "repo"
+    stats_repo.export_stats_repo(
+        sp, repo, model_repo="org/tiny", model_dir=model, calib_dir=calib, prepared_render_id="view", include_hout=False,
+    )
+    recipe = repo / "meta" / "recipe.json"
+    rec = json.loads(recipe.read_bytes())
+    prep = rec.pop("prepared")
+    # Legacy repositories can discover their single prepared view without a recipe pin.
+    recipe.write_text(json.dumps(rec), encoding="utf-8")
+    verified = stats_repo.verify_stats_repo(repo, require_prepared=True)
+    assert verified["prepared_manifest"]["rows"] == 8
+
+    rec["prepared"] = prep
+    if fault == "no_digest":
+        del prep["manifest_sha256"]
+    elif fault == "empty_digest":
+        prep["manifest_sha256"] = ""
+    elif fault == "no_path":
+        del prep["manifest_path"]
+    elif fault == "missing_folder":
+        shutil.rmtree(repo / "prepared")
+    else:
+        manifest = repo / prep["manifest_path"]
+        doc = json.loads(manifest.read_bytes())
+        (manifest.parent / "tokens-00000.safetensors").unlink()
+        del doc["files"]["tokens-00000.safetensors"]
+        manifest.write_text(json.dumps(doc if fault == "missing_tokens" else {}), encoding="utf-8")
+        prep["manifest_sha256"] = file_sha256(manifest)
+    recipe.write_text(json.dumps(rec), encoding="utf-8")
+    assert stats_repo.verify_stats_repo(repo, verify_prepared=False)["prepared_dir"] is None
+    with pytest.raises(stats_repo.StatsRepoError, match="prepared"):
+        stats_repo.verify_stats_repo(repo)
+    with pytest.raises(stats_repo.StatsRepoError, match="prepared"):
+        stats_repo.verify_stats_repo(repo, require_prepared=True, verify_prepared=False)

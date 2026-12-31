@@ -1115,6 +1115,11 @@ def _find_prepared_manifest(root: Path, recipe: dict[str, Any]) -> tuple[Path | 
             return None, None
         mpath = prep_rec.get("manifest_path")
         msha = prep_rec.get("manifest_sha256")
+        if prep_rec.get("included") is True:
+            if not isinstance(mpath, str) or not mpath.strip():
+                raise StatsRepoError(f"{root}: included prepared view requires manifest_path")
+            if not _is_sha256_hex(msha):
+                raise StatsRepoError(f"{root}: included prepared view requires a valid manifest_sha256")
         if isinstance(mpath, str) and mpath.strip():
             safe_mpath = _validate_rel_repo_path(mpath, allow_prefix="prepared/", label="prepared manifest_path")
             return root / safe_mpath, (str(msha) if msha else None)
@@ -1192,7 +1197,7 @@ def _verify_prepared_manifest(
                         f"{pm_path}: tokenizer file {tfname!r} changed ({got_sha[:12]}... != {str(want_sha)[:12]}...)"
                     )
 
-    # Verify safetensors flat token/mask invariants if present
+    # Verify the declared flat token/mask payload.
     tok_files = sorted(f for f in safe_files if f.endswith(".safetensors"))
     if tok_files:
         import torch
@@ -1240,6 +1245,8 @@ def _verify_prepared_manifest(
                     raise StatsRepoError(f"{pdir / tf}: valid mask must be binary {{0, 1}}")
                 if "target" in loaded and bool(((loaded["target"] > 0) & (val_t == 0)).any().item()):
                     raise StatsRepoError(f"{pdir / tf}: target mask marks positions outside valid mask")
+    else:
+        raise StatsRepoError(f"{pm_path}: prepared manifest must declare a safetensors token file")
     return pman
 
 
@@ -1411,8 +1418,7 @@ def verify_stats_repo(
     # Optional prepared/ view verification
     prep_man: dict[str, Any] | None = None
     prep_dir_res: Path | None = None
-    prep_present = (root / "prepared").is_dir()
-    if verify_prepared and (prep_present or require_prepared):
+    if require_prepared or verify_prepared:
         pm_path, pm_sha = _find_prepared_manifest(root, recipe)
         if pm_path is None:
             if require_prepared:
@@ -1564,7 +1570,8 @@ def load_stats_repo(
         require_prepared=include_prepared,
         verify_hout=verify_hout,
         verify_hout_tensors=verify_hout_tensors,
-        verify_prepared=verify_prepared,
+        # A root-only Hub download intentionally omits prepared files advertised by the recipe.
+        verify_prepared=verify_prepared and (parsed_hf is None or (local_root / "prepared").is_dir()),
     )
 
 
