@@ -217,19 +217,29 @@ def _resolve_carry_ram_budget_bytes(
     return min(16 << 30, int((int(avail) * 0.30) // max(1, int(sh_num))))
 
 
+_LARGE_CKPT_PERSIST_CARRY_BYTES = 128 << 30
+
+
 def resolve_hout_persist_carry(
     *,
     ckpt_on: bool,
     huge_layer_vram: bool = False,
     mem_carry_budget: int = 0,
+    ckpt_bytes: int = 0,
+    avail_host_ram_bytes: int | None = None,
+    n_chunks: int | None = None,
+    use_act_spill: bool = False,
+    has_existing_ckpt: bool = False,
 ) -> bool:
     """Decide whether intermediate per-chunk ``.fisher_hout_carry`` files are written to disk.
 
-    When an explicit env override (``FITQ_FISHER_HOUT_DISK_CARRY`` or ``FITQ_FISHER_CHUNK_CKPT``)
-    is set, honors it strictly. Otherwise keeps carry in RAM with zero intermediate disk writes
-    on non-huge models whenever a RAM carry budget is available (eliminating multi-100 GiB NVMe
-    carry thrashing & 2x peak disk usage), while preserving disk carry for huge-layer runs and
-    tight-RAM overflow.
+    Explicit env overrides (``FITQ_FISHER_HOUT_DISK_CARRY``, ``FITQ_FISHER_CHUNK_CKPT``) are
+    honored strictly. Single-chunk runs (``n_chunks <= 1``) need no intermediate carry unless
+    explicitly forced or resuming an existing checkpoint. Otherwise keeps carry in RAM with
+    zero intermediate disk writes on small RAM-resident checkpoints (eliminating unnecessary
+    NVMe carry writes on fast runs), while enabling crash-resume disk carry for huge-layer
+    runs, tight-RAM overflow, activation-spilled runs, and multi-chunk runs whose checkpoint
+    exceeds half of available host RAM or ``128 GiB``.
     """
     raw_hc = os.environ.get("FITQ_FISHER_HOUT_DISK_CARRY", "").strip().lower()
     if raw_hc in ("0", "off", "false", "no"):
@@ -240,8 +250,20 @@ def resolve_hout_persist_carry(
         return False
     if os.environ.get("FITQ_FISHER_CHUNK_CKPT", "").strip() != "":
         return True
+    if has_existing_ckpt:
+        return True
+    if n_chunks is not None and int(n_chunks) <= 1:
+        return False
     if huge_layer_vram or int(mem_carry_budget) <= 0:
         return True
+    if use_act_spill:
+        return True
+    ck_b = max(0, int(ckpt_bytes))
+    if ck_b > 0:
+        if ck_b >= _LARGE_CKPT_PERSIST_CARRY_BYTES:
+            return True
+        if avail_host_ram_bytes is not None and int(avail_host_ram_bytes) > 0 and ck_b > (int(avail_host_ram_bytes) // 2):
+            return True
     return False
 
 
@@ -279,9 +301,14 @@ class FisherHoutAccumulator:
         valid_mask_all: torch.Tensor | None = None,
         spike_cap: float | None = None,
         max_host_ram_bytes: int | None = None,
+        avail_host_ram_bytes: int | None = None,
         persist_carry: bool | None = None,
         huge_layer_vram: bool = False,
         carry_dir: Path | str | None = None,
+        ckpt_bytes: int = 0,
+        n_chunks: int | None = None,
+        use_act_spill: bool = False,
+        has_existing_ckpt: bool = False,
     ) -> None:
         if sums not in SUM_MODES:
             raise FisherSensitivityError(f"--hout-sums must be one of {SUM_MODES}, got {sums!r}")
@@ -338,14 +365,30 @@ class FisherHoutAccumulator:
             "clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set(), "linear_counts": {},
         }
         self._cur_pending_e: dict[str, list[torch.Tensor]] = {}
+        resolved_avail_ram = avail_host_ram_bytes
+        if resolved_avail_ram is None:
+            from fitq.convert.runner import available_host_ram_bytes
+
+            resolved_avail_ram = available_host_ram_bytes(
+                fallback=None, use_sysconf_fallback=True, max_host_ram_bytes=max_host_ram_bytes,
+            )
+        elif max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+            resolved_avail_ram = min(int(resolved_avail_ram), int(max_host_ram_bytes))
         self._mem_carry_budget: int = _resolve_carry_ram_budget_bytes(
-            self.sh_num, max_host_ram_bytes=max_host_ram_bytes,
+            self.sh_num, max_host_ram_bytes=max_host_ram_bytes, avail_host_ram_bytes=resolved_avail_ram,
         )
         self.persist_carry: bool = (
             bool(persist_carry)
             if persist_carry is not None
             else resolve_hout_persist_carry(
-                ckpt_on=True, huge_layer_vram=huge_layer_vram, mem_carry_budget=self._mem_carry_budget,
+                ckpt_on=True,
+                huge_layer_vram=huge_layer_vram,
+                mem_carry_budget=self._mem_carry_budget,
+                ckpt_bytes=ckpt_bytes,
+                avail_host_ram_bytes=resolved_avail_ram,
+                n_chunks=n_chunks,
+                use_act_spill=use_act_spill,
+                has_existing_ckpt=has_existing_ckpt,
             )
         )
         self._mem_carry: dict[int, dict[str, Any]] = {}

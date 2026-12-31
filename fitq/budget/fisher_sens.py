@@ -282,6 +282,7 @@ from fitq.budget.sens_chunk import (
     choose_fisher_fwd_bs as _choose_fisher_fwd_bs,
     choose_spill_chunk_rows as _should_spill_fisher_acts,
     chunk_ckpt_enabled as _chunk_ckpt_enabled,
+    chunk_ckpt_paths as _chunk_ckpt_paths,
     chunk_progress_counts as _chunk_progress_counts,
     fisher_standin_cache_budget_bytes as _fisher_standin_cache_budget_bytes,
     load_chunk_ckpt as _load_chunk_ckpt,
@@ -827,16 +828,6 @@ def run_fisher_sensitivity(
                 expert_source=expert_source,
             )
             arch.configure_sequence_length(S)
-            if emit_hout is not None:
-                from fitq.budget.fisher_hout import FisherHoutAccumulator
-                hout_acc = FisherHoutAccumulator(
-                    emit_hout, arch=arch, ids_all=ids_all, text_dir=text_path, n_probes=n_probes, seed=seed,
-                    sh_idx=sh_idx, sh_num=sh_num, my_pos=my_pos, sums=hout_sums, width_map=hout_width_map,
-                    kl_mask_all=km_all, valid_mask_all=vm_all,
-                    max_host_ram_bytes=eff_max_host_ram,
-                    persist_carry=(True if sh_here < sh_num and _chunk_ckpt_enabled() else (False if not _chunk_ckpt_enabled() else None)),
-                    huge_layer_vram=huge_layer_vram, carry_dir=hout_carry_path,
-                )
             # Multi-GPU sharded MoE sensitivity: share ONE read-only CPU expert store (W and stand-in q_t)
             # across all shards via SharedExpertStore so N GPUs hold 1x expert RAM instead of Nx.
             if is_moe and sh_here > 1 and str(eff_offload_experts) != "never" and hasattr(arch, "configure_shared_experts"):
@@ -912,6 +903,14 @@ def run_fisher_sensitivity(
                 error_cls=FisherSensitivityError,
             )
 
+            ckpt_bytes = (
+                int(arch.ck.total_weight_bytes())
+                if (getattr(arch, "ck", None) is not None and hasattr(arch.ck, "total_weight_bytes"))
+                else 0
+            )
+            if ckpt_bytes <= 0:
+                ckpt_bytes = max(0, int(info.get("orig_model_bytes") or 0))
+
             def _sizes(n_rows: int) -> tuple[int, int, int, bool, bool]:
                 """``(chunk_rows, fwd_bs, bwd_bs, use_act_spill, g_cur_cpu)`` of a shard of ``n_rows`` rows here."""
                 dims = dict(
@@ -921,7 +920,8 @@ def run_fisher_sensitivity(
                 )
                 cr, bwd_bs = _choose_fisher_chunk_and_batch(**dims, target_bwd_bs=hw_bwd_bs)
                 use_act_spill, spill_cr = _should_spill_fisher_acts(
-                    **dims, ram_chunk_rows=cr, bwd_bs=bwd_bs, spill_parent=spill_parent, max_layer_bytes=max_layer_bf16_b,
+                    **dims, ram_chunk_rows=cr, bwd_bs=bwd_bs, spill_parent=spill_parent,
+                    max_layer_bytes=max_layer_bf16_b, ckpt_bytes=ckpt_bytes,
                     stream_expert_standins=run_stream_ex_standins,
                     **({"explicit_act_spill": explicit_sp} if explicit_sp is not None else {}),
                 )
@@ -958,6 +958,22 @@ def run_fisher_sensitivity(
             hist_store = _HistoryStore(arch, A, saved_w, _sp_dir if use_act_spill else None) if compact_history else None
             act_spill = _DiskActSpill(_sp_dir) if (use_act_spill and not compact_history) else None
             logged_dynamic_stream = False
+
+            n_total_chunks = int(math.ceil(B / max(1, chunk_rows)))
+            _ckpt_p, _sha_p = _chunk_ckpt_paths(out_path, sh_idx, sh_num)
+            has_existing_ckpt = _ckpt_p.is_file() or _sha_p.is_file()
+            if emit_hout is not None:
+                from fitq.budget.fisher_hout import FisherHoutAccumulator
+                hout_acc = FisherHoutAccumulator(
+                    emit_hout, arch=arch, ids_all=ids_all, text_dir=text_path, n_probes=n_probes, seed=seed,
+                    sh_idx=sh_idx, sh_num=sh_num, my_pos=my_pos, sums=hout_sums, width_map=hout_width_map,
+                    kl_mask_all=km_all, valid_mask_all=vm_all,
+                    max_host_ram_bytes=eff_max_host_ram,
+                    persist_carry=(True if sh_here < sh_num and _chunk_ckpt_enabled() else (False if not _chunk_ckpt_enabled() else None)),
+                    huge_layer_vram=huge_layer_vram, carry_dir=hout_carry_path,
+                    ckpt_bytes=ckpt_bytes, n_chunks=n_total_chunks,
+                    use_act_spill=use_act_spill, has_existing_ckpt=has_existing_ckpt,
+                )
 
             ckpt_on = _chunk_ckpt_enabled() and (hout_acc is None or hout_acc.persist_carry)
             ckpt_sig = _build_chunk_ckpt_signature(
@@ -1024,14 +1040,13 @@ def run_fisher_sensitivity(
             sh_lbl = f"shard {sh_idx + 1}/{sh_num}" if sh_num > 1 else "single"
             if here_idx == 0:
                 if huge_layer_vram:
-                    _ck_b = int(arch.ck.total_weight_bytes()) if (getattr(arch, "ck", None) is not None and hasattr(arch.ck, "total_weight_bytes")) else 0
                     _fuse_paths: dict[str, Path | str | None] = {"model": model_path, "out": out_path, "emit_hout": emit_hout}
                     if act_spill is not None and act_spill_root != out_path:
                         _fuse_paths["act_spill"] = act_spill_root
                     if hout_acc is not None and hout_carry_path is not None:
                         _fuse_paths["hout_carry"] = hout_carry_path.parent
                     _warn_if_huge_layer_on_fuse(
-                        _fuse_paths, max_layer_bytes=max_layer_bf16_b, n_layers=A, ckpt_bytes=_ck_b,
+                        _fuse_paths, max_layer_bytes=max_layer_bf16_b, n_layers=A, ckpt_bytes=ckpt_bytes,
                         chunk_rows=(chunk_rows if use_act_spill else 0), S=S, saved_w=saved_w, elem_b=elem_b,
                     )
                 resume_str = f"resuming {n_chunks} remaining from row {done_rows}, " if done_rows > 0 else ""

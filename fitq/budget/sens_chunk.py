@@ -27,6 +27,8 @@ _HIGH_VRAM_DISCRETE_BYTES = 76 << 30  # 80 GB discrete GPUs with ECC report ~79.
 _HIGH_VRAM_GCUR_GPU_CAP_BYTES = 12 << 30
 _DEFAULT_ACT_SPILL_SLICE_BYTES = 256 << 20
 _UNIFIED_TIGHT_RAM_BYTES = 140 << 30
+_AUTO_SPILL_MIN_CHUNK_REDUCTION = 4
+_AUTO_SPILL_MIN_IO_SAVINGS_RATIO = 4
 
 
 _IO_CHUNK_BYTES = 256 * 1024
@@ -826,6 +828,7 @@ def choose_spill_chunk_rows(
     max_layer_bytes: int = 0,
     explicit_act_spill: bool | None = None,
     stream_expert_standins: bool = False,
+    ckpt_bytes: int = 0,
 ) -> tuple[bool, int]:
     """Decide whether spilling ``app_in_cpu`` to NVMe unlocks larger ``chunk_rows`` (up to ``min(B, 64)``).
 
@@ -835,7 +838,9 @@ def choose_spill_chunk_rows(
     single-pool accounting and ``max_host_ram_bytes``), and forward carry-state VRAM ceilings. On >= 80 GiB
     discrete GPUs with tight per-shard host/cgroup RAM (``<= 1.5x VRAM``) under ``FITQ_FISHER_GCUR_CPU=auto``,
     sizes ``chunk_rows`` to keep ``G_cur`` GPU-resident within ``min(12 GiB, 15% VRAM)`` instead of staging a
-    16+ GiB ``G_cur`` onto constrained host RAM.
+    16+ GiB ``G_cur`` onto constrained host RAM. In auto mode, non-huge non-compact-history CUDA runs also
+    enable spill when ``ckpt_bytes`` exceeds available host RAM (preventing page-cache reuse), chunk count
+    drops by at least 4, and saved weight-read bytes are at least 4x total spill write+read I/O.
     """
     if explicit_act_spill is False:
         return False, int(ram_chunk_rows)
@@ -963,7 +968,28 @@ def choose_spill_chunk_rows(
             target = balanced
 
     if not forced:
-        if not (huge_layer_vram and (compact_history or saved_w > 16384) and target > int(ram_chunk_rows)):
+        ram_cr = max(1, int(ram_chunk_rows))
+        huge_wide_trigger = bool(
+            huge_layer_vram and (compact_history or saved_w > 16384) and target > ram_cr
+        )
+        io_amp_trigger = False
+        if (
+            not huge_wide_trigger
+            and is_cuda
+            and not compact_history
+            and target > ram_cr
+            and int(ckpt_bytes) > 0
+            and avail_ram is not None
+            and int(ckpt_bytes) > int(avail_ram)
+        ):
+            n_chunks_ram = int(math.ceil(int(B) / ram_cr))
+            n_chunks_spill = int(math.ceil(int(B) / target))
+            saved_chunks = n_chunks_ram - n_chunks_spill
+            if saved_chunks >= _AUTO_SPILL_MIN_CHUNK_REDUCTION:
+                saved_weight_read_b = 2 * saved_chunks * int(ckpt_bytes)
+                total_spill_io_b = 2 * int(B) * per_row_spill_all
+                io_amp_trigger = saved_weight_read_b >= (_AUTO_SPILL_MIN_IO_SAVINGS_RATIO * total_spill_io_b)
+        if not (huge_wide_trigger or io_amp_trigger):
             return False, int(ram_chunk_rows)
 
     return True, int(target if target >= int(ram_chunk_rows) else ram_chunk_rows)
