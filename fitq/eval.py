@@ -105,7 +105,8 @@ from fitq.eval_text import (
     split_mixed_length_eval_tensors,
 )
 from fitq.eval_weights import (
-    _hidden_buffer, _write_hidden, _teacher_head, _original_tables,
+    _CompactHiddenBuffer, _batch_active_widths, _hidden_buffer, _should_compact_hidden,
+    _write_hidden, _write_hidden_slice, _teacher_head, _original_tables,
     _apply_hx_layer, _collect_hx_embed_norm_overrides, _collect_hx_final_overrides,
     _decode_packed_batch_tensors, _hx_host_tables_ctx, _input_rht, _layer_quant_table_names,
     _unrotate_weight_batch, _weight_in_rotated, _with_module_overrides,
@@ -260,8 +261,11 @@ def _run_batched_embed(
         if yb.device != dst:
             yb = yb.to(dst)
         if out is None:
-            out = _hidden_buffer(n, s_max, yb, dst, row_lens)
-        out[i:j, :b_len].copy_(yb)
+            out = _hidden_buffer(n, s_max, yb, dst, row_lens, batch_size=batch_size, compact=True)
+        if isinstance(out, _CompactHiddenBuffer):
+            out.write_slice_(i, j, b_len, yb)
+        else:
+            out[i:j, :b_len].copy_(yb)
         del yb
     assert out is not None
     return out
@@ -327,12 +331,12 @@ def _run_batched_layer(
                 out = h_buf
             else:
                 try:
-                    out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
+                    out = _hidden_buffer(n, s_max, yb, store_dev, row_lens, batch_size=cur_bs, compact=True)
                 except torch.cuda.OutOfMemoryError:
                     store_dev = torch.device("cpu")
                     torch.cuda.empty_cache()
-                    out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
-        _write_hidden(arch, layer_idx, app, out[i:j, :b_len], yb, out is h_buf and batch_size == 1)
+                    out = _hidden_buffer(n, s_max, yb, store_dev, row_lens, batch_size=cur_bs, compact=True)
+        _write_hidden_slice(arch, layer_idx, app, out, i, j, b_len, yb, out is h_buf and batch_size == 1)
         del yb
         i = j
     assert out is not None
@@ -864,11 +868,12 @@ def _run_eval_passes(
         item_sz = int(torch.empty((), dtype=getattr(arch, "dtype", dt)).element_size())
         if dev.type == "cuda":
             free_v = _free_vram_bytes(dev)
-            pin_budget = (
-                max(0, min(int(free_v * 0.40), free_v - (24 << 30)))
-                if free_v >= (40 << 30)
-                else int(free_v * 0.15)
-            )
+            if free_v >= (64 << 30):
+                pin_budget = max(0, min(int(free_v * 0.45), free_v - (24 << 30)))
+            elif free_v >= (40 << 30):
+                pin_budget = max(0, min(int(free_v * 0.40), free_v - (24 << 30)))
+            else:
+                pin_budget = int(free_v * 0.15)
 
         def _state_mult(h_last: int) -> int:
             if arch_w > 0 and h_last >= arch_w:
@@ -940,7 +945,9 @@ def _run_eval_passes(
         for ps_idx, ps in enumerate(states):
             n_p, s_p = int(ps["ids"].shape[0]), int(ps["ids"].shape[1])
             n_streams = 2 if ps.get("needs_orig", True) else 1
-            est_h_bytes = n_p * s_p * est_w * item_sz if est_w > 0 else 0
+            widths_p = _batch_active_widths(n_p, s_p, ps["row_lens"], ps["eff_bs"])
+            est_toks_p = sum(widths_p) if _should_compact_hidden(n_p, s_p, widths_p) else (n_p * s_p)
+            est_h_bytes = est_toks_p * est_w * item_sz if est_w > 0 else 0
             want_gpu = bool(dev.type == "cuda" and est_h_bytes > 0 and (pin_used + n_streams * est_h_bytes <= pin_budget))
             emb_dst: torch.device | str = dev if want_gpu else "cpu"
             try:
@@ -960,7 +967,7 @@ def _run_eval_passes(
                 continue
             ref_pin = ps["orig_h"] if ps.get("needs_orig", True) else ps["quant_h"]
             if emb_dst == dev and ref_pin is not None:
-                pin_used += n_streams * int(ref_pin.numel()) * int(ref_pin.element_size())
+                pin_used += n_streams * int(ref_pin.numel()) * int(ref_pin.element_size()) * _state_mult(int(ref_pin.shape[-1]))
 
         is_tied = bool(getattr(arch, "tied", False))
         if not is_tied:
@@ -1059,6 +1066,8 @@ def _run_eval_passes(
                 finally:
                     _clear_a8_memo()
 
+        lin_layers = {li for li, _ in lin_names}
+        has_history = _arch_has_history(arch)
         if prefetcher is not None and schedule:
             prefetcher.prefetch(schedule[0][0])
         for step_idx, (phys_l, _pass_idx) in enumerate(schedule):
@@ -1088,6 +1097,15 @@ def _run_eval_passes(
             with outer_ctx:
                 if not has_q_tables:
                     layer = _build_eval_layer(arch, prefetcher, phys_l, nxt_pref, layer_skip_fn, skip_build=skip_build_cached)
+                    if (
+                        layer is not None
+                        and getattr(layer, "_fitq_noop_passthrough", False)
+                        and not has_history
+                        and phys_l not in hx._experts
+                        and phys_l not in lin_layers
+                    ):
+                        del layer
+                        continue
                     if need_orig_layer:
                         _run_orig_and_noise_all(layer, phys_l, step_idx)
                 with q_ctx as (handled_tbls, _tcache):

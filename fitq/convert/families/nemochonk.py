@@ -461,7 +461,9 @@ class NemoChonkArch(FamilyAdapter):
     def new_layer(self, l):
         kind = self.layer_types[l]
         if kind == _MERGED:
-            return nn.Identity()
+            m = nn.Identity()
+            m._fitq_noop_passthrough = True
+            return m
         return _Block(self.tc, kind, self.layer_types[l + 1:l + 2] == [_MERGED])
 
     def read_layer(self, l, pool=None, *, skip_routed_experts=False, skip_names=None):

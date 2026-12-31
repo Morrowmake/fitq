@@ -8,6 +8,7 @@ and sensitivity probing share identical A8 quantization behavior.
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 import types
 from typing import TYPE_CHECKING, Any
@@ -25,7 +26,7 @@ else:
     F: Any = lazy_torch_functional()
 
 from fitq.convert.roles import PACKED_ROLES
-from fitq.format.hadamard import RHT, name_seed, pow2_block
+from fitq.format.hadamard import RHT, hadamard_matrix, name_seed, pow2_block
 
 A8_BLOCK_SIZE_20 = 128
 
@@ -176,6 +177,113 @@ def _split_mm(hi, lo, w_hi, w_lo):
     return y
 
 
+def _quantize_grouped_a8(
+    x: torch.Tensor,
+    signs_all: torch.Tensor | None,
+    exp_ids: torch.Tensor | None,
+    rot_b: int,
+    block_size: int | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Vectorized per-expert RHT + symmetric INT8 A8 activation quantization for grouped MoE rows.
+
+    Returns ``(hi, lo, None)`` in BF16 when ``block_size`` is set (FITQ 2.0 per-block scaling),
+    or ``(a_bf16, None, scale_f32)`` when ``block_size is None`` (FITQ 1.0 whole-token scaling).
+    """
+    k_dim = int(x.shape[-1])
+    xf = x.float().clone() if x.dtype == torch.float32 else x.float()
+    if rot_b > 1 and signs_all is not None:
+        if signs_all.ndim == 2:
+            assert exp_ids is not None
+            xf.mul_(signs_all.index_select(0, exp_ids))
+        else:
+            xf.mul_(signs_all)
+        H = hadamard_matrix(rot_b, xf.device, torch.float32)
+        x_rot = (xf.reshape(-1, k_dim // rot_b, rot_b) @ H).reshape(-1, k_dim)
+        del xf
+    else:
+        x_rot = xf
+    if block_size is not None:
+        b_eff = _resolve_a8_block_size(k_dim, block_size)
+        assert b_eff is not None
+        x_blk = x_rot.reshape(-1, k_dim // b_eff, b_eff)
+        amax = x_blk.abs().amax(dim=-1, keepdim=True).clamp_min_(1e-8)
+        x_blk.mul_(127.0 / amax).round_().clamp_(-127.0, 127.0).mul_(amax / 127.0)
+        hi = x_rot.to(torch.bfloat16)
+        x_rot.sub_(hi.float())
+        lo = x_rot.to(torch.bfloat16)
+        del x_rot, x_blk, amax
+        return hi, lo, None
+    amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp_min_(1e-8)
+    a_bf16 = x_rot.mul_(127.0 / amax).round_().clamp_(-127.0, 127.0).to(torch.bfloat16)
+    scale = amax / 127.0
+    del x_rot, amax
+    return a_bf16, None, scale
+
+
+def _classify_rht_list(
+    u_list: list[RHT | None],
+    shared_u: RHT | None,
+    num_experts: int,
+) -> tuple[str, int]:
+    """Classify per-expert RHT list as ``('none'|'shared'|'uniform'|'mixed', rot_block)``."""
+    if len(u_list) != num_experts or num_experts <= 0:
+        return "mixed", 1
+    if all(u is None for u in u_list):
+        return "none", 1
+    if shared_u is not None and all(u is shared_u for u in u_list):
+        return "shared", int(shared_u.b)
+    if u_list[0] is not None and all(u is u_list[0] for u in u_list):
+        return "shared", int(u_list[0].b)
+    if all(u is not None for u in u_list):
+        blocks = {int(u.b) for u in u_list if u is not None}
+        if len(blocks) == 1:
+            return "uniform", next(iter(blocks))
+    return "mixed", 1
+
+
+def _build_grouped_expert_spans(
+    offs_all: list[int],
+    num_experts: int,
+    expert_cap: int,
+    token_cap: int,
+) -> list[tuple[int, int]]:
+    """Partition ``0..num_experts`` into contiguous active spans respecting expert and token caps."""
+    spans: list[tuple[int, int]] = []
+    c0 = 0
+    ecap = max(1, int(expert_cap))
+    tcap = max(1, int(token_cap))
+    while c0 < num_experts:
+        c_lim = min(num_experts, c0 + ecap)
+        s0 = offs_all[c0]
+        if s0 == offs_all[c_lim]:
+            c0 = c_lim
+            continue
+        c1 = c0 + 1
+        while c1 < c_lim:
+            if (offs_all[c1 + 1] - s0) > tcap and offs_all[c1] > s0:
+                break
+            c1 += 1
+        if offs_all[c1] > s0:
+            spans.append((c0, c1))
+        c0 = c1
+    return spans
+
+
+def _grouped_a8_token_cap(dev: torch.device, width: int) -> int:
+    """Bounded routed-token scratch cap for vectorized A8 grouped MoE chunks."""
+    scratch_budget = 512 << 20
+    if dev.type == "cuda":
+        try:
+            from fitq.convert.runtime.compat import mem_get_info
+
+            free_v, _ = mem_get_info(dev)
+            scratch_budget = min(1024 << 20, max(256 << 20, int(free_v) // 10))
+        except Exception:
+            scratch_budget = 512 << 20
+    bytes_per_tok = max(1, int(width) * 16)
+    return max(1, scratch_budget // bytes_per_tok)
+
+
 def a8_matmul_hilo(
     a: torch.Tensor,
     w_hi: torch.Tensor,
@@ -302,6 +410,228 @@ def bind_a8_experts(
     if dn_lo is not None:
         ex_mod.register_buffer("_fitq_dn_lo", dn_lo, persistent=False)
 
+    num_ex_init = int(getattr(ex_mod, "num_experts", len(u_gu_list)))
+    gu_mode, gu_rot_b = _classify_rht_list(u_gu_list, shared_u_gu, num_ex_init)
+    dn_mode, dn_rot_b = _classify_rht_list(u_dn_list, None, num_ex_init)
+    eff_shared_gu: RHT | None = shared_u_gu if shared_u_gu is not None else (u_gu_list[0] if gu_mode == "shared" else None)
+    eff_shared_dn: RHT | None = u_dn_list[0] if dn_mode == "shared" else None
+    gu_signs_cache: dict[torch.device, torch.Tensor] = {}
+    dn_signs_cache: dict[torch.device, torch.Tensor] = {}
+
+    def _get_stacked_signs(
+        u_list: list[RHT | None],
+        cache: dict[torch.device, torch.Tensor],
+        dev: torch.device,
+    ) -> torch.Tensor:
+        t = cache.get(dev)
+        if t is None:
+            t = torch.stack([u.signs.to(device=dev, dtype=torch.float32) for u in u_list if u is not None], dim=0).contiguous()
+            cache[dev] = t
+        return t
+
+    def _can_use_grouped_a8(self, dev: torch.device, input_dtype: torch.dtype) -> bool:
+        from fitq.convert.runtime.grouped_gemm_triton import can_triton_grouped_gemm
+
+        if os.environ.get("FITQ_A8_GROUPED_MM", "1").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        if (
+            torch.is_grad_enabled()
+            or getattr(self, "_force_loop", False)
+            or hasattr(self, "post_expert_norm")
+            or int(dn_tp_ranks) != 1
+            or gu_mode == "mixed"
+            or dn_mode == "mixed"
+            or input_dtype != torch.bfloat16
+            or self.gate_up_proj.dtype != torch.bfloat16
+            or self.down_proj.dtype != torch.bfloat16
+        ):
+            return False
+        gu_lo_b = getattr(self, "_fitq_gu_lo", None)
+        dn_lo_b = getattr(self, "_fitq_dn_lo", None)
+        if (gu_lo_b is not None and gu_lo_b.dtype != torch.bfloat16) or (
+            dn_lo_b is not None and dn_lo_b.dtype != torch.bfloat16
+        ):
+            return False
+        return can_triton_grouped_gemm(dev)
+
+    def _fwd_grouped(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Vectorized A8 MoE forward via fused 1-launch Triton grouped ``hi/lo`` GEMM (0 per-expert loops)."""
+        from fitq.convert.runtime.grouped_gemm_triton import (
+            build_grouped_gemm_tiles,
+            choose_grouped_gemm_bm,
+            grouped_hilo_mm,
+        )
+
+        dev = hidden_states.device
+        input_dtype = hidden_states.dtype
+        E = int(self.num_experts)
+        T, K = int(top_k_index.shape[0]), int(top_k_index.shape[1])
+        if T == 0 or top_k_index.numel() == 0:
+            return torch.zeros_like(hidden_states)
+
+        flat = top_k_index.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        counts_t = torch.bincount(flat, minlength=E)[:E]
+        counts = counts_t.tolist()
+        offs_all = [0] * (E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs_all[e + 1] = acc
+        tok = order // K
+        wts = top_k_weights.reshape(-1)[order].float()
+        need_exp_ids = (gu_mode == "uniform" and gu_rot_b > 1) or (dn_mode == "uniform" and dn_rot_b > 1)
+        flat_sorted = flat.index_select(0, order) if need_exp_ids else None
+
+        has_gate = hasattr(self, "_apply_gate")
+        is_gated = bool(getattr(self, "_experts_gated", True))
+        gu_lo_buf = getattr(self, "_fitq_gu_lo", None)
+        dn_lo_buf = getattr(self, "_fitq_dn_lo", None)
+        offloaded = self.gate_up_proj.device != dev or self.down_proj.device != dev
+        expert_cap = _a8_chunk_size(self, dev) if offloaded else E
+        max_w = max(int(self.gate_up_proj.shape[1]), int(self.down_proj.shape[2]))
+        token_cap = _grouped_a8_token_cap(dev, max_w)
+        spans = _build_grouped_expert_spans(offs_all, E, expert_cap, token_cap)
+
+        shared_hi: torch.Tensor | None = None
+        shared_lo: torch.Tensor | None = None
+        shared_a_bf16: torch.Tensor | None = None
+        shared_scale: torch.Tensor | None = None
+        gu_signs_all: torch.Tensor | None = None
+        if gu_mode == "shared":
+            assert eff_shared_gu is not None
+            if eff_shared_gu.signs.device != dev:
+                eff_shared_gu.to(dev)
+            a_sh, s_sh = quantize_activation_a8(hidden_states, eff_shared_gu, block_size=block_size)
+            if block_size is not None:
+                shared_hi, shared_lo = _split_activation(a_sh, s_sh)
+            else:
+                shared_a_bf16 = a_sh.to(torch.bfloat16)
+                shared_scale = s_sh
+            del a_sh, s_sh
+        elif gu_mode == "uniform" and gu_rot_b > 1:
+            gu_signs_all = _get_stacked_signs(u_gu_list, gu_signs_cache, dev)
+
+        dn_signs_all: torch.Tensor | None = None
+        if dn_mode == "shared" and dn_rot_b > 1:
+            assert eff_shared_dn is not None
+            if eff_shared_dn.signs.device != dev:
+                eff_shared_dn.to(dev)
+            dn_signs_all = eff_shared_dn.signs
+        elif dn_mode == "uniform" and dn_rot_b > 1:
+            dn_signs_all = _get_stacked_signs(u_dn_list, dn_signs_cache, dev)
+
+        buf = torch.zeros((T * K, int(hidden_states.shape[-1])), dtype=torch.float32, device=dev)
+        for c0, c1 in spans:
+            s0, s1 = offs_all[c0], offs_all[c1]
+            if s0 == s1:
+                continue
+            span_counts = counts[c0:c1]
+            active_e = sum(1 for c in span_counts if c > 0)
+            bm = choose_grouped_gemm_bm(s1 - s0, active_e)
+            offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
+            tiles = build_grouped_gemm_tiles(counts_t[c0:c1], offs_c, bm, counts_list=span_counts)
+            tok_c = tok[s0:s1]
+            exp_c = flat_sorted[s0:s1] if flat_sorted is not None else None
+
+            gu_c = self.gate_up_proj[c0:c1].to(dev, non_blocking=True) if offloaded else self.gate_up_proj[c0:c1]
+            gu_lo_c = (
+                (gu_lo_buf[c0:c1].to(dev, non_blocking=True) if gu_lo_buf.device != dev else gu_lo_buf[c0:c1])
+                if gu_lo_buf is not None
+                else None
+            )
+
+            if gu_mode == "shared":
+                if block_size is not None:
+                    assert shared_hi is not None and shared_lo is not None
+                    gu = grouped_hilo_mm(
+                        shared_hi.index_select(0, tok_c),
+                        shared_lo.index_select(0, tok_c),
+                        gu_c,
+                        gu_lo_c,
+                        tiles,
+                        bm=bm,
+                        out_dtype=input_dtype,
+                    )
+                else:
+                    assert shared_a_bf16 is not None and shared_scale is not None
+                    gu_f32 = grouped_hilo_mm(
+                        shared_a_bf16.index_select(0, tok_c),
+                        None,
+                        gu_c,
+                        gu_lo_c,
+                        tiles,
+                        bm=bm,
+                        out_dtype=torch.float32,
+                    )
+                    gu = (gu_f32 * shared_scale.index_select(0, tok_c)).to(input_dtype)
+                    del gu_f32
+            elif gu_mode == "uniform":
+                x_c = hidden_states.index_select(0, tok_c)
+                hi_g, lo_g, sc_g = _quantize_grouped_a8(x_c, gu_signs_all, exp_c, gu_rot_b, block_size)
+                del x_c
+                if lo_g is not None:
+                    gu = grouped_hilo_mm(hi_g, lo_g, gu_c, gu_lo_c, tiles, bm=bm, out_dtype=input_dtype)
+                else:
+                    assert sc_g is not None
+                    gu_f32 = grouped_hilo_mm(hi_g, None, gu_c, gu_lo_c, tiles, bm=bm, out_dtype=torch.float32)
+                    gu = (gu_f32 * sc_g).to(input_dtype)
+                    del gu_f32
+                del hi_g, lo_g, sc_g
+            else:
+                gu = grouped_hilo_mm(
+                    hidden_states.index_select(0, tok_c), None, gu_c, None, tiles, bm=bm, out_dtype=input_dtype,
+                )
+
+            if offloaded:
+                del gu_c, gu_lo_c
+
+            if has_gate:
+                h = self._apply_gate(gu)
+            elif not is_gated:
+                h = self.act_fn(gu)
+            else:
+                g_part, u_part = gu.chunk(2, -1)
+                h = self.act_fn(g_part) * u_part
+                del g_part, u_part
+            del gu
+
+            dn_c = self.down_proj[c0:c1].to(dev, non_blocking=True) if offloaded else self.down_proj[c0:c1]
+            dn_lo_c = (
+                (dn_lo_buf[c0:c1].to(dev, non_blocking=True) if dn_lo_buf.device != dev else dn_lo_buf[c0:c1])
+                if dn_lo_buf is not None
+                else None
+            )
+
+            if dn_mode in ("shared", "uniform"):
+                h_hi, h_lo, h_sc = _quantize_grouped_a8(h, dn_signs_all, exp_c, dn_rot_b, block_size)
+                del h
+                if h_lo is not None:
+                    y = grouped_hilo_mm(h_hi, h_lo, dn_c, dn_lo_c, tiles, bm=bm, out_dtype=input_dtype)
+                else:
+                    assert h_sc is not None
+                    y_f32 = grouped_hilo_mm(h_hi, None, dn_c, dn_lo_c, tiles, bm=bm, out_dtype=torch.float32)
+                    y = (y_f32 * h_sc).to(input_dtype)
+                    del y_f32
+                del h_hi, h_lo, h_sc
+            else:
+                y = grouped_hilo_mm(h, None, dn_c, None, tiles, bm=bm, out_dtype=input_dtype)
+                del h
+
+            if offloaded:
+                del dn_c, dn_lo_c
+
+            buf.index_copy_(0, order[s0:s1], y.float() * wts[s0:s1, None])
+            del y, offs_c, tiles, tok_c, exp_c
+
+        del shared_hi, shared_lo, shared_a_bf16, shared_scale
+        return buf.view(T, K, int(hidden_states.shape[-1])).sum(dim=1).to(input_dtype)
+
     def _shared_inputs(self, h, routes):
         if shared_u_gu is None:
             return None, None
@@ -344,6 +674,8 @@ def bind_a8_experts(
             gu = F.linear(hidden_states[t], w_gu)
         if has_gate:
             h = self._apply_gate(gu)
+        elif not getattr(self, "_experts_gated", True):
+            h = self.act_fn(gu)
         else:
             g, u = gu.chunk(2, -1)
             h = self.act_fn(g) * u
@@ -370,6 +702,8 @@ def bind_a8_experts(
         T, K = top_k_index.shape
         if T == 0 or top_k_index.numel() == 0:
             return torch.zeros_like(hidden_states)
+        if _can_use_grouped_a8(self, dev, hidden_states.dtype):
+            return _fwd_grouped(self, hidden_states, top_k_index, top_k_weights)
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)
         counts = torch.bincount(flat, minlength=E)[:E].tolist()
@@ -424,6 +758,35 @@ def bind_a8_experts(
         if not calls:
             return []
         target_dev = torch.device(dev)
+        non_empty = [
+            (r_i, h_c, idx_c, wts_c)
+            for r_i, (h_c, idx_c, wts_c) in enumerate(calls)
+            if int(idx_c.shape[0]) > 0 and idx_c.numel() > 0
+        ]
+        if (
+            non_empty
+            and len({int(idx_c.shape[1]) for _, _, idx_c, _ in non_empty}) == 1
+            and len({h_c.dtype for _, h_c, _, _ in non_empty}) == 1
+            and _can_use_grouped_a8(self, target_dev, non_empty[0][1].dtype)
+        ):
+            outs_g: list[torch.Tensor | None] = [
+                torch.zeros_like(h_c) if (int(idx_c.shape[0]) == 0 or idx_c.numel() == 0) else None
+                for h_c, idx_c, _ in calls
+            ]
+            h_all = torch.cat([h_c for _, h_c, _, _ in non_empty], dim=0).to(target_dev, non_blocking=True)
+            idx_all = torch.cat([idx_c for _, _, idx_c, _ in non_empty], dim=0).to(target_dev, non_blocking=True)
+            wts_all = torch.cat([wts_c for _, _, _, wts_c in non_empty], dim=0).to(target_dev, non_blocking=True)
+            y_all = _fwd_grouped(self, h_all, idx_all, wts_all).cpu()
+            clear_a8_memo()
+            del h_all, idx_all, wts_all
+            pos = 0
+            for r_i, h_c, _, _ in non_empty:
+                t_r = int(h_c.shape[0])
+                outs_g[r_i] = y_all[pos : pos + t_r].clone()
+                pos += t_r
+            del y_all
+            return [o for o in outs_g if o is not None]
+
         E = int(self.num_experts)
         has_gate = hasattr(self, "_apply_gate")
         has_post_norm = hasattr(self, "post_expert_norm")

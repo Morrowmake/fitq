@@ -56,7 +56,13 @@ from fitq.eval_text import (
     resolve_eval_mask_modes,
     split_mixed_length_eval_tensors,
 )
-from fitq.eval_weights import _hidden_buffer, reader_device
+from fitq.eval_weights import (
+    _CompactHiddenBuffer,
+    _batch_active_widths,
+    _hidden_buffer,
+    _should_compact_hidden,
+    reader_device,
+)
 from fitq.format.container import HxFile, resolve_weights_path
 from fitq.plan import PlanError, resolve_model_dir
 from fitq.text.ingest import (
@@ -110,19 +116,6 @@ def _fadvise_dontneed(fd: int) -> None:
             pass
 
 
-def _batch_active_widths(n: int, s_max: int, row_lens: list[int] | None, eff_bs: int) -> list[int]:
-    if row_lens is None or len(row_lens) != n:
-        return [s_max] * n
-    bs = max(1, int(eff_bs))
-    widths: list[int] = [s_max] * n
-    for b0 in range(0, n, bs):
-        b1 = min(n, b0 + bs)
-        b_len = min(s_max, max(int(row_lens[r]) for r in range(b0, b1)))
-        for r in range(b0, b1):
-            widths[r] = b_len
-    return widths
-
-
 class HiddenStateSpillStore:
     """Bit-exact temporary disk spill store for CPU hidden-state tensors exceeding RAM budget.
 
@@ -165,7 +158,11 @@ class HiddenStateSpillStore:
         path = spill_dir / f"{key}.bin"
         nbytes = 0
         with open(path, "wb") as fh:
-            if flat_mode:
+            if isinstance(t_cpu, _CompactHiddenBuffer) and list(t_cpu._widths) == widths:
+                raw = t_cpu._data.contiguous().reshape(-1).view(torch.uint8).numpy()
+                fh.write(memoryview(raw))
+                nbytes = int(raw.nbytes)
+            elif flat_mode:
                 raw = t_cpu.contiguous().reshape(-1).view(torch.uint8).numpy()
                 fh.write(memoryview(raw))
                 nbytes = int(raw.nbytes)
@@ -181,15 +178,26 @@ class HiddenStateSpillStore:
         self.spill_writes += 1
         self.bytes_written += nbytes
 
-    def load(self, key: str, *, row_lens: list[int] | None) -> torch.Tensor:
+    def load(self, key: str, *, row_lens: list[int] | None) -> torch.Tensor | _CompactHiddenBuffer:
         if key not in self._meta:
             raise EvalError(f"Missing spilled hidden-state key: {key!r}")
         path, shape, dtype, widths, flat_mode = self._meta[key]
         sample = torch.empty((1, 1, *shape[2:]), dtype=dtype)
-        out = _hidden_buffer(shape[0], shape[1], sample, "cpu", row_lens)
+        use_compact = (not flat_mode) and _should_compact_hidden(shape[0], shape[1], widths)
+        if use_compact:
+            out: torch.Tensor | _CompactHiddenBuffer = _CompactHiddenBuffer.zeros(
+                shape[0], shape[1], sample, "cpu", widths, batch_size=1,
+            )
+        else:
+            out = _hidden_buffer(shape[0], shape[1], sample, "cpu", row_lens)
         tok_bytes = math.prod(shape[2:]) * sample.element_size()
         with open(path, "rb") as fh:
-            if flat_mode:
+            if isinstance(out, _CompactHiddenBuffer):
+                buf = memoryview(out._data.reshape(-1).view(torch.uint8).numpy())
+                got = fh.readinto(buf)
+                if got != len(buf):
+                    raise EvalError(f"Truncated hidden-state spill file {path}: read {got} != {len(buf)} bytes")
+            elif flat_mode:
                 buf = memoryview(out.reshape(-1).view(torch.uint8).numpy())
                 got = fh.readinto(buf)
                 if got != len(buf):
