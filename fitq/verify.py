@@ -1025,7 +1025,7 @@ def verify_target(
             errors.append(str(e))
             folder_checks["source_files"] = "mismatch"
 
-    # 4. Whole-manifest SHA-256 sidecar check / write (written only if 0 errors)
+    # 4. Check the sidecar now, but defer writes until the final file identity check.
     sidecar_path = fitq_path.with_name(fitq_path.name + ".sha256")
     sidecar_status = "absent"
     if sidecar_path.is_file():
@@ -1042,17 +1042,11 @@ def verify_target(
                     f"not {fitq_path.name!r} (sha256sum -c would fail); re-run with --write-sha256 to refresh it"
                 )
                 sidecar_status = "verified (stale name)"
-                if write_sha256 and not errors:
-                    atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
-                    sidecar_status = "rewritten"
             else:
                 sidecar_status = "verified"
         except VerifyError as e:
             errors.append(str(e))
             sidecar_status = "invalid"
-    elif write_sha256 and not errors:
-        atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
-        sidecar_status = "written"
 
     try:
         a8_blk = a8_block_size_for(snap, meta=meta)
@@ -1102,6 +1096,9 @@ def verify_target(
         raise VerifyError("FITQ verification failed:\n  - " + "\n  - ".join(errors))
     if any(identity(path) != saved for path, saved in files.items()):
         raise VerifyError("checkpoint changed during verification")
+    if write_sha256 and sidecar_status in ("absent", "verified (stale name)"):
+        atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
+        receipt["sha256_sidecar"] = "written" if sidecar_status == "absent" else "rewritten"
     if (check_payloads and payloads_checked == len(tensors) and len(files) == len(shards_meta)+1
             and len(active_shards) == len(shards_meta) and not meta.get("partial")):
         scan_receipt(files, meta["signature"], raw_text, publish=True)

@@ -393,6 +393,49 @@ def test_pr45_parse_sha256_sidecar_cases(tmp_path):
         verify._parse_sha256_sidecar(sc)
 
 
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("fault", ["a8_block_size", "checkpoint changed"])
+def test_failed_verification_preserves_sha256_sidecar(tmp_path, monkeypatch, stale, fault):
+    folder = tmp_path / "checkpoint"
+    sha = _write_tiny_fitq_v2(folder, tmp_path)
+    manifest = folder / "fitq_manifest.json"
+    original = manifest.read_bytes()
+    sidecar = folder / "fitq_manifest.json.sha256"
+    if fault == "a8_block_size":
+        hdr = json.loads(original)
+        meta = hdr["meta"]
+        del meta["weights_sha256"], meta["signature"]
+        meta["a8_block_size"] = 31
+        manifest.write_bytes(hx.header10_text(meta, hdr["tensors"]))
+    if stale:
+        sidecar.write_text(f"{verify._file_sha256(manifest)}  old.json\n", encoding="utf-8")
+    before = sidecar.read_bytes() if stale else None
+
+    with monkeypatch.context() as mp:
+        if fault == "checkpoint changed":
+            # Replace the manifest after hashing but before the final file identity check.
+            real = verify.a8_block_size_for
+
+            def replace_manifest(*args, **kwargs):
+                replacement = folder / "replacement"
+                replacement.write_bytes(original)
+                os.replace(replacement, manifest)
+                return real(*args, **kwargs)
+
+            mp.setattr(verify, "a8_block_size_for", replace_manifest)
+        with pytest.raises(verify.VerifyError, match=fault):
+            verify.verify_target(folder, write_sha256=True, require_folder_files=False)
+    assert (sidecar.read_bytes() if sidecar.exists() else None) == before
+
+    if fault == "a8_block_size":
+        manifest.write_bytes(original)
+        if stale:
+            sidecar.write_text(f"{sha}  old.json\n", encoding="utf-8")
+    receipt = verify.verify_target(folder, write_sha256=True, require_folder_files=False)
+    assert receipt["sha256_sidecar"] == ("rewritten" if stale else "written")
+    assert sidecar.read_text(encoding="utf-8") == f"{sha}  {manifest.name}\n"
+
+
 def test_pr45_single_shard_stale_name_warn_refresh_and_mismatch(tmp_path):
     folder = tmp_path / "Brand-4bpw"
     sha = _write_tiny_fitq_v2(folder, tmp_path)
