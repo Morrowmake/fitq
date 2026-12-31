@@ -39,6 +39,7 @@ from fitq.text.chat import (
     _SHAREGPT_ROLE_MAP,
     _apply_chat_template_impl,
     _effort_alias_candidates,
+    _effort_only_missing_off_kwarg,
     _effort_only_off_kwarg,
     _extract_message_content,
     _extract_reasoning_text,
@@ -252,6 +253,12 @@ def _render_chat_messages(
             has_tools=isinstance(tools, list) and len(tools) > 0,
             tools_fallback_delta=_CHAT_TEMPLATE_TOOLS_FALLBACKS - fb_before,
             preserve_thinking=preserve_thinking,
+            effort_only_missing_off=(
+                used_template
+                and not want_thinking
+                and reasoning_effort is None
+                and _effort_only_missing_off_kwarg(tok) is not None
+            ),
         )
     return out
 

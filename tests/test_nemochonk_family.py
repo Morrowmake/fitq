@@ -729,3 +729,160 @@ def test_nano_95b_drafter_experts_e2e_convert(tmp_path, monkeypatch):
     assert tensors["mtp_layers.0.experts.0.gate_up"]["code"] == "fq3"
     assert tensors["mtp_layers.0.experts.0.down"]["code"] == "fq3"
     assert man["meta"]["recipe"]["mtp_experts"] == "fq3"
+
+
+def test_nemochonk_main_writes_chat_template_and_preserves_existing(tmp_path):
+    """nemochonk.main() emits canonical chat_template.jinja when absent and preserves an existing source template."""
+    from fitq.convert.families.nemochonk import NEMOCHONK_CHAT_TEMPLATE
+
+    # 1. Source without chat_template.jinja -> out gets canonical chat_template.jinja (non-symlink), source untouched
+    src = tmp_path / "src_no_tmpl"
+    src.mkdir()
+    (src / "params.json").write_text(json.dumps(_params()), encoding="utf-8")
+    (src / "consolidated.safetensors").write_bytes(b"x")
+    out = tmp_path / "out_no_tmpl"
+    assert main([str(src), str(out)]) == 0
+    assert not (src / "chat_template.jinja").exists()
+    out_tmpl = out / "chat_template.jinja"
+    assert out_tmpl.is_file() and not out_tmpl.is_symlink()
+    assert out_tmpl.read_text(encoding="utf-8") == NEMOCHONK_CHAT_TEMPLATE
+    assert (out / "config.json").is_file() and not (out / "config.json").is_symlink()
+
+    # 2. Source WITH existing chat_template.jinja -> symlinked cleanly, never clobbered
+    src2 = tmp_path / "src_with_tmpl"
+    src2.mkdir()
+    (src2 / "params.json").write_text(json.dumps(_params()), encoding="utf-8")
+    (src2 / "consolidated.safetensors").write_bytes(b"x")
+    custom_tmpl = "{{ 'custom-template' }}"
+    (src2 / "chat_template.jinja").write_text(custom_tmpl, encoding="utf-8")
+    out2 = tmp_path / "out_with_tmpl"
+    assert main([str(src2), str(out2)]) == 0
+    out2_tmpl = out2 / "chat_template.jinja"
+    assert out2_tmpl.is_symlink()
+    assert out2_tmpl.read_text(encoding="utf-8") == custom_tmpl
+    assert (src2 / "chat_template.jinja").read_text(encoding="utf-8") == custom_tmpl
+
+
+def test_nemochonk_emitted_chat_template_jinja_and_chat_integration(tmp_path):
+    """Emitted NemoChonk chat_template.jinja renders generation, non-reasoning, reasoning, and tool calls cleanly."""
+    jinja2 = pytest.importorskip("jinja2")
+    from fitq.convert.families.nemochonk import NEMOCHONK_CHAT_TEMPLATE
+    from fitq.text import chat as fq_chat
+    from fitq.text import ingest as fq_ingest
+
+    src = tmp_path / "src_j"
+    src.mkdir()
+    (src / "params.json").write_text(json.dumps(_params()), encoding="utf-8")
+    out = tmp_path / "out_j"
+    assert main([str(src), str(out)]) == 0
+    tmpl_src = (out / "chat_template.jinja").read_text(encoding="utf-8")
+    assert tmpl_src == NEMOCHONK_CHAT_TEMPLATE
+
+    env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False)
+
+    def _raise_exc(msg: str):
+        raise jinja2.TemplateError(msg)
+
+    env.globals["raise_exception"] = _raise_exc
+    compiled = env.from_string(tmpl_src)
+
+    def _render(messages, **kw):
+        return compiled.render(messages=messages, **kw)
+
+    user_only = [{"role": "user", "content": "Hello"}]
+    # 1. add_generation_prompt=True: default -> high; explicit low/high/max; system before MODEL_SETTINGS
+    r_def = _render(user_only, add_generation_prompt=True)
+    assert r_def == '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hello[/INST]'
+    for eff in ("low", "high", "max"):
+        assert _render(user_only, add_generation_prompt=True, reasoning_effort=eff) == (
+            f'<s>[MODEL_SETTINGS]{{"reasoning_effort": "{eff}"}}[/MODEL_SETTINGS][INST]Hello[/INST]'
+        )
+    sys_msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hi"}]
+    assert _render(sys_msgs, add_generation_prompt=True) == (
+        '<s>[SYSTEM_PROMPT]You are helpful.[/SYSTEM_PROMPT]'
+        '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST]'
+    )
+
+    # 2. enable_thinking=False and reasoning_effort="none" -> effort "none" + trailing [THINK][/THINK]
+    want_off_gen = '<s>[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS][INST]Hello[/INST][THINK][/THINK]'
+    assert _render(user_only, add_generation_prompt=True, enable_thinking=False) == want_off_gen
+    assert _render(user_only, add_generation_prompt=True, reasoning_effort="none") == want_off_gen
+
+    # 3. Completed non-reasoning transcript (both enable_thinking=False and omitted)
+    plain_chat = [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4"}]
+    want_plain = '<s>[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS][INST]2+2?[/INST][THINK][/THINK]4</s>'
+    assert _render(plain_chat, enable_thinking=False) == want_plain
+    assert _render(plain_chat) == want_plain
+
+    # 4. Completed reasoning transcript (reasoning_content -> high + [THINK]...[/THINK])
+    reason_chat = [
+        {"role": "user", "content": "2+2?"},
+        {"role": "assistant", "reasoning_content": "Add two and two.", "content": "4"},
+    ]
+    want_reason = (
+        '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
+        '[INST]2+2?[/INST][THINK]Add two and two.[/THINK]4</s>'
+    )
+    assert _render(reason_chat) == want_reason
+    assert _render(reason_chat, enable_thinking=True) == want_reason
+
+    # 5. Multi-turn tools + tool_calls + tool response + consecutive user messages
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Lookup weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+    }]
+    tool_chat = [
+        {"role": "system", "content": "Use tools."},
+        {"role": "user", "content": "Part 1"},
+        {"role": "user", "content": "Part 2"},
+        {
+            "role": "assistant",
+            "reasoning_content": "Call weather tool.",
+            "content": "",
+            "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}],
+        },
+        {"role": "tool", "content": '{"temp_c": 20}'},
+        {"role": "assistant", "content": "It is 20C in Paris."},
+    ]
+    rendered_tools = _render(tool_chat, tools=tools)
+    assert "[SYSTEM_PROMPT]Use tools.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][" in rendered_tools
+    assert '][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]' in rendered_tools
+    assert "[INST]Part 1\n\nPart 2[/INST]" in rendered_tools
+    assert '[THINK]Call weather tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>' in rendered_tools
+    assert '[TOOL_RESULTS]{"temp_c": 20}[/TOOL_RESULTS][THINK][/THINK]It is 20C in Paris.</s>' in rendered_tools
+
+    # 6. Unsupported reasoning_effort fails cleanly
+    with pytest.raises(jinja2.TemplateError, match="unsupported reasoning_effort"):
+        _render(user_only, add_generation_prompt=True, reasoning_effort="bogus")
+
+    # 7. Integration with fitq.text.chat._apply_chat_template_impl and fitq.text.ingest._render_record_text
+    class _NemoJinjaTok:
+        chat_template = tmpl_src
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+            return compiled.render(messages=messages, add_generation_prompt=add_generation_prompt, **kwargs)
+
+    tok = _NemoJinjaTok()
+    assert fq_chat._effort_only_missing_off_kwarg(tok) is None
+    got_off, fb_off = fq_chat._apply_chat_template_impl(tok, plain_chat, enable_thinking=False)
+    assert not fb_off and got_off == want_plain
+    got_on, fb_on = fq_chat._apply_chat_template_impl(tok, reason_chat, enable_thinking=True)
+    assert not fb_on and got_on == want_reason
+    assert fq_ingest._render_record_text({"messages": plain_chat}, tok) == want_plain
+    assert fq_ingest._render_record_text({"messages": reason_chat}, tok) == want_reason
+    assert fq_ingest._render_record_text({"messages": tool_chat, "tools": tools}, tok) == rendered_tools
+
+    # 8. Model settings profile declares matching thinking_switch and effort_switch
+    st = for_config(config_from_params(_params()))
+    assert st.chat["file"] == "chat_template.jinja"
+    assert st.chat["thinking_switch"] == "enable_thinking"
+    assert st.chat["effort_switch"] == {
+        "name": "reasoning_effort",
+        "values": ["none", "low", "high", "max"],
+        "default": "high",
+    }
+

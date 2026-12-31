@@ -6,7 +6,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+import sys
 from typing import Any
+import warnings
 
 _SHAREGPT_ROLE_MAP = {
     "human": "user",
@@ -269,6 +271,7 @@ _JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", flags=re.DOTALL)
 _TEMPLATE_REASONING_FIELD_RE = re.compile(
     r"\breasoning_content\b|\.(?:reasoning|thinking)\b|\[\s*['\"](?:reasoning|thinking)['\"]\s*\]"
 )
+_WARNED_EFFORT_ONLY_NO_OFF: set[tuple[str, str]] = set()
 
 
 def _chat_template_source(tok: Any) -> str:
@@ -320,6 +323,39 @@ def _effort_only_off_kwarg(tok: Any) -> tuple[str, str] | None:
         if _template_has_literal(tmpl_code, val):
             return kw, val
     return None
+
+
+def _effort_only_missing_off_kwarg(tok: Any) -> str | None:
+    """Return the effort kwarg name when ``tok.chat_template`` exposes an effort control without
+    ``enable_thinking`` / ``thinking_mode`` and declares no recognized off/minimal/low literal."""
+    tmpl_code = _strip_jinja_comments(_chat_template_source(tok))
+    if not tmpl_code or "enable_thinking" in tmpl_code or "thinking_mode" in tmpl_code:
+        return None
+    kw = _template_effort_kwarg_name(tmpl_code)
+    if kw is None or _effort_only_off_kwarg(tok) is not None:
+        return None
+    return kw
+
+
+def _warn_effort_only_missing_off_once(tok: Any) -> str | None:
+    """Emit a loud one-time warning when a non-reasoning chat doc cannot disable reasoning on an effort-only template."""
+    kw = _effort_only_missing_off_kwarg(tok)
+    if kw is None:
+        return None
+    tmpl_code = _strip_jinja_comments(_chat_template_source(tok))
+    key = (tmpl_code, kw)
+    if key not in _WARNED_EFFORT_ONLY_NO_OFF:
+        _WARNED_EFFORT_ONLY_NO_OFF.add(key)
+        msg = (
+            f"tokenizer.chat_template exposes {kw!r} without 'enable_thinking'/'thinking_mode' "
+            f"and declares no recognized off literal ({', '.join(_EFFORT_OFF_CANDIDATES)}); "
+            f"non-reasoning chat documents (enable_thinking=False, reasoning_effort=None) cannot "
+            f"turn reasoning off and may render out-of-distribution (e.g. reasoning_effort='high' "
+            f"without reasoning blocks)."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=3)
+        print(f"[fitq chat] WARNING: {msg}", file=sys.stderr, flush=True)
+    return kw
 
 
 def _effort_alias_candidates(tok: Any, reasoning_effort: str) -> tuple[str, bool, list[str]] | None:
@@ -384,6 +420,8 @@ def _resolve_template_reasoning_controls(
         inferred = _effort_only_off_kwarg(tok)
         if inferred is not None:
             inferred_candidates = [{inferred[0]: inferred[1]}]
+        else:
+            _warn_effort_only_missing_off_once(tok)
     if preserve_thinking is not None:
         explicit_rc[_preserve_thinking_kwarg(tok)] = bool(preserve_thinking)
     return explicit_rc, inferred_candidates, explicit_translated
@@ -607,6 +645,7 @@ class _ChatRenderStats:
     reasoning_rendered_docs: int = 0
     preserved_reasoning_expected_docs: int = 0
     preserved_reasoning_rendered_docs: int = 0
+    effort_only_missing_off_docs: int = 0
 
     def record(
         self,
@@ -618,6 +657,7 @@ class _ChatRenderStats:
         has_tools: bool,
         tools_fallback_delta: int,
         preserve_thinking: bool | None,
+        effort_only_missing_off: bool = False,
     ) -> None:
         self.chat_docs += 1
         if used_template:
@@ -627,6 +667,8 @@ class _ChatRenderStats:
         if has_tools:
             self.tools_docs += 1
         self.tools_fallbacks += max(0, int(tools_fallback_delta))
+        if effort_only_missing_off:
+            self.effort_only_missing_off_docs += 1
         if not want_thinking or not msgs:
             return
         last_user_idx = -1
@@ -695,4 +737,5 @@ class _ChatRenderStats:
             "reasoning_rendered_docs": int(self.reasoning_rendered_docs),
             "preserved_reasoning_expected_docs": int(self.preserved_reasoning_expected_docs),
             "preserved_reasoning_rendered_docs": int(self.preserved_reasoning_rendered_docs),
+            "effort_only_missing_off_docs": int(self.effort_only_missing_off_docs),
         }

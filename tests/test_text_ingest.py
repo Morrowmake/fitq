@@ -1470,3 +1470,82 @@ def test_chat_template_silent_fallback_guard_and_base_model_compat(tmp_path: Pat
     )
     assert res_sp["manifest"]["kl_scored_tokens"] > 0
     assert res_sp["manifest"]["chat_template_stats"]["plain_fallbacks"] == 0
+
+
+def test_effort_only_missing_off_guardrail_warns_once_and_tracks_stats(tmp_path, monkeypatch, capsys):
+    """Effort-only templates lacking any off/low literal warn loudly once on enable_thinking=False and record stats."""
+    import warnings
+    from fitq.text import chat as fq_chat
+
+    monkeypatch.setattr(fq_chat, "_WARNED_EFFORT_ONLY_NO_OFF", set())
+    plain = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there"}]
+    reasoned = [
+        {"role": "user", "content": "Solve 2+2"},
+        {"role": "assistant", "reasoning_content": "Two plus two is four.", "content": "4"},
+    ]
+
+    # 1. Effort-only template with ONLY 'high'/'max' (no enable_thinking, no recognized off/low literal)
+    no_off_tmpl = (
+        "{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort in ['high', 'max']) else 'high' -%}"
+        "EFF={{ eff }}|"
+        "{%- for m in messages -%}<{{ m['role'] }}>{{ m['content'] }}</{{ m['role'] }}>{%- endfor -%}"
+    )
+    no_off_tok = _make_jinja_tok(no_off_tmpl)
+    assert fq_chat._effort_only_missing_off_kwarg(no_off_tok) == "reasoning_effort"
+
+    # First enable_thinking=False call emits UserWarning + stderr warning
+    with pytest.warns(UserWarning, match="reasoning_effort"):
+        rendered1, _ = fq_chat._apply_chat_template_impl(no_off_tok, plain, enable_thinking=False)
+    assert rendered1 is not None and "EFF=high|" in rendered1
+    err1 = capsys.readouterr().err
+    assert "[fitq chat] WARNING:" in err1 and "reasoning_effort" in err1
+
+    # Second call with same template is deduplicated (no duplicate warning!)
+    with warnings.catch_warnings(record=True) as rec_second:
+        warnings.simplefilter("always")
+        fq_chat._apply_chat_template_impl(no_off_tok, plain, enable_thinking=False)
+    assert not rec_second
+    assert capsys.readouterr().err == ""
+
+    # End-to-end ingest records effort_only_missing_off_docs counter cleanly without breaking ingestion
+    p_mix = tmp_path / "mix.jsonl"
+    p_mix.write_text(
+        json.dumps({"category": "chat", "messages": plain}) + "\n"
+        + json.dumps({"category": "chat", "messages": plain}) + "\n"
+        + json.dumps({"category": "chat", "messages": reasoned}) + "\n",
+        encoding="utf-8",
+    )
+    res_no_off = ingest.ingest_calibration_text(
+        [str(p_mix)], tmp_path, tmp_path / "out_no_off", rows=3, seq_len=128, target_tokens=0, tokenizer=no_off_tok,
+    )
+    st_no_off = res_no_off["manifest"]["chat_template_stats"]
+    assert st_no_off["chat_docs"] == 3
+    assert st_no_off["effort_only_missing_off_docs"] == 2
+    assert st_no_off["plain_fallbacks"] == 0
+
+    # 2. Templates with enable_thinking OR a valid off/low literal stay completely silent (0 warnings, counter == 0)
+    et_tok = _make_jinja_tok(
+        "{%- set eff = 'high' if (enable_thinking is defined and enable_thinking) else 'none' -%}"
+        "EFF={{ eff }}|{%- for m in messages -%}<{{ m['role'] }}>{{ m['content'] }}</{{ m['role'] }}>{%- endfor -%}"
+    )
+    off_lit_tok = _make_jinja_tok(
+        "{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort in ['none', 'high']) else 'high' -%}"
+        "EFF={{ eff }}|{%- for m in messages -%}<{{ m['role'] }}>{{ m['content'] }}</{{ m['role'] }}>{%- endfor -%}"
+    )
+    low_lit_tok = _make_jinja_tok(
+        "{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort in ['low', 'high']) else 'high' -%}"
+        "EFF={{ eff }}|{%- for m in messages -%}<{{ m['role'] }}>{{ m['content'] }}</{{ m['role'] }}>{%- endfor -%}"
+    )
+    for quiet_tok in (et_tok, off_lit_tok, low_lit_tok):
+        assert fq_chat._effort_only_missing_off_kwarg(quiet_tok) is None
+        with warnings.catch_warnings(record=True) as rec_q:
+            warnings.simplefilter("always")
+            fq_chat._apply_chat_template_impl(quiet_tok, plain, enable_thinking=False)
+        assert not rec_q
+        assert capsys.readouterr().err == ""
+
+    res_ok = ingest.ingest_calibration_text(
+        [str(p_mix)], tmp_path, tmp_path / "out_ok", rows=3, seq_len=128, target_tokens=0, tokenizer=off_lit_tok,
+    )
+    assert res_ok["manifest"]["chat_template_stats"]["effort_only_missing_off_docs"] == 0
+

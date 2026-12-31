@@ -330,7 +330,17 @@
     "stop": [
       "</s>"
     ],
-    "thinking_switch": null
+    "thinking_switch": "enable_thinking",
+    "effort_switch": {
+      "name": "reasoning_effort",
+      "values": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "default": "high"
+    }
   },
   "sampling": {
     "thinking": {

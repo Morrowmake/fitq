@@ -515,8 +515,76 @@ class NemoChonkArch(FamilyAdapter):
         return m.norm(m.layers[0](x))
 
 
+NEMOCHONK_CHAT_TEMPLATE = (
+    r"""{%- set ns_think = namespace(has_reasoning=false) -%}
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.reasoning_content is defined and m.reasoning_content -%}
+{%- set ns_think.has_reasoning = true -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if reasoning_effort is defined and reasoning_effort -%}
+{%- set effort = reasoning_effort -%}
+{%- elif enable_thinking is defined -%}
+{%- set effort = 'high' if enable_thinking else 'none' -%}
+{%- elif add_generation_prompt is defined and add_generation_prompt -%}
+{%- set effort = 'high' -%}
+{%- else -%}
+{%- set effort = 'high' if ns_think.has_reasoning else 'none' -%}
+{%- endif -%}
+{%- if effort not in ['none', 'low', 'high', 'max'] -%}
+{{- raise_exception('unsupported reasoning_effort: ' + effort) -}}
+{%- endif -%}
+{%- set head = namespace(done=false) -%}
+{{- '<s>' -}}
+{%- for message in messages -%}
+{%- if not head.done and message.role != 'system' -%}
+{%- set head.done = true -%}
+{%- if tools is defined and tools -%}
+{{- '[AVAILABLE_TOOLS][' -}}
+{%- for tool in tools -%}
+{%- set f = namespace(items={'name': tool.function.name}) -%}
+{%- for key in ['description', 'parameters', 'strict'] if key in tool.function -%}
+{%- set f.items = dict(f.items, **{key: tool.function[key]}) -%}
+{%- endfor -%}
+{{- ('' if loop.first else ', ') + ({'type': tool.type, 'function': f.items} | tojson) -}}
+{%- endfor -%}
+{{- '][/AVAILABLE_TOOLS]' -}}
+{%- endif -%}
+{{- '[MODEL_SETTINGS]' + ({'reasoning_effort': effort} | tojson) + '[/MODEL_SETTINGS]' -}}
+{%- endif -%}
+{%- if message.role == 'system' -%}
+{{- '[SYSTEM_PROMPT]' + message.content + '[/SYSTEM_PROMPT]' -}}
+{%- elif message.role == 'user' -%}
+{%- set previous = messages[loop.index0 - 1].role if loop.index0 else '' -%}
+{{- ('\n\n' if previous == 'user' else '[INST]') + message.content -}}
+{%- if loop.last or messages[loop.index0 + 1].role != 'user' -%}{{- '[/INST]' -}}{%- endif -%}
+{%- elif message.role == 'tool' -%}
+{{- '[TOOL_RESULTS]' + message.content + '[/TOOL_RESULTS]' -}}
+{%- elif message.role == 'assistant' -%}
+{%- if message.reasoning_content is defined and message.reasoning_content -%}
+{{- '[THINK]' + message.reasoning_content + '[/THINK]' -}}
+{%- else -%}
+{{- '[THINK][/THINK]' -}}
+{%- endif -%}
+{{- message.content or '' -}}
+{%- for call in message.tool_calls or [] -%}
+{%- set arguments = call.function.arguments -%}
+{{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' + (arguments if arguments is string else arguments | tojson) -}}
+{%- endfor -%}
+{{- '</s>' -}}
+{%- else -%}
+{{- raise_exception('unsupported role: ' + message.role) -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt is defined and add_generation_prompt and effort == 'none' -%}
+{{- '[THINK][/THINK]' -}}
+{%- endif -%}
+"""
+)
+
+
 def main(argv=None) -> int:
-    """Link a ``params.json`` checkpoint into a new directory and add its ``config.json``. The source is only read."""
+    """Link a ``params.json`` checkpoint into a new directory and add its ``config.json`` and default ``chat_template.jinja``. The source is only read."""
     ap = argparse.ArgumentParser(description=main.__doc__)
     ap.add_argument("source", type=Path)
     ap.add_argument("out", type=Path)
@@ -532,6 +600,9 @@ def main(argv=None) -> int:
             (out / p.name).symlink_to(p)
     with open(out / "config.json", "x", encoding="utf-8") as f:
         f.write(json.dumps(config, indent=2) + "\n")
+    if not (source / "chat_template.jinja").exists() and not (source / "chat_template.jinja").is_symlink():
+        with open(out / "chat_template.jinja", "x", encoding="utf-8") as f:
+            f.write(NEMOCHONK_CHAT_TEMPLATE)
     return 0
 
 
