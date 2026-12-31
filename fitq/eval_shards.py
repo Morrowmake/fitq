@@ -795,6 +795,21 @@ def _reconstruct_pass_from_shards(
     return out_pass, False
 
 
+def _check_merged_score_masks(
+    r1: dict[str, Any],
+    r2: dict[str, Any] | None,
+    score_mask_1: torch.Tensor,
+    score_mask_2: torch.Tensor | None,
+) -> None:
+    """Check completed passes against the leader's masks, independent of the worker plan file."""
+    if not np.array_equal(r1["score_mask_np"], score_mask_1.detach().cpu().numpy()):
+        raise EvalError("Eval shard pass1 score mask mismatch against the original evaluation plan")
+    if r2 is not None and (
+        score_mask_2 is None or not np.array_equal(r2["score_mask_np"], score_mask_2.detach().cpu().numpy())
+    ):
+        raise EvalError("Eval shard pass2 score mask mismatch against the original evaluation plan")
+
+
 def merge_shard_payloads(
     shard_paths: list[Path],
     *,
@@ -1196,6 +1211,7 @@ def run_sharded_eval(
                 r1, r2, merge_warnings, in_sample_warning, layers_evaluated = merge_shard_payloads(
                     shard_paths, plan_meta=plan_meta
                 )
+                _check_merged_score_masks(r1, r2, score_mask_1, score_mask_2)
                 return r1, r2, merge_warnings, in_sample_warning, layers_evaluated, m_spawn
             finally:
                 from fitq.convert.shared_experts import cleanup_shared_experts_at

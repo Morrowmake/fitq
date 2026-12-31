@@ -217,3 +217,47 @@ def test_multihost_eval_lead_refuses_stale_shard_dir(tmp_path: Path, stale_name:
             seq_len=64, no_long=True, batch_size=1, activation="a8",
             device="cpu", dtype="bf16", tokenizer=tok, quiet=True, ref_cache="off",
         )
+
+
+@pytest.mark.parametrize("fault", ["swap", "omit"])
+def test_multihost_rejects_changed_scored_positions(tmp_path: Path, monkeypatch, fault: str):
+    """A worker can score the right token rows but different positions within a row."""
+    import fitq.eval_multisuite as ms
+
+    orig, quant = _make_tiny_qwen3_pair(tmp_path)
+    suites = {"personal": str(_make_three_diverse_suites(tmp_path)["personal"])}
+    save = ms._save_multisuite_shard_plan
+
+    def save_changed_mask(path, *, plan_meta, tensor_dict):
+        mask = tensor_dict["s0_p1_mask"].clone()
+        length = plan_meta["suites"][0]["pass1"]["row_lengths"][0]
+        valid = mask[0, :length - 1]
+        scored = valid.nonzero()[0].item()
+        if fault == "swap":
+            valid[(~valid).nonzero()[0].item()] = True
+        valid[scored] = False
+        save(path, plan_meta=plan_meta, tensor_dict={**tensor_dict, "s0_p1_mask": mask})
+
+    monkeypatch.setattr(ms, "_save_multisuite_shard_plan", save_changed_mask)
+    with pytest.raises(EvalError, match="score mask"):
+        evaluate_suites_multihost(
+            orig, quant, suites, shard_spec="0/1", shard_dir=tmp_path / "shards",
+            seq_len=64, no_long=True, batch_size=1, activation="a8",
+            device="cpu", dtype="bf16", tokenizer=_ByteChatTok(), quiet=True, ref_cache="off",
+        )
+
+
+def test_merged_score_masks_check_completed_secondary_pass():
+    import torch
+
+    from fitq.eval_shards import _check_merged_score_masks
+
+    primary = torch.tensor([[True, False]])
+    secondary = torch.tensor([[False, True, True]])
+    r1 = {"score_mask_np": primary.numpy().copy()}
+    r2 = {"score_mask_np": secondary.numpy().copy()}
+    _check_merged_score_masks(r1, r2, primary, secondary)
+    _check_merged_score_masks(r1, None, primary, secondary)  # Secondary OOM.
+    r2["score_mask_np"][0, 1] = False
+    with pytest.raises(EvalError, match="pass2 score mask"):
+        _check_merged_score_masks(r1, r2, primary, secondary)

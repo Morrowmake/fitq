@@ -34,6 +34,7 @@ from fitq.convert.runtime.subprocess_orch import spawn_stage, terminate_procs
 from fitq.eval_shards import (
     EVAL_SHARD_FORMAT,
     OOM_PASS2_WARNING,
+    _check_merged_score_masks,
     _reconstruct_pass_from_shards,
     _slice_optional_list,
     balance_cross_pass_ranges,
@@ -1567,6 +1568,7 @@ def _assemble_sharded_multisuite_report(
 
     reports_by_name: dict[str, dict[str, Any]] = {}
     for s, (r1_s, r2_s, merge_warns, in_sample_s) in zip(prepared_suites, suite_pass_res):
+        _check_merged_score_masks(r1_s, r2_s, s["score_mask_1"], s["score_mask_2"])
         for w_m in merge_warns:
             s["warn_fn"](w_m)
         if in_sample_s and not quiet:
