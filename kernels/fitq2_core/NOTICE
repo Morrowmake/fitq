@@ -1,0 +1,12 @@
+FITQ 2.0 Reference Inference Kernels (Ampere sm_80/sm_86 & AVX-512 VNNI)
+Copyright 2026 FITQ Contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Includes or derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq), Apache-2.0 / CC-BY-4.0.
+
+Third-Party Attributions
+------------------------
+- Register-pinning helper (`keep()`) copied/adapted and `stream_quads` tile-codec structure adapted from
+  circuitbreaker77/vllm-fitq-a100 (Copyright 2026 circuitbreaker77, Apache-2.0).
+- Relu2Tanh rounding behaviour follows Strata by Niko1221 and contributors (Copyright (c) 2026 Niko1221 and the Strata contributors, MIT).
+- Byte-permutation fast-path idea for kS_c % 8 == 0 credited to ashhart/TensorFold.
