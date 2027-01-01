@@ -1725,6 +1725,7 @@ def evaluate_checkpoint(
             quiet=quiet,
             shard_tmp_dir=shard_tmp_dir,
             collect_flips=(dump_flips is not None),
+            max_host_ram_bytes=max_host_ram_bytes,
             ref_cache=ref_cache,
         )
         if sharded is not None:
