@@ -582,19 +582,19 @@ def _choose_wavefront_capacities(
         return slots, slots
 
     free_b, total_b = mem_get_info(dev)
-    # Reserve space for 1.6x largest layer weights + multi-arm forward scratch + PyTorch caching headroom
-    reserve_b = max(int(8 << 30), int(1.6 * max_layer_bf16_b) + int(6 << 30), int(total_b * 0.18))
+    # Reserve generous headroom for active layer weights + chunked 3D stand-in + packed forward scratch + allocator cushion
+    reserve_b = max(int(16 << 30), int(2.4 * max_layer_bf16_b) + int(10 << 30), int(total_b * 0.35))
     avail_vram = max(0, int(free_b) - reserve_b)
     if max_wavefront_gib is not None and float(max_wavefront_gib) > 0.0:
         gpu_budget_b = min(avail_vram, int(float(max_wavefront_gib) * float(1 << 30)))
     else:
-        gpu_budget_b = int(avail_vram * 0.72)
+        gpu_budget_b = int(avail_vram * 0.58)
     gpu_slots = max(0, gpu_budget_b // b_sz)
 
-    # Allow bounded pinned host-RAM overflow ONLY if VRAM holds fewer than 32 branches and host RAM is abundant
+    # Stay 100% GPU-resident when VRAM holds >= 24 branches (avoids PCIe branch bounce); spill only on tighter cards
     host_b = available_host_ram_bytes(fallback=0, max_host_ram_bytes=max_host_ram_bytes) or 0
     host_budget_b = max(0, int(host_b * 0.35) - int(12 << 30))
-    cpu_slots = max(0, min(64, host_budget_b // b_sz)) if (gpu_slots < 48 and host_budget_b > b_sz) else 0
+    cpu_slots = max(0, min(48, host_budget_b // b_sz)) if (gpu_slots < 24 and host_budget_b > b_sz) else 0
     total_slots = max(4, gpu_slots + cpu_slots)
     return gpu_slots, total_slots
 
@@ -819,7 +819,7 @@ def _spawn_task_branches(
     rot_in_max: int | None,
     alloc_branch_fn: Any,
 ) -> list[tuple[str, torch.Tensor]]:
-    """Build rotated stand-in weights ONCE per unit across ``task['widths']`` and spawn perturbed branches."""
+    """Build rotated stand-in weights across ``task['widths']`` (chunking large 3D tensors to bound VRAM) and spawn branches."""
     from fitq.budget.sens_clean import _unit_seed
     from fitq.convert.runner import resolve_unit_params
 
@@ -827,9 +827,11 @@ def _spawn_task_branches(
     pair_specs = [PROBE_SPECS_20[f"{w}_eq"] for w in widths]
     task_id = str(task["task_id"])
 
-    # Resolve all parameters belonging to this task and generate multi-width rotated stand-ins ONCE
-    param_entries: list[tuple[nn.Parameter, torch.Tensor, list[torch.Tensor]]] = []
+    # Resolve all parameters belonging to this task
+    resolved_params: list[tuple[nn.Parameter, torch.Tensor, int]] = []
     seen_pids: set[int] = set()
+    max_param_bytes = 0
+    has_3d = False
     for u in task["units"]:
         params = resolve_unit_params(
             lmod, l_i, layer_pfx, u.keys, u.role, u.uid, st=st, error_cls=DamageScaleError,
@@ -841,46 +843,69 @@ def _spawn_task_branches(
                 continue
             seen_pids.add(pid)
             W_orig = p.data
-            p_seed = u_seed + p_ord * 17
+            max_param_bytes = max(max_param_bytes, int(W_orig.nbytes))
+            has_3d = has_3d or (W_orig.ndim == 3)
+            resolved_params.append((p, W_orig, u_seed + p_ord * 17))
+
+    # Chunk width specs for large 3D tensors so stand-ins stay in GPU VRAM without CPU/PCIe roundtrip or OOM.
+    # Because _rotated_standin_3d_multi derives signs deterministically from p_seed, chunking is bit-exact.
+    w_chunk = len(widths)
+    if has_3d and dev.type == "cuda" and max_param_bytes > (256 << 20):
+        free_b, _ = mem_get_info(dev)
+        # Keep stand-in chunk <= 32% of currently free VRAM (e.g. 2 widths x 6.44 GiB = 12.9 GiB on 96 GB GPU)
+        w_chunk = max(1, min(len(widths), int(free_b * 0.32) // max(1, max_param_bytes)))
+
+    spawned: list[tuple[str, torch.Tensor]] = []
+    for c0 in range(0, len(widths), w_chunk):
+        c1 = min(len(widths), c0 + w_chunk)
+        sub_widths = widths[c0:c1]
+        sub_specs = pair_specs[c0:c1]
+        param_entries: list[tuple[nn.Parameter, torch.Tensor, list[torch.Tensor]]] = []
+        for p, W_orig, p_seed in resolved_params:
             if W_orig.ndim == 3:
                 out_dev_3d = W_orig.device
                 if dev.type == "cuda" and W_orig.device.type == "cuda":
                     free_b, _ = mem_get_info(dev)
-                    if len(pair_specs) * int(W_orig.nbytes) > int(free_b * 0.45):
+                    if len(sub_specs) * int(W_orig.nbytes) > int(free_b * 0.45):
                         out_dev_3d = torch.device("cpu")
                 q_list = _rotated_standin_3d_multi(
-                    W_orig, pair_specs, seed=p_seed, rot_out=True, rot_in_max=rot_in_max,
+                    W_orig, sub_specs, seed=p_seed, rot_out=True, rot_in_max=rot_in_max,
                     expert_batch=32, compute_dev=dev, out_dev=out_dev_3d, weights_only=True,
                 )
             elif W_orig.ndim == 2:
                 q_list = [
                     r[0]
                     for r in _rotated_standin_2d_multi(
-                        W_orig, pair_specs, seed=p_seed, rot_out=True, rot_in_max=rot_in_max, chunk_rows=8192,
+                        W_orig, sub_specs, seed=p_seed, rot_out=True, rot_in_max=rot_in_max, chunk_rows=8192,
                     )
                 ]
             else:
-                q_list = [W_orig.clone() for _ in pair_specs]
+                q_list = [W_orig.clone() for _ in sub_specs]
             param_entries.append((p, W_orig, q_list))
 
-    spawned: list[tuple[str, torch.Tensor]] = []
-    try:
-        for wi, w_key in enumerate(widths):
-            for p, W_orig, q_list in param_entries:
-                q_t = q_list[wi]
-                p.data = q_t.to(W_orig.device, dtype=W_orig.dtype) if (q_t.device != W_orig.device or q_t.dtype != W_orig.dtype) else q_t
-            h_tmp = torch.empty_like(h_clean)
-            _run_layer_rows(arch, lmod, l_i, h_clean, h_tmp, cal_ids, cal_lens, app_idx, is_looped, fwd_bs_box)
-            dst_buf = alloc_branch_fn(h_tmp)
-            spawned.append((f"{task_id}@@{w_key}", dst_buf))
-            del h_tmp
-            for p, W_orig, q_list in param_entries:
+        try:
+            for wi, w_key in enumerate(sub_widths):
+                for p, W_orig, q_list in param_entries:
+                    q_t = q_list[wi]
+                    p.data = (
+                        q_t.to(W_orig.device, dtype=W_orig.dtype)
+                        if (q_t.device != W_orig.device or q_t.dtype != W_orig.dtype)
+                        else q_t
+                    )
+                h_tmp = torch.empty_like(h_clean)
+                _run_layer_rows(arch, lmod, l_i, h_clean, h_tmp, cal_ids, cal_lens, app_idx, is_looped, fwd_bs_box)
+                dst_buf = alloc_branch_fn(h_tmp)
+                spawned.append((f"{task_id}@@{w_key}", dst_buf))
+                del h_tmp
+                for p, W_orig, q_list in param_entries:
+                    p.data = W_orig
+                    q_list[wi] = None  # type: ignore[call-overload]
+        finally:
+            for p, W_orig, _q_list in param_entries:
                 p.data = W_orig
-                q_list[wi] = None  # type: ignore[call-overload]
-    finally:
-        for p, W_orig, _q_list in param_entries:
-            p.data = W_orig
-        del param_entries
+            del param_entries
+            if has_3d and dev.type == "cuda":
+                torch.cuda.empty_cache()
     return spawned
 
 
@@ -1214,6 +1239,8 @@ def _run_allocated_sigma_pass(
             finally:
                 release_layer_mod(arch, lmod)
                 del ex_mod, lmod
+                if is_moe_model and dev.type == "cuda":
+                    torch.cuda.empty_cache()
 
     del h_clean, h_shadows
     if dev.type == "cuda":
@@ -1329,6 +1356,29 @@ def run_damage_scale(
         text_path, max_rows=int(max_rows), max_tokens=max_tokens,
         route_rows=None, model_dir=model_path, return_kl_mask=True, return_valid_mask=True,
     )
+    # Strictly respect --max-rows via domain-stratified round-robin cap (the shared loader may expand
+    # max_rows for short-session token floors, which would unexpectedly bloat wavefront branch buffers).
+    if int(ids_all.shape[0]) > int(max_rows):
+        by_dom: dict[str, list[int]] = defaultdict(list)
+        for r_i, d_nm in enumerate(domains_all):
+            by_dom[str(d_nm)].append(r_i)
+        dom_keys = sorted(by_dom.keys())
+        keep_idx: list[int] = []
+        while len(keep_idx) < int(max_rows):
+            progressed = False
+            for dk in dom_keys:
+                if by_dom[dk] and len(keep_idx) < int(max_rows):
+                    keep_idx.append(by_dom[dk].pop(0))
+                    progressed = True
+            if not progressed:
+                break
+        ids_all = ids_all[keep_idx].contiguous()
+        domains_all = [domains_all[i] for i in keep_idx]
+        selected = [selected[i] for i in keep_idx]
+        if km_all is not None:
+            km_all = km_all[keep_idx].contiguous()
+        if vm_all is not None:
+            vm_all = vm_all[keep_idx].contiguous()
     B, S = int(ids_all.shape[0]), int(ids_all.shape[1])
     scored_next, vm_full = compute_next_token_masks(B, S, kl_mask=km_all, valid_mask=vm_all)
     cal_lens = [max(1, int(n)) for n in (compute_valid_seq_lens(vm_full, S) or [S] * B)]
@@ -1408,10 +1458,10 @@ def run_damage_scale(
         wavefronts = _partition_wavefronts(tasks_by_layer, total_slots)
         n_tot_branches = sum(w["n_branches"] for w in wavefronts)
 
-        # Default multi-arm batching: pack up to 4 branches (bounded so stacked batch <= 32 rows)
+        # Default multi-arm batching: pack branches up to <= 16 stacked rows per layer call (bounds scratch safely)
         eff_fwd_bs = min(int(fwd_bs), B)
         eff_arm_batch = int(arm_batch) if int(arm_batch) > 0 else (
-            max(1, min(4, 32 // max(1, eff_fwd_bs))) if dev.type == "cuda" else 1
+            max(1, min(4, 16 // max(1, eff_fwd_bs))) if dev.type == "cuda" else 1
         )
         _say(
             f"start: B={B} rows x S={s_cal} tok (valid={n_valid_tot:,}, scored={n_scored_tot:,}), "
@@ -1518,6 +1568,8 @@ def run_damage_scale(
                     finally:
                         release_layer_mod(arch, lmod)
                         del ex_mod, lmod
+                        if is_moe and dev.type == "cuda":
+                            torch.cuda.empty_cache()
 
                 dt_l = time.monotonic() - t_l0
                 if wf_idx == 0 and len(layer_timings) < 12:
