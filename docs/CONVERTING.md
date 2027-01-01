@@ -436,6 +436,46 @@ FITQ Held-Out Evaluation Report
 - **Perplexity (`orig` vs. `quant`):** Lower is better; check relative delta (`+0.2%` to `+2%` is typical for strong quants; a sudden `+10%+` jump signals a broken calibration or overly aggressive bit budget).
 - **In-sample overlap warning:** FITQ automatically records compact hashes of whitespace-normalized calibration documents in `manifest.json` and `fitq_stats.json`. If any evaluated document overlaps the calibration corpus — or if the exact same packed calibration file SHA-256 is passed to `fitq eval` — FITQ sets `in_sample_warning: true`, reports the overlap count and domains, and prints a loud warning.
 
+### Optional check for local copies in multi-host evaluation
+
+Stage the trusted original and FITQ checkpoints in a fresh directory on each host.
+A stale original index can select old shards even when every expected file matches its
+checksum. Compare a freshly generated, complete file inventory with the publisher's
+inventory, or use [this standalone example](pair_pin.py) from the repository root.
+
+Set `ROOT` to the local directory containing only `original/` and `fitq/`. Keep both
+folders private, flat and unchanged through evaluation. The example reads every file
+in full and requires regular files with simple ASCII names and no links. It expects
+`original/config.json` and `fitq/fitq_manifest.json`. Each `model.safetensors.index.json`
+must list exactly the local weight files in `weight_map`. Only a single original
+`model.safetensors` can omit the index. These restrictions apply to this example
+alone. Other Fitq layouts, including originals with only `params.json`, need a different check.
+
+On the publisher's clean copy, generate a pin and distribute it to all workers through
+a trusted channel outside `ROOT`. The pin covers paths and bytes, including companions.
+
+```bash
+python docs/pair_pin.py pin "$ROOT"
+```
+
+On **every worker**, set `PIN` to that same publisher value and check the final paths.
+
+```bash
+python docs/pair_pin.py check "$ROOT" --pin "$PIN" && python -m fitq verify "$ROOT/fitq"
+```
+
+Wait for both checks to pass on every host. The script has no cross-host barrier.
+Then run the following commands concurrently on separate hosts with one fresh shared
+`SHARD_DIR`. Use `--ref-cache off` for an independent comparison.
+
+```bash
+# Lead
+python -m fitq eval "$ROOT/original" "$ROOT/fitq" --suite wiki=./heldout/wiki.jsonl \
+  --shard 0/2 --shard-dir "$SHARD_DIR" --ref-cache off
+# Peer
+python -m fitq eval "$ROOT/original" "$ROOT/fitq" --shard 1/2 --shard-dir "$SHARD_DIR" --ref-cache off
+```
+
 ---
 
 ## 7. Quick Reference & Troubleshooting
