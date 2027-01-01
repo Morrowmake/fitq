@@ -312,6 +312,7 @@ class FisherHoutAccumulator:
         n_chunks: int | None = None,
         use_act_spill: bool = False,
         has_existing_ckpt: bool = False,
+        router_jacobian_meta: dict[str, Any] | None = None,
     ) -> None:
         if sums not in SUM_MODES:
             raise FisherSensitivityError(f"--hout-sums must be one of {SUM_MODES}, got {sums!r}")
@@ -334,6 +335,7 @@ class FisherHoutAccumulator:
         self.spike_cap = resolve_hout_spike_cap(spike_cap)
         self.arith = arith_record("off", self.sums)
         self.wm_groups, self.wm_sha = _load_width_map_groups(width_map)
+        self.router_jacobian_meta = dict(router_jacobian_meta) if router_jacobian_meta else None
 
         ids_cpu = ids_all.detach().cpu().contiguous()
         self.full_rows_sha = ids_sha256(ids_cpu)
@@ -854,6 +856,7 @@ class FisherHoutAccumulator:
                 ("kl_mask_sha256", self.full_kl_sha),
                 ("valid_mask_sha256", self.full_vm_sha),
                 ("width_map_sha256", self.wm_sha),
+                ("router_jacobian", self.router_jacobian_meta),
             ):
                 if v is not None:
                     sig[k] = man[k] = v

@@ -629,8 +629,25 @@ def run_fisher_sensitivity(
     scratch_dir: Path | str | None = None,
     act_spill_dir: Path | str | None = None,
     hout_carry_dir: Path | str | None = None, chunk_rows: int | str | None = None, act_spill: bool | str | None = None,
+    router_jacobian_mode: str = "off",
+    router_sigma_json: Path | str | None = None,
+    router_target_bpw: float = 2.8,
+    router_core_bpw: float = 6.0,
+    router_calib_rows: int = 8,
+    router_noise_mode: str = "weight_rms",
+    router_stein_min_z: float = 0.15,
+    router_stein_max_z: float = 3.5,
+    router_stein_diag_out: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
+    from fitq.budget.router_stein import (
+        InlineShadowSigmaCalibrator,
+        SteinRouterConfig,
+        SteinRouterDiagAccumulator,
+        VALID_ROUTER_JACOBIAN_MODES,
+        inject_stein_rademacher_router_vjp,
+        load_router_sigma_json,
+    )
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
     from fitq.budget.sens_fast import accum_dense_dot_gpu, allow_fisher_next_prefetch, flush_dense_dot_gpu, release_layer_mod, should_drop_fisher_read_cache
     from fitq.convert.families import load_arch
@@ -651,6 +668,40 @@ def run_fisher_sensitivity(
         )
     if int(n_probes) < 1:
         raise FisherSensitivityError(f"--probes must be >= 1, got {n_probes!r}")
+    rjm = str(router_jacobian_mode or "off").strip().lower()
+    if rjm not in VALID_ROUTER_JACOBIAN_MODES:
+        raise FisherSensitivityError(
+            f"--router-jacobian-mode must be one of {VALID_ROUTER_JACOBIAN_MODES}, got {router_jacobian_mode!r}"
+        )
+    if rjm == "stein_rademacher":
+        if router_sigma_json:
+            sigma_map = load_router_sigma_json(router_sigma_json)
+            stein_cfg = SteinRouterConfig(
+                mode=rjm,
+                sigma_by_layer=sigma_map,
+                min_z=float(router_stein_min_z),
+                max_z=float(router_stein_max_z),
+                sigma_source="json",
+                sigma_json_path=str(router_sigma_json),
+                diag_out=(str(router_stein_diag_out) if router_stein_diag_out else None),
+            )
+        else:
+            stein_cfg = SteinRouterConfig(
+                mode=rjm,
+                sigma_by_layer={},
+                min_z=float(router_stein_min_z),
+                max_z=float(router_stein_max_z),
+                sigma_source="inline_shadow",
+                target_bpw=float(router_target_bpw),
+                core_bpw=float(router_core_bpw),
+                calib_rows=int(router_calib_rows),
+                noise_mode=str(router_noise_mode),
+                diag_out=(str(router_stein_diag_out) if router_stein_diag_out else None),
+            )
+        stein_diag_acc: SteinRouterDiagAccumulator | None = SteinRouterDiagAccumulator(stein_cfg)
+    else:
+        stein_cfg = SteinRouterConfig(mode="off")
+        stein_diag_acc = None
     explicit_cr, explicit_sp = _parse_chunk_rows_opt(chunk_rows, error_cls=FisherSensitivityError), _parse_act_spill_opt(act_spill, error_cls=FisherSensitivityError)
     specs = list(dict.fromkeys(multi_specs)) if multi_specs else [ref_spec]
     if ref_spec not in specs:
@@ -973,6 +1024,7 @@ def run_fisher_sensitivity(
                     huge_layer_vram=huge_layer_vram, carry_dir=hout_carry_path,
                     ckpt_bytes=ckpt_bytes, n_chunks=n_total_chunks,
                     use_act_spill=use_act_spill, has_existing_ckpt=has_existing_ckpt,
+                    router_jacobian_meta=stein_cfg.metadata(),
                 )
 
             ckpt_on = _chunk_ckpt_enabled() and (hout_acc is None or hout_acc.persist_carry)
@@ -989,6 +1041,8 @@ def run_fisher_sensitivity(
             from fitq.convert.length_batches import trim_enabled
             if vm is not None and trim_enabled() and fwd_bs > 1:
                 ckpt_sig["length_grouped_forward"] = fwd_bs
+            if stein_cfg.enabled:
+                ckpt_sig["router_jacobian"] = stein_cfg.metadata()
             done_rows = 0
             if ckpt_on:
                 resumed_ckpt = _load_chunk_ckpt(
@@ -1086,6 +1140,35 @@ def run_fisher_sensitivity(
                     chunk_ple_stack.enter_context(ple_ctx(arch, sched_layers, c_ids, max_bytes=ple_budget_b))
 
                 # 1. Forward pass: store exact ragged CPU/disk states per application
+                sigma_cal: InlineShadowSigmaCalibrator | None = None
+                cal_h_clean: torch.Tensor | None = None
+                cal_uses_h_cur = False
+                if stein_cfg.needs_inline_calibration and is_moe:
+                    # Use deterministic global stratified canary rows (ids_all[:n_cal]) so multi-host
+                    # shards calibrate the exact same sigma_l without cross-shard communication.
+                    n_cal = min(B_all, max(1, int(stein_cfg.calib_rows)))
+                    _, vm_all_full = compute_next_token_masks(B_all, S, kl_mask=km_all, valid_mask=vm_all)
+                    cal_lens = [max(1, int(n)) for n in (compute_valid_seq_lens(vm_all_full[:n_cal], S) or [S] * n_cal)]
+                    s_cal = max(cal_lens)
+                    cal_ids_g = ids_all[:n_cal, :s_cal].contiguous()
+                    cal_vm_g = vm_all_full[:n_cal, :s_cal].contiguous()
+                    cal_uses_h_cur = bool(hist_store is None and sh_num == 1 and c0 == 0 and n_cal <= Bc)
+                    sigma_cal = InlineShadowSigmaCalibrator(
+                        cal_ids=cal_ids_g,
+                        cal_vm=cal_vm_g,
+                        cal_row_lens=cal_lens,
+                        fwd_bs=fwd_bs,
+                        dev=dev,
+                        dtype=dtype,
+                        target_bpw=stein_cfg.target_bpw,
+                        core_bpw=stein_cfg.core_bpw,
+                        noise_mode=stein_cfg.noise_mode,
+                        seed=seed,
+                    )
+                    quant_keys_by_layer_cal: dict[int, set[str]] = {}
+                    for _u in units_meta:
+                        if _u.layer is not None and int(_u.layer) >= 0 and not _u.is_expert:
+                            quant_keys_by_layer_cal.setdefault(int(_u.layer), set()).update(_u.keys)
                 with torch.no_grad():
                     if hist_store is not None:
                         hist_store.write_embed(arch, c_ids, fwd_bs, dev, dtype)
@@ -1093,6 +1176,13 @@ def run_fisher_sensitivity(
                     else:
                         h_cur = arch.embed(c_ids).to(dev, dtype=dtype)
                         app_in_cpu: list[torch.Tensor | None] = [None] * A
+                    if sigma_cal is not None:
+                        if cal_uses_h_cur:
+                            assert h_cur is not None
+                            sigma_cal.init_from_clean_embed(h_cur)
+                        else:
+                            cal_h_clean = arch.embed(sigma_cal.cal_ids).to(dev, dtype=dtype)
+                            sigma_cal.init_from_clean_embed(cal_h_clean)
 
                     for app_idx, (l_i, _pass_i) in enumerate(sched):
                         nxt_l = (sched[app_idx + 1][0] if app_idx + 1 < A else None) if allow_next_pf else None
@@ -1118,6 +1208,25 @@ def run_fisher_sensitivity(
                                 stage_clean_experts_on_gpu(ex_mod_f, dev, bwd_bs=fwd_bs, chunk_size=int(eff_offload_expert_chunk or 48))
                                 if (has_fused_ex_f and ex_mod_f is not None) else contextlib.nullcontext(False)
                             ):
+                                if sigma_cal is not None:
+                                    _h_ref = h_cur if cal_uses_h_cur else cal_h_clean
+                                    assert _h_ref is not None
+                                    sigma_cal.step_layer(
+                                        arch=arch, lmod=lmod, l_i=l_i, app_idx=app_idx, is_looped=is_looped,
+                                        run_app_fn=run_app, h_clean_before=_h_ref,
+                                        ex_mod=ex_mod_f, has_fused_ex=has_fused_ex_f,
+                                        quantized_linear_keys=quant_keys_by_layer_cal.get(int(l_i), set()),
+                                        layer_prefix=arch.layer_prefix(l_i),
+                                    )
+                                    if not cal_uses_h_cur and cal_h_clean is not None:
+                                        _next_cal = torch.zeros_like(cal_h_clean)
+                                        for _ci in range(0, sigma_cal.n_cal, fwd_bs):
+                                            _cj = min(sigma_cal.n_cal, _ci + fwd_bs)
+                                            _cSi = max(sigma_cal.cal_row_lens[_ci:_cj])
+                                            _next_cal[_ci:_cj, :_cSi].copy_(
+                                                run_app(arch, lmod, l_i, cal_h_clean[_ci:_cj, :_cSi], sigma_cal.cal_ids[_ci:_cj, :_cSi], app_idx, is_looped)
+                                            )
+                                        cal_h_clean = _next_cal
                                 if hist_store is not None:
                                     h_cur = hist_store.run_app_forward(
                                         arch, lmod, l_i, app_idx, c_ids, row_lens, c0, Bc, Sc,
@@ -1134,6 +1243,21 @@ def run_fisher_sensitivity(
                     assert h_cur is not None
                     h_last = h_cur.detach()
                     del h_cur
+                    if sigma_cal is not None:
+                        stein_cfg.sigma_by_layer.update(sigma_cal.sigma_by_layer)
+                        if hout_acc is not None:
+                            hout_acc.router_jacobian_meta = stein_cfg.metadata()
+                        if here_idx == 0 and stein_cfg.sigma_by_layer:
+                            _sv = [stein_cfg.sigma_by_layer[k] for k in sorted(stein_cfg.sigma_by_layer)]
+                            print(
+                                f"[fitq fisher_sens] inline shadow sigma_l calibrated across {len(_sv)} MoE layers "
+                                f"(N_cal={sigma_cal.n_cal}, target_bpw={stein_cfg.target_bpw}, core_bpw={stein_cfg.core_bpw}, "
+                                f"mode={stein_cfg.noise_mode}): min={min(_sv):.5f} med={sorted(_sv)[len(_sv)//2]:.5f} max={max(_sv):.5f}",
+                                flush=True,
+                            )
+                        sigma_cal.x_shadow = None
+                        sigma_cal = None
+                        cal_h_clean = None
                 if is_uni_cuda:
                     release_unified_cuda_cache(dev)
                 t_fwd_end = time.monotonic()
@@ -1284,6 +1408,7 @@ def run_fisher_sensitivity(
                                 handles: list[Any] = []
                                 dense_dot_gpu: dict[tuple[str, str], torch.Tensor] = {}
                                 ex_cap: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                                ex_out_cap: list[torch.Tensor] = []
                                 g_ex_mb: list[torch.Tensor] = []
                                 routed = []
 
@@ -1319,6 +1444,8 @@ def run_fisher_sensitivity(
                                         xh, ti, tw = extract_experts_inputs(args, kwargs)
                                         if xh is not None and ti is not None and tw is not None:
                                             ex_cap.append((xh.detach(), ti.detach(), tw.detach()))
+                                        if stein_cfg.enabled and torch.is_tensor(out):
+                                            ex_out_cap.append(out.detach())
                                         if out.requires_grad:
                                             if getattr(_m, "independent_probe_tail", False):
                                                 routed.append(out)
@@ -1372,6 +1499,33 @@ def run_fisher_sensitivity(
                                 flush_dense_dot_gpu(dense_dot_gpu, a_unit_by_spec, c0 + i, c0 + j)
                                 if rtap is not None:
                                     rtap.accumulate(route_counts, l_i, row_domains[c0 + i : c0 + j], n_experts, valid_mask=c_vm[i:j, :Si])
+
+                                if (
+                                    stein_cfg.enabled
+                                    and has_fused_ex
+                                    and ex_mod is not None
+                                    and ex_cap
+                                    and g_ex_all is not None
+                                    and l_i in stein_cfg.sigma_by_layer
+                                ):
+                                    inject_stein_rademacher_router_vjp(
+                                        arch=arch,
+                                        lmod=lmod,
+                                        ex_mod=ex_mod,
+                                        l_i=l_i,
+                                        xb=xb,
+                                        G_mb=G_mb,
+                                        g_ex_all=g_ex_all,
+                                        xh=ex_cap[0][0],
+                                        vm_mb=c_vm_dev[i:j, :Si],
+                                        sigma_l=stein_cfg.sigma_by_layer[l_i],
+                                        row_global_ids=c_gids[i:j],
+                                        base_seed=seed,
+                                        min_z=stein_cfg.min_z,
+                                        max_z=stein_cfg.max_z,
+                                        y_ex_out=(ex_out_cap[0] if ex_out_cap else None),
+                                        diag_acc=stein_diag_acc,
+                                    )
 
                                 if not torch.isfinite(G_mb).all():
                                     raise FisherSensitivityError(f"non-finite backward gradient at layer {l_i} app {app_idx}")
@@ -1669,6 +1823,19 @@ def run_fisher_sensitivity(
         a_shrink_by_uid=a_shrink_by_uid if a_shrink_by_uid else None,
         shrink_gated_uids=shrink_gated_uids if shrink_gated_uids else None,
     )
+    if stein_cfg.enabled and stein_diag_acc is not None:
+        stein_summary = stein_diag_acc.summarize(float(row_scored_tokens.sum()))
+        doc["router_jacobian"] = stein_cfg.metadata()
+        doc["router_stein_diagnostics"] = stein_summary
+        if here_idx == 0:
+            print(
+                f"[fitq fisher_sens] stein_rademacher summary ({stein_cfg.sigma_source}): "
+                f"mean_active={stein_summary['mean_active_frac']*100:.2f}% "
+                f"pred_flip_kl(gated)={stein_summary['total_pred_flip_kl_gated_nats']:.6f} nats",
+                flush=True,
+            )
+        diag_target = Path(stein_cfg.diag_out) if stein_cfg.diag_out else (out_path / "stein_diagnostics.json")
+        atomic_write_json(diag_target, stein_summary, indent=2, sort_keys=True, trailing_newline=True)
     target_p = out_path / result_name
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
     _remove_chunk_ckpt(out_path, sh_idx, sh_num)
@@ -1709,6 +1876,24 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--single-node", action="store_true")
     p.add_argument("--chunk-rows", default="auto", help="Override Fisher chunk rows (positive int or 'auto')")
     p.add_argument("--act-spill", default="auto", choices=["auto", "on", "off"], help="Activation disk spill policy")
+    p.add_argument("--router-jacobian-mode", default="off", choices=["off", "stein_rademacher"],
+                   help="Optional MoE router-flip VJP mode (default: off)")
+    p.add_argument("--router-sigma-json", default=None,
+                   help="Optional override JSON with per-layer operating margin noise sigma_l (default: inline shadow auto-calibration)")
+    p.add_argument("--router-target-bpw", type=float, default=2.8,
+                   help="Target MoE expert bpw for inline shadow sigma_l calibration (default: 2.8)")
+    p.add_argument("--router-core-bpw", type=float, default=6.0,
+                   help="Core non-expert linear bpw for inline shadow sigma_l calibration (default: 6.0)")
+    p.add_argument("--router-calib-rows", type=int, default=8,
+                   help="Stratified canary rows used for inline shadow sigma_l calibration (default: 8)")
+    p.add_argument("--router-noise-mode", default="weight_rms", choices=["weight_rms", "output_rms"],
+                   help="Noise scaling mode for inline shadow sigma_l calibration (default: weight_rms)")
+    p.add_argument("--router-stein-min-z", type=float, default=0.15,
+                   help="Lower margin/sigma gate for stein_rademacher (default: 0.15)")
+    p.add_argument("--router-stein-max-z", type=float, default=3.5,
+                   help="Upper margin/sigma gate for stein_rademacher (default: 3.5)")
+    p.add_argument("--router-stein-diag-out", default=None,
+                   help="Optional path to write detailed stein_rademacher per-layer diagnostics JSON")
     add_fisher_hout_cli_args(p)
     return p
 
@@ -1742,6 +1927,11 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
             scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir, chunk_rows=a.chunk_rows, act_spill=a.act_spill,
+            router_jacobian_mode=a.router_jacobian_mode, router_sigma_json=a.router_sigma_json,
+            router_target_bpw=a.router_target_bpw, router_core_bpw=a.router_core_bpw,
+            router_calib_rows=a.router_calib_rows, router_noise_mode=a.router_noise_mode,
+            router_stein_min_z=a.router_stein_min_z, router_stein_max_z=a.router_stein_max_z,
+            router_stein_diag_out=a.router_stein_diag_out,
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
@@ -1769,6 +1959,18 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--expert-source", str(a.expert_source)]
     if a.single_node:
         base_av.append("--single-node")
+    if a.router_jacobian_mode != "off":
+        base_av += [
+            "--router-jacobian-mode", str(a.router_jacobian_mode),
+            "--router-target-bpw", str(a.router_target_bpw),
+            "--router-core-bpw", str(a.router_core_bpw),
+            "--router-calib-rows", str(a.router_calib_rows),
+            "--router-noise-mode", str(a.router_noise_mode),
+            "--router-stein-min-z", str(a.router_stein_min_z),
+            "--router-stein-max-z", str(a.router_stein_max_z),
+        ]
+        if a.router_sigma_json:
+            base_av += ["--router-sigma-json", str(a.router_sigma_json)]
 
     shards, shard_dirs = [], []
     for idx_g, gid in enumerate(gpus):
@@ -1815,6 +2017,11 @@ def main(argv: list[str] | None = None) -> int:
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
             domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
             scratch_dir=a.scratch_dir, act_spill_dir=a.act_spill_dir, hout_carry_dir=a.hout_carry_dir, chunk_rows=a.chunk_rows, act_spill=a.act_spill,
+            router_jacobian_mode=a.router_jacobian_mode, router_sigma_json=a.router_sigma_json,
+            router_target_bpw=a.router_target_bpw, router_core_bpw=a.router_core_bpw,
+            router_calib_rows=a.router_calib_rows, router_noise_mode=a.router_noise_mode,
+            router_stein_min_z=a.router_stein_min_z, router_stein_max_z=a.router_stein_max_z,
+            router_stein_diag_out=a.router_stein_diag_out,
         )
         doc = res["document"]
         print(f"[fitq fisher_sens] saved {res['path']} ({doc['rows']} rows, P={doc['probes']}, ref={doc['ref_spec']})", flush=True)
