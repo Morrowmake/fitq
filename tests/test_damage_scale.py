@@ -503,6 +503,52 @@ def test_end_to_end_run_damage_scale_and_fisher_hout_cpu(tmp_path: Path) -> None
     assert "sigma_by_layer" in doc and "0" in doc["sigma_by_layer"] and "1" in doc["sigma_by_layer"]
     assert "2.8" in doc["sigma_by_bpw"] and "3.5" in doc["sigma_by_bpw"]
     assert all(math.isfinite(v) and v > 0.0 for v in doc["sigma_by_layer"].values())
+    assert doc["sigma_meta"]["sigma_method"] == "allocated_rotated_standin"
+    ex_w_28 = doc["sigma_meta"]["alloc_expert_widths_by_bpw"]["2.8"]
+    assert "0" in ex_w_28 and "gate_up" in ex_w_28["0"] and "down" in ex_w_28["0"]
+    # Higher bpw allocation (3.5 bpw) strictly reduces or matches downstream L1 operating sigma_l vs 2.8 bpw
+    assert doc["sigma_by_bpw"]["3.5"]["1"] < doc["sigma_by_bpw"]["2.8"]["1"] + 1e-4
+
+    # Direct unit test: splitting L0 gate_up vs down widths under real rotated stand-ins changes downstream L1 sigma_l
+    # (proving separate gate_up and down stand-in perturbations, NOT a scalar Gaussian average!)
+    from fitq.budget.damage_scale import _run_allocated_sigma_pass
+    from fitq.budget.inspect_model import inspect_model
+    from fitq.convert.families import load_arch
+    from fitq.convert.runner import LayerPrefetcher, arch_schedule_info
+
+    info_m = inspect_model(mdir, fmt="2.0")
+    ids_t = torch.load(cdir / "tokens.pt", map_location="cpu", weights_only=True)[:2]
+    vm_t = torch.ones_like(ids_t, dtype=torch.bool)
+    ds_split = json.loads(json.dumps(doc))
+    # Force L0 gate_up very expensive and L0 down cheap so automap splits gate_up > down!
+    ds_split["units"]["L0.experts.gate_up"] = {"fq1p25": 0.80, "fq2": 0.25, "fq3": 0.06}
+    ds_split["units"]["L0.experts.down"] = {"fq1p25": 0.002, "fq2": 0.0008, "fq3": 0.0002}
+    arch_t = load_arch(str(mdir), "cpu", torch.float32)
+    arch_t.configure_sequence_length(int(ids_t.shape[1]))
+    pf_t = LayerPrefetcher(arch_t, dev=torch.device("cpu"), raw_cache_cap_bytes=0)
+    try:
+        sch = arch_schedule_info(arch_t, n_layers=int(info_m["n_layers"]))
+        sig_a, meta_a = _run_allocated_sigma_pass(
+            model_path=mdir, arch=arch_t, prefetcher=pf_t, sched=sch.sched, is_looped=sch.is_looped,
+            info=info_m, units_meta=list(info_m["units"]), ds_doc=ds_split, bpw_grid=[2.5, 4.0],
+            cal_ids=ids_t, cal_vm=vm_t, cal_lens=[16, 16], fwd_bs=2, dev=torch.device("cpu"),
+            dtype=torch.float32, seed=0, model_settings=None, single_node=False,
+        )
+        # Re-running with the same seed is deterministic (proving clean weights were restored in try/finally)
+        sig_b, _ = _run_allocated_sigma_pass(
+            model_path=mdir, arch=arch_t, prefetcher=pf_t, sched=sch.sched, is_looped=sch.is_looped,
+            info=info_m, units_meta=list(info_m["units"]), ds_doc=ds_split, bpw_grid=[2.5, 4.0],
+            cal_ids=ids_t, cal_vm=vm_t, cal_lens=[16, 16], fwd_bs=2, dev=torch.device("cpu"),
+            dtype=torch.float32, seed=0, model_settings=None, single_node=False,
+        )
+    finally:
+        pf_t.close()
+        if hasattr(arch_t, "close"):
+            arch_t.close()
+    assert meta_a["sigma_method"] == "allocated_rotated_standin"
+    assert meta_a["alloc_expert_widths_by_bpw"]["2.5"]["0"]["gate_up"] != meta_a["alloc_expert_widths_by_bpw"]["2.5"]["0"]["down"]
+    assert sig_a == sig_b
+    assert sig_a["4"]["1"] < sig_a["2.5"]["1"]
 
     # Phase 1 with r=0 + --damage-scale + --emit-hout: NO target_bpw binding anywhere!
     sens_r0 = tmp_path / "sens_r0"

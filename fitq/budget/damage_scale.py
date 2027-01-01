@@ -885,6 +885,31 @@ def _spawn_task_branches(
 
 
 @torch.no_grad()
+def _plain8_standin(W: torch.Tensor) -> torch.Tensor:
+    """Symmetric per-row INT8 stand-in matching FITQ plain8 / int8row quantization."""
+    wf = W.float()
+    sc = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 127.0
+    q = (wf / sc).round().clamp(-127.0, 127.0) * sc
+    return q.to(dtype=W.dtype)
+
+
+def _resolve_alloc_width_tag(wm_groups: dict[str, str], u: AllocUnit) -> str:
+    """Map an ``automap`` width_map entry for ``u`` to ``'exact'``, ``'8'``, or a FITQ 2.0 packed width."""
+    raw = next((wm_groups.get(k) for k in u.keys if k in wm_groups), None)
+    if raw is None:
+        return "exact"
+    s = str(raw).strip().lower()
+    if s == "exact":
+        return "exact"
+    if s in ("8", "plain8", "int8", "int8row"):
+        return "8"
+    cw = SENS_WIDTH_ALIAS.get(s)
+    if cw is not None and f"{cw}_eq" in PROBE_SPECS_20:
+        return cw
+    return "exact"
+
+
+@torch.no_grad()
 def _run_allocated_sigma_pass(
     *,
     model_path: Path,
@@ -907,11 +932,32 @@ def _run_allocated_sigma_pass(
     single_node: bool,
     noise_mode: str = "weight_rms",
 ) -> tuple[dict[str, dict[str, float]], dict[str, Any]]:
-    """Run unit-level allocation from ``ds_doc`` + ONE allocated shadow forward pass for all ``bpw_grid`` targets."""
+    """Run unit-level allocation from ``ds_doc`` + ONE real-rotated-standin shadow forward pass for ``bpw_grid``.
+
+    Applies actual rotated stand-in weights (``_rotated_standin_3d_multi`` for ``experts.gate_up`` and
+    ``experts.down`` at their exact independent allocated widths, ``_rotated_standin_2d_multi`` for
+    quantized core linears, symmetric per-row INT8 for ``plain8``/``int8row``, and clean weights for
+    ``exact``) directly onto ``lmod`` (restored in ``try/finally``) so downstream router-margin noise
+    ``sigma_l`` reflects true non-Gaussian shrinkage and separate ``gate_up`` vs ``down`` width splits.
+    """
     from fitq.budget import automap
-    from fitq.budget.router_stein import InlineShadowSigmaCalibrator, _extract_gate_hook_args, fitq_nmse_for_bpw, resolve_router_module
+    from fitq.budget.router_stein import (
+        _compute_choice_and_scores_from_gate_input,
+        _extract_gate_hook_args,
+        resolve_router_module,
+    )
+    from fitq.budget.sens_clean import _unit_seed
     from fitq.budget.sens_fast import fused_experts_module, release_layer_mod, stage_clean_experts_on_gpu
-    from fitq.convert.runner import ple_ctx, run_app
+    from fitq.convert.families._common import topk_lowest
+    from fitq.convert.runner import ple_ctx, resolve_unit_params, run_app
+
+    rot_in_max: int | None = None if single_node else 128
+    st = info.get("settings")
+    is_moe_model = bool(info.get("is_moe") and int(info.get("n_experts") or 0) > 1)
+    units_by_layer: dict[int, list[AllocUnit]] = defaultdict(list)
+    for u in units_meta:
+        if u.layer is not None and int(u.layer) >= 0:
+            units_by_layer[int(u.layer)].append(u)
 
     # 1. Build a temporary sensitivity.json from ds_doc and run fast unit-level automap for every target bpw
     full_curves = apply_damage_scale_to_curves({}, ds_doc)
@@ -925,17 +971,16 @@ def _run_allocated_sigma_pass(
         "units": full_curves,
     }
     alloc_summary_by_bpw: dict[str, dict[str, Any]] = {}
-    calibrators: list[tuple[str, float, InlineShadowSigmaCalibrator]] = []
-    quant_keys_by_layer: dict[int, set[str]] = defaultdict(set)
-    for u in units_meta:
-        if u.layer is not None and int(u.layer) >= 0 and not u.is_expert:
-            quant_keys_by_layer[int(u.layer)].update(u.keys)
+    alloc_expert_widths_by_bpw: dict[str, dict[str, dict[str, str]]] = {}
+    unit_width_by_bpw: dict[str, dict[str, str]] = {}
+    bpw_keys: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="fitq_ds_sigma_") as tmpdir:
         tmp_sens_p = Path(tmpdir) / "sensitivity.json"
         atomic_write_json(tmp_sens_p, tmp_sens_doc, indent=None, sort_keys=True)
         for bpw_v in bpw_grid:
             bk = f"{float(bpw_v):g}"
+            bpw_keys.append(bk)
             am_res = automap.generate(
                 model_path,
                 bpw=float(bpw_v),
@@ -944,7 +989,7 @@ def _run_allocated_sigma_pass(
                 model_settings=model_settings,
                 per_expert=False,
                 depth_rebalance_beta=0.0,
-                rot_in_sharded_max=(None if single_node else 128),
+                rot_in_sharded_max=rot_in_max,
                 fmt="2.0",
             )
             wm_groups = am_res["width_map"]["groups"]
@@ -955,47 +1000,26 @@ def _run_allocated_sigma_pass(
                 "head_width": summ.get("head_width"),
                 "code_shares": summ.get("code_shares"),
             }
-            eta_lin: dict[str, float] = {}
-            moe_mses_by_l: dict[int, list[float]] = defaultdict(list)
+            u_map: dict[str, str] = {}
+            ex_w_map: dict[str, dict[str, str]] = {}
             for u in units_meta:
                 if u.layer is None or int(u.layer) < 0:
                     continue
+                w_tag = _resolve_alloc_width_tag(wm_groups, u)
+                u_map[u.uid] = w_tag
                 if u.is_expert:
-                    w_u = next((wm_groups.get(k) for k in u.keys if k in wm_groups), None)
-                    if w_u is not None and w_u in WIDTH_MSE:
-                        moe_mses_by_l[int(u.layer)].append(float(WIDTH_MSE[w_u]))
-                else:
-                    for k in u.keys:
-                        w_u = wm_groups.get(k)
-                        if w_u == "exact":
-                            eta_lin[k] = 0.0
-                        elif w_u in WIDTH_MSE:
-                            eta_lin[k] = math.sqrt(float(WIDTH_MSE[w_u]))
-            eta_moe: dict[int, float] = {
-                li: math.sqrt(sum(ms) / float(len(ms)))
-                for li, ms in moe_mses_by_l.items()
-                if ms
-            }
-            cal = InlineShadowSigmaCalibrator(
-                cal_ids=cal_ids,
-                cal_vm=cal_vm,
-                cal_row_lens=cal_lens,
-                fwd_bs=fwd_bs,
-                dev=dev,
-                dtype=dtype,
-                target_bpw=float(bpw_v),
-                core_bpw=6.0,
-                noise_mode=noise_mode,
-                seed=seed,
-                eta_by_linear_key=eta_lin,
-                eta_moe_by_layer=eta_moe,
-            )
-            calibrators.append((bk, float(bpw_v), cal))
+                    lk = str(int(u.layer))
+                    ek = "down" if (u.expert_kind == "down" or u.uid.endswith(".down")) else "gate_up"
+                    ex_w_map.setdefault(lk, {})[ek] = w_tag
+            unit_width_by_bpw[bk] = u_map
+            alloc_expert_widths_by_bpw[bk] = ex_w_map
 
-    # 2. Run ONE clean + G allocated-shadow forward pass across all layers (reusing clean gate captures across G!)
+    # 2. Run ONE clean + G real-rotated-standin shadow forward pass across all layers
+    n_cal = int(cal_ids.shape[0])
     h_clean = arch.embed(cal_ids).to(dev, dtype=dtype)
-    for _bk, _bv, cal in calibrators:
-        cal.init_from_clean_embed(h_clean)
+    h_shadows: dict[str, torch.Tensor] = {bk: h_clean.clone() for bk in bpw_keys}
+    sigma_by_bpw: dict[str, dict[str, float]] = {bk: {} for bk in bpw_keys}
+    diag_by_bpw: dict[str, dict[str, Any]] = {bk: {} for bk in bpw_keys}
 
     A = len(sched)
     t_sig0 = time.monotonic()
@@ -1006,72 +1030,207 @@ def _run_allocated_sigma_pass(
             if getattr(lmod, "_fitq_noop_passthrough", False):
                 release_layer_mod(arch, lmod)
                 continue
-            ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe=True)
+            if is_moe_model:
+                from fitq.convert.hout import _set_experts
+                _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
+            ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe=is_moe_model)
             gate_mod = resolve_router_module(lmod, arch)
             is_moe_l = bool(has_fused_ex and ex_mod is not None and gate_mod is not None)
 
-            with (
-                stage_clean_experts_on_gpu(ex_mod, dev, bwd_bs=fwd_bs)
-                if (has_fused_ex and ex_mod is not None)
-                else contextlib.nullcontext(False)
-            ):
-                # Single clean pass per layer captures clean gate inputs once for ALL bpw_grid calibrators
-                clean_gates: list[tuple[torch.Tensor, torch.Tensor | None]] = []
-                cl_handles: list[Any] = []
-                if is_moe_l and gate_mod is not None:
-                    def _cl_pre(_m, args):
-                        xg, eb = _extract_gate_hook_args(args)
-                        if xg is not None:
-                            clean_gates.append((xg.detach(), eb.detach() if eb is not None else None))
-                    cl_handles.append(gate_mod.register_forward_pre_hook(_cl_pre))
-                h_clean_next = torch.zeros_like(h_clean)
-                try:
-                    for i in range(0, int(cal_ids.shape[0]), fwd_bs):
-                        j = min(int(cal_ids.shape[0]), i + fwd_bs)
-                        Si = max(cal_lens[i:j])
-                        h_clean_next[i:j, :Si].copy_(
-                            run_app(arch, lmod, l_i, h_clean[i:j, :Si], cal_ids[i:j, :Si], app_idx, is_looped)
+            try:
+                with (
+                    stage_clean_experts_on_gpu(ex_mod, dev, bwd_bs=fwd_bs)
+                    if (has_fused_ex and ex_mod is not None)
+                    else contextlib.nullcontext(False)
+                ):
+                    # 2a. Single clean pass captures clean gate inputs once for ALL bpw_grid targets
+                    clean_gates: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+                    cl_handles: list[Any] = []
+                    if is_moe_l and gate_mod is not None:
+                        def _cl_pre(_m, args):
+                            xg, eb = _extract_gate_hook_args(args)
+                            if xg is not None:
+                                clean_gates.append((xg.detach(), eb.detach() if eb is not None else None))
+                        cl_handles.append(gate_mod.register_forward_pre_hook(_cl_pre))
+                    h_clean_next = torch.zeros_like(h_clean)
+                    try:
+                        for i in range(0, n_cal, fwd_bs):
+                            j = min(n_cal, i + fwd_bs)
+                            Si = max(cal_lens[i:j])
+                            h_clean_next[i:j, :Si].copy_(
+                                run_app(arch, lmod, l_i, h_clean[i:j, :Si], cal_ids[i:j, :Si], app_idx, is_looped)
+                            )
+                    finally:
+                        for h in cl_handles:
+                            h.remove()
+
+                    # 2b. Build deduplicated real rotated stand-in tensors ONCE per unit across bpw_grid
+                    lpfx = arch.layer_prefix(l_i)
+                    layer_units = units_by_layer.get(int(l_i), [])
+                    param_orig: dict[int, tuple[nn.Parameter, torch.Tensor]] = {}
+                    param_standins: dict[tuple[int, str], torch.Tensor] = {}
+                    param_width_for_bpw: dict[str, list[tuple[int, str]]] = {bk: [] for bk in bpw_keys}
+                    seen_param_units: set[int] = set()
+
+                    for u in layer_units:
+                        w_by_bk = {bk: unit_width_by_bpw[bk].get(u.uid, "exact") for bk in bpw_keys}
+                        active_ws = {w for w in w_by_bk.values() if w != "exact"}
+                        if not active_ws:
+                            continue
+                        params = resolve_unit_params(
+                            lmod, l_i, lpfx, u.keys, u.role, u.uid, st=st, error_cls=DamageScaleError,
                         )
-                finally:
-                    for h in cl_handles:
-                        h.remove()
+                        u_seed = _unit_seed(u.uid, seed)
+                        packed_ws = [w for w in WIDTH_ORDER if w in active_ws and w != "8"]
+                        pair_specs = [PROBE_SPECS_20[f"{w}_eq"] for w in packed_ws]
+                        need_p8 = "8" in active_ws
 
-                lpfx = arch.layer_prefix(l_i)
-                qkeys = quant_keys_by_layer.get(int(l_i), set())
-                for _bk, _bv, cal in calibrators:
-                    cal.step_layer(
-                        arch=arch, lmod=lmod, l_i=l_i, app_idx=app_idx, is_looped=is_looped,
-                        run_app_fn=run_app, h_clean_before=h_clean,
-                        ex_mod=ex_mod, has_fused_ex=has_fused_ex,
-                        quantized_linear_keys=qkeys, layer_prefix=lpfx,
-                        return_clean_next=False,
-                        precomputed_clean_gates=(clean_gates if is_moe_l else None),
-                    )
-                h_clean = h_clean_next
-                del clean_gates
-            release_layer_mod(arch, lmod)
-            del ex_mod, lmod
+                        for p_ord, p in enumerate(params):
+                            pid = id(p)
+                            if pid in seen_param_units:
+                                continue
+                            seen_param_units.add(pid)
+                            W_orig = p.data
+                            param_orig[pid] = (p, W_orig)
+                            p_seed = u_seed + p_ord * 17
+                            if packed_ws:
+                                if W_orig.ndim == 3:
+                                    out_dev_3d = W_orig.device
+                                    if dev.type == "cuda" and W_orig.device.type == "cuda":
+                                        free_b, _ = mem_get_info(dev)
+                                        if len(pair_specs) * int(W_orig.nbytes) > int(free_b * 0.45):
+                                            out_dev_3d = torch.device("cpu")
+                                    q_list = _rotated_standin_3d_multi(
+                                        W_orig, pair_specs, seed=p_seed, rot_out=True, rot_in_max=rot_in_max,
+                                        expert_batch=32, compute_dev=dev, out_dev=out_dev_3d, weights_only=True,
+                                    )
+                                elif W_orig.ndim == 2:
+                                    q_list = [
+                                        r[0]
+                                        for r in _rotated_standin_2d_multi(
+                                            W_orig, pair_specs, seed=p_seed, rot_out=True,
+                                            rot_in_max=rot_in_max, chunk_rows=8192,
+                                        )
+                                    ]
+                                else:
+                                    q_list = [W_orig.clone() for _ in pair_specs]
+                                for wk, qt in zip(packed_ws, q_list):
+                                    param_standins[(pid, wk)] = qt
+                            if need_p8:
+                                param_standins[(pid, "8")] = _plain8_standin(W_orig)
+                            for bk in bpw_keys:
+                                wb = w_by_bk[bk]
+                                if wb != "exact":
+                                    param_width_for_bpw[bk].append((pid, wb))
 
-    del h_clean
+                    # 2c. Advance each bpw_grid shadow trajectory under its exact allocated stand-in weights
+                    for bk in bpw_keys:
+                        shadow_gates: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+                        sh_handles: list[Any] = []
+                        if is_moe_l and gate_mod is not None:
+                            def _sh_pre(_m, args):
+                                xg, eb = _extract_gate_hook_args(args)
+                                if xg is not None:
+                                    shadow_gates.append((xg.detach(), eb.detach() if eb is not None else None))
+                            sh_handles.append(gate_mod.register_forward_pre_hook(_sh_pre))
+                        swapped_pids: list[int] = []
+                        try:
+                            for pid, wb in param_width_for_bpw[bk]:
+                                p, W_orig = param_orig[pid]
+                                qt = param_standins[(pid, wb)]
+                                p.data = (
+                                    qt.to(W_orig.device, dtype=W_orig.dtype)
+                                    if (qt.device != W_orig.device or qt.dtype != W_orig.dtype)
+                                    else qt
+                                )
+                                swapped_pids.append(pid)
+                            h_sh = h_shadows[bk]
+                            h_sh_next = torch.zeros_like(h_sh)
+                            for i in range(0, n_cal, fwd_bs):
+                                j = min(n_cal, i + fwd_bs)
+                                Si = max(cal_lens[i:j])
+                                h_sh_next[i:j, :Si].copy_(
+                                    run_app(arch, lmod, l_i, h_sh[i:j, :Si], cal_ids[i:j, :Si], app_idx, is_looped)
+                                )
+                            h_shadows[bk] = h_sh_next
+                        finally:
+                            for pid in swapped_pids:
+                                p, W_orig = param_orig[pid]
+                                p.data = W_orig
+                            for h in sh_handles:
+                                h.remove()
+
+                        # Exact operating margin noise sigma_l + flip diagnostics on valid tokens
+                        if is_moe_l and gate_mod is not None and clean_gates and len(clean_gates) == len(shadow_gates):
+                            K = int(gate_mod.top_k)
+                            dm_sq_sum = 0.0
+                            n_tok_tot = 0
+                            any_flip_cnt = 0
+                            tot_flips = 0
+                            b_idx = 0
+                            for i in range(0, n_cal, fwd_bs):
+                                j = min(n_cal, i + fwd_bs)
+                                Si = max(cal_lens[i:j])
+                                vm_b = cal_vm[i:j, :Si].reshape(-1)
+                                xg_cl, eb_cl = clean_gates[b_idx]
+                                xg_sh, eb_sh = shadow_gates[b_idx]
+                                b_idx += 1
+                                c_cl, _sc_cl, _ = _compute_choice_and_scores_from_gate_input(
+                                    gate_mod, arch, xg_cl, extra_bias=eb_cl,
+                                )
+                                c_sh, _sc_sh, _ = _compute_choice_and_scores_from_gate_input(
+                                    gate_mod, arch, xg_sh, extra_bias=eb_sh,
+                                )
+                                _, top_cl = topk_lowest(c_cl, K + 1)
+                                _, top_sh = topk_lowest(c_sh, K)
+                                idx_K = top_cl[:, K - 1]
+                                idx_K1 = top_cl[:, K]
+                                m_cl = c_cl.gather(1, idx_K[:, None]).squeeze(-1) - c_cl.gather(1, idx_K1[:, None]).squeeze(-1)
+                                m_sh = c_sh.gather(1, idx_K[:, None]).squeeze(-1) - c_sh.gather(1, idx_K1[:, None]).squeeze(-1)
+                                dm = (m_sh - m_cl)[vm_b].double()
+                                n_v = int(dm.numel())
+                                if n_v > 0:
+                                    dm_sq_sum += float((dm * dm).sum().item())
+                                    n_tok_tot += n_v
+                                    ids_cl = top_cl[vm_b, :K]
+                                    ids_sh = top_sh[vm_b, :K]
+                                    matches = (ids_sh.unsqueeze(2) == ids_cl.unsqueeze(1)).any(dim=2).sum(dim=1)
+                                    flips = K - matches
+                                    any_flip_cnt += int((flips > 0).sum().item())
+                                    tot_flips += int(flips.sum().item())
+                            if n_tok_tot > 0:
+                                sigma_l = max(math.sqrt(dm_sq_sum / float(n_tok_tot)), 1e-6)
+                                sigma_by_bpw[bk][str(int(l_i))] = round(float(sigma_l), 8)
+                                diag_by_bpw[bk][str(int(l_i))] = {
+                                    "sigma_l": round(float(sigma_l), 8),
+                                    "n_tokens": float(n_tok_tot),
+                                    "shadow_any_flip_rate": round(float(any_flip_cnt) / float(n_tok_tot), 6),
+                                    "shadow_mean_flips_per_tok": round(float(tot_flips) / float(n_tok_tot), 6),
+                                    "shadow_slot_flip_rate": round(float(tot_flips) / float(n_tok_tot * K), 6),
+                                }
+
+                    h_clean = h_clean_next
+                    del clean_gates, param_standins, param_orig, param_width_for_bpw
+            finally:
+                release_layer_mod(arch, lmod)
+                del ex_mod, lmod
+
+    del h_clean, h_shadows
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
-    sigma_by_bpw: dict[str, dict[str, float]] = {}
-    diag_by_bpw: dict[str, dict[str, Any]] = {}
-    for bk, _bv, cal in calibrators:
-        sigma_by_bpw[bk] = {str(li): round(float(sv), 8) for li, sv in sorted(cal.sigma_by_layer.items())}
-        diag_by_bpw[bk] = {str(li): dict(dv) for li, dv in sorted(cal.layer_diag.items())}
-
     sigma_meta = {
+        "sigma_method": "allocated_rotated_standin",
         "grid": [float(b) for b in bpw_grid],
         "calib_rows": int(cal_ids.shape[0]),
         "noise_mode": str(noise_mode),
         "elapsed_s": round(time.monotonic() - t_sig0, 2),
         "alloc_summary_by_bpw": alloc_summary_by_bpw,
+        "alloc_expert_widths_by_bpw": alloc_expert_widths_by_bpw,
         "shadow_diag_by_bpw": diag_by_bpw,
     }
     _say(
-        f"allocated shadow sigma_l calibrated for bpw grid {bpw_grid} "
+        f"allocated rotated-standin shadow sigma_l calibrated for bpw grid {bpw_grid} "
         f"({len(next(iter(sigma_by_bpw.values()), {}))} MoE layers) in {sigma_meta['elapsed_s']:.1f}s"
     )
     return sigma_by_bpw, sigma_meta
