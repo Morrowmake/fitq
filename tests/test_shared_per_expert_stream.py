@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import json
 from pathlib import Path
 import threading
 
 import pytest
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 import torch
 
 from fitq.convert.families import load_arch
@@ -20,6 +21,7 @@ def _make_synthetic_glm_moe_dir(
     out_dir: Path,
     *,
     seed: int = 31,
+    dtype: torch.dtype = torch.bfloat16,
     perturb_expert: tuple[int, int] | None = None,
 ) -> Path:
     """Create a tiny valid GLM-MoE-DSA (gate_proj/up_proj/down_proj per_expert_checkpoint) checkpoint."""
@@ -52,7 +54,7 @@ def _make_synthetic_glm_moe_dir(
     cfg._experts_implementation = "eager"
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        model = hf_glm.GlmMoeDsaForCausalLM(cfg).eval().requires_grad_(False).to(torch.bfloat16)
+        model = hf_glm.GlmMoeDsaForCausalLM(cfg).eval().requires_grad_(False).to(dtype)
 
     tensors: dict[str, torch.Tensor] = {}
     for name, w in model.state_dict().items():
@@ -168,15 +170,19 @@ def test_cold_stampede_single_creator_and_planted_fault_control(tmp_path: Path):
     mdir = _make_synthetic_glm_moe_dir(tmp_path / "glm5_race", seed=41)
     shx_dir = tmp_path / "shx_race"
 
-    # Leftover orphan .tmp file from an interrupted run must not break clean atomic creation
+    # Leftover dead-PID orphan .tmp file matching _TMP_PID_RE is pruned cleanly before atomic creation
     shx_dir.mkdir(parents=True, exist_ok=True)
-    (shx_dir / "L001.bin.99999.tmp").write_bytes(b"corrupt-partial")
+    stale_tmp = shx_dir / "L001.bin.99999999.0.tmp"
+    stale_tmp.write_bytes(b"corrupt-partial")
 
     barrier = threading.Barrier(2)
     stores = [
         SharedExpertStore(shx_dir, sig="race_sig", is_lead=True),
         SharedExpertStore(shx_dir, sig="race_sig", is_lead=False),
     ]
+    pruned = stores[0].prune_stale_tmps()
+    assert pruned == 1 and not stale_tmp.exists()
+
     archs = [
         load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
         for _ in range(2)
@@ -213,7 +219,7 @@ def test_cold_stampede_single_creator_and_planted_fault_control(tmp_path: Path):
 
 
 def test_prepopulator_and_negative_guards(tmp_path: Path):
-    """SharedExpertPrepopulator works out of the box; offload_experts='never' and blockfp checkpoints are untouched."""
+    """SharedExpertPrepopulator covers GLM-5 and plain BF16 DeepSeek-V4.1; offload='never' and MXFP4 stay untouched."""
     mdir = _make_synthetic_glm_moe_dir(tmp_path / "glm5_pf", seed=53)
     shx_dir = tmp_path / "shx_pf"
     store = SharedExpertStore(shx_dir, sig="pf_sig", is_lead=True)
@@ -228,25 +234,33 @@ def test_prepopulator_and_negative_guards(tmp_path: Path):
     pf.close()
     assert store.has_layer(1)
 
-    # Subsequent read_layer does zero expert disk reads
     reads = [0]
     _spy_expert_reads(arch_pf, reads)
     raw = arch_pf.read_layer(1)
     assert "_shared_experts" in raw
     assert reads[0] == 0
 
-    # 2. Negative guard: offload_experts="never" must NOT create or map shared blobs
+    # 2. DeepSeekV41Arch.prepopulate_shared_experts delegates to super() for plain BF16 checkpoints
+    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
+
+    mdir_ds_bf = _make_synthetic_dsv41_dir(tmp_path / "dsv41_bf_pf", quantized_src=False, seed=59)
+    store_ds = SharedExpertStore(tmp_path / "shx_ds_bf", sig="ds_bf_sig", is_lead=True)
+    arch_ds = load_arch(mdir_ds_bf, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch_ds.configure_shared_experts(store_ds)
+    assert arch_ds.prepopulate_shared_experts(0, store_ds) is True
+    assert store_ds.has_layer(0)
+
+    # 3. Negative guard: offload_experts="never" refuses in both read_layer and prepopulate_shared_experts
     store_never = SharedExpertStore(tmp_path / "shx_never", sig="never_sig", is_lead=True)
     arch_never = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="never")
     arch_never.configure_shared_experts(store_never)
+    assert arch_never.prepopulate_shared_experts(1, store_never) is False
     raw_never = arch_never.read_layer(1)
     assert "_shared_experts" not in raw_never
     assert store_never.created_count == 0
     assert not store_never.has_layer(1)
 
-    # 3. Negative guard: block-scaled (MXFP4) per-expert checkpoints must bypass plain streaming
-    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
-
+    # 4. Negative guard: block-scaled (MXFP4) per-expert checkpoints bypass plain streaming
     mdir_mx = _make_synthetic_dsv41_dir(tmp_path / "dsv41_mx", quantized_src=True, seed=61)
     store_mx = SharedExpertStore(tmp_path / "shx_mx", sig="mx_sig", is_lead=True)
     arch_mx = load_arch(mdir_mx, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
@@ -256,6 +270,154 @@ def test_prepopulator_and_negative_guards(tmp_path: Path):
     assert "_shared_experts" not in raw_mx
     assert not store_mx.has_layer(0)
 
-    # 4. Negative guard: dense layers (no experts) return False cleanly from prepopulate_shared_experts()
+    # 5. Negative guard: dense layers (no experts) return False cleanly from prepopulate_shared_experts()
     assert arch_pf.prepopulate_shared_experts(0, store) is False
     assert not store.has_layer(0)
+
+
+def test_auto_offload_skips_when_gpu_resident_and_streams_when_tight(tmp_path: Path):
+    """Under offload_experts='auto', GPU-resident models skip shared blob creation; tight VRAM streams cleanly."""
+    mdir = _make_synthetic_glm_moe_dir(tmp_path / "glm5_auto", seed=67)
+
+    # 1. Plenty of free VRAM -> GPU-resident: must NOT write shared blobs
+    store_hi = SharedExpertStore(tmp_path / "shx_auto_hi", sig="auto_hi", is_lead=True)
+    arch_hi = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="auto")
+    arch_hi._offload_free_vram_override = 64 << 30
+    arch_hi.configure_shared_experts(store_hi)
+    raw_hi = arch_hi.read_layer(1)
+    assert "_shared_experts" not in raw_hi
+    assert store_hi.created_count == 0
+    assert not store_hi.has_layer(1)
+
+    # 2. _ever_offloaded_experts is False -> short-circuits immediately even if free VRAM shrinks
+    store_ever = SharedExpertStore(tmp_path / "shx_auto_ever", sig="auto_ever", is_lead=True)
+    arch_ever = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="auto")
+    arch_ever._ever_offloaded_experts = False
+    arch_ever._offload_free_vram_override = 1 << 20
+    arch_ever.configure_shared_experts(store_ever)
+    assert arch_ever.prepopulate_shared_experts(1, store_ever) is False
+    assert "_shared_experts" not in arch_ever.read_layer(1)
+    assert store_ever.created_count == 0
+
+    # 3. Tight VRAM under offload_experts='auto' -> streams into SharedExpertStore
+    store_lo = SharedExpertStore(tmp_path / "shx_auto_lo", sig="auto_lo", is_lead=True)
+    arch_lo = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="auto")
+    arch_lo._offload_free_vram_override = 1 << 20  # below headroom -> offload triggers
+    arch_lo.configure_shared_experts(store_lo)
+    raw_lo = arch_lo.read_layer(1)
+    assert "_shared_experts" in raw_lo
+    assert store_lo.created_count == 1
+    assert store_lo.has_layer(1)
+
+
+def test_transform_guards_bypass_substring_renames_transposes_and_concat(tmp_path: Path):
+    """Substring checkpoint_renames, per-expert checkpoint_transposes, and checkpoint_concat all fail closed."""
+    mdir = _make_synthetic_glm_moe_dir(tmp_path / "glm5_tx", seed=71)
+
+    # 1. Substring checkpoint_renames matching prefix ("mlp.") or projection (".down_proj.")
+    for rename_map in ({"mlp.": "block_sparse_moe."}, {".down_proj.": ".w2."}):
+        arch = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+        arch.st = copy.deepcopy(arch.st)
+        arch.st.arch["checkpoint_renames"] = dict(rename_map)
+        store = SharedExpertStore(tmp_path / f"shx_ren_{abs(hash(tuple(rename_map.items())))}", sig="ren", is_lead=True)
+        assert arch._prepopulate_plain_per_expert_shared(1, store) is None
+        assert store.created_count == 0
+
+    # 2. Per-expert checkpoint_transposes targeting a relative per-expert key
+    arch_tx = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch_tx.st = copy.deepcopy(arch_tx.st)
+    object.__setattr__(
+        arch_tx.st.caps,
+        "checkpoint_transposes",
+        (("mlp.experts.0.gate_proj.weight", "always"),),
+    )
+    store_tx = SharedExpertStore(tmp_path / "shx_tx", sig="tx", is_lead=True)
+    assert arch_tx._prepopulate_plain_per_expert_shared(1, store_tx) is None
+    assert store_tx.created_count == 0
+
+    # 3. checkpoint_concat touching a per-expert key
+    arch_cc = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch_cc.st = copy.deepcopy(arch_cc.st)
+    arch_cc.st.arch["checkpoint_concat"] = {"mlp.experts.0.combined": ["mlp.experts.0.gate_proj.weight"]}
+    store_cc = SharedExpertStore(tmp_path / "shx_cc", sig="cc", is_lead=True)
+    assert arch_cc._prepopulate_plain_per_expert_shared(1, store_cc) is None
+    assert store_cc.created_count == 0
+
+
+def test_keep_fp32_preserves_fp32_precision_without_bf16_truncation(tmp_path: Path):
+    """When keep_fp32 matches experts on a BF16 arch, SharedExpertStore stores full FP32 (no silent BF16 truncation)."""
+    mdir = _make_synthetic_glm_moe_dir(tmp_path / "glm5_fp32", seed=83, dtype=torch.float32)
+
+    arch_ref = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch_ref.keep_fp32 = ("experts",)
+    ex_ref = arch_ref.experts(arch_ref.build_layer(1))
+    assert ex_ref.gate_up_proj.dtype == torch.float32
+    assert ex_ref.down_proj.dtype == torch.float32
+    # Sanity control: confirm FP32 weights actually differ from BF16-truncated weights
+    assert not torch.equal(ex_ref.gate_up_proj, ex_ref.gate_up_proj.to(torch.bfloat16).to(torch.float32))
+
+    store = SharedExpertStore(tmp_path / "shx_fp32", sig="fp32_sig", is_lead=True)
+    arch_sh = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch_sh.keep_fp32 = ("experts",)
+    arch_sh.configure_shared_experts(store)
+    raw = arch_sh.read_layer(1)
+    assert "_shared_experts" in raw
+    assert raw["_shared_experts"]["mlp.experts.gate_up_proj"].dtype == torch.float32
+    assert raw["_shared_experts"]["mlp.experts.down_proj"].dtype == torch.float32
+
+    ex_sh = arch_sh.experts(arch_sh.build_layer(1, raw))
+    assert is_ro_mmap_tensor(ex_sh.gate_up_proj)
+    assert is_ro_mmap_tensor(ex_sh.down_proj)
+    assert torch.equal(ex_sh.gate_up_proj, ex_ref.gate_up_proj)
+    assert torch.equal(ex_sh.down_proj, ex_ref.down_proj)
+
+
+def test_try_open_shared_experts_handles_lru_eviction_toctou_and_evict_shards(tmp_path: Path, monkeypatch):
+    """If a peer evicts L###.bin between has_layer() and open_readonly(), fallback streams cleanly; drop_read_cache evicts."""
+    mdir = _make_synthetic_glm_moe_dir(tmp_path / "glm5_toctou", seed=89)
+    arch_ref = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    ex_ref = arch_ref.experts(arch_ref.build_layer(1))
+
+    store = SharedExpertStore(tmp_path / "shx_toctou", sig="toctou_sig", is_lead=True)
+    arch = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch.configure_shared_experts(store)
+    arch.ck.drop_read_cache = True
+
+    evict_calls = [0]
+    orig_evict = arch.ck.evict_shards
+
+    def _spy_evict():
+        evict_calls[0] += 1
+        return orig_evict()
+
+    monkeypatch.setattr(arch.ck, "evict_shards", _spy_evict)
+
+    # Simulate LRU eviction race: has_layer reports True, open_readonly raises FileNotFoundError once
+    orig_has_layer = store.has_layer
+    orig_open_ro = store.open_readonly
+    raced = [False]
+
+    def _racy_has_layer(layer):
+        if not raced[0]:
+            return True
+        return orig_has_layer(layer)
+
+    def _racy_open_ro(layer, *args, **kwargs):
+        if not raced[0]:
+            raced[0] = True
+            raise FileNotFoundError("simulated peer LRU eviction")
+        return orig_open_ro(layer, *args, **kwargs)
+
+    monkeypatch.setattr(store, "has_layer", _racy_has_layer)
+    monkeypatch.setattr(store, "open_readonly", _racy_open_ro)
+
+    raw = arch.read_layer(1)
+    assert raced[0] is True
+    assert "_shared_experts" in raw
+    assert store.created_count == 1
+    assert evict_calls[0] == 1
+
+    ex = arch.experts(arch.build_layer(1, raw))
+    assert is_ro_mmap_tensor(ex.gate_up_proj)
+    assert torch.equal(ex.gate_up_proj, ex_ref.gate_up_proj)
+    assert torch.equal(ex.down_proj, ex_ref.down_proj)

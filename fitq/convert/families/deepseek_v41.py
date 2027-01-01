@@ -961,7 +961,7 @@ class DeepSeekV41Arch(FamilyAdapter):
 
     def prepopulate_shared_experts(self, l: int, store, *, compute_device: str = "cpu") -> bool:
         """Pre-populate ``L{l:03d}.bin`` in ``store`` via multi-threaded CPU MXFP4 unpack (0 GPU contention)."""
-        if store is None or store.has_layer(l):
+        if store is None or getattr(self, "offload_experts", "auto") == "never" or store.has_layer(l):
             return False
         p = self.layer_prefix(l)
         rx = re.compile(r"^ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
@@ -972,7 +972,9 @@ class DeepSeekV41Arch(FamilyAdapter):
             if not m:
                 continue
             bfp = self.ck.blockfp(k)
-            if bfp is None or bfp.kind != "mxfp4":
+            if bfp is None:
+                return super().prepopulate_shared_experts(l, store, compute_device=compute_device)
+            if bfp.kind != "mxfp4":
                 return False
             mx_handles.setdefault(m.group(2), {})[int(m.group(1))] = bfp
         if not {"w1", "w2", "w3"}.issubset(mx_handles):
