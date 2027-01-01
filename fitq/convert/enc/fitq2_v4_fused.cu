@@ -4533,7 +4533,8 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("encode_tiles", &encode_tiles, "FITQ 2.0-dev Family C (V=4) fused DP4A tail-biting Viterbi encoder");
+  m.def("encode_tiles", &encode_tiles, "FITQ 2.0-dev Family C (V=4) fused DP4A tail-biting Viterbi encoder",
+        py::call_guard<py::gil_scoped_release>());
   m.def("encode_tiles_ldlq", &encode_tiles_ldlq,
         "Fused row-major 16x16 LDLQ scale/encode/dequant/diff FITQ 2.0-dev V=4 encoder",
         py::arg("X_raw"), py::arg("s_row"), py::arg("K"), py::arg("starts"),
@@ -4541,7 +4542,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("f_bits"), py::arg("sc"), py::arg("delta"), py::arg("max_c"),
         py::arg("centre"), py::arg("unit"),
         py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
-        py::arg("status_acc") = c10::nullopt);
-  m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
-  m.def("init_device", &init_device, "Pre-initialize CUDA kernel attributes and occupancy cache on device");
+        py::arg("status_acc") = c10::nullopt,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers",
+        py::call_guard<py::gil_scoped_release>());
+  m.def("init_device", &init_device, "Pre-initialize CUDA kernel attributes and occupancy cache on device",
+        py::call_guard<py::gil_scoped_release>());
 }
