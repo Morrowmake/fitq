@@ -631,22 +631,25 @@ def run_fisher_sensitivity(
     hout_carry_dir: Path | str | None = None, chunk_rows: int | str | None = None, act_spill: bool | str | None = None,
     router_jacobian_mode: str = "off",
     router_sigma_json: Path | str | None = None,
-    router_target_bpw: float = 2.8,
+    router_target_bpw: float | None = None,
     router_core_bpw: float = 6.0,
     router_calib_rows: int = 8,
     router_noise_mode: str = "weight_rms",
     router_stein_min_z: float = 0.15,
     router_stein_max_z: float = 3.5,
+    router_boundary_in: int = 1,
+    router_boundary_out: int = 1,
+    router_boundary_norm: str = "auto",
     router_stein_diag_out: Path | str | None = None,
+    damage_scale: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.router_stein import (
         InlineShadowSigmaCalibrator,
-        SteinRouterConfig,
-        SteinRouterDiagAccumulator,
-        VALID_ROUTER_JACOBIAN_MODES,
-        inject_stein_rademacher_router_vjp,
-        load_router_sigma_json,
+        _extract_gate_hook_args,
+        build_stein_router_config,
+        compute_stein_microbatch_gate_grad,
+        resolve_router_module,
     )
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
     from fitq.budget.sens_fast import accum_dense_dot_gpu, allow_fisher_next_prefetch, flush_dense_dot_gpu, release_layer_mod, should_drop_fisher_read_cache
@@ -668,40 +671,22 @@ def run_fisher_sensitivity(
         )
     if int(n_probes) < 1:
         raise FisherSensitivityError(f"--probes must be >= 1, got {n_probes!r}")
-    rjm = str(router_jacobian_mode or "off").strip().lower()
-    if rjm not in VALID_ROUTER_JACOBIAN_MODES:
-        raise FisherSensitivityError(
-            f"--router-jacobian-mode must be one of {VALID_ROUTER_JACOBIAN_MODES}, got {router_jacobian_mode!r}"
-        )
-    if rjm == "stein_rademacher":
-        if router_sigma_json:
-            sigma_map = load_router_sigma_json(router_sigma_json)
-            stein_cfg = SteinRouterConfig(
-                mode=rjm,
-                sigma_by_layer=sigma_map,
-                min_z=float(router_stein_min_z),
-                max_z=float(router_stein_max_z),
-                sigma_source="json",
-                sigma_json_path=str(router_sigma_json),
-                diag_out=(str(router_stein_diag_out) if router_stein_diag_out else None),
-            )
-        else:
-            stein_cfg = SteinRouterConfig(
-                mode=rjm,
-                sigma_by_layer={},
-                min_z=float(router_stein_min_z),
-                max_z=float(router_stein_max_z),
-                sigma_source="inline_shadow",
-                target_bpw=float(router_target_bpw),
-                core_bpw=float(router_core_bpw),
-                calib_rows=int(router_calib_rows),
-                noise_mode=str(router_noise_mode),
-                diag_out=(str(router_stein_diag_out) if router_stein_diag_out else None),
-            )
-        stein_diag_acc: SteinRouterDiagAccumulator | None = SteinRouterDiagAccumulator(stein_cfg)
-    else:
-        stein_cfg = SteinRouterConfig(mode="off")
-        stein_diag_acc = None
+    ds_doc: dict[str, Any] | None = None
+    ds_embed: dict[str, Any] | None = None
+    if damage_scale is not None:
+        from fitq.budget.damage_scale import compact_damage_scale_payload, load_damage_scale_doc
+        ds_doc = load_damage_scale_doc(damage_scale)
+        ds_embed = compact_damage_scale_payload(ds_doc)
+    stein_cfg, stein_diag_acc = build_stein_router_config(
+        router_jacobian_mode=router_jacobian_mode, router_sigma_json=router_sigma_json,
+        damage_scale_doc=ds_doc, damage_scale_path=damage_scale,
+        router_target_bpw=router_target_bpw, router_core_bpw=router_core_bpw,
+        router_calib_rows=router_calib_rows, router_noise_mode=router_noise_mode,
+        router_stein_min_z=router_stein_min_z, router_stein_max_z=router_stein_max_z,
+        router_boundary_in=router_boundary_in, router_boundary_out=router_boundary_out,
+        router_boundary_norm=router_boundary_norm, router_stein_diag_out=router_stein_diag_out,
+        error_cls=FisherSensitivityError,
+    )
     explicit_cr, explicit_sp = _parse_chunk_rows_opt(chunk_rows, error_cls=FisherSensitivityError), _parse_act_spill_opt(act_spill, error_cls=FisherSensitivityError)
     specs = list(dict.fromkeys(multi_specs)) if multi_specs else [ref_spec]
     if ref_spec not in specs:
@@ -1043,6 +1028,9 @@ def run_fisher_sensitivity(
                 ckpt_sig["length_grouped_forward"] = fwd_bs
             if stein_cfg.enabled:
                 ckpt_sig["router_jacobian"] = stein_cfg.metadata()
+            if ds_embed is not None:
+                ckpt_sig["damage_scale_format"] = ds_embed.get("format")
+                ckpt_sig["damage_scale_n_units"] = len(ds_embed.get("units") or {})
             done_rows = 0
             if ckpt_on:
                 resumed_ckpt = _load_chunk_ckpt(
@@ -1160,7 +1148,7 @@ def run_fisher_sensitivity(
                         fwd_bs=fwd_bs,
                         dev=dev,
                         dtype=dtype,
-                        target_bpw=stein_cfg.target_bpw,
+                        target_bpw=(float(stein_cfg.target_bpw) if stein_cfg.target_bpw is not None else 2.8),
                         core_bpw=stein_cfg.core_bpw,
                         noise_mode=stein_cfg.noise_mode,
                         seed=seed,
@@ -1211,22 +1199,16 @@ def run_fisher_sensitivity(
                                 if sigma_cal is not None:
                                     _h_ref = h_cur if cal_uses_h_cur else cal_h_clean
                                     assert _h_ref is not None
-                                    sigma_cal.step_layer(
+                                    _clean_next = sigma_cal.step_layer(
                                         arch=arch, lmod=lmod, l_i=l_i, app_idx=app_idx, is_looped=is_looped,
                                         run_app_fn=run_app, h_clean_before=_h_ref,
                                         ex_mod=ex_mod_f, has_fused_ex=has_fused_ex_f,
                                         quantized_linear_keys=quant_keys_by_layer_cal.get(int(l_i), set()),
                                         layer_prefix=arch.layer_prefix(l_i),
+                                        return_clean_next=(not cal_uses_h_cur),
                                     )
-                                    if not cal_uses_h_cur and cal_h_clean is not None:
-                                        _next_cal = torch.zeros_like(cal_h_clean)
-                                        for _ci in range(0, sigma_cal.n_cal, fwd_bs):
-                                            _cj = min(sigma_cal.n_cal, _ci + fwd_bs)
-                                            _cSi = max(sigma_cal.cal_row_lens[_ci:_cj])
-                                            _next_cal[_ci:_cj, :_cSi].copy_(
-                                                run_app(arch, lmod, l_i, cal_h_clean[_ci:_cj, :_cSi], sigma_cal.cal_ids[_ci:_cj, :_cSi], app_idx, is_looped)
-                                            )
-                                        cal_h_clean = _next_cal
+                                    if not cal_uses_h_cur and _clean_next is not None:
+                                        cal_h_clean = _clean_next
                                 if hist_store is not None:
                                     h_cur = hist_store.run_app_forward(
                                         arch, lmod, l_i, app_idx, c_ids, row_lens, c0, Bc, Sc,
@@ -1245,6 +1227,8 @@ def run_fisher_sensitivity(
                     del h_cur
                     if sigma_cal is not None:
                         stein_cfg.sigma_by_layer.update(sigma_cal.sigma_by_layer)
+                        if stein_diag_acc is not None:
+                            stein_diag_acc.inline_shadow_diag = {str(k): dict(v) for k, v in sorted(sigma_cal.layer_diag.items())}
                         if hout_acc is not None:
                             hout_acc.router_jacobian_meta = stein_cfg.metadata()
                         if here_idx == 0 and stein_cfg.sigma_by_layer:
@@ -1409,6 +1393,8 @@ def run_fisher_sensitivity(
                                 dense_dot_gpu: dict[tuple[str, str], torch.Tensor] = {}
                                 ex_cap: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
                                 ex_out_cap: list[torch.Tensor] = []
+                                ex_out_live: list[torch.Tensor] = []
+                                gate_in_live: list[tuple[torch.Tensor, torch.Tensor | None]] = []
                                 g_ex_mb: list[torch.Tensor] = []
                                 routed = []
 
@@ -1446,6 +1432,8 @@ def run_fisher_sensitivity(
                                             ex_cap.append((xh.detach(), ti.detach(), tw.detach()))
                                         if stein_cfg.enabled and torch.is_tensor(out):
                                             ex_out_cap.append(out.detach())
+                                            if out.requires_grad:
+                                                ex_out_live.append(out)
                                         if out.requires_grad:
                                             if getattr(_m, "independent_probe_tail", False):
                                                 routed.append(out)
@@ -1453,6 +1441,14 @@ def run_fisher_sensitivity(
                                                 lambda g: g_ex_mb.append(g.detach()) if cur_p_box[0] >= 0 else None
                                             )
                                     handles.append(ex_mod.register_forward_hook(_ex_fh, with_kwargs=True))
+                                    if stein_cfg.enabled and l_i in stein_cfg.sigma_by_layer:
+                                        _gate_mod = resolve_router_module(lmod, arch)
+                                        if _gate_mod is not None:
+                                            def _gate_pre(_m, args):
+                                                xg, eb = _extract_gate_hook_args(args)
+                                                if xg is not None and xg.requires_grad:
+                                                    gate_in_live.append((xg, eb.detach() if eb is not None else None))
+                                            handles.append(_gate_mod.register_forward_pre_hook(_gate_pre))
                                 if hout_acc is not None:
                                     handles.extend(hout_acc.attach_microbatch_hooks(
                                         cur_p_box, c_vm_dev[i:j, :Si], has_pad=not bool(c_vm[i:j, :Si].all().item()),
@@ -1476,56 +1472,62 @@ def run_fisher_sensitivity(
                                     )
                                     next_group = 0
                                     G_mb = G_cur[i:j, :, :Si].to(dev).transpose(0, 1).contiguous() if g_cur_cpu else G_cur[:, i:j, :Si]
+                                    delta_g_gate: torch.Tensor | None = None
+                                    stein_mb_stats: dict[str, Any] | None = None
+                                    if (
+                                        stein_cfg.enabled and has_fused_ex and ex_mod is not None
+                                        and ex_cap and ex_out_live and gate_in_live and g_ex_all is not None
+                                        and l_i in stein_cfg.sigma_by_layer
+                                    ):
+                                        delta_g_gate, stein_mb_stats = compute_stein_microbatch_gate_grad(
+                                            stein_cfg=stein_cfg, arch=arch, lmod=lmod, ex_mod=ex_mod, l_i=l_i,
+                                            yb=yb, ex_out_live=ex_out_live[0], gate_in_entry=gate_in_live[0],
+                                            G_mb=G_mb, g_ex_all=g_ex_all, xh=ex_cap[0][0], vm_mb=c_vm_dev[i:j, :Si],
+                                            row_global_ids=c_gids[i:j], base_seed=seed,
+                                            y_ex_out=(ex_out_cap[0] if ex_out_cap else None),
+                                            cur_p_box=cur_p_box, dev=dev, prev_det=prev_det, prev_warn=prev_warn,
+                                        )
                                     for p_idx in range(n_probes):
                                         if p_idx == next_group and len(routed) == 1 and n_probes - p_idx > 1:
                                             cur_p_box[0] = -1
                                             next_group += prepare_group(routed[0], yb, G_mb[p_idx:])
                                         cur_p_box[0] = p_idx
                                         g_ex_mb.clear()
-                                        (dx,) = torch.autograd.grad(
-                                            yb, (xb,), grad_outputs=G_mb[p_idx],
-                                            retain_graph=(p_idx < n_probes - 1),
-                                        )
+                                        if delta_g_gate is not None:
+                                            (dx,) = torch.autograd.grad(
+                                                (yb, gate_in_live[0][0]), (xb,),
+                                                grad_outputs=(G_mb[p_idx], delta_g_gate[p_idx]),
+                                                retain_graph=(p_idx < n_probes - 1),
+                                            )
+                                        else:
+                                            (dx,) = torch.autograd.grad(
+                                                yb, (xb,), grad_outputs=G_mb[p_idx],
+                                                retain_graph=(p_idx < n_probes - 1),
+                                            )
                                         G_mb[p_idx].copy_(dx)
                                         if g_ex_all is not None and g_ex_mb:
                                             g_ex_all[p_idx].copy_(g_ex_mb[0].reshape(bs_cur, Si, -1))
                                         del dx
                                 finally:
                                     routed.clear()
+                                    ex_out_live.clear()
+                                    gate_in_live.clear()
                                     if dev.type == "cuda":
                                         torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
                                     for h in handles:
                                         h.remove()
+                                del delta_g_gate
                                 flush_dense_dot_gpu(dense_dot_gpu, a_unit_by_spec, c0 + i, c0 + j)
                                 if rtap is not None:
                                     rtap.accumulate(route_counts, l_i, row_domains[c0 + i : c0 + j], n_experts, valid_mask=c_vm[i:j, :Si])
 
-                                if (
-                                    stein_cfg.enabled
-                                    and has_fused_ex
-                                    and ex_mod is not None
-                                    and ex_cap
-                                    and g_ex_all is not None
-                                    and l_i in stein_cfg.sigma_by_layer
-                                ):
-                                    inject_stein_rademacher_router_vjp(
-                                        arch=arch,
-                                        lmod=lmod,
-                                        ex_mod=ex_mod,
-                                        l_i=l_i,
-                                        xb=xb,
-                                        G_mb=G_mb,
-                                        g_ex_all=g_ex_all,
-                                        xh=ex_cap[0][0],
-                                        vm_mb=c_vm_dev[i:j, :Si],
-                                        sigma_l=stein_cfg.sigma_by_layer[l_i],
-                                        row_global_ids=c_gids[i:j],
-                                        base_seed=seed,
-                                        min_z=stein_cfg.min_z,
-                                        max_z=stein_cfg.max_z,
-                                        y_ex_out=(ex_out_cap[0] if ex_out_cap else None),
-                                        diag_acc=stein_diag_acc,
-                                    )
+                                if stein_mb_stats and stein_diag_acc is not None and l_i in stein_cfg.sigma_by_layer:
+                                    with torch.no_grad():
+                                        vm_f_flat = c_vm_dev[i:j, :Si].reshape(-1).to(dtype=torch.bool)
+                                        stein_mb_stats["sum_total_g_sq"] = float(
+                                            G_mb.float().pow(2).sum(dim=-1).reshape(n_probes, bs_cur * Si)[:, vm_f_flat].sum(dtype=torch.float64).item()
+                                        )
+                                    stein_diag_acc.add(l_i, stein_cfg.sigma_by_layer[l_i], stein_mb_stats)
 
                                 if not torch.isfinite(G_mb).all():
                                     raise FisherSensitivityError(f"non-finite backward gradient at layer {l_i} app {app_idx}")
@@ -1782,6 +1784,9 @@ def run_fisher_sensitivity(
                 {d: {ls: arr.tolist() for ls, arr in by_l.items()} for d, by_l in (exp_hits_dom or {}).items()}
                 if is_moe else None
             ),
+            **({"damage_scale": ds_embed} if ds_embed is not None else {}),
+            **({"router_jacobian": stein_cfg.metadata()} if stein_cfg.enabled else {}),
+            **({"router_sigma_target_bpw": float(stein_cfg.target_bpw)} if (stein_cfg.enabled and stein_cfg.target_bpw is not None) else {}),
             **({"emit_hout_dir": str(Path(emit_hout).resolve())} if emit_hout is not None else {}),
         }
         sp_path = out_path / result_name
@@ -1822,16 +1827,24 @@ def run_fisher_sensitivity(
         row_session_ids=row_session_ids,
         a_shrink_by_uid=a_shrink_by_uid if a_shrink_by_uid else None,
         shrink_gated_uids=shrink_gated_uids if shrink_gated_uids else None,
+        damage_scale=ds_embed,
     )
     if stein_cfg.enabled and stein_diag_acc is not None:
         stein_summary = stein_diag_acc.summarize(float(row_scored_tokens.sum()))
+        if hasattr(stein_diag_acc, "inline_shadow_diag"):
+            stein_summary["inline_shadow_diag"] = stein_diag_acc.inline_shadow_diag
         doc["router_jacobian"] = stein_cfg.metadata()
+        if stein_cfg.target_bpw is not None:
+            doc["router_sigma_target_bpw"] = float(stein_cfg.target_bpw)
         doc["router_stein_diagnostics"] = stein_summary
         if here_idx == 0:
             print(
-                f"[fitq fisher_sens] stein_rademacher summary ({stein_cfg.sigma_source}): "
+                f"[fitq fisher_sens] stein_rademacher summary ({stein_cfg.sigma_source}, "
+                f"boundary={stein_cfg.boundary_in}x{stein_cfg.boundary_out}): "
                 f"mean_active={stein_summary['mean_active_frac']*100:.2f}% "
-                f"pred_flip_kl(gated)={stein_summary['total_pred_flip_kl_gated_nats']:.6f} nats",
+                f"pairs/tok={stein_summary['mean_active_pairs_per_valid_tok']:.3f} "
+                f"pred_flip_kl(gated)={stein_summary['total_pred_flip_kl_gated_nats']:.6f} nats "
+                f"(1x1={stein_summary['total_pred_flip_kl_1x1_gated_nats']:.6f})",
                 flush=True,
             )
         diag_target = Path(stein_cfg.diag_out) if stein_cfg.diag_out else (out_path / "stein_diagnostics.json")
@@ -1876,24 +1889,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--single-node", action="store_true")
     p.add_argument("--chunk-rows", default="auto", help="Override Fisher chunk rows (positive int or 'auto')")
     p.add_argument("--act-spill", default="auto", choices=["auto", "on", "off"], help="Activation disk spill policy")
-    p.add_argument("--router-jacobian-mode", default="off", choices=["off", "stein_rademacher"],
-                   help="Optional MoE router-flip VJP mode (default: off)")
-    p.add_argument("--router-sigma-json", default=None,
-                   help="Optional override JSON with per-layer operating margin noise sigma_l (default: inline shadow auto-calibration)")
-    p.add_argument("--router-target-bpw", type=float, default=2.8,
-                   help="Target MoE expert bpw for inline shadow sigma_l calibration (default: 2.8)")
-    p.add_argument("--router-core-bpw", type=float, default=6.0,
-                   help="Core non-expert linear bpw for inline shadow sigma_l calibration (default: 6.0)")
-    p.add_argument("--router-calib-rows", type=int, default=8,
-                   help="Stratified canary rows used for inline shadow sigma_l calibration (default: 8)")
-    p.add_argument("--router-noise-mode", default="weight_rms", choices=["weight_rms", "output_rms"],
-                   help="Noise scaling mode for inline shadow sigma_l calibration (default: weight_rms)")
-    p.add_argument("--router-stein-min-z", type=float, default=0.15,
-                   help="Lower margin/sigma gate for stein_rademacher (default: 0.15)")
-    p.add_argument("--router-stein-max-z", type=float, default=3.5,
-                   help="Upper margin/sigma gate for stein_rademacher (default: 3.5)")
-    p.add_argument("--router-stein-diag-out", default=None,
-                   help="Optional path to write detailed stein_rademacher per-layer diagnostics JSON")
+    p.add_argument("--damage-scale", default=None,
+                   help="Optional Pass 0.5 damage_scale.json path (calibrated empirical curves + allocated sigma_l)")
+    from fitq.budget.router_stein import append_stein_cli_args
+    append_stein_cli_args(p)
     add_fisher_hout_cli_args(p)
     return p
 
@@ -1931,7 +1930,9 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             router_target_bpw=a.router_target_bpw, router_core_bpw=a.router_core_bpw,
             router_calib_rows=a.router_calib_rows, router_noise_mode=a.router_noise_mode,
             router_stein_min_z=a.router_stein_min_z, router_stein_max_z=a.router_stein_max_z,
-            router_stein_diag_out=a.router_stein_diag_out,
+            router_boundary_in=a.router_boundary_in, router_boundary_out=a.router_boundary_out,
+            router_boundary_norm=a.router_boundary_norm, router_stein_diag_out=a.router_stein_diag_out,
+            damage_scale=a.damage_scale,
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
@@ -1959,18 +1960,10 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--expert-source", str(a.expert_source)]
     if a.single_node:
         base_av.append("--single-node")
-    if a.router_jacobian_mode != "off":
-        base_av += [
-            "--router-jacobian-mode", str(a.router_jacobian_mode),
-            "--router-target-bpw", str(a.router_target_bpw),
-            "--router-core-bpw", str(a.router_core_bpw),
-            "--router-calib-rows", str(a.router_calib_rows),
-            "--router-noise-mode", str(a.router_noise_mode),
-            "--router-stein-min-z", str(a.router_stein_min_z),
-            "--router-stein-max-z", str(a.router_stein_max_z),
-        ]
-        if a.router_sigma_json:
-            base_av += ["--router-sigma-json", str(a.router_sigma_json)]
+    from fitq.budget.router_stein import stein_argv_from_args
+    base_av += stein_argv_from_args(a)
+    if a.damage_scale is not None:
+        base_av += ["--damage-scale", str(a.damage_scale)]
 
     shards, shard_dirs = [], []
     for idx_g, gid in enumerate(gpus):
@@ -2021,7 +2014,9 @@ def main(argv: list[str] | None = None) -> int:
             router_target_bpw=a.router_target_bpw, router_core_bpw=a.router_core_bpw,
             router_calib_rows=a.router_calib_rows, router_noise_mode=a.router_noise_mode,
             router_stein_min_z=a.router_stein_min_z, router_stein_max_z=a.router_stein_max_z,
-            router_stein_diag_out=a.router_stein_diag_out,
+            router_boundary_in=a.router_boundary_in, router_boundary_out=a.router_boundary_out,
+            router_boundary_norm=a.router_boundary_norm, router_stein_diag_out=a.router_stein_diag_out,
+            damage_scale=a.damage_scale,
         )
         doc = res["document"]
         print(f"[fitq fisher_sens] saved {res['path']} ({doc['rows']} rows, P={doc['probes']}, ref={doc['ref_spec']})", flush=True)

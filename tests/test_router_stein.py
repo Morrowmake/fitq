@@ -15,8 +15,11 @@ from fitq.budget.router_stein import (
     InlineShadowSigmaCalibrator,
     SteinRouterConfig,
     SteinRouterDiagAccumulator,
+    _compute_choice_and_scores_from_gate_input,
     _compute_router_choice_and_scores,
+    build_stein_router_config,
     compute_exact_swap_delta,
+    compute_stein_rademacher_gate_grad,
     fitq_nmse_for_bpw,
     inject_stein_rademacher_router_vjp,
 )
@@ -506,3 +509,199 @@ def test_inline_shadow_sigma_calibrator_and_ladder_nmse() -> None:
         assert 0 in cal.sigma_by_layer and 1 in cal.sigma_by_layer
         assert math.isfinite(cal.sigma_by_layer[0]) and cal.sigma_by_layer[0] > 0.0
         assert math.isfinite(cal.sigma_by_layer[1]) and cal.sigma_by_layer[1] > cal.sigma_by_layer[0]
+
+
+def test_multiboundary_3x3_norm_scaling_and_vjp_all_router_modes() -> None:
+    """Verify exact analytical router VJP and 1/sqrt(B_in*B_out) marginal normalization across all router modes."""
+    torch.manual_seed(2027)
+    for bias_space in ("score", "logit", "softmax", "softmax_prob"):
+        tc = SimpleNamespace(
+            hidden_size=32, routed_expert_hidden_size=16, moe_intermediate_size=12,
+            n_routed_experts=16, num_experts_per_tok=4, routed_scaling_factor=2.5,
+            router_bias_space=bias_space, norm_topk_prob=True,
+        )
+        gate = NemoChonkScoreRouter(SimpleNamespace(
+            hidden_size=32, num_experts=16, num_experts_per_tok=4, routed_scaling_factor=2.5,
+        ))
+        gate.top_k = 4
+        gate.norm_topk_prob = True
+        with torch.no_grad():
+            gate.weight.normal_(0.0, 0.25)
+            gate.router_biases.normal_(0.0, 0.08)
+        ex_mod = _SyntheticExperts(16, 16, 12)
+        lmod = SimpleNamespace(gate=gate)
+        arch = SimpleNamespace(tc=tc, router=lambda m: m.gate)
+
+        P, B, S = 4, 2, 8
+        T = B * S
+        x_gate = torch.randn(T, 32, dtype=torch.float32)
+        xh = torch.randn(T, 16, dtype=torch.float32)
+        g_ex = torch.randn(P, B, S, 16, dtype=torch.float32)
+        vm = torch.ones(B, S, dtype=torch.bool)
+        with torch.no_grad():
+            c, sc, _ = _compute_choice_and_scores_from_gate_input(gate, arch, x_gate)
+            _, top_i = topk_lowest(c, 4)
+            w = sc.gather(1, top_i)
+            w = w / (w.sum(-1, keepdim=True) + 1e-20) * 2.5
+            y_ex = ex_mod(xh, top_i, w)
+
+        vals, _ = topk_lowest(c, 7)
+        sigma_l = float((vals[:, 3] - vals[:, 4]).median().item()) * 1.5 + 1e-3
+
+        dg_auto, st_auto = compute_stein_rademacher_gate_grad(
+            arch=arch, lmod=lmod, ex_mod=ex_mod, l_i=7,
+            x_gate_in=x_gate, g_ex_all=g_ex, xh=xh, vm_mb=vm,
+            sigma_l=sigma_l, row_global_ids=[3, 9], base_seed=42,
+            min_z=0.15, max_z=3.5, boundary_in=3, boundary_out=3, boundary_norm="auto", y_ex_out=y_ex,
+        )
+        dg_none, st_none = compute_stein_rademacher_gate_grad(
+            arch=arch, lmod=lmod, ex_mod=ex_mod, l_i=7,
+            x_gate_in=x_gate, g_ex_all=g_ex, xh=xh, vm_mb=vm,
+            sigma_l=sigma_l, row_global_ids=[3, 9], base_seed=42,
+            min_z=0.15, max_z=3.5, boundary_in=3, boundary_out=3, boundary_norm="none", y_ex_out=y_ex,
+        )
+        assert dg_auto is not None and dg_none is not None
+        assert st_auto["active_pairs"] > st_auto["active_tokens"]
+        # Exact 1/sqrt(3) gradient scaling (1/3 lambda scaling) for 3x3 auto vs none!
+        assert float((dg_auto - dg_none / math.sqrt(3.0)).abs().max().item()) < 1e-6
+        assert abs(st_auto["pred_flip_kl_sum_gated"] - st_none["pred_flip_kl_sum_gated"] / 3.0) < 1e-10
+
+        # Verify analytical router VJP vs torch.autograd.grad to <1e-6
+        x_req = x_gate.detach().clone().requires_grad_(True)
+        c_req, _, mode_tag = _compute_choice_and_scores_from_gate_input(gate, arch, x_req)
+        g_c_test = torch.randn_like(c_req)
+        (g_x_auto,) = torch.autograd.grad((c_req * g_c_test).sum(), (x_req,))
+        with torch.no_grad():
+            if mode_tag == "sigmoid":
+                g_z_test = g_c_test * (sc * (1.0 - sc))
+            elif mode_tag == "linear":
+                g_z_test = g_c_test
+            else:
+                g_z_test = sc * (g_c_test - (g_c_test * sc).sum(dim=-1, keepdim=True))
+            g_x_ana = torch.matmul(g_z_test, gate.weight.detach().float())
+        assert float((g_x_ana - g_x_auto).abs().max().item()) < 1e-6
+
+        # Verify exact 3x3 Stein variance identity with vectorized Monte Carlo probes
+        dx = torch.randn_like(x_gate) * 1e-2
+        P_mc = 4096
+        g_ex_mc = g_ex.repeat(P_mc // P, 1, 1, 1)
+        dg_mc, _ = compute_stein_rademacher_gate_grad(
+            arch=arch, lmod=lmod, ex_mod=ex_mod, l_i=7,
+            x_gate_in=x_gate, g_ex_all=g_ex_mc, xh=xh, vm_mb=vm,
+            sigma_l=sigma_l, row_global_ids=[3, 9], base_seed=1234,
+            min_z=0.15, max_z=3.5, boundary_in=3, boundary_out=3, boundary_norm="auto", y_ex_out=y_ex,
+        )
+        assert dg_mc is not None
+        dots = (dg_mc * dx.unsqueeze(0)).sum(dim=-1, dtype=torch.float64)
+        per_p = (0.5 * dots.pow(2)).sum(dim=-1)
+        mc_val = float(per_p.mean().item())
+        mc_se = float(per_p.std(unbiased=True).item() / math.sqrt(P_mc))
+
+        # Exact FP64 finite-difference directional derivative of choice
+        with torch.no_grad():
+            def _choice_f64(x_in: torch.Tensor) -> torch.Tensor:
+                logits64 = F.linear(x_in.double(), gate.weight.detach().double())
+                if bias_space == "score":
+                    return logits64.sigmoid() + gate.router_biases.detach().double()
+                if bias_space == "logit":
+                    return logits64 + gate.router_biases.detach().double()
+                if bias_space == "softmax":
+                    return logits64
+                return F.softmax(logits64, dim=-1)
+            eps64 = 1e-7
+            dc_fd = (_choice_f64(x_gate.double() + eps64 * dx.double()) - _choice_f64(x_gate.double() - eps64 * dx.double())) / (2.0 * eps64)
+            K, b_in, b_out = 4, 3, 3
+            top_vals, top_idx = topk_lowest(c, K + b_out)
+            in_r = [K - 1 - i for i in range(b_in)]
+            out_r = [K + j for j in range(b_out)]
+            m_p = (top_vals[:, in_r].unsqueeze(2) - top_vals[:, out_r].unsqueeze(1)).clamp_min(0.0)
+            pa = (m_p / sigma_l > 0.15) & (m_p / sigma_l < 3.5)
+            s_topk = sc.gather(1, top_idx[:, :K]).double()
+            s_base = s_topk[:, : K - b_in].sum(dim=-1)
+            s_in = s_topk[:, in_r]
+            s_out = sc.gather(1, top_idx[:, out_r]).double()
+            g_flat = g_ex.reshape(P, T, -1).float()
+            exact_val = 0.0
+            for t in range(T):
+                for i in range(b_in):
+                    s_keep = s_base[t] + sum(s_in[t, k] for k in range(b_in) if k != i)
+                    e_a = int(top_idx[t, in_r[i]].item())
+                    ya = F.linear(ex_mod._apply_gate(F.linear(xh[t : t + 1], ex_mod.gate_up_proj[e_a])), ex_mod.down_proj[e_a])
+                    for j in range(b_out):
+                        if not bool(pa[t, i, j].item()):
+                            continue
+                        e_b = int(top_idx[t, out_r[j]].item())
+                        yb_e = F.linear(ex_mod._apply_gate(F.linear(xh[t : t + 1], ex_mod.gate_up_proj[e_b])), ex_mod.down_proj[e_b])
+                        dy = compute_exact_swap_delta(
+                            y_old=y_ex[t : t + 1], y_K=ya, y_K1=yb_e,
+                            s_keep_sum=s_keep.unsqueeze(0), s_K=s_in[t : t + 1, i], s_K1=s_out[t : t + 1, j],
+                            scale=2.5, renorm=True,
+                        )
+                        dp = (g_flat[:, t, :] * dy).sum(dim=-1, dtype=torch.float64)
+                        D_t = float((0.5 * dp.pow(2)).mean().item())
+                        m_t = float(m_p[t, i, j].item())
+                        z_t = m_t / sigma_l
+                        lam_t = (1.0 / 3.0) * D_t * m_t * math.exp(-0.5 * z_t * z_t) / (math.sqrt(2.0 * math.pi) * 2.0 * (sigma_l ** 3))
+                        dm_t = float((dc_fd[t, e_a] - dc_fd[t, e_b]).item())
+                        exact_val += lam_t * (dm_t ** 2)
+        z_stat = (mc_val - exact_val) / max(mc_se, 1e-30)
+        assert abs(z_stat) < 4.0 and abs(mc_val - exact_val) / max(exact_val, 1e-12) < 0.08
+
+
+def test_multiboundary_sequential_attn_moe_vjp_and_config_validation() -> None:
+    """Verify sequential Attn+MoE receives Stein VJP on same-layer upstream linear AND config validation fails closed."""
+    import pytest
+
+    with pytest.raises(ValueError, match="router-boundary-in"):
+        build_stein_router_config(router_jacobian_mode="stein_rademacher", router_boundary_in=0)
+    with pytest.raises(ValueError, match="router-boundary-out"):
+        build_stein_router_config(router_jacobian_mode="stein_rademacher", router_boundary_out=0)
+    with pytest.raises(ValueError, match="router-boundary-norm"):
+        build_stein_router_config(router_jacobian_mode="stein_rademacher", router_boundary_norm="bad")
+
+    torch.manual_seed(99)
+    d_model = 24
+    attn_proj = nn.Linear(d_model, d_model, bias=False)
+    gate = NemoChonkScoreRouter(SimpleNamespace(hidden_size=d_model, num_experts=12, num_experts_per_tok=4, routed_scaling_factor=2.0))
+    gate.top_k = 4
+    gate.norm_topk_prob = True
+    ex_mod = _SyntheticExperts(12, d_model, 16)
+    with torch.no_grad():
+        gate.weight.normal_(0.0, 0.25)
+        gate.router_biases.normal_(0.0, 0.08)
+
+    class _SeqBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = attn_proj
+            self.gate = gate
+            self.experts = ex_mod
+
+        def forward(self, x):
+            h = x + self.attn(x)
+            _, w, idx = self.gate(h)
+            y_ex = self.experts(h.reshape(-1, d_model), idx, w).view_as(h)
+            return h + y_ex, h, y_ex
+
+    blk = _SeqBlock()
+    arch = SimpleNamespace(tc=SimpleNamespace(router_bias_space="score"), router=lambda m: m.gate)
+    xb = torch.randn(2, 6, d_model, requires_grad=True)
+    yb, h_gate, y_ex = blk(xb)
+    G = torch.randn(2, 2, 6, d_model)
+    (g_ex0,) = torch.autograd.grad(yb, (y_ex,), grad_outputs=G[0], retain_graph=True)
+    (g_ex1,) = torch.autograd.grad(yb, (y_ex,), grad_outputs=G[1], retain_graph=True)
+    g_ex_all = torch.stack([g_ex0, g_ex1], dim=0)
+    dg_gate, st = compute_stein_rademacher_gate_grad(
+        arch=arch, lmod=blk, ex_mod=ex_mod, l_i=3, x_gate_in=h_gate, g_ex_all=g_ex_all,
+        xh=h_gate.detach().reshape(-1, d_model), vm_mb=torch.ones(2, 6, dtype=torch.bool),
+        sigma_l=0.10, row_global_ids=[0, 1], base_seed=7, min_z=0.05, max_z=4.0,
+        boundary_in=3, boundary_out=3, boundary_norm="auto", y_ex_out=y_ex.detach(),
+    )
+    assert dg_gate is not None and st["active_pairs"] > 0
+    (dx_stock, dw_stock) = torch.autograd.grad(yb, (xb, blk.attn.weight), grad_outputs=G[0], retain_graph=True)
+    (dx_stein, dw_stein) = torch.autograd.grad(
+        (yb, h_gate), (xb, blk.attn.weight), grad_outputs=(G[0], dg_gate[0]), retain_graph=False,
+    )
+    # Both upstream xb AND same-layer attn.weight must receive non-zero Stein VJP!
+    assert float((dx_stein - dx_stock).abs().max().item()) > 1e-6
+    assert float((dw_stein - dw_stock).abs().max().item()) > 1e-6
