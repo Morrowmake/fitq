@@ -82,10 +82,11 @@ def read_accum_state(d: Path) -> AccumState:
 
 
 def write_accum_state(d: Path, state: AccumState, reason: str = "") -> None:
+    from fitq.convert.runtime.atomic import tmp_tag
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
     p = d / ACCUM_STATE_FILE
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp = p.with_name(f"{p.name}.{tmp_tag()}.tmp")
     tmp.write_text(json.dumps({"state": state.value, "pid": os.getpid(), "reason": reason}, sort_keys=True))
     os.replace(tmp, p)
 
@@ -144,8 +145,9 @@ def comp_done_path(d: Path, j: int) -> Path:
 
 
 def save_comp_done(d: Path, j: int, info: dict) -> None:
+    from fitq.convert.runtime.atomic import tmp_tag
     p = comp_done_path(d, j)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp = p.with_name(f"{p.name}.{tmp_tag()}.tmp")
     tmp.write_text(json.dumps(info, sort_keys=True))
     os.replace(tmp, p)
 
@@ -154,6 +156,11 @@ def _shm_accum_dir(d: Path, plan: dict, est_bytes: int, *, shm_root: Path = Path
     """Choose shared-memory (/dev/shm) directory for the single in-place fp64 Gram accumulator when it fits
     safely inside ``/dev/shm``, cgroup memory limits, host RAM, and unified-memory guards; else ``d / 'accum'``."""
     from fitq.convert.runtime.stream_budget import can_use_shm_for_bytes
+    from fitq.convert.runtime.workers import multi_host_enabled
+
+    capshard_shm_env = os.environ.get("FITQ_CAPSHARD_SHM", "1").strip().lower()
+    if multi_host_enabled() or capshard_shm_env in ("0", "off", "false", "no"):
+        return Path(d) / f"accum_{plan_id(plan)[:8]}"
 
     shm = Path(shm_root)
     if shm.is_dir() and can_use_shm_for_bytes(max(1, int(est_bytes)), shm_root=shm, shm_headroom_bytes=4 << 30):
@@ -199,7 +206,9 @@ def _layout(path, meta, shape, *, write=None):
     if meta["matrix_storage"] != "per-tag-v1":
         raise AccumCorruptError(f"{path}: unknown matrix storage")
     if write is not None:
-        tmp = side.with_suffix(".tmp")
+        from fitq.convert.runtime.atomic import tmp_tag
+        from fitq.convert.runtime.workers import multi_host_enabled
+        tmp = side.with_name(f"{side.name}.{tmp_tag()}.tmp") if multi_host_enabled() else side.with_suffix(".tmp")
         tmp.write_text(json.dumps(dict(desc, layout="upper-v1" if write else "full-v1")))
         os.replace(tmp, side)
         return write
@@ -250,6 +259,9 @@ def _pieces(x, packed):
 
 
 def _reduce_bin(path, meta, x, shape, first, scratch):
+    from fitq.convert.runtime.atomic import fsync_file, tmp_tag
+    from fitq.convert.runtime.workers import multi_host_enabled
+    mh_on = multi_host_enabled()
     if tuple(x.shape) != shape:
         raise AccumCorruptError(f"{path}: unexpected matrix shape")
     packed = False if first else _layout(path, meta, shape)
@@ -258,9 +270,12 @@ def _reduce_bin(path, meta, x, shape, first, scratch):
         if packed and not symmetric:
             # The dirty marker covers both the bin replacement and its layout.
             prior = _read_bin(path, meta, shape, "cpu")
-            tmp = path.with_suffix(".expand")
-            _mmap_f64(tmp, shape, create_zero=False).copy_(prior)
-            del prior
+            tmp = path.with_name(f"{path.name}.{tmp_tag()}.expand") if mh_on else path.with_suffix(".expand")
+            exp_mm = _mmap_f64(tmp, shape, create_zero=False)
+            exp_mm.copy_(prior)
+            del exp_mm, prior
+            if mh_on:
+                fsync_file(tmp)
             os.replace(tmp, path)
             _layout(path, meta, shape, write=False)
         packed = symmetric
@@ -279,21 +294,20 @@ def _reduce_bin(path, meta, x, shape, first, scratch):
         else:
             target.add_(piece)
         off += size
+    del dest
     if off != count:
         raise AccumCorruptError(f"{path}: incomplete matrix reduction")
+    if mh_on:
+        fsync_file(path)
 
 
 def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | None:
     """Reduce slice `j`'s fp64 Gram sums (`hooks.H` and optional `utap.C` / `utap.N`) IN-PLACE into a single
-    shared accumulator (preferring `/dev/shm`, falling back to `d / 'accum'`) using per-matrix locks and a
-    256 MiB pinned streaming buffer so all K workers reduce different matrices in parallel without page-fault
-    thrashing or a global lock bottleneck.
-
-    Peak storage is 1x per layer (~15.3 GB on 33B) instead of Kx (~92 GB). Dirty sentinels are checked ONLY
-    while holding the corresponding `flock(LOCK_EX)` (auto-released by the OS on worker crash), guaranteeing
-    zero false positives while another worker is actively reducing and fail-closed detection if a worker crashes.
+    shared accumulator (preferring `/dev/shm`, falling back to `d / 'accum'`) using per-matrix cross-host locks
+    and a 256 MiB pinned streaming buffer so all K workers reduce different matrices in parallel.
     Frees GPU sum tensors as it goes. Returns the accumulator directory path (or None if the slice had no base tokens)."""
-    import fcntl
+    from fitq.convert.runtime.atomic import tmp_tag
+    from fitq.convert.runtime.workers import file_lock
 
     if hooks is None or not hooks.n:
         return None
@@ -305,74 +319,70 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
         est_bytes += sum(v.numel() * 8 for v in utap.C.values())
         est_bytes += sum(v.numel() * 8 for v in utap.N.values())
 
-    # 1. Fast metadata init/check under .meta.lock (< 1 ms)
-    with open(d / ".meta.lock", "a") as mlk:
-        fcntl.flock(mlk, fcntl.LOCK_EX)
-        try:
-            cur_plan = read_plan(d)
-            if cur_plan is not None and cur_plan != plan:
-                raise AccumCorruptError(f"{d}: capture plan changed before reduction")
-            if read_accum_state(d) != AccumState.ACTIVE:
-                raise AccumCorruptError(f"{d}: shared Gram accumulator is {read_accum_state(d).value} (not active)")
-            loc_p = _accum_loc_path(d)
-            if loc_p.exists():
-                raw = loc_p.read_text().strip()
-                if not raw:
-                    raise AccumCorruptError(f"{d}: empty shared Gram locator")
-                adir = Path(raw)
-                if not adir.is_dir():
-                    raise AccumCorruptError(f"{adir}: shared Gram accumulator dir missing")
-                if adir.name.startswith("fitq-"):
-                    from fitq.convert.runtime.ux import register_shm_owner
+    # 1. Fast metadata init/check under .meta.lock (fcntl.flock single-host, .meta.excl under FITQ_MULTI_HOST=1)
+    with file_lock(d / ".meta.lock", stale_sec=600.0):
+        cur_plan = read_plan(d)
+        if cur_plan is not None and cur_plan != plan:
+            raise AccumCorruptError(f"{d}: capture plan changed before reduction")
+        if read_accum_state(d) != AccumState.ACTIVE:
+            raise AccumCorruptError(f"{d}: shared Gram accumulator is {read_accum_state(d).value} (not active)")
+        loc_p = _accum_loc_path(d)
+        if loc_p.exists():
+            raw = loc_p.read_text().strip()
+            if not raw:
+                raise AccumCorruptError(f"{d}: empty shared Gram locator")
+            adir = Path(raw)
+            if not adir.is_dir():
+                raise AccumCorruptError(f"{adir}: shared Gram accumulator dir missing")
+            if adir.name.startswith("fitq-"):
+                from fitq.convert.runtime.ux import register_shm_owner
 
-                    register_shm_owner(adir, kind="capshard")
-            else:
-                adir = _shm_accum_dir(d, plan, est_bytes)
-                adir.mkdir(parents=True, exist_ok=True)
-                if adir.name.startswith("fitq-"):
-                    from fitq.convert.runtime.ux import register_shm_owner
+                register_shm_owner(adir, kind="capshard")
+        else:
+            adir = _shm_accum_dir(d, plan, est_bytes)
+            adir.mkdir(parents=True, exist_ok=True)
+            if adir.name.startswith("fitq-"):
+                from fitq.convert.runtime.ux import register_shm_owner
 
-                    register_shm_owner(adir, kind="capshard")
-                ltmp = loc_p.with_name(f"{loc_p.name}.{os.getpid()}.tmp")
-                try:
-                    ltmp.write_text(str(adir))
-                    os.replace(ltmp, loc_p)
-                except BaseException:
-                    ltmp.unlink(missing_ok=True)
-                    raise
+                register_shm_owner(adir, kind="capshard")
+            ltmp = loc_p.with_name(f"{loc_p.name}.{tmp_tag()}.tmp")
+            try:
+                ltmp.write_text(str(adir))
+                os.replace(ltmp, loc_p)
+            except BaseException:
+                ltmp.unlink(missing_ok=True)
+                raise
 
-            meta_p = adir / "meta.json"
-            if meta_p.exists():
-                meta = json.loads(meta_p.read_text())
-                if meta.get("plan") != pid_hash:
-                    raise AccumCorruptError(f"{adir}: accumulator plan mismatch")
-                if j in meta["slices"]:
-                    return adir
-                if list(hooks.leader.items()) != list(meta["leader"].items()) or list(hooks.H) != list(meta["keys"]):
-                    raise RuntimeError(f"capture slice {j}: leader map / statistics keys differ from first slice")
-                if meta["has_up"] and (utap is None or list(utap.C.keys()) != list(meta["up_keys"])):
-                    raise RuntimeError(f"capture slice {j}: upstream keys differ from first slice")
-            else:
-                meta = {
-                    "format": FORMAT,
-                    "plan": pid_hash,
-                    "keys": list(hooks.H.keys()),
-                    "matrix_storage": "per-tag-v1",
-                    "shapes": {k: list(v.shape) for k, v in hooks.H.items()},
-                    "leader": dict(hooks.leader),
-                    "n": {k: 0 for k in hooks.H},
-                    "n_tok": 0,
-                    "has_up": bool(utap is not None and utap.C),
-                    "up_keys": list(utap.C.keys()) if (utap is not None and utap.C) else [],
-                    "up_shapes": {k: list(v.shape) for k, v in utap.C.items()} if (utap is not None and utap.C) else {},
-                    "up_n": {k: 0 for k in utap.C} if (utap is not None and utap.C) else {},
-                    "slices": [],
-                }
-                mtmp = meta_p.with_name(f"meta.json.{os.getpid()}.tmp")
-                mtmp.write_text(json.dumps(meta))
-                os.replace(mtmp, meta_p)
-        finally:
-            fcntl.flock(mlk, fcntl.LOCK_UN)
+        meta_p = adir / "meta.json"
+        if meta_p.exists():
+            meta = json.loads(meta_p.read_text())
+            if meta.get("plan") != pid_hash:
+                raise AccumCorruptError(f"{adir}: accumulator plan mismatch")
+            if j in meta["slices"]:
+                return adir
+            if list(hooks.leader.items()) != list(meta["leader"].items()) or list(hooks.H) != list(meta["keys"]):
+                raise RuntimeError(f"capture slice {j}: leader map / statistics keys differ from first slice")
+            if meta["has_up"] and (utap is None or list(utap.C.keys()) != list(meta["up_keys"])):
+                raise RuntimeError(f"capture slice {j}: upstream keys differ from first slice")
+        else:
+            meta = {
+                "format": FORMAT,
+                "plan": pid_hash,
+                "keys": list(hooks.H.keys()),
+                "matrix_storage": "per-tag-v1",
+                "shapes": {k: list(v.shape) for k, v in hooks.H.items()},
+                "leader": dict(hooks.leader),
+                "n": {k: 0 for k in hooks.H},
+                "n_tok": 0,
+                "has_up": bool(utap is not None and utap.C),
+                "up_keys": list(utap.C.keys()) if (utap is not None and utap.C) else [],
+                "up_shapes": {k: list(v.shape) for k, v in utap.C.items()} if (utap is not None and utap.C) else {},
+                "up_n": {k: 0 for k in utap.C} if (utap is not None and utap.C) else {},
+                "slices": [],
+            }
+            mtmp = meta_p.with_name(f"meta.json.{tmp_tag()}.tmp")
+            mtmp.write_text(json.dumps(meta))
+            os.replace(mtmp, meta_p)
 
     # 2. Per-matrix parallel streaming reduction with 1 reusable 256 MiB pinned buffer, staggered across slices
     owners = {"H": hooks.H}
@@ -393,54 +403,46 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
 
     try:
         for tag, kind, key in items[rot:] + items[:rot]:
-            with open(adir / f"{tag}.lock", "a") as tlk:
-                fcntl.flock(tlk, fcntl.LOCK_EX)
-                try:
-                    tdirty = adir / f"{tag}.dirty"
-                    if tdirty.exists():
-                        raise AccumCorruptError(f"{adir}/{tag}: matrix accumulator left dirty by a crashed worker")
-                    sl_p = adir / f"{tag}.slices.json"
-                    done_s = json.loads(sl_p.read_text()) if sl_p.exists() else []
-                    if int(j) not in done_s:
-                        first_mat = len(done_s) == 0
-                        tdirty.write_text(f"{os.getpid()}\n")
-                        shape = tuple(meta["shapes" if kind == "H" else "up_shapes"][key])
-                        _reduce_bin(adir / f"{tag}.bin", meta, owners[kind][key], shape, first_mat, scratch)
-                        done_s.append(int(j))
-                        stmp = sl_p.with_name(f"{sl_p.name}.{os.getpid()}.tmp")
-                        stmp.write_text(json.dumps(done_s))
-                        os.replace(stmp, sl_p)
-                        tdirty.unlink(missing_ok=True)
-                finally:
-                    fcntl.flock(tlk, fcntl.LOCK_UN)
+            with file_lock(adir / f"{tag}.lock", stale_sec=600.0):
+                tdirty = adir / f"{tag}.dirty"
+                if tdirty.exists():
+                    raise AccumCorruptError(f"{adir}/{tag}: matrix accumulator left dirty by a crashed worker")
+                sl_p = adir / f"{tag}.slices.json"
+                done_s = json.loads(sl_p.read_text()) if sl_p.exists() else []
+                if int(j) not in done_s:
+                    first_mat = len(done_s) == 0
+                    tdirty.write_text(f"{tmp_tag()}\n")
+                    shape = tuple(meta["shapes" if kind == "H" else "up_shapes"][key])
+                    _reduce_bin(adir / f"{tag}.bin", meta, owners[kind][key], shape, first_mat, scratch)
+                    done_s.append(int(j))
+                    stmp = sl_p.with_name(f"{sl_p.name}.{tmp_tag()}.tmp")
+                    stmp.write_text(json.dumps(done_s))
+                    os.replace(stmp, sl_p)
+                    tdirty.unlink(missing_ok=True)
             owners[kind][key] = None
         del scratch
 
         # 3. Record token counts & slice completion under .meta.lock (< 1 ms)
-        with open(d / ".meta.lock", "a") as mlk:
-            fcntl.flock(mlk, fcntl.LOCK_EX)
-            try:
-                cur_plan = read_plan(d)
-                if cur_plan is not None and cur_plan != plan:
-                    raise AccumCorruptError(f"{d}: capture plan changed during reduction")
-                meta_p = adir / "meta.json"
-                meta = json.loads(meta_p.read_text())
-                if meta.get("plan") != pid_hash:
-                    raise AccumCorruptError(f"{adir}: accumulator plan mismatch during finalize")
-                if int(j) not in meta["slices"]:
-                    for k in meta["keys"]:
-                        meta["n"][k] += int(hooks.n[k])
-                    meta["n_tok"] += int(hooks.total_tokens())
-                    if meta["has_up"] and utap is not None:
-                        for k in meta["up_keys"]:
-                            meta["up_n"][k] += int(utap.n[k])
-                    meta["slices"].append(int(j))
-                    mtmp = meta_p.with_name(f"meta.json.{os.getpid()}.tmp")
-                    mtmp.write_text(json.dumps(meta))
-                    os.replace(mtmp, meta_p)
-                return adir
-            finally:
-                fcntl.flock(mlk, fcntl.LOCK_UN)
+        with file_lock(d / ".meta.lock", stale_sec=600.0):
+            cur_plan = read_plan(d)
+            if cur_plan is not None and cur_plan != plan:
+                raise AccumCorruptError(f"{d}: capture plan changed during reduction")
+            meta_p = adir / "meta.json"
+            meta = json.loads(meta_p.read_text())
+            if meta.get("plan") != pid_hash:
+                raise AccumCorruptError(f"{adir}: accumulator plan mismatch during finalize")
+            if int(j) not in meta["slices"]:
+                for k in meta["keys"]:
+                    meta["n"][k] += int(hooks.n[k])
+                meta["n_tok"] += int(hooks.total_tokens())
+                if meta["has_up"] and utap is not None:
+                    for k in meta["up_keys"]:
+                        meta["up_n"][k] += int(utap.n[k])
+                meta["slices"].append(int(j))
+                mtmp = meta_p.with_name(f"meta.json.{tmp_tag()}.tmp")
+                mtmp.write_text(json.dumps(meta))
+                os.replace(mtmp, meta_p)
+            return adir
     except FileNotFoundError as exc:
         raise AccumCorruptError(f"{d}: accumulator or capture plan vanished during reduction ({exc})") from exc
 
@@ -593,9 +595,10 @@ def pool_prog_path(d: Path, j: int) -> Path:
 
 def save_slice_counts(path: Path, counts: torch.Tensor, *, early_stopped: bool = False, plan=None) -> None:
     """Atomically publish a slice's per-expert routed token counts (tiny ~2 KiB file) for cross-slice early-stop."""
+    from fitq.convert.runtime.atomic import tmp_tag
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.{tmp_tag()}.tmp")
         torch.save({"plan": plan_id(plan) if plan else None, "counts": counts.detach().to(device="cpu", dtype=torch.long), "early_stopped": bool(early_stopped)}, tmp)
         os.replace(tmp, path)
     except OSError:
@@ -746,7 +749,8 @@ def open_plan(d: Path, plan: dict) -> bool:
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
     write_accum_state(d, AccumState.ACTIVE)
-    tmp = d / f"plan.json.{os.getpid()}.tmp"
+    from fitq.convert.runtime.atomic import tmp_tag
+    tmp = d / f"plan.json.{tmp_tag()}.tmp"
     try:
         tmp.write_text(json.dumps(plan, sort_keys=True))
         os.replace(tmp, d / "plan.json")
@@ -757,8 +761,9 @@ def open_plan(d: Path, plan: dict) -> bool:
 
 
 def save_partial(d: Path, j: int, obj: dict) -> None:
+    from fitq.convert.runtime.atomic import tmp_tag
     p = part_path(d, j)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp = p.with_name(f"{p.name}.{tmp_tag()}.tmp")
     try:
         torch.save(obj, tmp)
         os.replace(tmp, p)
@@ -834,7 +839,6 @@ def reduce_online_base_gram(
     staggered across slices ``j`` so all K GPUs reduce disjoint stripes simultaneously with zero lock
     contention and 1x (not Kx) ``/dev/shm`` footprint.
     """
-    import fcntl
     from fitq.convert.expert_tap_fast import (
         _ETAP_SHM_LOC_NAME,
         _mmap_triu_bin,
@@ -842,6 +846,8 @@ def reduce_online_base_gram(
         _triu_stripe_plan,
         open_etap_triu_bin,
     )
+    from fitq.convert.runtime.atomic import fsync_file, tmp_tag
+    from fitq.convert.runtime.workers import file_lock, multi_host_enabled
 
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
@@ -849,138 +855,141 @@ def reduce_online_base_gram(
     E, D, I = int(on.E), int(on.D), int(on.I)
     _, _, tot_elems = _triu_layout(E, D, I)
     k_slices = max(1, int(plan.get("k", 1)))
-    eff_stripes = max(1, min(16, max(8, k_slices * 2))) if n_stripes is None else max(1, int(n_stripes))
+    mh_on = multi_host_enabled()
+    if mh_on and n_stripes is None:
+        # Over network FS (SSHFS/NFS), serialize whole-file etap_base.bin reductions to avoid
+        # 4 KiB page-boundary clobbering across hosts writing adjacent unaligned stripes.
+        eff_stripes = 1
+    else:
+        eff_stripes = max(1, min(16, max(8, k_slices * 2))) if n_stripes is None else max(1, int(n_stripes))
     stripe_plan = _triu_stripe_plan(E, D, I, eff_stripes)
     n_st = len(stripe_plan)
     on.flush()
 
     # 1. Fast metadata/file init under .etap_base.lock
-    with open(d / ".etap_base.lock", "a") as mlk:
-        fcntl.flock(mlk, fcntl.LOCK_EX)
-        try:
-            cur_plan = read_plan(d)
-            if cur_plan is not None and cur_plan != plan:
-                raise AccumCorruptError(f"{d}: capture plan changed before online base_gram reduction")
-            if read_accum_state(d) != AccumState.ACTIVE:
-                raise AccumCorruptError(f"{d}: shared Gram accumulator is {read_accum_state(d).value} (not active)")
-            loc_p = _etap_base_loc_path(d)
-            if loc_p.exists():
-                raw = loc_p.read_text().strip()
-                if not raw:
-                    raise AccumCorruptError(f"{d}: empty shared base_gram locator")
-                bdir = Path(raw)
-                bp = bdir / "etap_base.bin"
-                if not bdir.is_dir() or not bp.is_file():
-                    raise AccumCorruptError(f"{bdir}: shared base_gram backing missing")
-                if bp.stat().st_size != tot_elems * 8:
-                    raise AccumCorruptError(
-                        f"{bp}: shared base_gram size mismatch ({bp.stat().st_size} != {tot_elems * 8})"
-                    )
-                in_shm = bdir.name.startswith("fitq-")
-                if in_shm:
-                    from fitq.convert.runtime.ux import register_shm_owner
+    with file_lock(d / ".etap_base.lock", stale_sec=600.0):
+        cur_plan = read_plan(d)
+        if cur_plan is not None and cur_plan != plan:
+            raise AccumCorruptError(f"{d}: capture plan changed before online base_gram reduction")
+        if read_accum_state(d) != AccumState.ACTIVE:
+            raise AccumCorruptError(f"{d}: shared Gram accumulator is {read_accum_state(d).value} (not active)")
+        loc_p = _etap_base_loc_path(d)
+        if loc_p.exists():
+            raw = loc_p.read_text().strip()
+            if not raw:
+                raise AccumCorruptError(f"{d}: empty shared base_gram locator")
+            bdir = Path(raw)
+            bp = bdir / "etap_base.bin"
+            if not bdir.is_dir() or not bp.is_file():
+                raise AccumCorruptError(f"{bdir}: shared base_gram backing missing")
+            if bp.stat().st_size != tot_elems * 8:
+                raise AccumCorruptError(
+                    f"{bp}: shared base_gram size mismatch ({bp.stat().st_size} != {tot_elems * 8})"
+                )
+            in_shm = bdir.name.startswith("fitq-")
+            if in_shm:
+                from fitq.convert.runtime.ux import register_shm_owner
 
-                    register_shm_owner(bdir, kind="etap")
-            else:
-                tag = f"baseacc_{plan['sig'][:8]}_L{plan['layer']:03d}_{pid_hash[:8]}"
-                fallback_dir = d / f"etap_base_{pid_hash[:8]}"
-                bdir, bp, in_shm, mm_init = open_etap_triu_bin(fallback_dir, "etap_base.bin", tot_elems, torch.float64, tag)
-                del mm_init
-                ltmp = loc_p.with_name(f"{loc_p.name}.{os.getpid()}.tmp")
-                try:
-                    ltmp.write_text(str(bdir))
-                    os.replace(ltmp, loc_p)
-                except BaseException:
-                    ltmp.unlink(missing_ok=True)
-                    raise
-                if in_shm and spill_dir is not None:
-                    spill_dir.mkdir(parents=True, exist_ok=True)
-                    (spill_dir / f"baseacc.{_ETAP_SHM_LOC_NAME}").write_text(str(bdir), encoding="utf-8")
+                register_shm_owner(bdir, kind="etap")
+        else:
+            tag = f"baseacc_{plan['sig'][:8]}_L{plan['layer']:03d}_{pid_hash[:8]}"
+            fallback_dir = d / f"etap_base_{pid_hash[:8]}"
+            bdir, bp, in_shm, mm_init = open_etap_triu_bin(fallback_dir, "etap_base.bin", tot_elems, torch.float64, tag)
+            del mm_init
+            if mh_on:
+                fsync_file(bp)
+            ltmp = loc_p.with_name(f"{loc_p.name}.{tmp_tag()}.tmp")
+            try:
+                ltmp.write_text(str(bdir))
+                os.replace(ltmp, loc_p)
+            except BaseException:
+                ltmp.unlink(missing_ok=True)
+                raise
+            if in_shm and spill_dir is not None:
+                spill_dir.mkdir(parents=True, exist_ok=True)
+                (spill_dir / f"baseacc.{_ETAP_SHM_LOC_NAME}").write_text(str(bdir), encoding="utf-8")
 
-            meta_p = bdir / "meta.json"
-            if meta_p.exists():
-                meta = json.loads(meta_p.read_text())
-                if (
-                    meta.get("plan") != pid_hash
-                    or int(meta.get("E", -1)) != E
-                    or int(meta.get("D", -1)) != D
-                    or int(meta.get("I", -1)) != I
-                ):
-                    raise AccumCorruptError(f"{bdir}: shared base_gram accumulator plan/shape mismatch")
-                req_st = int(meta.get("req_stripes", meta["n_stripes"]))
-                stripe_plan = _triu_stripe_plan(E, D, I, req_st)
-                n_st = len(stripe_plan)
-                if n_st != int(meta["n_stripes"]):
-                    raise AccumCorruptError(
-                        f"{bdir}: shared base_gram stripe count mismatch ({n_st} != {meta['n_stripes']})"
-                    )
-                already_done = int(j) in meta["slices"]
-            else:
-                meta = {
-                    "format": FORMAT,
-                    "plan": pid_hash,
-                    "E": E,
-                    "D": D,
-                    "I": I,
-                    "dtype": "float64",
-                    "req_stripes": int(eff_stripes),
-                    "n_stripes": n_st,
-                    "slices": [],
-                }
-                mtmp = meta_p.with_name(f"meta.json.{os.getpid()}.tmp")
-                mtmp.write_text(json.dumps(meta))
-                os.replace(mtmp, meta_p)
-                already_done = False
-        finally:
-            fcntl.flock(mlk, fcntl.LOCK_UN)
+        meta_p = bdir / "meta.json"
+        if meta_p.exists():
+            meta = json.loads(meta_p.read_text())
+            if (
+                meta.get("plan") != pid_hash
+                or int(meta.get("E", -1)) != E
+                or int(meta.get("D", -1)) != D
+                or int(meta.get("I", -1)) != I
+            ):
+                raise AccumCorruptError(f"{bdir}: shared base_gram accumulator plan/shape mismatch")
+            req_st = int(meta.get("req_stripes", meta["n_stripes"]))
+            stripe_plan = _triu_stripe_plan(E, D, I, req_st)
+            n_st = len(stripe_plan)
+            if n_st != int(meta["n_stripes"]):
+                raise AccumCorruptError(
+                    f"{bdir}: shared base_gram stripe count mismatch ({n_st} != {meta['n_stripes']})"
+                )
+            already_done = int(j) in meta["slices"]
+        else:
+            meta = {
+                "format": FORMAT,
+                "plan": pid_hash,
+                "E": E,
+                "D": D,
+                "I": I,
+                "dtype": "float64",
+                "req_stripes": int(eff_stripes),
+                "n_stripes": n_st,
+                "slices": [],
+            }
+            mtmp = meta_p.with_name(f"meta.json.{tmp_tag()}.tmp")
+            mtmp.write_text(json.dumps(meta))
+            os.replace(mtmp, meta_p)
+            already_done = False
 
-    # 2. Staggered parallel per-stripe FP64 in-place reduction
+    # 2. Staggered parallel per-stripe FP64 in-place reduction (or lock-scoped whole-file on multi-host)
     if not already_done and n_st > 0:
         try:
-            mm = _mmap_triu_bin(bp, tot_elems, torch.float64, shared=True, create_zero=False)
+            mm = None if mh_on else _mmap_triu_bin(bp, tot_elems, torch.float64, shared=True, create_zero=False)
             try:
                 rot = (int(j) * n_st) // k_slices
                 order = list(range(rot, n_st)) + list(range(0, rot))
                 for si in order:
                     s0, s1, items = stripe_plan[si]
-                    with open(bdir / f"stripe_{si:03d}.lock", "a") as slk:
-                        fcntl.flock(slk, fcntl.LOCK_EX)
-                        try:
-                            sdirty = bdir / f"stripe_{si:03d}.dirty"
-                            if sdirty.exists():
-                                raise AccumCorruptError(f"{bdir}/stripe_{si:03d}: base_gram stripe left dirty by crashed worker")
-                            sl_p = bdir / f"stripe_{si:03d}.slices.json"
-                            done_s = json.loads(sl_p.read_text()) if sl_p.exists() else []
-                            if int(j) not in done_s:
-                                sdirty.write_text(f"{os.getpid()}\n")
-                                on.pack_stripe_to_host(mm[s0:s1], items, add_inplace=(len(done_s) > 0))
-                                done_s.append(int(j))
-                                stmp = sl_p.with_name(f"{sl_p.name}.{os.getpid()}.tmp")
-                                stmp.write_text(json.dumps(done_s))
-                                os.replace(stmp, sl_p)
-                                sdirty.unlink(missing_ok=True)
-                        finally:
-                            fcntl.flock(slk, fcntl.LOCK_UN)
+                    with file_lock(bdir / f"stripe_{si:03d}.lock", stale_sec=600.0):
+                        sdirty = bdir / f"stripe_{si:03d}.dirty"
+                        if sdirty.exists():
+                            raise AccumCorruptError(f"{bdir}/stripe_{si:03d}: base_gram stripe left dirty by crashed worker")
+                        sl_p = bdir / f"stripe_{si:03d}.slices.json"
+                        done_s = json.loads(sl_p.read_text()) if sl_p.exists() else []
+                        if int(j) not in done_s:
+                            sdirty.write_text(f"{tmp_tag()}\n")
+                            mm_use = _mmap_triu_bin(bp, tot_elems, torch.float64, shared=True, create_zero=False) if mh_on else mm
+                            try:
+                                on.pack_stripe_to_host(mm_use[s0:s1], items, add_inplace=(len(done_s) > 0))
+                            finally:
+                                if mh_on:
+                                    del mm_use
+                                    fsync_file(bp)
+                            done_s.append(int(j))
+                            stmp = sl_p.with_name(f"{sl_p.name}.{tmp_tag()}.tmp")
+                            stmp.write_text(json.dumps(done_s))
+                            os.replace(stmp, sl_p)
+                            sdirty.unlink(missing_ok=True)
             finally:
-                del mm
+                if mm is not None:
+                    del mm
 
-            with open(d / ".etap_base.lock", "a") as mlk:
-                fcntl.flock(mlk, fcntl.LOCK_EX)
-                try:
-                    cur_plan = read_plan(d)
-                    if cur_plan is not None and cur_plan != plan:
-                        raise AccumCorruptError(f"{d}: capture plan changed during online base_gram reduction")
-                    meta_p = bdir / "meta.json"
-                    meta = json.loads(meta_p.read_text())
-                    if meta.get("plan") != pid_hash:
-                        raise AccumCorruptError(f"{bdir}: shared base_gram plan mismatch during finalize")
-                    if int(j) not in meta["slices"]:
-                        meta["slices"].append(int(j))
-                        mtmp = meta_p.with_name(f"meta.json.{os.getpid()}.tmp")
-                        mtmp.write_text(json.dumps(meta))
-                        os.replace(mtmp, meta_p)
-                finally:
-                    fcntl.flock(mlk, fcntl.LOCK_UN)
+            with file_lock(d / ".etap_base.lock", stale_sec=600.0):
+                cur_plan = read_plan(d)
+                if cur_plan is not None and cur_plan != plan:
+                    raise AccumCorruptError(f"{d}: capture plan changed during online base_gram reduction")
+                meta_p = bdir / "meta.json"
+                meta = json.loads(meta_p.read_text())
+                if meta.get("plan") != pid_hash:
+                    raise AccumCorruptError(f"{bdir}: shared base_gram plan mismatch during finalize")
+                if int(j) not in meta["slices"]:
+                    meta["slices"].append(int(j))
+                    mtmp = meta_p.with_name(f"meta.json.{tmp_tag()}.tmp")
+                    mtmp.write_text(json.dumps(meta))
+                    os.replace(mtmp, meta_p)
         except FileNotFoundError as exc:
             raise AccumCorruptError(
                 f"{d}: base_gram accumulator or capture plan vanished during reduction ({exc})"
@@ -1066,7 +1075,8 @@ class CallLog:
 
     def _write_online_gram(self, kind: str) -> dict | None:
         from fitq.convert.expert_tap_fast import _ETAP_SHM_LOC_NAME, _triu_layout, open_etap_triu_bin
-
+        from fitq.convert.runtime.atomic import fsync_file
+        from fitq.convert.runtime.workers import multi_host_enabled
         r = self.recd
         if r is None or r._online is None or (r._online.N == 0 and int(r._online.n.sum().item()) == 0):
             return None
@@ -1096,15 +1106,15 @@ class CallLog:
             tot_sparse = len(sparse_ids) * (nd + ni)
             if tot_sparse > 0:
                 tag = f"cap_pool_{os.getpid()}_{time.time_ns()}"
-                store_dir, bp, in_shm, mm = open_etap_triu_bin(
-                    r._online_spill, "pool_gram.bin", tot_sparse, torch.float32, tag
-                )
+                store_dir, bp, in_shm, mm = open_etap_triu_bin(r._online_spill, "pool_gram.bin", tot_sparse, torch.float32, tag)
             else:
                 store_dir = Path(r._online_spill) if r._online_spill is not None else Path(self.directory or ".")
                 bp = store_dir / f"pool_gram.{os.getpid()}.{time.time_ns()}.bin"
                 in_shm = False
                 mm = None
             meta = on.write_packed_sparse_bin(bp, sparse_ids, dtype=torch.float32, mm=mm)
+            del mm
+            if multi_host_enabled() and not in_shm: fsync_file(bp)
             meta["in_shm"] = bool(in_shm)
             if in_shm:
                 meta["shm_dir"] = str(store_dir)
@@ -1117,10 +1127,10 @@ class CallLog:
         tag = f"cap_{kind}_{os.getpid()}_{time.time_ns()}"
         # Pack per-slice Gram sums in FP32 (already accumulated in FP64 on GPU): 2x smaller shm & D2H,
         # summed in exact FP64 across slices during merge (< 1e-6 rel_err).
-        store_dir, bp, in_shm, mm = open_etap_triu_bin(
-            r._online_spill, f"{kind}_gram.bin", tot_elems, torch.float32, tag
-        )
+        store_dir, bp, in_shm, mm = open_etap_triu_bin(r._online_spill, f"{kind}_gram.bin", tot_elems, torch.float32, tag)
         meta = on.write_packed_bin(bp, dtype=torch.float32, mm=mm)
+        del mm
+        if multi_host_enabled() and not in_shm: fsync_file(bp)
         meta["in_shm"] = bool(in_shm)
         if in_shm:
             meta["shm_dir"] = str(store_dir)
@@ -1837,6 +1847,10 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
                         f.result()
     finally:
         del base_srcs, pool_srcs, out_np, out_t
+    from fitq.convert.runtime.atomic import fsync_file
+    from fitq.convert.runtime.workers import multi_host_enabled
+    if multi_host_enabled() and not in_shm and final_bin.is_file():
+        fsync_file(final_bin)
     if pending is None:
         keep_bin = str(final_bin) if reuse_shared_inplace else None
         seen_unlink: set[str] = set()
@@ -1949,16 +1963,12 @@ def drop_unkept(parts: list, keep: list, capd: Path) -> int:
 
 
 def prune_spill(capd: Path, name: str, used: set, alive) -> list:
-    """step `name`'s shard directories in capd (<name>.spill.<pid>.<ns>, capture.spill_dir) that no saved partial
-    names (`used`) and whose writer is gone (alive(pid) False; this process's own count as gone): deleted; their
-    names. A live process may still be capturing a slice into its own directory."""
+    """Delete unreferenced spill shard dirs in ``capd`` whose writer is gone (or expired if remote)."""
+    from fitq.convert.runtime.workers import spill_dir_reclaimable
+
     gone = []
     for p in sorted(Path(capd).glob(f"{name}.spill.*")):
-        try:
-            pid = int(p.name.split(".")[2])
-        except (IndexError, ValueError):
-            pid = None
-        if p.name not in used and (pid is None or pid == os.getpid() or not alive(pid)):
+        if p.name not in used and spill_dir_reclaimable(p, alive):
             shutil.rmtree(p, ignore_errors=True)
             gone.append(p.name)
     return gone

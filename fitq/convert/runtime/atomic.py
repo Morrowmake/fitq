@@ -7,6 +7,8 @@ import errno
 import gzip
 import json
 import os
+import platform
+import re
 from pathlib import Path
 import sys
 from typing import Any
@@ -51,8 +53,42 @@ def evict_page_cache(path: str | Path, *, sync: bool = False) -> bool:
             pass
 
 
+def sanitize_host(host: str | None) -> str:
+    """Return a dot-free, filesystem-safe hostname tag for cross-host temp/lock/worker filenames."""
+    raw = str(host or "").strip()
+    tag = re.sub(r"[^A-Za-z0-9_-]+", "_", raw).strip("_")
+    return tag or "host"
+
+
+def host_tag() -> str:
+    """Filesystem-safe tag of the current host."""
+    return sanitize_host(platform.node())
+
+
+def fsync_file(path: str | Path) -> None:
+    """Flush dirty MAP_SHARED mmap pages to network filesystems (e.g. NFSv4) before lock release."""
+    fd = os.open(str(path), os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+_ENABLED_ENV = frozenset({"1", "on", "true", "yes"})
+
+
+def multi_host_enabled() -> bool:
+    """True when multi-host execution is opted in via ``FITQ_MULTI_HOST=1|on|true|yes``."""
+    return os.environ.get("FITQ_MULTI_HOST", "").strip().lower() in _ENABLED_ENV
+
+
+def tmp_tag() -> str:
+    """Per-process temp-name tag: ``<host>.<pid>`` under ``FITQ_MULTI_HOST=1``, ``<pid>`` otherwise."""
+    return f"{host_tag()}.{os.getpid()}" if multi_host_enabled() else str(os.getpid())
+
+
 def _tmp_path(path: Path) -> Path:
-    return path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    return path.with_name(f"{path.name}.{tmp_tag()}.tmp")
 
 
 # Errnos signalling "this filesystem cannot hardlink" (exFAT, some FUSE/network mounts)

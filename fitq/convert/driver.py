@@ -1345,7 +1345,7 @@ def _main(argv=None):
         now = time.time()
         if not claim_asked:
             claim_asked.append(now)
-        return lead_may_claim(work, a.lead_claim_idle_min, T0, a.lead_claim_grace_min, now=now, since=claim_asked[0])
+        return lead_may_claim(work, a.lead_claim_idle_min, T0, a.lead_claim_grace_min, since=claim_asked[0])
 
     _moe_e_pool = int(st.value(arch.tc, "num_experts") or 0) if arch.moe else 0
     _moe_d_pool = int(st.value(arch.tc, "expert_hidden_size") or arch.D) if arch.moe else 0

@@ -13,7 +13,7 @@ from typing import Any, Callable
 import torch
 
 from fitq.convert.dense_io import BoundedLayerPrefetcher
-from fitq.convert.runtime.workers import live_workers
+from fitq.convert.runtime.workers import live_workers, multi_host_enabled
 
 _DISABLED_ENV = frozenset({"0", "off", "false", "no"})
 _ENABLED_ENV = frozenset({"1", "on", "true", "yes"})
@@ -47,12 +47,35 @@ class AffinityThreadPlan:
 
 def infer_local_worker_ranks(a, work: Path | None = None) -> int:
     """Infer local concurrent GPU worker ranks sharing this host's CPU affinity mask."""
+    raw_explicit = os.environ.get("FITQ_LOCAL_RANKS", "").strip()
+    if raw_explicit:
+        try:
+            return max(1, int(raw_explicit))
+        except ValueError:
+            pass
     ranks = 1
-    for env_k in ("FITQ_LOCAL_RANKS", "LOCAL_WORLD_SIZE", "WORLD_SIZE"):
-        raw = os.environ.get(env_k, "").strip()
-        if raw:
+    raw_local = os.environ.get("LOCAL_WORLD_SIZE", "").strip()
+    has_local_ws = False
+    if raw_local:
+        try:
+            ranks = max(ranks, int(raw_local))
+            has_local_ws = True
+        except ValueError:
+            pass
+    if multi_host_enabled():
+        if work is not None and (getattr(a, "worker", False) or getattr(a, "expert_workers", False)):
             try:
-                ranks = max(ranks, int(raw))
+                idle_m = max(1.0, float(getattr(a, "lead_claim_idle_min", 5.0) or 5.0))
+                local_w = len(live_workers(Path(work), idle_m, local_only=True))
+                ranks = max(ranks, local_w + (0 if getattr(a, "worker", False) else 1))
+            except Exception:
+                pass
+        return max(1, int(ranks))
+    if not has_local_ws:
+        raw_ws = os.environ.get("WORLD_SIZE", "").strip()
+        if raw_ws:
+            try:
+                ranks = max(ranks, int(raw_ws))
             except ValueError:
                 pass
     ranks = max(ranks, int(getattr(a, "capture_shards", 1) or 1))
@@ -61,7 +84,7 @@ def infer_local_worker_ranks(a, work: Path | None = None) -> int:
         if work is not None:
             try:
                 idle_m = max(1.0, float(getattr(a, "lead_claim_idle_min", 5.0) or 5.0))
-                ranks = max(ranks, len(live_workers(Path(work), idle_m)) + 1)
+                ranks = max(ranks, len(live_workers(Path(work), idle_m, local_only=True)) + 1)
             except Exception:
                 pass
     return max(1, int(ranks))

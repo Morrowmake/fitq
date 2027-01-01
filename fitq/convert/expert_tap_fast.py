@@ -22,7 +22,8 @@ import torch.nn.functional as F
 
 from fitq.convert import expert_fired
 from fitq.convert.expert_upload import expert_to_device
-from fitq.convert.runtime.atomic import publish_new
+from fitq.convert.runtime import atomic as _atomic
+from fitq.convert.runtime.atomic import publish_new, tmp_tag
 from fitq.convert.syrk import _TRITON_OK, syrk_gram, syrk_mode, triton_syrk, _use_triton_for
 
 if _TRITON_OK:
@@ -328,7 +329,7 @@ def save_shared_hall(path: Path | None, hall: torch.Tensor) -> None:
         return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.{tmp_tag()}.tmp")
         torch.save(hall.detach().to(device="cpu", dtype=torch.float32), tmp)
         try:
             publish_new(tmp, path)
@@ -523,8 +524,12 @@ def _is_record_to_cli() -> bool:
 def _choose_etap_storage_dir(spill_dir: Path | None, need_bytes: int, tag: str) -> tuple[Path, bool]:
     """Prefer ``/dev/shm`` when ``need_bytes`` fits safely inside ``/dev/shm``, cgroup, host RAM, and
     unified-memory budgets; else store inside ``spill_dir``."""
+    from fitq.convert.runtime.workers import multi_host_enabled
+
+    etap_shm_env = os.environ.get("FITQ_ETAP_SHM", "1").strip().lower()
+    allow_shm = (not multi_host_enabled()) and (etap_shm_env not in ("0", "off", "false", "no"))
     shm = Path("/dev/shm")
-    if shm.is_dir():
+    if allow_shm and shm.is_dir():
         try:
             from fitq.convert.runtime.stream_budget import can_use_shm_for_bytes
 
@@ -661,7 +666,7 @@ def should_enable_online_etap(
         need_store = tot_elems * 8 + (4 << 30)
         shm_ok = False
         shm = Path("/dev/shm")
-        if shm.is_dir():
+        if not _atomic.multi_host_enabled() and shm.is_dir():
             try:
                 from fitq.convert.runtime.stream_budget import can_use_shm_for_bytes
 
@@ -1769,6 +1774,9 @@ class PrecomputedExpertGrams:
             else:
                 mm.copy_(src_flat)
             del mm
+            from fitq.convert.runtime.workers import multi_host_enabled
+            if multi_host_enabled():
+                _atomic.fsync_file(bp)
             self.bin_path = bp
             self._flat_cpu = None
             self._flat_gpu = None
@@ -1784,6 +1792,10 @@ class PrecomputedExpertGrams:
 
             self.spill_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_bytes(self.spill_dir / _ETAP_SHM_LOC_NAME, str(self.shm_dir).encode("utf-8"))
+        else:
+            from fitq.convert.runtime.workers import multi_host_enabled
+            if multi_host_enabled() and self.bin_path is not None and self.bin_path.is_file():
+                _atomic.fsync_file(self.bin_path)
 
         tail_meta = None
         if self.has_tail_calls:
@@ -1811,7 +1823,7 @@ class PrecomputedExpertGrams:
             **({"ad_wsum": self.ad_wsum} if self.ad_wsum is not None else {}),
             **({"fired": self.fired} if self.fired is not None else {}),
         }
-        tmp = cp.with_name(f"{cp.name}.{os.getpid()}.tmp")
+        tmp = cp.with_name(f"{cp.name}.{tmp_tag()}.tmp")
         try:
             torch.save(idx, tmp)
             os.replace(tmp, cp)

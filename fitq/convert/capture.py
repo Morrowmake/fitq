@@ -1023,7 +1023,8 @@ class SpilledCalls:
             idx["topup_start"] = int(self.topup_start)
         if self.topup_quota is not None:
             idx["topup_quota"] = int(self.topup_quota)
-        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        from fitq.convert.runtime.atomic import tmp_tag
+        tmp = p.with_name(f"{p.name}.{tmp_tag()}.tmp")
         try:
             torch.save(idx, tmp)
             os.replace(tmp, p)
@@ -1063,7 +1064,9 @@ def load_calls(p: Path):
 def spill_dir(cap: Path, name: str) -> Path:
     """a new, empty shard directory of step `name` ('L###' / 'MTP') under the capture directory: a recapture (resumed
     lead) never writes into the shards an earlier index names (a card worker may be reading them)"""
-    d = Path(cap) / f"{name}.spill.{os.getpid()}.{time.time_ns()}"
+    from fitq.convert.runtime.atomic import host_tag, multi_host_enabled
+    tag = f"{host_tag()}.{os.getpid()}" if multi_host_enabled() else str(os.getpid())
+    d = Path(cap) / f"{name}.spill.{tag}.{time.time_ns()}"
     d.mkdir(parents=True)
     return d
 

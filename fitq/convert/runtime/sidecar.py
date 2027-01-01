@@ -30,6 +30,7 @@ from typing import Any
 
 import torch
 
+from fitq.convert.runtime.atomic import tmp_tag
 from fitq.convert.runtime.streamio import (
     RowReader,
     RowWriter,
@@ -182,7 +183,7 @@ class SidecarStepIO:
                 final_p = sidecar_path(self.store.tdir, self.stream_name, slot.name)
                 nbytes = self.store.slot_nbytes(self.stream_name, slot)
                 if self.rows is None:
-                    tmp_p = final_p.with_name(f"{slot.name}.bin.{os.getpid()}.tmp")
+                    tmp_p = final_p.with_name(f"{slot.name}.bin.{tmp_tag()}.tmp")
                     _ensure_sparse_file(tmp_p, nbytes)
                     wr = RowWriter(
                         tmp_p, (self.N, self.S, slot.width), self.store.dtype, self.bs, self.dev,
