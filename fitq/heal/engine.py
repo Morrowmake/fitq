@@ -42,7 +42,7 @@ from fitq.eval_weights import (
     _weight_in_rotated,
 )
 from fitq.format import block_float
-from fitq.format.container import HxFile
+from fitq.format.container import HxFile, refuse_ragged_decoder_layers
 from fitq.format.hadamard import RHT
 from fitq.format.header import FORMAT_VERSION_20
 from fitq.heal.kernels import (
@@ -500,6 +500,7 @@ class Fitq2SRowHealer:
         self._hx = hx
         keep_hx_open = False
         try:
+            refuse_ragged_decoder_layers(hx, "fitq heal")
             self.container_version = int(hx.version)
             if self.container_version != FORMAT_VERSION_20:
                 raise RuntimeError(
@@ -1692,6 +1693,7 @@ def heal_checkpoint(
         from fitq.plan import resolve_model_dir
         orig_p = resolve_model_dir(orig_dir)
     quant_p = Path(quant_dir)
+    refuse_ragged_decoder_layers(quant_p, "fitq heal")
     work_p = Path(work_dir) if work_dir is not None else (
         (Path(out_dir).with_suffix(".heal_work") if out_dir is not None else quant_p.with_suffix(".heal_work"))
     )

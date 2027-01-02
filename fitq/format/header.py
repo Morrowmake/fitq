@@ -95,7 +95,7 @@ ROW_CHUNK_ABOVE = 1 << 26    # matrices with more elements than this are unrotat
 WRITER_META_KEYS_10 = ("signature", "tensor_sha256", "weights_sha256")
 READER_META_KEYS = ("file_bytes",)
 WRITE_SNAPSHOTS = ("2.0-dev", "2.0")
-KNOWN_REQUIRED_FEATURES_V2 = frozenset({"exact_block_float"})   # fitq.format.block_float
+KNOWN_REQUIRED_FEATURES_V2 = frozenset({"exact_block_float", "ragged_expert_intermediate"})   # block_float, ragged experts
 OPTIONAL_COMMON_KEYS = ("shard",)
 PLAN_SIDECAR_FORMAT = "fitq-plan-sidecar/1"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1650,6 +1650,8 @@ def _close_checks(entries: dict, meta, what: str, names: Names) -> None:
     _check_refs(entries)
     check_block_float(entries, meta, what)
     _check_snapshot(entries, meta, what)
+    _check_expert_record_sets(entries, what, names)
+    check_ragged_experts(meta, entries, what, names)
     check_partial(meta, entries, what)
     check_source_files(meta, what)
 
@@ -1952,3 +1954,14 @@ def check_partial(meta: dict, tensors: dict, what: str) -> None:
 
 
 FitqFormatError = HxFormatError
+
+from fitq.format.ragged import (  # noqa: E402
+    EXPERT_RECORD_SETS,
+    RAGGED_BLOCK,
+    RAGGED_FEATURE,
+    _check_expert_record_sets,
+    _check_listed_expert,
+    _ragged_summary,
+    check_ragged_experts,
+    expert_records,
+)

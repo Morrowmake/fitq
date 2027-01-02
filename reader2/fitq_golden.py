@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import struct
 import sys
 
@@ -154,6 +155,18 @@ def check_entry(key: str, ent: dict, path: str, magic: str) -> int:
     return bad
 
 
+def check_refused(key: str, why: str, path: str, magic: str) -> int:
+    """One `refused` entry of a fitq-golden/1 file: the folder at path must be refused; returns failures."""
+    from fitq_read import FitqFile, Refused
+    try:
+        FitqFile(path, magic=magic)
+    except Refused as e:
+        print(f"OK   {key}: refused ({e})")
+        return 0
+    print(f"FAIL {key}: opened, but must be refused: {why}")
+    return 1
+
+
 def check_golden(exp_path: str, file_arg=None, magic: str = "FITQ") -> int:
     with open(exp_path, encoding="utf-8") as f:
         g = json.load(f)
@@ -171,6 +184,8 @@ def check_golden(exp_path: str, file_arg=None, magic: str = "FITQ") -> int:
         base = os.path.dirname(os.path.abspath(exp_path))
         todo = {k: os.path.join(base, k) for k in files}
     bad = sum(check_entry(k, files[k], p, magic) for k, p in sorted(todo.items()))
+    for k, why in sorted(g.get("refused", {}).items()) if not file_arg else ():
+        bad += check_refused(k, why, os.path.join(base, k), magic)
     print(f"check: {len(todo)} files, {bad} failures")
     if not todo:
         print(f"FAIL {exp_path}: no files to check")
@@ -214,9 +229,18 @@ def _det_bytes(tag: str, nbytes: int) -> bytes:
     return bytes(out[:nbytes])
 
 
+def _signed_manifest(doc: dict) -> bytes:
+    """Canonical manifest bytes of ``doc`` with ``meta.signature`` computed (FORMAT.md section 1.2)."""
+    from fitq_codec import canon
+
+    doc["meta"]["signature"] = "0" * 64
+    doc["meta"]["signature"] = hashlib.sha256(canon(doc).encode("ascii")).hexdigest()
+    return canon(doc).encode("ascii")
+
+
 def _write_v2_single_shard(out_dir: str, raw_tensors: list[tuple[str, dict, dict[str, tuple[str, list[int], bytes]]]], meta_extra: dict) -> dict:
     """Write a normative FITQ 2.0 single-shard safetensors folder using pure stdlib + NumPy."""
-    from fitq_codec import canon, logical_weights_sha256_v2
+    from fitq_codec import logical_weights_sha256_v2
 
     os.makedirs(out_dir, exist_ok=True)
     align, shard_align = 256, 16384
@@ -329,11 +353,7 @@ def _write_v2_single_shard(out_dir: str, raw_tensors: list[tuple[str, dict, dict
         "tile_order": "input_major",
         "version": 2,
     }
-    raw_man = canon(doc).encode("ascii")
-    sig_pat = b'"signature":"'
-    s_idx = raw_man.index(sig_pat) + len(sig_pat)
-    sig_hex = hashlib.sha256(raw_man).hexdigest().encode("ascii")
-    final_man = raw_man[:s_idx] + sig_hex + raw_man[s_idx + 64:]
+    final_man = _signed_manifest(doc)
     with open(os.path.join(out_dir, "fitq_manifest.json"), "wb") as f:
         f.write(final_man)
     return {"weights_sha256": wsha, "shard_bytes": len(shard_bytes), "manifest_bytes": len(final_man)}
@@ -503,6 +523,86 @@ def generate_e2e_256x512(out_dir: str) -> dict:
         json.dump(expected, f, indent=2, sort_keys=True)
         f.write("\n")
     return expected
+
+
+def generate_ragged(vec_dir: str) -> None:
+    """Deterministically generate ``ragged/`` and ``ragged_refused/`` in ``vec_dir`` and their part of its
+    ``EXPECTED.json``: FORMAT.md section 1.4, one gated MoE layer of width 384 whose experts keep 3, 1 and 2 blocks."""
+    from fitq_codec import CODE_TYPES_V2
+    from fitq_read import FitqFile
+
+    D, B, full, blocks = 16, 128, 3, [3, 1, 2]
+    pre, feature = "model.language_model.layers.0.mlp.experts.", "ragged_expert_intermediate"
+    raw_tensors: list[tuple[str, dict, dict[str, tuple[str, list[int], bytes]]]] = []
+
+    def words(tag: str, shape: list[int]) -> np.ndarray:
+        return np.frombuffer(_det_bytes(f"fitq2-ragged:{tag}", 4 * math.prod(shape)), dtype="<u4").reshape(shape)
+
+    def signs(key: str, n: int, block: int) -> str:
+        rec = {"kind": "signs", "layer": 0, "role": "signs", "shape": [n], "n": n, "block": block}
+        w = words(key, [(n + 31) // 32]) & np.uint32(0xFFFFFFFF if n % 32 == 0 else (1 << n % 32) - 1)
+        raw_tensors.append((key, rec, {"bits": (f"{key}.signs", "U32", list(w.shape), w.tobytes())}))
+        return key
+
+    def packed(name: str, N: int, K: int, code: str, sign_in: str, rot_in: int, rot_out: int) -> None:
+        ct = CODE_TYPES_V2[code]
+        rec = {"kind": "packed", "layer": 0, "role": "experts", "shape": [N, K], "code": code, "effort": "1x",
+               "unit": float(np.array(ct.unit_hex, dtype="<u4").view("<f4")), "rot_in": rot_in, "rot_out": rot_out,
+               "sign_in": sign_in, "tile_order": "input_major"}
+        s_row = np.float32(0.04) + np.float32(2.0 ** -20) * (words(f"{name}:s_row", [N]) & 0xFFFF).astype("<f4")
+        parts = {"streams": words(f"{name}:streams", [K // 16, N // 16, ct.W]), "s_row": s_row}
+        if rot_out > 1:
+            parts["out_signs"] = words(f"{name}:out_signs", [N // 32])
+        raw_tensors.append((name, rec, {
+            p: (f"{name}.{p}", "F32" if p == "s_row" else "U32", list(a.shape), a.tobytes()) for p, a in parts.items()
+        }))
+
+    sign_gu = signs("L0.in.mlp.experts.gate_up", D, D)
+    for e, n in enumerate(blocks):
+        packed(f"{pre}{e}.gate_up", 2 * B * n, D, "fq2", sign_gu, D, B)
+        packed(f"{pre}{e}.down", D, B * n, "fq4", signs(f"L0.in.mlp.experts.{e}.down", B * n, B), B, 1)
+    good = os.path.join(vec_dir, "ragged")
+    _write_v2_single_shard(good, raw_tensors, {
+        "model": {"model_type": "fitq_synthetic_v2", "config_sha256": hashlib.sha256(b"fitq-ragged-v2").hexdigest()},
+        "names": {"embedding": "model.language_model.embed_tokens.weight", "experts": "mlp.experts",
+                  "head": "lm_head.weight", "layers": "model.language_model.layers."},
+        "required_features": [feature],
+        feature: {"block": B, "align_blocks": 1, "layers": {"0": {"full_blocks": full, "blocks": blocks}}},
+    })
+
+    def no_feature(meta: dict) -> None:
+        del meta[feature], meta["required_features"]
+
+    def summary_mismatch(meta: dict) -> None:
+        meta[feature]["layers"]["0"]["blocks"] = [3, 1, 1]
+
+    def align_blocks_2(meta: dict) -> None:
+        meta[feature]["align_blocks"] = 2
+
+    refused = {}
+    for edit, why in (
+        (no_feature, "experts of 384, 128 and 256 neurons without the required feature and its summary"),
+        (summary_mismatch, "the summary gives expert 2 one block, its records have two"),
+        (align_blocks_2, "align_blocks is 2, only 1 is defined"),
+    ):
+        out = os.path.join(vec_dir, "ragged_refused", edit.__name__)
+        shutil.copytree(good, out, dirs_exist_ok=True)
+        with open(os.path.join(out, "fitq_manifest.json"), "r+b") as f:
+            doc = json.load(f)
+            edit(doc["meta"])
+            f.seek(0)
+            f.write(_signed_manifest(doc))
+            f.truncate()
+        refused[f"ragged_refused/{edit.__name__}"] = why
+
+    exp_path = os.path.join(vec_dir, "EXPECTED.json")
+    with open(exp_path, encoding="utf-8") as f:
+        exp = json.load(f)
+    exp["files"]["ragged"] = FitqFile(good).golden_entry()
+    exp["refused"] = refused
+    with open(exp_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(exp, f, indent=2, sort_keys=True)
+        f.write("\n")
 
 
 def check_e2e_256x512(e2e_dir: str) -> int:

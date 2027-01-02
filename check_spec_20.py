@@ -7,7 +7,8 @@ Compiles an independent C99 reference decoder (-std=c99 -O2 -Wall -Wextra -Werro
 all 15 unified FITQ 2.0 trellis codes (fq0p5..fq6), planar fine unpacking (f_bits 0..4),
 short packedrow rings, signed-i8 (q ^ 0x80) factored-centre dot equivalence, and normative
 block-128 A8 FP32 ties-to-even quantization, and cross-checks every vector bit-for-bit (0 ULP)
-against the Python reference implementation.
+against the Python reference implementation. The same C decoder and a loader written from FORMAT.md section 1.4
+decode vectors_v2/ragged (routed experts of different widths) and refuse vectors_v2/ragged_refused.
 
 Usage:
   python3 check_spec_20.py
@@ -16,7 +17,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import json
 import math
 import re
 import struct
@@ -297,6 +300,20 @@ static void quantize_a8_block128(const float *x, int n, int8_t *a_out, float *sc
     }
   }
 }
+
+/* 16x16 tiles of one code: stream words on stdin, 256 q bytes per tile on stdout */
+static int decode_tiles(const char *name) {
+  const fq2_code *c = fq2_by_name(name);
+  uint32_t w[48];
+  uint8_t q[256];
+  if (!c) return 2;
+  while (fread(w, 4, (size_t)c->W, stdin) == (size_t)c->W) {
+    if (check_pad_bits_v2(c, w, 256) != 0) return 5;
+    decode_ring_v2(c, w, 256, q);
+    if (fwrite(q, 1, 256, stdout) != 256) return 6;
+  }
+  return 0;
+}
 """
 
 
@@ -380,7 +397,103 @@ def _block_float_lines(plant_fault: bool) -> list[str]:
     return out
 
 
-def check(plant_fault: bool = False) -> int:
+def _ragged_experts(folder: Path, exe: Path) -> dict[str, np.ndarray]:
+    """The routed experts of a one-shard folder as FORMAT.md section 1.4 defines them, from its files and the C decoder:
+    {"<layer>.<expert>.<projection>": FP32 matrix at the layer's full width}. A file that must be refused raises
+    ValueError with the name of the vectors_v2/ragged_refused entry of that fault."""
+    man = json.loads((folder / "fitq_manifest.json").read_text(encoding="utf-8"))
+    meta, tensors, feature = man["meta"], man["tensors"], "ragged_expert_intermediate"
+    raw = (folder / meta["shards"][0]["file"]).read_bytes()
+    n_hdr = struct.unpack("<Q", raw[:8])[0]
+    offsets = {k: v["data_offsets"] for k, v in json.loads(raw[8:8 + n_hdr]).items() if k != "__metadata__"}
+
+    def part(name: str, key: str, dtype: str) -> np.ndarray:
+        a, b = offsets[tensors[name]["parts"][key]]
+        return np.frombuffer(raw[8 + n_hdr + a:8 + n_hdr + b], dtype=dtype)
+
+    def hadamard(name: str, key: str, n: int, b: int) -> np.ndarray:
+        """diag(signs) blockdiag(H_b / sqrt(b)) of size n, from the sign bits in part `key` of `name`."""
+        h = np.array([[1 - 2 * (bin(i & j).count("1") & 1) for j in range(b)] for i in range(b)]) / math.sqrt(b)
+        neg = np.unpackbits(part(name, key, "u1"), bitorder="little")[:n]
+        return (1.0 - 2.0 * neg)[:, None] * np.kron(np.eye(n // b), h)
+
+    def decode(name: str) -> np.ndarray:
+        rec = tensors[name]
+        (N, K), words = rec["shape"], part(name, "streams", "<u4").tobytes()
+        q = subprocess.run([str(exe), rec["code"]], input=words, capture_output=True, check=True).stdout
+        q = np.frombuffer(q, dtype=np.uint8).reshape(K // 16, N // 16, 16, 16).transpose(1, 2, 0, 3).reshape(N, K)
+        centre = np.float32(CodeChoice(rec["code"], snapshot="2.0-dev").centre)
+        w = (q.astype(np.float32) - centre) * np.float32(rec["unit"]) * part(name, "s_row", "<f4")[:, None]
+        w = w.astype(np.float64) @ hadamard(rec["sign_in"], "bits", K, rec["rot_in"]).T
+        return hadamard(name, "out_signs", N, rec["rot_out"]) @ w if rec["rot_out"] > 1 else w
+
+    summary = meta.get(feature)
+    if (feature in meta.get("required_features", [])) != (summary is not None):
+        raise ValueError("feature and summary do not come together")
+    if summary is not None and (summary["block"], summary["align_blocks"]) != (128, 1):
+        raise ValueError("align_blocks_2")
+    names = {k: re.escape(v) for k, v in meta["names"].items()}
+    pat = re.compile(names["layers"] + r"(\d+)\." + names["experts"] + r"\.(\d+)\.down")
+    layers: dict[str, dict[int, str]] = {}
+    for m in filter(None, map(pat.fullmatch, tensors)):
+        layers.setdefault(m[1], {})[int(m[2])] = m[0]
+    out = {}
+    for key, down in layers.items():
+        blocks = [tensors[down[e]]["shape"][1] / 128 for e in range(len(down))]
+        if summary is None or key not in summary["layers"]:
+            if len(set(blocks)) > 1:
+                raise ValueError("no_feature")
+            full = blocks[0]
+        else:
+            full = summary["layers"][key]["full_blocks"]
+            if blocks != summary["layers"][key]["blocks"]:
+                raise ValueError("summary_mismatch")
+        for e, n in enumerate(blocks):
+            n, pad = int(128 * n), int(128 * (full - n))
+            gate_up = decode(down[e][: -len("down")] + "gate_up")
+            if len(gate_up) != 2 * n:
+                raise ValueError("gate_up rows do not match down columns")
+            out[f"{key}.{e}.gate_up"] = np.concatenate([np.pad(h, ((0, pad), (0, 0))) for h in np.split(gate_up, 2)])
+            out[f"{key}.{e}.down"] = np.pad(decode(down[e]), ((0, 0), (0, pad)))
+    return {k: v.astype(np.float32) for k, v in out.items()}
+
+
+def _check_ragged(vectors: Path, exe: Path) -> str | None:
+    """vectors_v2/ragged against its expected values and against the package's reader; every entry of
+    vectors_v2/ragged_refused is refused for its own reason, here and by the package. Returns what failed."""
+    expected = json.loads((vectors / "EXPECTED.json").read_text(encoding="utf-8"))
+    got, B, blocks, full = _ragged_experts(vectors / "ragged", exe), 128, (3, 1, 2), 3
+    with fitq_read(vectors / "ragged") as f:
+        ex = f.experts(0)
+    if set(got) != {f"0.{e}.{p}" for e in range(len(blocks)) for p in ("gate_up", "down")}:
+        return f"unexpected experts {sorted(got)}"
+    for e, n in enumerate(blocks):
+        for proj, axis, halves in (("gate_up", 0, 2), ("down", 1, 1)):
+            w = got[f"0.{e}.{proj}"]
+            tol = 2.0 ** -22 * np.abs(w).max()
+            if not np.allclose(ex[f"{proj}_proj"][e].numpy(), w, rtol=0, atol=tol):
+                return f"expert {e} {proj}: the package's reader disagrees"
+            ent = expected["files"]["ragged"]["tensors"][f"model.language_model.layers.0.mlp.experts.{e}.{proj}"]
+            want = np.frombuffer(base64.b64decode(ent["orig_f32_b64"]), dtype="<f4").reshape(ent["shape"])
+            kept = np.arange(halves * full * B) % (full * B) < n * B
+            if not np.allclose(np.compress(kept, w, axis), want, rtol=0, atol=tol) or np.compress(~kept, w, axis).any():
+                return f"expert {e} {proj}: decoded values differ from EXPECTED.json"
+    for entry in expected["refused"]:
+        try:
+            _ragged_experts(vectors / entry, exe)
+            return f"{entry} was not refused"
+        except ValueError as err:
+            if str(err) != Path(entry).name:
+                return f"{entry} was refused for another reason: {err}"
+        try:
+            fitq_read(vectors / entry).close()
+            return f"{entry} was not refused by the package's reader"
+        except HxFormatError:
+            pass
+    return None
+
+
+def check(plant_fault: bool = False, vectors_dir: Path = Path(__file__).resolve().parent / "vectors_v2") -> int:
     # 1. Build 19 deterministic golden vectors (15 full tiles + 4 short rings) from Python reference
     vectors: list[tuple[str, int, list[int], list[int], list[int]]] = []
     for cname in ALL_15_CODES:
@@ -429,7 +542,8 @@ def check(plant_fault: bool = False) -> int:
     # 3. Emit standalone C99 test driver and compile with -std=c99 -O2 -Wall -Wextra -Werror
     lines = [
         C99_DECODER,
-        "int main(void) {",
+        "int main(int argc, char **argv) {",
+        "  if (argc == 2) return decode_tiles(argv[1]);",
         "  uint8_t q[256];",
         "  const fq2_code *c;",
         "  /* Unknown code refusal */",
@@ -633,6 +747,12 @@ def check(plant_fault: bool = False) -> int:
             return 1
         except HxFormatError:
             w3.abort()
+        # 6. Routed experts of different widths (FORMAT.md section 1.4)
+        err = _check_ragged(vectors_dir, exe)
+        if err:
+            print(f"FITQ 2.0 FAIL: ragged experts: {err}", file=sys.stderr)
+            return 1
+        print("FITQ 2.0 Ragged experts PASS (decode + expansion + refusals)")
         print("FITQ 2.0 Container PASS (v2 safetensors + input-major + 256B/16KiB alignment + sharded invariance + overwrite guard)")
     return 0
 

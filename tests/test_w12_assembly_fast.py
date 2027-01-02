@@ -300,14 +300,13 @@ def _make_multichunk_low_disk_fixture(root: Path, n_chunks: int = 8):
     parts.mkdir(parents=True, exist_ok=True)
     for ci in range(n_chunks):
         chunk_recs = []
-        for sub in range(2):
-            e_idx = ci * 2 + sub
+        for sub, proj in enumerate(("gate_up", "down")):
             rec, _ = _pack_matrix_from_states(
-                f"model.language_model.layers.0.mlp.experts.{e_idx}.down",
+                f"model.language_model.layers.0.mlp.experts.{ci}.{proj}",
                 "fq4",
                 32,
                 32,
-                seed=100 + e_idx,
+                seed=100 + ci * 2 + sub,
                 sign_in="L0.in.32",
                 out_neg=torch.zeros(32, dtype=torch.bool),
                 role="experts",
