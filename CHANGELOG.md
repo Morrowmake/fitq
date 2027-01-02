@@ -2,6 +2,29 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.0.8] — 2027-01-02
+
+> **Binary format backward-compatible (`FITQ 2.0`):** `meta.snapshot` stays `"2.0"`. Every standard checkpoint created by `2.0.8` is 0-bit identical to `2.0.7` (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines). `FORMAT.md` §1.4 adds the opt-in `meta.required_features` capability `ragged_expert_intermediate` (reader, verifier, independent reference reader, and golden/refusal conformance vectors).
+
+### Format, Spec & Verification
+- **Ragged routed-expert reader, verifier & spec (`FORMAT.md` §1.4, PR `#153`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Defines the opt-in `ragged_expert_intermediate` feature (`meta.required_features`) allowing routed experts to store narrower 128-neuron block widths, with strict fail-closed validation across `fitq/format/reader.py`, `fitq verify`, `reader2`, `check_spec_20.py`, and new golden + refusal vectors under `vectors_v2/`.
+
+### Multi-Host Scaling & Performance
+- **Opt-in multi-host NFSv4 coordination (`FITQ_MULTI_HOST=1`, PR `#130`, fixes `#89`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser)):**
+  - Adds opt-in cross-host file locks, shared disk routing, and NFSv4 `fsync` durability (`0`-bit unchanged and zero overhead on default single-host runs).
+- **Stream plain per-expert MoE checkpoints into `SharedExpertStore` (PR `#223`, thanks [`@jmswshr`](https://github.com/jmswshr)):**
+  - Streams plain per-expert weights directly into shared memory across workers, cutting multi-worker load wall time and host RSS with 0-bit identical output.
+- **Release Python GIL in all CUDA pybind11 extensions (PR `#229`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Adds `py::call_guard<py::gil_scoped_release>()` across all 30 CUDA pybind11 bindings (`compute-sanitizer` `memcheck`/`synccheck`/`racecheck` clean `0/0/0`).
+
+### Families, Eval & Test Hygiene
+- **Calibrate `Hy4.1-flash` DFly2.1 projections in the bundled MTP pass (PR `#230`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Captures and calibrates `DFly2.1` projections during bundled MTP calibration.
+- **Honor host RAM limit in single-suite eval shard workers (PR `#231`, thanks [`@EthyleneC2H4`](https://github.com/EthyleneC2H4)):**
+  - Enforces `--max-ram` consistently inside single-suite eval shard workers.
+- **Test hygiene:** Updated stale `capshard` accumulator path expectation in `tests/test_stream_cgroup_and_reclaim.py` to match plan-scoped `accum_<plan_id[:8]>`.
+
 ## [2.0.7] — 2027-01-01
 
 > **Binary format unchanged (`FITQ 2.0`):** Every checkpoint created by `2.0.7` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
