@@ -12,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fitq.format.container import HxFile
-from fitq.format.reader import refuse_ragged_experts
+from fitq.format.reader import full_shape, pad_expert
 from fitq.format.hadamard import RHT
 from fitq.format.header import (
     rht_from_signs,
@@ -210,7 +210,6 @@ class GroupedFitq2PackedExperts(nn.Module):
         super().__init__()
         if offload_q and stream_packed:
             raise ValueError("GroupedFitq2PackedExperts: offload_q and stream_packed are mutually exclusive")
-        refuse_ragged_experts(hx, layer_idx, "the grouped packed-experts module")
         ex_map = hx._experts[layer_idx]
         E = len(ex_map)
         self.layer_idx = int(layer_idx)
@@ -237,8 +236,8 @@ class GroupedFitq2PackedExperts(nn.Module):
 
         ent_gu0 = hx.entry(ex_map[0][gu_key])
         ent_dn0 = hx.entry(ex_map[0]["down"])
-        N_gu, K_gu = int(ent_gu0["shape"][0]), int(ent_gu0["shape"][1])
-        N_dn, K_dn = int(ent_dn0["shape"][0]), int(ent_dn0["shape"][1])
+        N_gu, K_gu = full_shape(hx, ex_map[0][gu_key], ent_gu0["shape"])
+        N_dn, K_dn = full_shape(hx, ex_map[0]["down"], ent_dn0["shape"])
         self.N_gu, self.K_gu = N_gu, K_gu
         self.N_dn, self.K_dn = N_dn, K_dn
         rot_in_gu = int(ent_gu0.get("rot_in", 1))
@@ -259,8 +258,14 @@ class GroupedFitq2PackedExperts(nn.Module):
         unit_dn = torch.empty((E, 1, 1), dtype=torch.float32, device=device)
         s_orig_gu = torch.empty((E, N_gu), dtype=torch.float32, device=device)
         s_orig_dn = torch.empty((E, N_dn), dtype=torch.float32, device=device)
-        train_mask_gu = torch.zeros((E, 1), dtype=torch.float32, device=device)
+        # A layer with narrower experts runs at its full width. Rows that are not stored have scale 0 (1e-30 after the
+        # clamp, which A8 rounds to 0) and mask 0: they are never trained and never exported. Intermediate activations
+        # on unstored slots are also masked to exact 0 before down_proj so activations with act(0) != 0 cannot read
+        # zero-padded down q_u8 entries (which dequantize to -centre * unit * s_row, not 0).
+        narrow = any(tn in getattr(hx, "narrow_experts", ()) for ex in ex_map.values() for tn in ex.values())
+        train_mask_gu = torch.zeros((E, N_gu if narrow else 1), dtype=torch.float32, device=device)
         train_mask_dn = torch.zeros((E, 1), dtype=torch.float32, device=device)
+        neuron_mask_dn = torch.zeros((E, K_dn), dtype=torch.float32, device=device) if narrow else None
         out_signs_gu = torch.empty((E, N_gu), dtype=torch.bfloat16, device=device) if self.has_rot_out_gu else None
         out_signs_dn = torch.empty((E, N_dn), dtype=torch.bfloat16, device=device) if self.has_rot_out_dn else None
         dn_in_signs = torch.empty((E, K_dn), dtype=torch.bfloat16, device=device)
@@ -288,9 +293,9 @@ class GroupedFitq2PackedExperts(nn.Module):
                 N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
                 rot_in_e = int(ent.get("rot_in", 1))
                 rot_out_e = int(ent.get("rot_out", 1))
-                if (N_e, K_e) != want_shape:
+                if full_shape(hx, tn, (N_e, K_e)) != want_shape:
                     raise RuntimeError(
-                        f"L{layer_idx} e={e} {kind}: inconsistent expert shape {(N_e, K_e)} != {want_shape}"
+                        f"L{layer_idx} e={e} {kind}: inconsistent expert shape {full_shape(hx, tn, (N_e, K_e))} != {want_shape}"
                     )
                 if rot_in_e != want_rot_in or rot_out_e != want_rot_out:
                     raise RuntimeError(
@@ -307,22 +312,26 @@ class GroupedFitq2PackedExperts(nn.Module):
                     u_buf[e, 0, 0] = float(ent["unit"])
                     s_row = hx._s_row(tn).to(device=device, dtype=torch.float32)
                     assert_tensor_finite(f"{tn}.s_row", s_row)
-                    s_buf[e].copy_(s_row)
-                    m_buf[e, 0] = 1.0
+                    s_buf[e].copy_(pad_expert(hx, tn, s_row, per_neuron=True) if is_gu else s_row)
+                    m_buf[e] = 1.0
+                    if is_gu and narrow:
+                        m_buf[e].copy_(pad_expert(hx, tn, torch.ones(N_e, device=device), per_neuron=True))
                 elif ent["kind"] == "plain8":
                     hx._part_loc(tn, "u8")
                     plain_items.append((e, tn))
                     c_buf[e, 0, 0] = 128.0
                     u_buf[e, 0, 0] = 1.0
                     s_row = hx._s_row(tn).to(device=device, dtype=torch.float32)
-                    s_buf[e].copy_(s_row)
-                    m_buf[e, 0] = 0.0
+                    s_buf[e].copy_(pad_expert(hx, tn, s_row, per_neuron=True) if is_gu else s_row)
+                    m_buf[e] = 0.0
                 else:
                     raise RuntimeError(f"L{layer_idx} e={e} {kind}: unsupported expert kind {ent['kind']!r}")
 
                 if os_buf is not None:
                     neg = unpack_signs(hx._raw(tn, "out_signs"), N_e, tn)
-                    v_obj = rht_from_signs(N_e, int(ent["rot_out"]), neg, device)
+                    if is_gu:
+                        neg = pad_expert(hx, tn, neg, per_neuron=True)
+                    v_obj = rht_from_signs(want_shape[0], int(ent["rot_out"]), neg, device)
                     os_buf[e].copy_(v_obj.signs.to(torch.bfloat16))
                     if is_gu and v_out_gu_ref is None:
                         v_out_gu_ref = v_obj
@@ -331,7 +340,10 @@ class GroupedFitq2PackedExperts(nn.Module):
                 if is_gu:
                     gu_sign_in_keys.add(str(ent["sign_in"]))
                 else:
-                    u_dn = RHT.from_signs(hx.signs(ent["sign_in"]), int(ent["rot_in"]), device=device)
+                    if neuron_mask_dn is not None:
+                        neuron_mask_dn[e].copy_(pad_expert(hx, tn, torch.ones(K_e, device=device), per_neuron=True))
+                    neg_in = pad_expert(hx, tn, hx.signs(ent["sign_in"]), per_neuron=True)
+                    u_dn = RHT.from_signs(neg_in, int(ent["rot_in"]), device=device)
                     dn_in_signs[e].copy_(u_dn.signs.to(torch.bfloat16))
                     if u_dn_ref is None:
                         u_dn_ref = u_dn
@@ -361,11 +373,11 @@ class GroupedFitq2PackedExperts(nn.Module):
                             st = streams_to_states(raw_all, int(cc.L), int(cc.kS), int(cc.V), M * N_e, K_e, device=device)
                         q_batch = untile(cc.qbytes_cpu(st)).reshape(M, N_e, K_e).to(torch.uint8)
                         del st
-                        for idx_b, (e, _tn) in enumerate(sub):
-                            q_buf[e].copy_(q_batch[idx_b].to(q_store_dev))
+                        for idx_b, (e, tn) in enumerate(sub):
+                            q_buf[e].copy_(pad_expert(hx, tn, q_batch[idx_b]).to(q_store_dev))
                         del q_batch
                 for e, tn in plain_items_by_tag[tag]:
-                    q_buf[e].copy_(hx.u8(tn).to(q_store_dev))
+                    q_buf[e].copy_(pad_expert(hx, tn, hx.u8(tn)).to(q_store_dev))
 
         # Pass 2: materialize q_u8 ONLY in resident/offload modes (0 bytes in stream_packed mode!)
         if self.stream_packed:
@@ -414,6 +426,10 @@ class GroupedFitq2PackedExperts(nn.Module):
         self.register_buffer("s_row_orig_dn", s_orig_dn, persistent=False)
         self.register_buffer("train_mask_gu", train_mask_gu, persistent=False)
         self.register_buffer("train_mask_dn", train_mask_dn, persistent=False)
+        if neuron_mask_dn is not None:
+            self.register_buffer("neuron_mask_dn", neuron_mask_dn, persistent=False)
+        else:
+            self.neuron_mask_dn = None
         if out_signs_gu is not None:
             self.register_buffer("out_signs_gu", out_signs_gu, persistent=False)
         else:
@@ -487,6 +503,9 @@ class GroupedFitq2PackedExperts(nn.Module):
             g, u = gu.chunk(2, dim=-1)
             h = self.act_fn(g) * u
 
+        if self.neuron_mask_dn is not None:
+            h = h * self.neuron_mask_dn[flat_sorted].to(h.dtype)
+
         a_dn = quantize_per_expert_a8_ste(
             h, self.dn_in_signs, flat_sorted, self.u_dn_b, self.a8_block_size, out_dtype=torch.bfloat16
         )
@@ -549,11 +568,11 @@ class GroupedFitq2PackedExperts(nn.Module):
         with torch.no_grad():
             s_gu = self.s_row_orig_gu * (1.0 + (self.delta_gu.clamp(-DELTA_CLAMP, DELTA_CLAMP) * self.train_mask_gu))
             s_dn = self.s_row_orig_dn * (1.0 + (self.delta_dn.clamp(-DELTA_CLAMP, DELTA_CLAMP) * self.train_mask_dn))
-            m_gu = self.train_mask_gu.squeeze(-1).cpu().tolist()
+            keep_gu = self.train_mask_gu.expand_as(s_gu).cpu() > 0.5   # the stored rows of a packed expert, in stored order
             m_dn = self.train_mask_dn.squeeze(-1).cpu().tolist()
         for e in range(self.num_experts):
-            if m_gu[e] > 0.5:
-                out[self.gu_tnames[e]] = clamp_fp32_scale(s_gu[e].detach().cpu().float()).contiguous()
+            if bool(keep_gu[e].any()):
+                out[self.gu_tnames[e]] = clamp_fp32_scale(s_gu[e].detach().cpu().float()[keep_gu[e]]).contiguous()
             if m_dn[e] > 0.5:
                 out[self.dn_tnames[e]] = clamp_fp32_scale(s_dn[e].detach().cpu().float()).contiguous()
         return out

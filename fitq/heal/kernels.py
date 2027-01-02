@@ -30,6 +30,7 @@ from fitq.convert.a8 import _resolve_a8_block_size
 from fitq.convert.runtime.compat import mm_f32
 from fitq.format.hadamard import RHT, hadamard_matrix
 from fitq.format.header import split_streams_to_states, streams_to_states, untile
+from fitq.format.reader import full_shape, pad_expert
 
 DEFAULT_STREAM_EXPERT_CHUNK_BYTES: int = 2 << 30
 
@@ -648,10 +649,12 @@ def decode_experts_q_u8_batch(
         tn = tnames[e]
         ent = hx.entry(tn)
         N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
-        if (N_e, K_e) != (N_want, K_want):
-            raise RuntimeError(f"{tn}: shape {(N_e, K_e)} != expected {(N_want, K_want)}")
+        if full_shape(hx, tn, (N_e, K_e)) != (N_want, K_want):
+            raise RuntimeError(f"{tn}: shape {full_shape(hx, tn, (N_e, K_e))} != expected {(N_want, K_want)}")
         kind = ent["kind"]
-        if kind == "packed":
+        if tn in getattr(hx, "narrow_experts", ()):
+            q_out[local_i].copy_(pad_expert(hx, tn, decode_packed_q_u8(hx, tn, device)))
+        elif kind == "packed":
             _, _, _, V_e, c_e = hx.code_params(ent)
             gkey = (str(ent["code"]), N_e, K_e, int(V_e), float(c_e))
             packed_groups.setdefault(gkey, []).append((local_i, tn))

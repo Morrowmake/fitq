@@ -18,7 +18,6 @@ import torch
 
 import check_spec_20
 from fitq import verify as verify_mod
-from fitq.eval_weights import _apply_hx_layer
 from fitq.format import header as hdr_mod
 from fitq.format.container import (
     NAMES_01,
@@ -26,12 +25,9 @@ from fitq.format.container import (
     Plain8Tensor,
     SignVector,
     Writer,
-    refuse_ragged_decoder_layers,
-    refuse_ragged_experts,
 )
 from fitq.format.container import read as fitq_read
 from fitq.format.hadamard import native_tp_compatibility
-from fitq.heal.modules import GroupedFitq2PackedExperts
 from fitq.verify import VerifyError, verify_target
 from tests.test_v2_spec_and_reader2 import _rewrite_v2_manifest, r2_golden, r2_read
 
@@ -452,113 +448,6 @@ def test_verify_reports_tensor_parallel_degrees_of_the_full_width(tmp_path, monk
     stock = _write(tmp_path / "stock", {0: [I, I, I]}, {})
     assert _verify(RAGGED)["native_tp"] == _verify(stock)["native_tp"]
     assert seen[0] == seen[1] == ([(I, 128)] * 3, [(2 * I, 128)] * 3)
-
-
-def test_eval_and_heal_refuse_a_ragged_layer():
-    with fitq_read(RAGGED) as f:
-        with pytest.raises(HxFormatError, match="layer 0 has routed experts of different widths"):
-            GroupedFitq2PackedExperts(f, 0, None, a8_block_size=128, device=torch.device("cpu"))
-        with pytest.raises(HxFormatError, match="layer 0 has routed experts of different widths"):
-            _apply_hx_layer(SimpleNamespace(st=None), torch.nn.Module(), 0, f, {})
-
-
-def test_refuse_ragged_experts_normalizes_mtp_and_step0_ignores_mtp_only(tmp_path):
-    """``refuse_ragged_experts(f, 'mtp', ...)`` normalizes to ``'mtp.0'``, while step-0 decoder-layer refusal
-    allows checkpoints whose only ragged layer is a drafting ``mtp.*`` layer."""
-    out = _write(tmp_path / "mtp_only", {0: [256, 128], 1: [256, 256]}, _summary([2, 1], 2, "mtp.0"),
-                 draft="mtp.layers.")
-    refuse_ragged_decoder_layers(out, "fitq eval")
-    with fitq_read(out) as f:
-        refuse_ragged_decoder_layers(f, "fitq heal")
-        for alias in ("mtp", "mtp.0"):
-            with pytest.raises(HxFormatError, match="layer mtp.0 has routed experts of different widths"):
-                refuse_ragged_experts(f, alias, "test consumer")
-
-
-def test_heal_refuses_later_ragged_layer_at_step_0(tmp_path, monkeypatch):
-    """``heal_checkpoint`` (1-GPU & multi-GPU) and ``heal_checkpoint_multi_gpu`` refuse immediately when a later
-    decoder layer (layer 5, not layer 0) is ragged, before teacher cache build or worker setup."""
-    from fitq.heal import engine as heal_engine, multi_gpu as heal_mgpu
-
-    ragged_l5 = _write(tmp_path / "ragged_l5", {0: [256, 256], 5: [256, 128]}, _summary([2, 1], 2, "5"))
-    orig_dir = tmp_path / "orig"
-    orig_dir.mkdir()
-
-    def _boom(*a, **kw):
-        raise AssertionError("step-0 refusal should trigger before teacher cache / worker spawn")
-
-    for attr in ("prepare_train_val_splits", "build_teacher_cache", "load_teacher_cache",
-                 "plan_vram_config", "Fitq2SRowHealer"):
-        monkeypatch.setattr(heal_engine, attr, _boom)
-    monkeypatch.setattr(heal_mgpu, "heal_checkpoint_multi_gpu", _boom)
-
-    work_1 = tmp_path / "work_1gpu"
-    with pytest.raises(HxFormatError, match="layer 5 has routed experts of different widths"):
-        heal_engine.heal_checkpoint(orig_dir, ragged_l5, work_dir=work_1, device="cpu")
-    assert not work_1.exists()
-
-    work_m = tmp_path / "work_mgpu"
-    with pytest.raises(HxFormatError, match="layer 5 has routed experts of different widths"):
-        heal_engine.heal_checkpoint(orig_dir, ragged_l5, work_dir=work_m, gpus=["0", "1"])
-    assert not work_m.exists()
-
-    # Direct heal_checkpoint_multi_gpu call also refuses before creating work_dir or building teacher cache
-    monkeypatch.undo()
-    monkeypatch.setattr(heal_engine, "prepare_train_val_splits", _boom)
-    monkeypatch.setattr(heal_engine, "load_train_val_tokens", _boom)
-    work_direct = tmp_path / "work_direct"
-    with pytest.raises(HxFormatError, match="layer 5 has routed experts of different widths"):
-        heal_mgpu.heal_checkpoint_multi_gpu(
-            orig_dir, ragged_l5, out_dir=None, in_place=False, text_path=None, val_path=None,
-            teacher_cache_path=None, work_dir=work_direct, gpus=["0", "1"], cfg=heal_engine.HealConfig(),
-        )
-    assert not work_direct.exists()
-
-
-def test_eval_refuses_later_ragged_layer_at_step_0(tmp_path, monkeypatch):
-    """``evaluate_checkpoint``, ``evaluate_suites``, and ``_run_eval_passes`` refuse immediately when a later
-    decoder layer (layer 5, not layer 0) is ragged, before tokenization, worker spawn, or layer loops."""
-    from fitq import eval as fq_eval, eval_multisuite as fq_ms
-    from fitq.convert import families as fq_families
-
-    ragged_l5 = _write(tmp_path / "ragged_l5", {0: [256, 256], 5: [256, 128]}, _summary([2, 1], 2, "5"))
-    orig_dir = tmp_path / "orig"
-    orig_dir.mkdir()
-    (orig_dir / "config.json").write_text(json.dumps({"model_type": "mixtral"}), encoding="utf-8")
-    dummy_txt = tmp_path / "dummy.txt"
-    dummy_txt.write_text("hello world\n", encoding="utf-8")
-
-    def _boom(*a, **kw):
-        raise AssertionError("step-0 refusal should trigger before tokenization / worker spawn / layer loop")
-
-    monkeypatch.setattr(fq_eval, "_prepare_eval_suite", _boom)
-    monkeypatch.setattr(fq_eval, "_run_sharded_eval", _boom)
-    monkeypatch.setattr(fq_eval, "_prepare_pass_ref_cache", _boom)
-    monkeypatch.setattr(fq_ms, "prepare_eval_suite", _boom)
-    monkeypatch.setattr(fq_ms, "run_sharded_multisuite_eval", _boom)
-    monkeypatch.setattr(fq_families, "load_arch", _boom)
-
-    with pytest.raises(HxFormatError, match="layer 5 has routed experts of different widths"):
-        fq_eval.evaluate_checkpoint(orig_dir, ragged_l5, [str(dummy_txt)], device="cpu", quiet=True)
-
-    with pytest.raises(HxFormatError, match="layer 5 has routed experts of different widths"):
-        fq_ms.evaluate_suites(orig_dir, ragged_l5, [f"s={dummy_txt}"], device="cpu", quiet=True)
-
-    class _NoTouchArch:
-        def __getattr__(self, name):
-            raise AssertionError(f"arch.{name} must not be accessed before step-0 refusal")
-
-    with fitq_read(ragged_l5) as hx:
-        with pytest.raises(HxFormatError, match="layer 5 has routed experts of different widths"):
-            fq_eval._run_eval_passes(
-                _NoTouchArch(), hx, {},
-                pass_specs=[{"ids": torch.zeros((1, 4), dtype=torch.long),
-                             "score_mask": torch.ones((1, 3), dtype=torch.bool),
-                             "text_info": {"rows": 1, "seq_len": 4, "scored_tokens": 3,
-                                           "total_valid_tokens": 3, "score_tokens_mode": "all"}}],
-                takes_app=False, schedule=[(0, 0), (5, 0)], logit_chunk=4, activation="a8",
-                dev=torch.device("cpu"), dt=torch.float32, dtype="fp32", quiet=True,
-            )
 
 
 def test_ragged_and_exact_block_float_coexist(tmp_path):

@@ -300,9 +300,6 @@ def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: 
         return []
     if not is_moe:
         raise error_cls("--clean-dead removes neurons of routed experts; this model has none")
-    after = [f"--{k}" for k in ("heal", "eval") if getattr(a, k, False)]
-    wide = (f"{' and '.join(after)} read every routed expert of a layer at one width, and --clean-dead {mode} "
-            "{} experts narrower; run {} on a package converted without --clean-dead")
     argv = ["--clean-dead", mode]
     if not needs_plan:
         return argv
@@ -334,15 +331,11 @@ def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: 
             say("--clean-dead: reading routed-expert weights for dead neurons (CPU)...")
             plan = scan(model_dir, opts.get("model_settings"), mtp=drafter, log=say)
             plan["drafter"] = bool(drafter)
-            if after and shrinks(plan):
-                raise error_cls(wide.format("makes", "them" if len(after) > 1 else "it"))
             if not dry_run:
                 write(plan, path)
         if dry_run:
             _PENDING[str(path)] = plan
     except (CleanDeadPlanError, CleanDeadError) as e:
         raise error_cls(f"--clean-dead: {e}") from None
-    if after and shrinks(plan):
-        raise error_cls(wide.format("makes", "them" if len(after) > 1 else "it"))
     opts["clean_dead_plan"] = str(path)
     return argv

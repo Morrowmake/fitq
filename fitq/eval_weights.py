@@ -45,10 +45,11 @@ from fitq.eval_hidden import (
 from fitq.eval_text import EvalError
 from fitq.format import block_float
 from fitq.format.container import HxFile
-from fitq.format.reader import refuse_ragged_experts
+from fitq.format.reader import full_shape, pad_expert
 from fitq.format.hadamard import RHT, hadamard_matrix, is_tp_col_sharded, unrotate_weight
 from fitq.format.header import (
     MATRIX_KINDS,
+    RAGGED_BLOCK,
     ROW_CHUNK,
     ROW_CHUNK_ABOVE,
     rht_from_signs,
@@ -662,7 +663,6 @@ def _apply_hx_layer(
 
     ex_map = hx._experts.get(layer_idx)
     if ex_map is not None:
-        refuse_ragged_experts(hx, layer_idx, "loading quantized experts into a model layer")
         ex_mod = arch.experts(layer)
         if ex_mod is None:
             raise EvalError(f"Layer {layer_idx}: FITQ file contains routed experts but model layer has none")
@@ -738,7 +738,7 @@ def _apply_hx_layer(
             for e in range(E):
                 tn = ex_map[e][kind]
                 ent = hx.entry(tn)
-                N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
+                N_e, K_e = full_shape(hx, tn, ent["shape"])
                 if (N_e, K_e) != want_slice_shape:
                     raise EvalError(
                         f"Layer {layer_idx}: expert {e} {kind} shape mismatch: "
@@ -765,6 +765,21 @@ def _apply_hx_layer(
                         f"(K={dn_k}, rot_in={u_chk.b}; K/{eff_sim_tp} must divide by rot_in — "
                         f"re-convert with default FITQ 2.0 universal TP or cap input blocks via --rot-in-max)"
                     )
+
+        if eff_sim_tp > 1:
+            dn_k = int(dn_shape[-1])
+            if any(ex_map[e]["down"] in getattr(hx, "narrow_experts", ()) for e in range(E)):
+                if dn_k % (eff_sim_tp * RAGGED_BLOCK) != 0:
+                    raise EvalError(
+                        f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with ragged experts "
+                        f"(full width {dn_k} must be a multiple of {eff_sim_tp} * {RAGGED_BLOCK})"
+                    )
+
+        for e, u_e in enumerate(u_dn_list):   # activations have the full width, so the stored signs are padded like the weights
+            tn = ex_map[e]["down"]
+            if u_e is not None and tn in getattr(hx, "narrow_experts", ()):
+                neg = pad_expert(hx, tn, hx.signs(hx.entry(tn)["sign_in"]), per_neuron=True, ranks=eff_sim_tp)
+                u_dn_list[e] = RHT.from_signs(neg, int(u_e.b), device=exec_dev)
 
         want_gu_lo = bool(use_a8 and gu_dtype == torch.bfloat16 and any(u is not None for u in u_gu_list))
         want_dn_lo = bool(use_a8 and dn_dtype == torch.bfloat16 and any(u is not None for u in u_dn_list))
@@ -805,7 +820,7 @@ def _apply_hx_layer(
                 for gkey, items in packed_groups.items():
                     N_g, K_g, rot_in_g, rot_out_g = gkey[1], gkey[2], gkey[6], gkey[7]
                     is_a8_g = bool(use_a8 and rot_in_g > 1)
-                    b_chunk = _packed_decode_chunk_size(N_g, K_g, decode_dev)
+                    b_chunk = _packed_decode_chunk_size(*full_shape(hx, items[0][1], (N_g, K_g)), decode_dev)
                     for sub, Wr_b in _decode_packed_batch_tensors(hx, items, device=decode_dev, chunk=b_chunk):
                         if rot_out_g > 1:
                             neg_out_b = torch.stack([unpack_signs(hx._raw(tn, "out_signs"), N_g, tn) for _, tn in sub], dim=0)
@@ -819,6 +834,7 @@ def _apply_hx_layer(
                         W_b = _unrotate_weight_batch(
                             Wr_b, rot_in=rot_in_g, signs_in=signs_in_b, rot_out=rot_out_g, signs_out=signs_out_b,
                         )
+                        W_b = pad_expert(hx, sub[0][1], W_b, ranks=eff_sim_tp)   # one width in a group
                         # Compute BF16 hi/lo split on decode_dev BEFORE any D2H copy (2x less PCIe traffic, bit-exact).
                         w_hi_b = W_b.to(dtype=dst_dt)
                         w_lo_b = (
@@ -858,6 +874,7 @@ def _apply_hx_layer(
                     ent = hx.entry(tn)
                     is_a8_ex = bool(use_a8 and ent["kind"] in MATRIX_KINDS and int(ent.get("rot_in", 1)) > 1)
                     w_e = _weight_in_rotated(hx, tn) if is_a8_ex else hx.weight(tn)
+                    w_e = pad_expert(hx, tn, w_e, ranks=eff_sim_tp)
                     w_hi_e = w_e.to(dtype=dst_dt)
                     w_lo_e = (
                         (w_e.to(dtype=torch.float32) - w_hi_e.float()).to(torch.bfloat16)

@@ -15,9 +15,8 @@ from safetensors.torch import load_file, save_file
 
 import tests.test_multi_output_convert as moc
 from fitq.convert import clean_dead as cd
-from fitq.format.container import MANIFEST_NAME, HxFormatError, read as fitq_read
+from fitq.format.container import MANIFEST_NAME, read as fitq_read
 from fitq.format.hadamard import native_tp_compatibility
-from fitq.format.reader import refuse_ragged_experts
 from fitq.verify import verify_target
 
 READER2_DIR = Path(__file__).resolve().parent.parent / "reader2"
@@ -97,9 +96,6 @@ def test_converted_ragged_file_reads_verifies_and_pads_to_full_width(packages):
             assert tuple(gu.shape) == (2 * w, D) and tuple(dn.shape) == (D, w)
             want_gu, want_dn = cd.expand(gu, dn, I, gated=True)     # the converter's own padding
             assert torch.equal(ex["gate_up_proj"][e], want_gu) and torch.equal(ex["down_proj"][e], want_dn)
-        with pytest.raises(HxFormatError, match="different widths"):
-            refuse_ragged_experts(f, 1, "this test")
-        refuse_ragged_experts(f, 0, "this test")
     finally:
         f.close()
 
