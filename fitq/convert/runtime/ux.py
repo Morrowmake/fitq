@@ -437,12 +437,13 @@ def collect_resumable_shm_paths(work_dir: Path | str | None, tdir: Path | str | 
                         pass
         cs_dir = root / "capshard"
         if cs_dir.is_dir():
-            for loc in cs_dir.rglob("accum.loc"):
-                if loc.is_file():
-                    try:
-                        _add_if_fitq(loc.read_text(encoding="utf-8"))
-                    except OSError:
-                        pass
+            for pat in ("accum.loc", "etap_base.loc"):
+                for loc in cs_dir.rglob(pat):
+                    if loc.is_file():
+                        try:
+                            _add_if_fitq(loc.read_text(encoding="utf-8"))
+                        except OSError:
+                            pass
     return found
 
 

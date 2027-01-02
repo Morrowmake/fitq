@@ -1,7 +1,7 @@
 {
  "format": "fitq-model/1",
  "name": "hy_v4_flash",
- "describes": "Tencent Hy4-flash (model_type hy_v4_flash): 42 decoder layers with 4-stream identity hyper-connections (IHC) + hc_head collapse, gated MLA with learnable sinks (12 compressed-indexer DSA layers with 32 heads + 30 sliding-window-512 layers with 64 heads), sandwich norms, host-side Engram n-gram hash tables at 0-based layers 1/11/21/31 (config engram_layer_ids=[2,12,22,32]), L0 dense MLP + L1..41 bottlenecked latent MoE (routed_expert_{down,up}_proj, 512 fused routed experts top-16 with clamped SwiGLU limit 10 + 1 shared expert, sigmoid + correction bias scaled router). Includes 27-layer ViT vision tower (vit.*) and 5-layer DFly2 speculative drafter (model.dfly_layers.*).",
+ "describes": "Tencent Hy4-flash (model_type hy_v4_flash): 42 decoder layers with 4-stream identity hyper-connections (IHC) + hc_head collapse, gated MLA with learnable sinks (12 compressed-indexer DSA layers with 32 heads + 30 sliding-window-512 layers with 64 heads), sandwich norms, host-side Engram n-gram hash tables at 0-based layers 1/11/21/31 (config engram_layer_ids=[2,12,22,32]), L0 dense MLP + L1..41 bottlenecked latent MoE (routed_expert_{down,up}_proj, 512 fused routed experts top-16 with clamped SwiGLU limit 10 + 1 shared expert, sigmoid + correction bias scaled router). Includes 27-layer ViT vision tower (vit.*) and 5-layer DFly2 speculative drafter (model.dfly_layers.*). DFly2.1 supports block-local teacher-forced calibration without target KV recall.",
  "match": {
   "model_type": [
    "hy_v4_flash"
@@ -13,6 +13,11 @@
    "role": "vision",
    "match": "^vit\\.",
    "kind": "exact"
+  },
+  {
+   "role": "mtp",
+   "match": "^model\\.dfly_layers\\.([0-4]\\.(self_attn\\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|linear_gate|o_proj)|mlp\\.(gate|up|down)_proj)|mtp_fusion\\.eh_proj|logit_correction\\.(gate|up|down)_proj)\\.weight$",
+   "kind": "packed"
   },
   {
    "role": "mtp",
@@ -233,7 +238,19 @@
   "embedding": "embed_tokens.weight",
   "final_norm": "norm.weight",
   "head": "lm_head.weight",
-  "drafting": null,
+  "drafting": {
+   "kind": "dfly21",
+   "linears_from_roles": true,
+   "prefix": "model.dfly_layers.",
+   "marker": "model.dfly_layers.logit_correction.slot_scale",
+   "layers_key": "dfly_num_hidden_layers",
+   "layers": [
+    5
+   ],
+   "config_equals": {
+    "dfly_enable_logit_correction": true
+   }
+  },
   "no_grad_linears": [
    "self_attn.compressed_indexer.query_projection",
    "self_attn.compressed_indexer.token_key_projection",

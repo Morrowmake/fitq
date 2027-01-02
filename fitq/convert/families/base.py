@@ -586,15 +586,205 @@ class FamilyAdapter(ABC):
         """Attach a multi-process ``SharedExpertStore`` (or ``None`` to disable)."""
         self.shared_expert_store = store
 
+    def _prepopulate_plain_per_expert_shared(
+        self,
+        l: int,
+        store,
+    ) -> dict[str, torch.Tensor] | None:
+        """Stream plain (non-blockfp) per-expert checkpoint tensors directly into ``SharedExpertStore``.
+
+        Supports any ``per_expert_checkpoint`` MoE family using standard ``gate_proj``/``up_proj``/``down_proj``
+        or ``w1``/``w3``/``w2`` naming without allocating a private stacking buffer per worker process.
+        Returns the opened shared tensor mapping on success, or ``None`` when the layer is ineligible
+        (e.g. GPU-resident under ``offload_experts='auto'``, ``offload_experts='never'``, block-scaled
+        FP4/FP8 experts, fused checkpoints, or custom expert transforms).
+        """
+        mode = getattr(self, "offload_experts", "auto")
+        if store is None or mode == "never":
+            return None
+        if mode == "auto" and getattr(self, "_ever_offloaded_experts", None) is False:
+            return None
+        st = getattr(self, "st", None)
+        ex_cfg = (st.arch.get("experts") or {}) if st is not None else {}
+        ex_mod = ex_cfg.get("module")
+        if not ex_mod or ex_cfg.get("layout") != "per_expert_checkpoint":
+            return None
+        if ex_cfg.get("gate_up_rows", "stacked") != "stacked":
+            return None
+        gu_name, dn_name = f"{ex_mod}.gate_up_proj", f"{ex_mod}.down_proj"
+        if tuple(self.expert_tensor_names("")) != (gu_name, dn_name):
+            return None
+        renames = st.arch.get("checkpoint_renames") or {}
+        if any(
+            str(a) in gu_name or str(a) in dn_name or str(b) in gu_name or str(b) in dn_name
+            for a, b in renames.items()
+        ):
+            return None
+        caps = getattr(st, "caps", None)
+        tx_names = {str(m) for m, _ in (caps.checkpoint_transposes if caps is not None else ())}
+        if gu_name in tx_names or dn_name in tx_names:
+            return None
+        concat_cfg = st.arch.get("checkpoint_concat") or {}
+        concat_srcs = {str(s) for srcs in concat_cfg.values() for s in (srcs or ())}
+        if gu_name in concat_cfg or dn_name in concat_cfg or gu_name in concat_srcs or dn_name in concat_srcs:
+            return None
+
+        p = self.layer_prefix(l)
+        pmap = {
+            "gate_proj": "gate", "up_proj": "up", "down_proj": "down",
+            "w1": "gate", "w3": "up", "w2": "down",
+        }
+        rx = re.compile("^" + re.escape(ex_mod) + r"\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$")
+        keys: dict[str, dict[int, str]] = {}
+        layer_ks = self.layer_names(l)
+        expert_ks: set[str] = set()
+        for k in layer_ks:
+            loc = k[len(p) :]
+            m = rx.match(loc)
+            if m is None:
+                continue
+            if (
+                any(str(a) in loc for a in renames)
+                or loc in tx_names
+                or loc in concat_srcs
+                or self.ck.blockfp(k) is not None
+            ):
+                return None
+            keys.setdefault(pmap[m.group(2)], {})[int(m.group(1))] = k
+            expert_ks.add(k)
+        if not {"gate", "up", "down"}.issubset(keys):
+            return None
+        E = len(keys["down"])
+        if E <= 0 or any(sorted(d) != list(range(E)) for d in keys.values()):
+            return None
+
+        g0_shape = tuple(int(x) for x in self.ck.shape(keys["gate"][0]))
+        u0_shape = tuple(int(x) for x in self.ck.shape(keys["up"][0]))
+        d0_shape = tuple(int(x) for x in self.ck.shape(keys["down"][0]))
+        if len(g0_shape) != 2 or len(u0_shape) != 2 or len(d0_shape) != 2:
+            return None
+        if g0_shape[1] != u0_shape[1]:
+            return None
+        for e in range(1, E):
+            if (
+                tuple(int(x) for x in self.ck.shape(keys["gate"][e])) != g0_shape
+                or tuple(int(x) for x in self.ck.shape(keys["up"][e])) != u0_shape
+                or tuple(int(x) for x in self.ck.shape(keys["down"][e])) != d0_shape
+            ):
+                return None
+
+        I_g, D_in = g0_shape
+        I_u = u0_shape[0]
+        D_out, I_d = d0_shape
+        if mode == "auto":
+            avail_vram = self._free_vram_bytes()
+            if avail_vram is None:
+                return None
+            headroom = int(getattr(self, "offload_vram_headroom_bytes", DEFAULT_OFFLOAD_HEADROOM_BYTES))
+            usable = max(0, avail_vram - headroom)
+            elem_b = torch.empty((), dtype=self.dtype).element_size()
+            exp_bytes = (E * (I_g + I_u) * D_in + E * D_out * I_d) * elem_b
+            dense_bytes = 0
+            for k in layer_ks:
+                if k in expert_ks:
+                    continue
+                sh = self.ck.shape(k)
+                n_el = 1
+                for s in sh:
+                    n_el *= int(s)
+                dense_bytes += n_el * elem_b
+            exp_vram_mult = max(1.0, float(getattr(self, "expert_vram_mult", 1.0) or 1.0))
+            eff_exp_bytes = int(round(exp_bytes * exp_vram_mult))
+            tap_cfg = getattr(self, "offload_tap_chunk", None)
+            if tap_cfg is None:
+                tap_c = 0 if (getattr(self, "expert_taps_alloc", None) is False) else min(E, DEFAULT_OFFLOAD_TAP_CHUNK)
+            else:
+                tap_c = min(E, int(tap_cfg))
+            tap_bytes, round_bytes = estimate_moe_working_bytes(tap_c, D_in, I_d, I2=I_g + I_u)
+            eff_phase = self._current_offload_phase(None)
+            work_bytes = tap_bytes if eff_phase == "capture" else max(tap_bytes, round_bytes)
+            if eff_exp_bytes + dense_bytes + work_bytes <= usable:
+                return None
+
+        from concurrent.futures import ThreadPoolExecutor
+        from fitq.convert.capture_accel import get_affinity_cpu_count
+        from fitq.convert.shared_experts import SharedTensorSpec
+
+        fp32_exact = (caps.fp32_params if caps is not None else frozenset()) | getattr(self, "FP32_PARAMS", frozenset())
+        _ck_dt_map = {"F32": torch.float32, "BF16": torch.bfloat16, "F16": torch.float16, "F64": torch.float64}
+
+        def _target_dt(name: str, ck_keys: list[str]) -> torch.dtype:
+            if name in fp32_exact:
+                return torch.float32
+            src_dt = (
+                torch.float32
+                if any(_ck_dt_map.get(str(self.ck.dtype(ck_k) or "").upper()) == torch.float32 for ck_k in ck_keys)
+                else self.dtype
+            )
+            return self._param_dtype(name, torch.empty((), dtype=self.dtype), torch.empty((), dtype=src_dt))
+
+        gu_dt = _target_dt(gu_name, list(keys["gate"].values()) + list(keys["up"].values()))
+        dn_dt = _target_dt(dn_name, list(keys["down"].values()))
+        specs = [
+            SharedTensorSpec(gu_name, (E, I_g + I_u, D_in), gu_dt),
+            SharedTensorSpec(dn_name, (E, D_out, I_d), dn_dt),
+        ]
+        n_workers = max(1, min(8, get_affinity_cpu_count() // 4, E))
+
+        def _populate_cpu(dst: dict[str, torch.Tensor]) -> None:
+            gu_dst, dn_dst = dst[gu_name], dst[dn_name]
+
+            def _do_expert(e: int) -> None:
+                g = self.ck.get(keys["gate"][e])
+                u = self.ck.get(keys["up"][e])
+                d = self.ck.get(keys["down"][e])
+                gu_dst[e, :I_g].copy_(g)
+                gu_dst[e, I_g:].copy_(u)
+                dn_dst[e].copy_(d)
+                del g, u, d
+
+            if n_workers <= 1:
+                for e in range(E):
+                    _do_expert(e)
+            else:
+                with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="fitq-shx-stream") as pool:
+                    list(pool.map(_do_expert, range(E)))
+            if bool(getattr(self.ck, "drop_read_cache", False)):
+                try:
+                    self.ck.evict_shards()
+                except OSError:
+                    pass
+
+        tag = f"L{int(l):03d}"
+        shared, _ = store.get_or_create(tag, specs, _populate_cpu)
+        return shared
+
+    def prepopulate_shared_experts(self, l: int, store, *, compute_device: str = "cpu") -> bool:
+        """Stream plain per-expert weights into ``SharedExpertStore`` (enables background prefetching)."""
+        if store is None or getattr(self, "offload_experts", "auto") == "never":
+            return False
+        tag = f"L{int(l):03d}"
+        if store.has_layer(tag):
+            return True
+        shared = self._prepopulate_plain_per_expert_shared(l, store)
+        return shared is not None and bool(store.has_layer(tag))
+
     def _try_open_shared_experts(self, l: int) -> dict[str, torch.Tensor] | None:
-        """If a shared read-only expert blob for layer ``l`` is ready, validate and map it (else None)."""
+        """If a shared read-only expert blob for layer ``l`` is ready (or streamable), validate and map it."""
         store = getattr(self, "shared_expert_store", None)
         if store is None or getattr(self, "offload_experts", "auto") == "never":
             return None
         tag = f"L{int(l):03d}"
-        if not store.has_layer(tag):
-            return None
-        shared = store.open_readonly(tag)
+        shared = None
+        if store.has_layer(tag):
+            try:
+                shared = store.open_readonly(tag)
+            except FileNotFoundError:
+                shared = None
+        if shared is None:
+            shared = self._prepopulate_plain_per_expert_shared(l, store)
+            if shared is None:
+                return None
         want = set(self.expert_tensor_names(""))
         return shared if (want and want <= set(shared)) else None
 

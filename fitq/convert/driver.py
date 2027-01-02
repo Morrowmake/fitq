@@ -661,7 +661,7 @@ def _main(argv=None):
     dead = expert_fired.start(log, work, todo, man["layers"] if role == RunRole.LEAD_ROUND_FROM else {}, resumed=resumed, quiet=not a.record_to)
     if resumed and role == RunRole.LEAD_CONVERT and a.expert_workers and arch.moe:
         from fitq.convert.moe_pipe import recover_missing_captures
-        recover_missing_captures(work, capd, todo, state, save_state, log)
+        recover_missing_captures(work, capd, todo, state, save_state, log, shard_root=tdir / "capshard")
     reuse_chunks = (getattr(a, "low_disk", False) and not partial and not a.fingerprint
                     and not a.round_from and not a.record_to and not a.stop_before_write)
     low_disk.active(work, sig, reuse_chunks)
@@ -1345,7 +1345,7 @@ def _main(argv=None):
         now = time.time()
         if not claim_asked:
             claim_asked.append(now)
-        return lead_may_claim(work, a.lead_claim_idle_min, T0, a.lead_claim_grace_min, now=now, since=claim_asked[0])
+        return lead_may_claim(work, a.lead_claim_idle_min, T0, a.lead_claim_grace_min, since=claim_asked[0])
 
     _moe_e_pool = int(st.value(arch.tc, "num_experts") or 0) if arch.moe else 0
     _moe_d_pool = int(st.value(arch.tc, "expert_hidden_size") or arch.D) if arch.moe else 0
@@ -1504,14 +1504,22 @@ def _main(argv=None):
         idle_min=max(1.0, a.lead_claim_idle_min), log_fn=log,
     )
     atexit.register(_elastic.cleanup)
+    from fitq.convert.runtime.ux import RollingProgress, collect_resumable_shm_paths, reap_stale_fitq_shm, shm_signal_guard
     if role != RunRole.WORKER:
         if state["next"] <= last_app:
             set_phase(RunPhase.TRUNK)
-        atomic_write_json(work / "lead.ready", {"pid": os.getpid(), "sig": sig, "boot": state.get("lead_boot")})
-    from fitq.convert.runtime.ux import RollingProgress, collect_resumable_shm_paths, reap_stale_fitq_shm, shm_signal_guard
-    if not a.worker:
+        if shards and shard_root.exists():
+            capshard.prune_stale_dirs(
+                shard_root,
+                keep_ord=(int(state["next"]) if state["next"] <= last_app else None),
+                keep_parity=(int(state["parity"]) if state["next"] <= last_app else None),
+                sig=sig,
+                streams=(streams if streams else None),
+                sidecar_store=sidecar_store,
+            )
         _keep_shm = collect_resumable_shm_paths(work, tdir) | {p for p in (auto_shm_dir, shared_experts_shm_dir) if p is not None}
         reap_stale_fitq_shm(preserve=_keep_shm)
+        atomic_write_json(work / "lead.ready", {"pid": os.getpid(), "sig": sig, "boot": state.get("lead_boot")})
     layer_prog = RollingProgress(max(1, last_app + 1), disk_path=folder, unit="layer")
     if (auto_shm_dir is not None or shared_experts_shm_dir is not None) and not a.worker:
         _shm_cm = shm_signal_guard(())

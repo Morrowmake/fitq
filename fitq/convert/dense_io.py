@@ -399,9 +399,11 @@ def _tensor_nbytes(obj: Any) -> int:
 
 def choose_dense_shard_blob_dir(dcap: Path, est_bytes: int) -> Path:
     """Pick a transient ``/dev/shm`` scratch dir for intra-layer dense shard blobs when payload is large and headroom is ample."""
+    from fitq.convert.runtime.workers import multi_host_enabled
+
     if int(est_bytes) < _DSHARD_SHM_MIN_PAYLOAD_BYTES:
         return dcap
-    if platform.system() != "Linux" or not _env_enabled("FITQ_DSHARD_SHM", True):
+    if platform.system() != "Linux" or multi_host_enabled() or not _env_enabled("FITQ_DSHARD_SHM", True):
         return dcap
     shm_root = Path("/dev/shm")
     if not shm_root.is_dir():
@@ -428,9 +430,10 @@ def choose_dense_shard_blob_dir(dcap: Path, est_bytes: int) -> Path:
 
 def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], dst: Path) -> Path:
     from safetensors.torch import save_file
+    from fitq.convert.runtime.atomic import tmp_tag
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    tmp = dst.with_name(f"{dst.name}.{tmp_tag()}.tmp")
     seen_ptrs: set[int] = set()
     clean: dict[str, torch.Tensor] = {}
     for k, v in tensors.items():

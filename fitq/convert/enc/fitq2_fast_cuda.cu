@@ -1682,16 +1682,16 @@ void fitq2_decode_tiles_u8(
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("plain8_block", &fitq_plain8_block);
-  m.def("plain8_refit", &fitq_plain8_refit_reduce);
-  m.def("trellis_refit", &fitq_trellis_refit_reduce);
-  m.def("batch_dot_abs_fp64", &fitq_batch_dot_abs_fp64);
-  m.def("decode_norm", &decode_norm);
-  m.def("decode_v4", &decode_v4);
-  m.def("decode_tiles_u8", &fitq2_decode_tiles_u8);
-  m.def("twosided_step1_fg", &fitq_twosided_step1_fg);
-  m.def("twosided_step2_wavefront", &fitq_twosided_step2_wavefront);
-  m.def("twosided_step5_compute_e", &fitq_twosided_step5_compute_e);
-  m.def("twosided_step5_feedback", &fitq_twosided_step5_feedback);
-  m.def("fwht_fp64", &fitq_fwht_fp64);
+  m.def("plain8_block", &fitq_plain8_block, py::call_guard<py::gil_scoped_release>());
+  m.def("plain8_refit", &fitq_plain8_refit_reduce, py::call_guard<py::gil_scoped_release>());
+  m.def("trellis_refit", &fitq_trellis_refit_reduce, py::call_guard<py::gil_scoped_release>());
+  m.def("batch_dot_abs_fp64", &fitq_batch_dot_abs_fp64, py::call_guard<py::gil_scoped_release>());
+  m.def("decode_norm", &decode_norm, py::call_guard<py::gil_scoped_release>());
+  m.def("decode_v4", &decode_v4, py::call_guard<py::gil_scoped_release>());
+  m.def("decode_tiles_u8", &fitq2_decode_tiles_u8, py::call_guard<py::gil_scoped_release>());
+  m.def("twosided_step1_fg", &fitq_twosided_step1_fg, py::call_guard<py::gil_scoped_release>());
+  m.def("twosided_step2_wavefront", &fitq_twosided_step2_wavefront, py::call_guard<py::gil_scoped_release>());
+  m.def("twosided_step5_compute_e", &fitq_twosided_step5_compute_e, py::call_guard<py::gil_scoped_release>());
+  m.def("twosided_step5_feedback", &fitq_twosided_step5_feedback, py::call_guard<py::gil_scoped_release>());
+  m.def("fwht_fp64", &fitq_fwht_fp64, py::call_guard<py::gil_scoped_release>());
 }

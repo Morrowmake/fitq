@@ -625,3 +625,276 @@ driver.main()
     assert not cp.exists() and committed.stat().st_mtime_ns == stamp
     ref = _logical_fitq_digest(tmp_path / "clean" / MANIFEST_NAME)
     assert ref[1] and _logical_fitq_digest(tmp_path / "retry" / MANIFEST_NAME) == ref
+
+
+def test_recover_missing_captures_purges_stale_capshard_dirs(tmp_path: Path):
+    """Rewinding state['next'] to 0 must purge pre-rewind capshard/L* dirs so workers cannot claim them."""
+    from fitq.convert import expert_tap_fast as tap
+    from fitq.convert.moe_pipe import recover_missing_captures
+    from fitq.convert.runtime import capshard
+
+    work = tmp_path / "work"
+    tdir = tmp_path / "transient"
+    capd = tdir / "capture"
+    sroot = tdir / "capshard"
+    (work / "layers").mkdir(parents=True)
+    capd.mkdir(parents=True)
+    sroot.mkdir(parents=True)
+
+    # Plant an open L001 capture whose backing gram binary is missing.
+    cp = capd / "L001.calls.pt"
+    missing_bin = tmp_path / "gone_gram.bin"
+    missing_bin.write_bytes(bytes(4 * tap._triu_layout(4, 128, 64)[2]))
+    tap.PrecomputedExpertGrams(
+        E=4, D=128, I=64, N=64, Wsum=None, gvec=torch.ones(4),
+        n=torch.ones(4), n_calls=1, finalized_f32=True, bin_path=missing_bin,
+    ).write_index(cp)
+    missing_bin.unlink()
+
+    # Plant a stale pre-rewind capshard/L003 dir + a card lock file that must survive.
+    stale_dir = capshard.layer_dir(sroot, 3)
+    plan3 = capshard.make_plan(3, 1, 2, 4, 8, 8, True, True, True, None, "sig_test")
+    capshard.open_plan(stale_dir, plan3)
+    (sroot / "card.test-uuid.lock").write_text("")
+
+    state = {"next": 3, "parity": 1, "phase": "trunk", "layers": {"1": "captured", "3": "uncaptured"}}
+    saved: list[dict] = []
+    logs: list[str] = []
+    recover_missing_captures(
+        work, capd, {0, 1, 2, 3}, state,
+        lambda: saved.append(dict(state)),
+        logs.append,
+        shard_root=sroot,
+    )
+
+    assert state["next"] == 0 and state["parity"] == 0 and state["phase"] == "trunk"
+    assert saved and not cp.exists()
+    assert not stale_dir.exists(), "stale pre-rewind capshard/L003 must be purged on rewind"
+    assert (sroot / "card.test-uuid.lock").is_file(), "card lock files must not be removed"
+    assert any("L001: lost capture backing" in line for line in logs)
+
+
+def test_prune_stale_capshard_dirs_and_missing_etap_base_backing(tmp_path: Path):
+    """prune_stale_dirs removes off-step, wrong-parity, and missing-etap-backing capshard dirs."""
+    from fitq.convert.runtime import capshard
+
+    sroot = tmp_path / "capshard"
+    sroot.mkdir()
+    sig = "sig_abc"
+
+    # 1) Intact current-step dir (layer 2, parity 0) -> kept.
+    d_keep = capshard.layer_dir(sroot, 2)
+    plan_keep = capshard.make_plan(2, 0, 2, 4, 8, 8, True, True, True, None, sig)
+    capshard.open_plan(d_keep, plan_keep)
+
+    # 2) Future-step stale dir (layer 5) -> pruned.
+    d_future = capshard.layer_dir(sroot, 5)
+    capshard.open_plan(d_future, capshard.make_plan(5, 1, 2, 4, 8, 8, True, True, True, None, sig))
+
+    # 3) Past-step stale dir (layer 0) -> pruned.
+    d_past = capshard.layer_dir(sroot, 0)
+    capshard.open_plan(d_past, capshard.make_plan(0, 0, 2, 4, 8, 8, True, True, True, None, sig))
+
+    # 4) Card lock file -> untouched.
+    lock_f = sroot / "card.keep.lock"
+    lock_f.write_text("")
+
+    removed = capshard.prune_stale_dirs(sroot, keep_ord=2, keep_parity=0, sig=sig)
+    assert removed == 2
+    assert d_keep.is_dir()
+    assert not d_future.exists() and not d_past.exists()
+    assert lock_f.is_file()
+
+    # 5) Missing etap_base.loc backing dir on current step -> pruned before workers can race into it.
+    gone_etap = tmp_path / "deleted_etap_shm"
+    (d_keep / "etap_base.loc").write_text(str(gone_etap))
+    assert not capshard._accum_healthy_for_resume(d_keep, plan_keep)
+    assert capshard.prune_stale_dirs(sroot, keep_ord=2, keep_parity=0, sig=sig) == 1
+    assert not d_keep.exists()
+
+    # 6) reduce_online_base_gram raises AccumCorruptError (not raw FileNotFoundError) if backing vanishes.
+    d_corrupt = capshard.layer_dir(sroot, 2)
+    capshard.open_plan(d_corrupt, plan_keep)
+    (d_corrupt / "etap_base.loc").write_text(str(gone_etap))
+
+    class _FakeOnline:
+        E, D, I = 2, 4, 4
+        n_calls = 1
+        finalized_f32 = False
+        def flush(self):
+            pass
+        def triu_size(self):
+            return 2 * (4 * 5 // 2 + 4 * 5 // 2)
+
+    with pytest.raises(capshard.AccumCorruptError, match="shared base_gram backing missing"):
+        capshard.reduce_online_base_gram(d_corrupt, plan_keep, 0, _FakeOnline())
+
+    # 7) Truncated etap_base.bin raises AccumCorruptError instead of silently zeroing via mmap.
+    trunc_dir = tmp_path / "trunc_etap"
+    trunc_dir.mkdir()
+    (trunc_dir / "etap_base.bin").write_bytes(b"\x00" * 16)
+    (d_corrupt / "etap_base.loc").write_text(str(trunc_dir))
+    with pytest.raises(capshard.AccumCorruptError, match="size mismatch"):
+        capshard.reduce_online_base_gram(d_corrupt, plan_keep, 0, _FakeOnline())
+
+    # 8) Wrong parity, wrong sig, non-dict plan.json, unknown format, and recreated COMP stream -> all pruned.
+    d_bad_par = capshard.layer_dir(sroot, 2)
+    capshard.open_plan(d_bad_par, capshard.make_plan(2, 1, 2, 4, 8, 8, True, True, True, None, sig))
+    assert capshard.prune_stale_dirs(sroot, keep_ord=2, keep_parity=0, sig=sig) == 1
+    assert not d_bad_par.exists()
+
+    d_nondict = capshard.layer_dir(sroot, 2)
+    d_nondict.mkdir()
+    (d_nondict / "plan.json").write_text("[]")
+    assert capshard.read_plan(d_nondict) is None
+    assert capshard.prune_stale_dirs(sroot, keep_ord=2, keep_parity=0, sig=sig) == 1
+    assert not d_nondict.exists()
+
+    d_comp = capshard.comp_dir(sroot, 2)
+    d_comp.mkdir()
+    (d_comp / "plan.json").write_text(json.dumps({"format": capshard.COMP_FORMAT, "layer": 2, "parity": 0, "sig": sig}))
+    fake_comp = type("_S", (), {"created": {1: True}})()
+    assert capshard.prune_stale_dirs(sroot, keep_ord=2, keep_parity=0, sig=sig, streams={"comp": fake_comp}) == 1
+    assert not d_comp.exists()
+
+    # 9) Empty .loc file must NOT resolve to CWD during cleanup_accum.
+    d_empty_loc = tmp_path / "empty_loc_dir"
+    d_empty_loc.mkdir()
+    (d_empty_loc / "accum.loc").write_text("   \n")
+    (d_empty_loc / "etap_base.loc").write_text("")
+    cwd_before = Path.cwd()
+    capshard.cleanup_accum(d_empty_loc)
+    assert cwd_before.exists()
+    assert not (d_empty_loc / "accum.loc").exists() and not (d_empty_loc / "etap_base.loc").exists()
+
+    # 10) collect_resumable_shm_paths preserves capshard/**/etap_base.loc.
+    from fitq.convert.runtime.ux import collect_resumable_shm_paths
+    w_res = tmp_path / "w_res"
+    cs_l = w_res / "capshard" / "L002"
+    cs_l.mkdir(parents=True)
+    shm_fake = Path("/dev/shm/fitq-etap-999999-test")
+    (cs_l / "etap_base.loc").write_text(str(shm_fake))
+    assert shm_fake in collect_resumable_shm_paths(w_res, w_res)
+
+    # 11) Non-zero epoch FORMAT dir is pruned before lead.ready (resumed lead always starts at attempt=0).
+    d_ep1 = capshard.layer_dir(sroot, 2)
+    capshard.open_plan(d_ep1, capshard.make_plan(2, 0, 2, 4, 8, 8, True, True, True, None, sig, epoch=1))
+    assert capshard.prune_stale_dirs(sroot, keep_ord=2, keep_parity=0, sig=sig) == 1
+    assert not d_ep1.exists()
+
+
+def test_etap_base_healthy_for_resume_and_stale_epoch_guards(tmp_path: Path):
+    """Exercise _etap_base_healthy_for_resume with a real saved reduced partial plus stale-epoch/CORRUPT guards."""
+    from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT, _triu_layout
+    from fitq.convert.runtime import capshard
+
+    sroot = tmp_path / "capshard"
+    d = capshard.layer_dir(sroot, 4)
+    plan = capshard.make_plan(4, 0, 2, 4, 8, 8, True, True, True, None, "sig_etap")
+    capshard.open_plan(d, plan)
+    pid_hash = capshard.plan_id(plan)
+
+    # Create valid shared dense accumulator + saved reduced s000.pt referencing shared_accum base_gram.
+    adir = tmp_path / "dense_acc"
+    adir.mkdir()
+    (d / "accum.loc").write_text(str(adir))
+    (adir / "H_0000.bin").write_bytes(b"\x00" * (4 * 4 * 8))
+    (adir / "H_0000.slices.json").write_text("[0]")
+    (adir / "meta.json").write_text(json.dumps({
+        "format": capshard.FORMAT, "plan": pid_hash, "keys": ["k0"],
+        "shapes": {"k0": [4, 4]}, "leader": {"k0": "k0"}, "n": {"k0": 1}, "slices": [0], "has_up": False,
+    }))
+    capshard.save_partial(d, 0, {
+        "format": capshard.FORMAT, "plan": pid_hash, "slice": 0, "reduced": True,
+        "calls": {"format": ONLINE_GRAM_FORMAT, "base_gram": {"shared_accum": True}},
+    })
+
+    # Build a valid etap_base backing dir.
+    bdir = tmp_path / "etap_acc"
+    bdir.mkdir()
+    E, D, I = 2, 4, 4
+    _, _, tot_elems = _triu_layout(E, D, I)
+    (bdir / "etap_base.bin").write_bytes(b"\x00" * (tot_elems * 8))
+    (bdir / "stripe_000.slices.json").write_text("[0]")
+    (bdir / "stripe_001.slices.json").write_text("[0]")
+    meta_p = bdir / "meta.json"
+    valid_meta = {"format": capshard.FORMAT, "plan": pid_hash, "E": E, "D": D, "I": I, "n_stripes": 2, "slices": [0]}
+    meta_p.write_text(json.dumps(valid_meta))
+    (d / "etap_base.loc").write_text(str(bdir))
+
+    # Valid -> healthy.
+    assert capshard._accum_healthy_for_resume(d, plan)
+
+    # Zero n_stripes -> unhealthy (must not fail-open).
+    meta_p.write_text(json.dumps({**valid_meta, "n_stripes": 0}))
+    assert not capshard._accum_healthy_for_resume(d, plan)
+
+    # Mismatched stripe slices.json -> unhealthy.
+    meta_p.write_text(json.dumps(valid_meta))
+    (bdir / "stripe_001.slices.json").write_text("[]")
+    assert not capshard._accum_healthy_for_resume(d, plan)
+
+    # Missing slice 0 in meta["slices"] when s000.pt references shared_accum -> unhealthy.
+    (bdir / "stripe_001.slices.json").write_text("[0]")
+    meta_p.write_text(json.dumps({**valid_meta, "slices": []}))
+    assert not capshard._accum_healthy_for_resume(d, plan)
+
+    # Truncated etap_base.bin -> unhealthy.
+    meta_p.write_text(json.dumps(valid_meta))
+    (bdir / "etap_base.bin").write_bytes(b"\x00" * 8)
+    assert not capshard._accum_healthy_for_resume(d, plan)
+
+    # Restore valid size, then dirty sentinel -> unhealthy.
+    (bdir / "etap_base.bin").write_bytes(b"\x00" * (tot_elems * 8))
+    (bdir / "stripe_000.dirty").write_text("dirty")
+    assert not capshard._accum_healthy_for_resume(d, plan)
+    (bdir / "stripe_000.dirty").unlink()
+    assert capshard._accum_healthy_for_resume(d, plan)
+
+    # Stale-epoch worker calling reduce_online_base_gram after plan rolled to epoch=1 must raise AccumCorruptError.
+    plan_ep1 = capshard.make_plan(4, 0, 2, 4, 8, 8, True, True, True, None, "sig_etap", epoch=1)
+    capshard.open_plan(d, plan_ep1)
+
+    class _FakeOnline:
+        E, D, I = 2, 4, 4
+        n_calls = 1
+        finalized_f32 = False
+        def flush(self):
+            pass
+
+    with pytest.raises(capshard.AccumCorruptError, match="plan changed"):
+        capshard.reduce_online_base_gram(d, plan, 0, _FakeOnline())
+    assert not (d / "etap_base.loc").exists(), "stale epoch must not plant locator into epoch=1 dir"
+
+    # Section 2/3 FileNotFoundError when bdir vanishes mid-reduction while plan.json still matches -> AccumCorruptError.
+    d_mid = capshard.layer_dir(sroot, 5)
+    plan5 = capshard.make_plan(5, 0, 2, 4, 8, 8, True, True, True, None, "sig_mid")
+    capshard.open_plan(d_mid, plan5)
+
+    class _VanishingOnline(_FakeOnline):
+        def pack_stripe_to_host(self, dst, items, *, add_inplace=False):
+            raise FileNotFoundError("bdir vanished mid-stripe")
+
+    with pytest.raises(capshard.AccumCorruptError, match="vanished during reduction"):
+        capshard.reduce_online_base_gram(d_mid, plan5, 0, _VanishingOnline())
+
+    # finalize_reduced missing or empty accum.loc -> AccumCorruptError (not FileNotFoundError).
+    d_fin = capshard.layer_dir(sroot, 6)
+    plan6 = capshard.make_plan(6, 0, 1, 4, 8, 8, True, True, True, None, "sig_fin")
+    capshard.open_plan(d_fin, plan6)
+    parts6 = [{
+        "calls": {
+            "format": ONLINE_GRAM_FORMAT,
+            "base_gram": {"E": 2, "D": 4, "I": 4, "bin": str(tmp_path / "nonexistent.bin")},
+        },
+        "pool_per_call": [],
+    }]
+    with pytest.raises(capshard.AccumCorruptError, match="missing shared Gram locator"):
+        capshard.finalize_reduced(d_fin, plan6, "cpu", parts6, 2, tmp_path, None)
+    (d_fin / "accum.loc").write_text("  \n")
+    with pytest.raises(capshard.AccumCorruptError, match="empty shared Gram locator"):
+        capshard.finalize_reduced(d_fin, plan6, "cpu", parts6, 2, tmp_path, None)
+
+
+
+

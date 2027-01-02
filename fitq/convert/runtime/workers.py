@@ -3,18 +3,21 @@
 """Host hidden-state streams, disk-floor checks, atomic claims, worker registry, and part persistence."""
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import platform
 import shutil
 import time
+import uuid
 from enum import Enum
 from pathlib import Path
 
 import torch
 
 from fitq.convert.runtime import atomic as _atomic
+from fitq.convert.runtime.atomic import host_tag, sanitize_host, tmp_tag
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -81,7 +84,7 @@ def check_placement(tdir: Path, roots: dict) -> None:
                              f"for {want}: give the run's own directories (a resumed run's streams stay where they are)")
         return
     rec.parent.mkdir(parents=True, exist_ok=True)
-    tmp = rec.with_name(f"{PLACEMENT}.{os.getpid()}.tmp")
+    tmp = rec.with_name(f"{PLACEMENT}.{tmp_tag()}.tmp")
     tmp.write_text(json.dumps(want))
     os.replace(tmp, rec)
 
@@ -158,19 +161,162 @@ def pid_alive(pid: int) -> bool:
         return True
 
 
-def claim_owner(p: Path) -> str:
-    """'me' / 'busy' / 'stale' of a claim file {host, pid, start}: stale = its process is no longer alive on this host
-    (pid gone or a zombie, or the pid now names another process: its start time differs). Liveness only, no timeout:
-    a live claimer's claim is never stale, however long its chunk takes."""
+def multi_host_enabled() -> bool:
+    """True when multi-host execution is explicitly opted in via ``FITQ_MULTI_HOST=1|on|true|yes``.
+
+    Keeping this opt-in leaves single-host ``/dev/shm`` placement, striped reductions, local-only
+    worker liveness, and local CPU rank sizing 100% untouched when ``FITQ_MULTI_HOST`` is unset.
+    Multi-host deployments should keep host clocks synchronized via NTP/chrony so remote worker
+    heartbeat/claim TTL checks remain accurate across nodes (lock and spill staleness also anchor
+    to shared-FS mtime probes).
+    """
+    return _atomic.multi_host_enabled()
+
+
+def remote_worker_ttl_min() -> float:
+    """Heartbeat/claim expiry window (minutes) for remote-host workers (``FITQ_REMOTE_WORKER_TTL_MIN``, default 15)."""
+    raw = os.environ.get("FITQ_REMOTE_WORKER_TTL_MIN", "15").strip()
+    try:
+        v = float(raw)
+    except ValueError:
+        return 15.0
+    return max(0.5, v)
+
+
+def _find_workers_dir(p: Path, work: Path | None = None) -> Path | None:
+    if work is not None:
+        d = Path(work) / WORKERS_DIR
+        return d if d.is_dir() else None
+    cur = Path(p).parent
+    for _ in range(5):
+        cand = cur / WORKERS_DIR
+        if cand.is_dir():
+            return cand
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _remote_heartbeat_file(wdir: Path | None, host: str, pid: int) -> Path | None:
+    if wdir is None:
+        return None
+    for name in (f"{sanitize_host(host)}.{pid}.json", f"{host}.{pid}.json"):
+        cand = wdir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _remote_heartbeat_entry(wdir: Path | None, host: str, pid: int) -> dict | None:
+    cand = _remote_heartbeat_file(wdir, host, pid)
+    if cand is None:
+        return None
+    try:
+        return json.loads(cand.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _remote_heartbeat_fresh(
+    wdir: Path | None,
+    host: str,
+    pid: int,
+    ttl_sec: float,
+    *,
+    now: float | None = None,
+) -> bool:
+    """True when remote worker ``(host, pid)`` has a heartbeat entry fresher than ``ttl_sec``."""
+    if wdir is None or ttl_sec <= 0.0:
+        return False
+    for name in (f"{sanitize_host(host)}.{pid}.json", f"{host}.{pid}.json"):
+        cand = wdir / name
+        if not cand.is_file():
+            continue
+        try:
+            hb = json.loads(cand.read_text())
+            hb_mtime = float(cand.stat().st_mtime)
+        except (OSError, json.JSONDecodeError):
+            continue
+        hb_last = max(float(hb.get("t_start", 0.0)), float(hb.get("t_active", 0.0)))
+        if now is not None:
+            return (float(now) - hb_last) < ttl_sec
+        age_t = time.time() - hb_last
+        if 0.0 <= age_t < ttl_sec:
+            return True
+        fs_now = _fs_now(wdir)
+        ref_now = fs_now if fs_now is not None else time.time()
+        return (ref_now - hb_mtime) < ttl_sec
+    return False
+
+
+def claim_owner(
+    p: Path,
+    *,
+    work: Path | None = None,
+    remote_ttl_min: float | None = None,
+    now: float | None = None,
+) -> str:
+    """'me' / 'busy' / 'stale' of a claim file {host, pid, start[, ts]}.
+
+    On the same host: stale = process gone, zombie, or PID reused (start time differs).
+    On another host (when ``FITQ_MULTI_HOST=1``): uses that worker's heartbeat entry in
+    ``<work>/workers/<host>.<pid>.json`` (or claim timestamp/mtime fallback) with ``remote_ttl_min``
+    so crashed remote workers expire cleanly while active remote workers stay ``'busy'``.
+    """
     try:
         d = json.loads(p.read_text())
     except (OSError, json.JSONDecodeError):
         return "busy"                                   # written by a claimer of a tree before atomic claims
-    if d.get("host") != platform.node():
-        return "busy"
+    host = d.get("host")
+    if host != platform.node():
+        if not multi_host_enabled():
+            return "busy"
+        ttl_sec = 60.0 * (remote_worker_ttl_min() if remote_ttl_min is None else float(remote_ttl_min))
+        if ttl_sec <= 0.0:
+            return "busy"
+        t_now = time.time() if now is None else float(now)
+        try:
+            pid = int(d["pid"])
+        except (KeyError, ValueError, TypeError):
+            return "busy"
+        wdir = _find_workers_dir(p, work=work)
+        hb_p = _remote_heartbeat_file(wdir, str(host or ""), pid)
+        if hb_p is not None:
+            try:
+                hb = json.loads(hb_p.read_text())
+                hb_mtime = float(hb_p.stat().st_mtime)
+            except (OSError, json.JSONDecodeError):
+                hb = None
+            if hb is not None:
+                c_start, h_start = d.get("start"), hb.get("start")
+                if c_start is not None and h_start is not None and str(c_start) != str(h_start):
+                    return "stale"
+                last_t = max(float(hb.get("t_start", 0.0)), float(hb.get("t_active", 0.0)))
+                if now is not None:
+                    return "busy" if (t_now - last_t) < ttl_sec else "stale"
+                age = t_now - last_t
+                if 0.0 <= age < ttl_sec:
+                    return "busy"
+                fs_now = _fs_now(wdir)
+                return "busy" if ((fs_now if fs_now is not None else t_now) - hb_mtime) < ttl_sec else "stale"
+        ts = d.get("ts")
+        try:
+            p_mtime = float(p.stat().st_mtime)
+        except OSError:
+            return "busy"
+        if ts is None:
+            ts = p_mtime
+        if now is not None:
+            return "busy" if (t_now - float(ts)) < ttl_sec else "stale"
+        age = t_now - float(ts)
+        if 0.0 <= age < ttl_sec:
+            return "busy"
+        fs_now = _fs_now(p.parent)
+        return "busy" if ((fs_now if fs_now is not None else t_now) - p_mtime) < ttl_sec else "stale"
     pid, start = int(d["pid"]), d.get("start")
-    now = proc_start(pid)
-    if start is not None and now is not None and now != start:
+    now_st = proc_start(pid)
+    if start is not None and now_st is not None and now_st != start:
         return "stale"                                  # the pid was reused: the claimer is gone
     if pid == os.getpid():
         return "me"
@@ -258,31 +404,297 @@ def is_claimable(claim_path: Path, done_paths) -> bool:
     return task_status(claim_path, done_paths) in (TaskStatus.OPEN, TaskStatus.CLAIMED_SELF, TaskStatus.STALE)
 
 
+_FS_NOW_CACHE: dict[str, tuple[float, float]] = {}
+_FS_NOW_MIN_INTERVAL_S = 1.0
+
+
+def _fs_now(directory: Path, *, min_interval_s: float = _FS_NOW_MIN_INTERVAL_S) -> float | None:
+    """Return the shared filesystem server's current mtime clock via a rate-limited short-lived probe file."""
+    d = Path(directory)
+    key = str(d)
+    mono = time.monotonic()
+    if min_interval_s > 0.0:
+        cached = _FS_NOW_CACHE.get(key)
+        if cached is not None:
+            dt = mono - cached[0]
+            if 0.0 <= dt < min_interval_s:
+                return cached[1] + dt
+    probe = d / f".clock_probe.{tmp_tag()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        fd = os.open(str(probe), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        val = float(st.st_mtime)
+        _FS_NOW_CACHE[key] = (mono, val)
+        return val
+    except OSError:
+        return None
+    finally:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _read_lock_identity(lock_path: Path) -> tuple[int, int, dict, float] | None:
+    try:
+        st = os.lstat(lock_path)
+        raw = lock_path.read_text()
+    except OSError:
+        return None
+    try:
+        info = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        info = {}
+    return st.st_dev, st.st_ino, info, st.st_mtime
+
+
+def _snapshot_stale(
+    snap: tuple[int, int, dict, float],
+    stale_sec: float,
+    *,
+    lock_dir: Path | None = None,
+) -> bool:
+    _, _, info, mtime = snap
+    same_host = info.get("host") == platform.node()
+    if same_host:
+        try:
+            pid = int(info["pid"])
+        except (KeyError, ValueError, TypeError):
+            pid = None
+        if pid is not None:
+            st = proc_start(pid)
+            if info.get("start") is not None and st is not None and st != info.get("start"):
+                return True
+            if not pid_alive(pid):
+                return True
+            return False
+    now = time.time()
+    ts = info.get("ts")
+    age_m = now - mtime
+    age_t = (now - float(ts)) if ts is not None else age_m
+    if not same_host and lock_dir is not None and (age_m > stale_sec or age_t > stale_sec or age_m < 0.0):
+        fs_now = _fs_now(lock_dir)
+        if fs_now is not None:
+            return (fs_now - mtime) > stale_sec
+    return min(age_m, age_t) > stale_sec
+
+
+def _lock_holder_stale(lock_path: Path, stale_sec: float) -> bool:
+    snap = _read_lock_identity(lock_path)
+    return False if snap is None else _snapshot_stale(snap, stale_sec, lock_dir=lock_path.parent)
+
+
+def _create_lock_file(lp: Path, payload: bytes, token: str) -> tuple[int, int] | None:
+    tmp = lp.with_name(f"{lp.name}.{tmp_tag()}.{token[:8]}.tmp")
+    try:
+        fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp, lp)
+        except FileExistsError:
+            return None
+        except OSError as exc:
+            if exc.errno not in _atomic.NO_HARDLINK_ERRNOS:
+                raise
+        else:
+            st = os.lstat(lp)
+            return st.st_dev, st.st_ino
+    finally:
+        tmp.unlink(missing_ok=True)
+    try:
+        fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, payload)
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        return st.st_dev, st.st_ino
+    except FileExistsError:
+        return None
+
+
+def _unlink_if_owned(lp: Path, dev: int, ino: int, token: str) -> bool:
+    cur = _read_lock_identity(lp)
+    if cur is None or (cur[0], cur[1]) != (dev, ino) or cur[2].get("token") != token:
+        return False
+    try:
+        lp.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _try_acquire_reclaim(reclaim_p: Path, stale_sec: float) -> tuple[int, int, str] | None:
+    rtok = uuid.uuid4().hex
+    rpayload = json.dumps({
+        "host": platform.node(),
+        "pid": os.getpid(),
+        "start": proc_start(os.getpid()),
+        "ts": time.time(),
+        "token": rtok,
+    }).encode("utf-8")
+    res = _create_lock_file(reclaim_p, rpayload, rtok)
+    if res is not None:
+        return res[0], res[1], rtok
+    rsnap = _read_lock_identity(reclaim_p)
+    if rsnap is not None and _snapshot_stale(rsnap, max(5.0, min(stale_sec, 30.0)), lock_dir=reclaim_p.parent):
+        retired = reclaim_p.with_name(f"{reclaim_p.name}.retired.{host_tag()}.{os.getpid()}.{rtok[:8]}")
+        try:
+            os.rename(reclaim_p, retired)
+            retired.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return None
+
+
+@contextlib.contextmanager
+def exclusive_file_lock(lock_path: Path, *, stale_sec: float = 60.0):
+    """Cross-host atomic file lock (``os.link`` / ``O_CREAT | O_EXCL``) safe over POSIX, NFS, and SSHFS/FUSE.
+
+    Uses a per-acquisition unique token + inode check and serialized stale recovery so neither
+    concurrent stale-lock reclaimers nor a slow holder's ``finally`` can unlink a live replacement lock.
+    Raises ``FileNotFoundError`` if ``lock_path.parent`` does not exist or vanishes.
+    """
+    lp = Path(lock_path)
+    d = lp.parent
+    reclaim_p = lp.with_name(f"{lp.name}.reclaim")
+    token = uuid.uuid4().hex
+    owner_id: tuple[int, int] | None = None
+    acquire_ts = 0.0
+    poll_s = 0.005
+    max_poll_s = 0.05
+    while owner_id is None:
+        if not d.is_dir():
+            raise FileNotFoundError(str(d))
+        acquire_ts = time.time()
+        payload = json.dumps({
+            "host": platform.node(),
+            "pid": os.getpid(),
+            "start": proc_start(os.getpid()),
+            "ts": acquire_ts,
+            "token": token,
+        }).encode("utf-8")
+        owner_id = _create_lock_file(lp, payload, token)
+        if owner_id is not None:
+            break
+        snap = _read_lock_identity(lp)
+        if snap is not None and _snapshot_stale(snap, stale_sec, lock_dir=d):
+            rguard = _try_acquire_reclaim(reclaim_p, stale_sec)
+            if rguard is not None:
+                try:
+                    cur = _read_lock_identity(lp)
+                    if (
+                        cur is not None
+                        and (cur[0], cur[1]) == (snap[0], snap[1])
+                        and cur[2].get("token") == snap[2].get("token")
+                        and _snapshot_stale(cur, stale_sec, lock_dir=d)
+                    ):
+                        retired = lp.with_name(f"{lp.name}.retired.{host_tag()}.{os.getpid()}.{token[:8]}")
+                        try:
+                            os.rename(lp, retired)
+                            retired.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        acquire_ts = time.time()
+                        payload = json.dumps({
+                            "host": platform.node(),
+                            "pid": os.getpid(),
+                            "start": proc_start(os.getpid()),
+                            "ts": acquire_ts,
+                            "token": token,
+                        }).encode("utf-8")
+                        owner_id = _create_lock_file(lp, payload, token)
+                finally:
+                    _unlink_if_owned(reclaim_p, rguard[0], rguard[1], rguard[2])
+                if owner_id is not None:
+                    break
+                continue
+        time.sleep(poll_s)
+        poll_s = min(max_poll_s, poll_s * 1.5)
+    my_dev, my_ino = owner_id
+    try:
+        yield
+    finally:
+        slow_or_contended = (time.time() - acquire_ts) >= (stale_sec * 0.5) or reclaim_p.exists()
+        if slow_or_contended:
+            rguard = None
+            deadline = time.time() + 2.0
+            rpoll_s = 0.002
+            while rguard is None and time.time() < deadline:
+                rguard = _try_acquire_reclaim(reclaim_p, stale_sec)
+                if rguard is None:
+                    time.sleep(rpoll_s)
+                    rpoll_s = min(0.02, rpoll_s * 1.5)
+            if rguard is not None:
+                try:
+                    _unlink_if_owned(lp, my_dev, my_ino, token)
+                finally:
+                    _unlink_if_owned(reclaim_p, rguard[0], rguard[1], rguard[2])
+        else:
+            _unlink_if_owned(lp, my_dev, my_ino, token)
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Path, *, stale_sec: float = 60.0):
+    """Exclusive file lock: kernel ``fcntl.flock`` on single-host, cross-host ``exclusive_file_lock`` under ``FITQ_MULTI_HOST=1``."""
+    lp = Path(lock_path)
+    if multi_host_enabled():
+        excl = lp.with_suffix(".excl") if lp.suffix == ".lock" else lp.with_name(f"{lp.name}.excl")
+        with exclusive_file_lock(excl, stale_sec=stale_sec):
+            yield
+        return
+    if not lp.parent.is_dir():
+        raise FileNotFoundError(str(lp.parent))
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    with open(lp, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def claims_lock(directory: Path, *, stale_sec: float = 60.0):
+    """Exclusive directory lock for claim check/takeover/release (``fcntl.flock`` on single-host, cross-host when ``FITQ_MULTI_HOST=1``)."""
+    with file_lock(Path(directory) / ".claims.lock", stale_sec=stale_sec):
+        yield
+
+
 def claim_file(p: Path) -> bool:
     """Claims a task: True when this process holds p (new, held already, or a stale claim taken over), False while
     another live process holds it or if the task directory was removed concurrently by completed-layer cleanup. Check
-    and takeover run under an exclusive lock of the directory (<dir>/.claims.lock, fcntl.flock) so two processes that
-    both find a claim stale cannot both take it over concurrently. The claim is written atomically (tmp + rename) so
-    readers never see a partial file."""
-    import fcntl
+    and takeover run under a cross-host atomic lock (<dir>/.claims.excl) so two processes across one or multiple hosts
+    cannot take over a stale claim concurrently. The claim is written atomically (tmp + rename)."""
     try:
-        with open(p.parent / ".claims.lock", "a") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
-            try:
-                if not p.parent.is_dir():
+        with claims_lock(p.parent):
+            if not p.parent.is_dir():
+                return False
+            if p.exists():
+                o = claim_owner(p)
+                if o == "me":
+                    return True
+                if o == "busy":
                     return False
-                if p.exists():
-                    o = claim_owner(p)
-                    if o == "me":
-                        return True
-                    if o == "busy":
-                        return False
-                tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps({"host": platform.node(), "pid": os.getpid(), "start": proc_start(os.getpid())}))
-                os.replace(tmp, p)
-                return True
-            finally:
-                fcntl.flock(lk, fcntl.LOCK_UN)
+            tmp = p.with_name(f"{p.name}.{tmp_tag()}.tmp")
+            tmp.write_text(json.dumps({
+                "host": platform.node(),
+                "pid": os.getpid(),
+                "start": proc_start(os.getpid()),
+                "ts": time.time(),
+            }))
+            os.replace(tmp, p)
+            return True
     except FileNotFoundError:
         return False
 
@@ -331,7 +743,8 @@ def worker_beat(work: Path, t_start: float) -> None:
     """A --worker's registry entry {host, pid, start, t_start, t_active, pcie_root}: written atomically."""
     d = Path(work) / WORKERS_DIR
     d.mkdir(parents=True, exist_ok=True)
-    p = d / f"{platform.node()}.{os.getpid()}.json"
+    name_tag = f"{host_tag()}.{os.getpid()}" if multi_host_enabled() else f"{platform.node()}.{os.getpid()}"
+    p = d / f"{name_tag}.json"
     tmp = p.with_name(f"{p.name}.tmp")
     rec = {
         "host": platform.node(),
@@ -347,33 +760,59 @@ def worker_beat(work: Path, t_start: float) -> None:
     os.replace(tmp, p)
 
 
-def live_workers(work: Path, minutes: float, now: float | None = None) -> list:
-    """The registry entries of the run's --worker processes that are alive on this host (pid alive and not a zombie,
-    its start time the registered one) and started or claimed / saved work within the last `minutes` minutes."""
+def live_workers(work: Path, minutes: float, now: float | None = None, *, local_only: bool = False) -> list:
+    """The registry entries of the run's live ``--worker`` processes active within the last ``minutes`` minutes.
+
+    Same-host entries verify local PID liveness and start time; remote-host entries (when ``local_only=False`` and
+    ``FITQ_MULTI_HOST=1``) rely on recent ``t_start``/``t_active`` heartbeats.
+    """
+    explicit_now = now is not None
     d, now, out = Path(work) / WORKERS_DIR, time.time() if now is None else now, []
+    allow_remote = (not local_only) and multi_host_enabled()
     for p in sorted(d.glob("*.json")) if d.exists() else ():
         try:
             e = json.loads(p.read_text())
             pid = int(e["pid"])
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if e.get("host") != platform.node() or not pid_alive(pid):
+        same_host = e.get("host") == platform.node()
+        if same_host:
+            if not pid_alive(pid):
+                continue
+            st = proc_start(pid)
+            if e.get("start") is not None and st is not None and st != e["start"]:
+                continue   # the pid names another process now
+        elif not allow_remote:
             continue
-        st = proc_start(pid)
-        if e.get("start") is not None and st is not None and st != e["start"]:
-            continue   # the pid names another process now
-        if now - max(float(e.get("t_start", 0)), float(e.get("t_active", 0))) < minutes * 60:
+        last_t = max(float(e.get("t_start", 0)), float(e.get("t_active", 0)))
+        if explicit_now:
+            fresh = (now - last_t) < minutes * 60
+        elif same_host:
+            fresh = (now - last_t) < minutes * 60
+        else:
+            age = now - last_t
+            if 0.0 <= age < minutes * 60:
+                fresh = True
+            else:
+                try:
+                    mt = float(p.stat().st_mtime)
+                except OSError:
+                    continue
+                fs_now = _fs_now(d)
+                fresh = ((fs_now if fs_now is not None else now) - mt) < minutes * 60
+        if fresh:
             out.append(e)
     return out
 
 
-def registered_since(work: Path, t0: float) -> bool:
-    """a --worker of this host registered at or after t0 (its entry's t_start; alive or not)"""
+def registered_since(work: Path, t0: float, *, local_only: bool = False) -> bool:
+    """A ``--worker`` (local, or any host when ``FITQ_MULTI_HOST=1``) registered at or after ``t0``."""
     d = Path(work) / WORKERS_DIR
+    allow_remote = (not local_only) and multi_host_enabled()
     for p in sorted(d.glob("*.json")) if d.exists() else ():
         try:
             e = json.loads(p.read_text())
-            if e.get("host") == platform.node() and float(e["t_start"]) >= t0:
+            if (e.get("host") == platform.node() or allow_remote) and float(e["t_start"]) >= t0:
                 return True
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -390,8 +829,9 @@ def lead_may_claim(work: Path, minutes: float, t0: float | None = None, grace: f
     and later exited leaves open work to the lead. minutes <= 0 allows the lead to claim immediately."""
     if minutes <= 0:
         return True
+    live_now = now
     now = time.time() if now is None else now
-    if live_workers(work, minutes, now):
+    if live_workers(work, minutes, live_now):
         return False
     if t0 is None or grace <= 0 or registered_since(work, t0):
         return True
@@ -415,6 +855,61 @@ def same_obj(x, y) -> bool:
     return bool(x == y) if not (isinstance(x, float) and x != x) else y != y
 
 
+def spill_dir_reclaimable(
+    p: Path,
+    alive,
+    *,
+    now: float | None = None,
+    work: Path | None = None,
+) -> bool:
+    """True when an unreferenced spill dir (``<name>.spill.[<host>.]<pid>.<ns>``) has a dead or expired writer."""
+    _, sep, tail = p.name.partition(".spill.")
+    if not sep or not tail:
+        return False
+    tail_parts = tail.split(".")
+    host: str | None = None
+    pid: int | None = None
+    if len(tail_parts) >= 3:
+        host = tail_parts[0]
+        try:
+            pid = int(tail_parts[1])
+        except ValueError:
+            pid = None
+    else:
+        try:
+            pid = int(tail_parts[0])
+        except (IndexError, ValueError):
+            pid = None
+    if host is not None and host != host_tag():
+        if not multi_host_enabled():
+            return False
+        ttl_sec = 60.0 * remote_worker_ttl_min()
+        wdir = _find_workers_dir(p, work=work)
+        if pid is not None and _remote_heartbeat_fresh(wdir, host, pid, ttl_sec, now=now):
+            return False
+        try:
+            latest_mtime = float(p.stat().st_mtime)
+            if p.is_dir():
+                with os.scandir(p) as it:
+                    for entry in it:
+                        try:
+                            mt = float(entry.stat(follow_symlinks=False).st_mtime)
+                            if mt > latest_mtime:
+                                latest_mtime = mt
+                        except OSError:
+                            pass
+        except OSError:
+            return False
+        if now is not None:
+            return (float(now) - latest_mtime) >= ttl_sec
+        age = time.time() - latest_mtime
+        if 0.0 <= age < ttl_sec:
+            return False
+        fs_now = _fs_now(p.parent)
+        return ((fs_now if fs_now is not None else time.time()) - latest_mtime) >= ttl_sec
+    return pid is None or pid == os.getpid() or not alive(pid)
+
+
 def save_part(path: Path, obj) -> str:
     """A part saved by one of possibly several processes: written to a tmp name of this process, then linked in only
     if the part does not exist yet (os.link: create-if-absent, atomic), so a part once there is never replaced while
@@ -422,7 +917,7 @@ def save_part(path: Path, obj) -> str:
     back to an atomic os.replace guarded by the same exists-check. 'saved' | 'same' (another process saved it first,
     same content: this copy dropped) | 'conflict' (saved first with DIFFERENT content: the first one stays;
     <path>.conflict.json records it)."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f"{path.name}.{tmp_tag()}.tmp")
     try:
         torch.save(obj, tmp)
         try:
@@ -463,7 +958,7 @@ def save_dense_task(p: Path, hres: dict) -> None:
     if h_triu:
         payload["H_triu"] = h_triu
         payload["H_dim"] = h_dim
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp = p.with_name(f"{p.name}.{tmp_tag()}.tmp")
     try:
         torch.save({"hres": payload}, tmp)
         os.replace(tmp, p)
@@ -511,7 +1006,7 @@ def record_layer(d: Path, inputs: dict, converter: dict, name: str, entry: dict)
     if man["inputs"] != inputs:
         raise SystemExit(f"--record-to {d}: holds a recording of other inputs; record into a new directory")
     man["layers"][name] = entry
-    tmp = Path(d) / f"{RECORDING}.{os.getpid()}.tmp"
+    tmp = Path(d) / f"{RECORDING}.{tmp_tag()}.tmp"
     tmp.write_text(json.dumps(man, indent=1, sort_keys=True))
     os.replace(tmp, Path(d) / RECORDING)
 

@@ -1035,6 +1035,7 @@ def run_sharded_eval(
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
     collect_flips: bool = False,
+    max_host_ram_bytes: int | None = None,
     ref_cache: str | Path | Any | None = "auto",
     worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str], bool, int, int] | None:
@@ -1145,6 +1146,7 @@ def run_sharded_eval(
         "dual_pass": bool(dual_pass and pass2_plan is not None),
         "num_shards": m_spawn,
         "collect_flips": bool(collect_flips),
+        **({"max_host_ram_bytes": int(max_host_ram_bytes)} if max_host_ram_bytes is not None else {}),
         "pass1": pass1_plan,
         "pass2": pass2_plan,
     }
@@ -1405,6 +1407,10 @@ def run_eval_shard_worker(
                 passes_extra["sim_tp"] = int(sim_tp)
             if bool(plan_meta.get("collect_flips")) and "collect_flips" in sig_p:
                 passes_extra["collect_flips"] = True
+            if "max_host_ram_bytes" in sig_p and plan_meta.get("max_host_ram_bytes") is not None:
+                passes_extra["max_host_ram_bytes"] = int(plan_meta["max_host_ram_bytes"])
+                if shard_plan is not None and "spill_tmp_dir" in sig_p:
+                    passes_extra["spill_tmp_dir"] = shard_plan.parent
             if "ref_cache_store" in sig_p:
                 from fitq.eval_ref_cache import resolve_ref_cache as _resolve_ref_cache
 

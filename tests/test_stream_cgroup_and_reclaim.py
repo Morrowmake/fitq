@@ -304,11 +304,11 @@ def test_unified_memory_gb10_guard_and_capshard_shm_routing(tmp_path: Path, monk
     )
     assert not dec_tight_uni.allowed and dec_tight_uni.budget_bytes == 0
 
-    # capshard._shm_accum_dir must also fall back to disk (d / 'accum') when cgroup/shm budget rejects it.
+    # capshard._shm_accum_dir must also fall back to disk (d / 'accum_<plan_id[:8]>') when cgroup/shm budget rejects it.
     cs_dir = tmp_path / "cs"
     plan = {"sig": "0123456789abcdef", "layer": 2}
     p_disk = capshard._shm_accum_dir(cs_dir, plan, 1 << 50, shm_root=fake_shm)
-    assert p_disk == cs_dir / "accum"
+    assert p_disk == cs_dir / f"accum_{capshard.plan_id(plan)[:8]}"
 
 
 def test_row_reader_inflight_reclaim_reduces_peak_and_preserves_neighbor_slices(tmp_path: Path):

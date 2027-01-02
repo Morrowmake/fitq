@@ -2,6 +2,38 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.0.7] — 2027-01-01
+
+> **Binary format unchanged (`FITQ 2.0`):** Every checkpoint created by `2.0.7` conforms to `FORMAT.md` v2.0 (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines).
+
+### Performance & Multi-Host Scaling
+- **Fused Triton grouped hi/lo MoE GEMM & compact eval buffers (PR `#193`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Compacts active-token hidden buffers, skips no-op passthroughs, and replaces the Python expert loop with a fused Triton grouped `hi/lo` GEMM during MoE forward/eval.
+- **Stdlib-only multi-host TCP data-parallel `fitq heal` (PR `#166`, thanks [`@jeff-defuser`](https://github.com/jeff-defuser)):**
+  - Adds `--rank`, `--world-size`, `--master-addr`, and `--master-port` for multi-node data-parallel healing using only the Python standard library (zero extra distributed dependencies).
+
+### Converter, Budget & Crash-Resume Hardening
+- **Multi-stream packing & CUDA stream isolation (fixes `#188`, thanks [`@delirious6423`](https://github.com/delirious6423)):**
+  - Hardens `multistream_pack` scheduling, stream event synchronization, and CUDA kernel pre-initialization (`-23.5%` peak VRAM on `--starts 4` with 0-bit exact output parity).
+- **Whole-unit protect tiny promotions pinned in `width_map` (fixes `#222`, thanks [`@circuitbreaker77`](https://github.com/circuitbreaker77)):**
+  - Pins whole-unit tiny tensor promotions into `width_map["groups"]` (`"exact"` or `"8"` for 16-aligned `blockfp`), keeping multi-member engine groups uniform.
+- **Auto activation-spill & `H_out` chunk checkpointing for large checkpoints (PR `#196`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Automatically enables activation spill and `H_out` chunk checkpointing on large non-huge checkpoints before hitting VRAM ceilings.
+- **Stale `capshard` rewind purge & shared-accumulator resume hardening:**
+  - Purges stale/off-step/unhealthy `capshard/L*` directories on capture rewind and before `lead.ready`, protects `etap_base.loc` across SHM reaping, scopes disk-fallback accumulators per plan epoch, and translates vanished backing into typed `AccumCorruptError` recovery with clean GPU/spill release.
+- **`SharedCholeskyCache` lifetime guard & file-backed MTP stream reader (PRs `#218`, `#221`, thanks [`@tpurtell`](https://github.com/tpurtell) and [`@1337hero`](https://github.com/1337hero)):**
+  - Uses `weakref.ref` invalidation in `SharedCholeskyCache` to prevent stale `id(tensor)` cache hits (`#218`), and reads file-backed MTP streams through `stream_reader` (`#221`).
+
+### Eval, Verify, Format & Data-Loss Guards
+- **Eval portability & masked-shard support (PRs `#214`, `#215`, thanks [`@rohitkumar00`](https://github.com/rohitkumar00) and [`@EthyleneC2H4`](https://github.com/EthyleneC2H4)):**
+  - Decodes FITQ weights on CPU under `--device mps` (`#214`) and allows fully masked eval shards when sibling workers score tokens (`#215`).
+- **Canonical `chat_template.jinja` emission for NemoChonk (PR `#195`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Emits canonical `chat_template.jinja` and warns on effort-only templates lacking an explicit `off` literal.
+- **14 fail-closed data-loss, verification & conformance guards (PRs `#197`, `#198`, `#199`, `#200`, `#201`, `#202`, `#204`, `#206`, `#209`, `#210`, `#212`, `#213`, `#216`, `#217`, thanks [`@linson007`](https://github.com/linson007)):**
+  - Preserves pre-existing work/repair/input/cache directories (`#197`, `#198`, `#204`, `#209`, `#210`), rolls back in-place `fitq heal` updates on failed verification (`#199`, `#200`), writes verify checksum sidecars only after PASS (`#206`), rejects duplicate safetensors tensor names (`#213`), validates shard tokens/row lengths/scoring positions in `fitq eval` (`#201`, `#202`, `#212`), and aligns manifest/index/A8 profile checks across `reader2` and readers (`#216`, `#217`).
+- **Contributor & release process (`CONTRIBUTING.md`, PR template):**
+  - Adds the two-tier No-Regression Gate (per-PR + pre-release real-model E2E A/B) and explicit Track 1–4 evidence bars.
+
 ## [2.0.6] — 2026-12-31
 
 > **Binary format backward-compatible (`FITQ 2.0`):** Every checkpoint created by `2.0.6` conforms to `FORMAT.md` v2.0. Block-scaled `FP8`/`FP4` tensors kept `exact` (e.g. unquantized drafters/MTP layers) are now stored in their shipped compressed representation alongside their scale companion tensors instead of inflating to `BF16`, cutting exact-drafter storage by up to `3.6×`.

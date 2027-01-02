@@ -469,9 +469,10 @@ def moe_layer_parts_ready(
     return all((parts / f"{k}.pt").exists() for _, _, ks in tp_f for k in ks)
 
 
-def recover_missing_captures(work, capd, todo, state, save_state, log) -> None:
+def recover_missing_captures(work, capd, todo, state, save_state, log, *, shard_root: Path | None = None) -> None:
     """Validate open indexes before workers start. Only the lead may reset capture."""
     from fitq.convert.capture import load_calls
+    from fitq.convert.runtime import capshard
     from fitq.convert.runtime.workers import LayerStatus, RunPhase
 
     lost = []
@@ -490,9 +491,11 @@ def recover_missing_captures(work, capd, todo, state, save_state, log) -> None:
 
     # Alternating hidden-state files can both have been overwritten. Replay
     # from embeddings, retaining committed layers and signature-matched parts.
-    # Persist the rewind BEFORE unlinking so another kill cannot hide the loss.
+    # Persist the rewind BEFORE unlinking so another kill cannot hide the loss,
+    # and purge any stale capshard dirs so workers cannot claim a pre-rewind step.
     if any(layer < state["next"] for layer, _ in lost):
         state.update(next=0, parity=0, phase=RunPhase.TRUNK.value)
+        capshard.prune_stale_dirs(shard_root if shard_root is not None else (work / "capshard"), keep_ord=None)
     for layer, _ in lost:
         state["layers"][str(layer)] = LayerStatus.UNCAPTURED.value
     save_state()

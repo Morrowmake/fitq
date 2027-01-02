@@ -67,7 +67,7 @@ from fitq.eval_multisuite import (
     run_multisuite_cli as _run_multisuite_cli,
     run_multisuite_shard_worker as _run_multisuite_shard_worker,
 )
-from fitq.format.container import HxFile, resolve_weights_path
+from fitq.format.container import HxFile, refuse_ragged_decoder_layers, resolve_weights_path
 from fitq.format.hadamard import RHT
 from fitq.eval_ref_cache import (
     EvalRefCache,
@@ -764,9 +764,8 @@ def _run_eval_passes(
 
     Each pass keeps its exact ``eff_bs``, batch boundaries, row order, and teacher-noise indices,
     while sharing BF16 layer reads, ``_apply_hx_layer`` decoding, embeddings, and lm_head loads.
-    Passes with ``allow_oom=True`` (e.g. Pass 2 16K) gracefully drop to ``None`` on CUDA OOM
-    without affecting Pass 1.
-    """
+    Passes with ``allow_oom=True`` (e.g. Pass 2 16K) gracefully drop to ``None`` on CUDA OOM."""
+    refuse_ragged_decoder_layers(hx, "fitq eval")
     if not pass_specs:
         return []
 
@@ -1678,7 +1677,7 @@ def evaluate_checkpoint(
     quant_path = resolve_weights_path(quant_model)
     if not quant_path.is_file():
         raise EvalError(f"FITQ weights file not found: {quant_path}")
-
+    refuse_ragged_decoder_layers(quant_path, "fitq eval")
     dt = torch.bfloat16 if dtype == "bf16" else torch.float32
 
     prep = _prepare_eval_suite(
@@ -1725,6 +1724,7 @@ def evaluate_checkpoint(
             quiet=quiet,
             shard_tmp_dir=shard_tmp_dir,
             collect_flips=(dump_flips is not None),
+            max_host_ram_bytes=max_host_ram_bytes,
             ref_cache=ref_cache,
         )
         if sharded is not None:

@@ -200,13 +200,14 @@ class Clock:
     def save(self):
         if not self.path.parent.exists():
             return
-        import fcntl
+        from fitq.convert.runtime.atomic import tmp_tag
+        from fitq.convert.runtime.workers import file_lock
+
         j = self.job
         named = sum(v for k, v in j["phases"].items() if k != "other")
         j["phases"]["other"] = max(0.0, (time.time() - self.t0) * j["cards"] - named)
         j["end"] = utc()
-        with open(self.lock, "a") as lf:
-            fcntl.flock(lf, fcntl.LOCK_EX)
+        with file_lock(self.lock, stale_sec=60.0):
             d = self._read() or dict(format=FORMAT, weights_packed=0, layers_done=0, complete=False, jobs=[])
             d.update(self.info)
             d["weights_packed"] += self._pending["weights_packed"]
@@ -215,7 +216,7 @@ class Clock:
             me = (j["host"], j["pid"], j["start"])
             d["jobs"] = [x for x in d["jobs"] if (x.get("host"), x.get("pid"), x.get("start")) != me] + [j]
             d["phases"] = {k: sum(x["phases"][k] for x in d["jobs"]) for k in PHASES}
-            tmp = self.path.with_name(f"clock.json.{os.getpid()}.tmp")
+            tmp = self.path.with_name(f"clock.json.{tmp_tag()}.tmp")
             tmp.write_text(json.dumps(d, indent=1))
             os.replace(tmp, self.path)
             self.d = d

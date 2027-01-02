@@ -22,6 +22,7 @@ from enum import Enum
 import json
 import os
 from pathlib import Path
+import platform
 import time
 from typing import Callable
 
@@ -41,6 +42,12 @@ class ElasticRole(str, Enum):
     SHARED = "shared"
 
 
+def worker_id(host: str | None, pid: int) -> str:
+    """Host-qualified worker identity ``'<host>:<pid>'`` safe against duplicate PIDs across hosts/containers."""
+    h = str(host or "").strip() or platform.node()
+    return f"{h}:{int(pid)}"
+
+
 @dataclass(frozen=True)
 class ElasticPlan:
     """Snapshot of the active elastic capture/round role partition."""
@@ -52,6 +59,8 @@ class ElasticPlan:
     reason: str
     capture_pids: tuple[int, ...] = ()
     round_pids: tuple[int, ...] = ()
+    capture_ids: tuple[str, ...] = ()
+    round_ids: tuple[str, ...] = ()
     pending_count: int = 0
     window: int = 1
 
@@ -117,6 +126,8 @@ def write_elastic_state(work: Path, sig: str, plan: ElasticPlan, *, updated: flo
         "reason": str(plan.reason),
         "capture_pids": [int(x) for x in plan.capture_pids],
         "round_pids": [int(x) for x in plan.round_pids],
+        "capture_ids": [str(x) for x in plan.capture_ids],
+        "round_ids": [str(x) for x in plan.round_ids],
         "pending_count": int(plan.pending_count),
         "window": int(plan.window),
         "updated": float(time.time() if updated is None else updated),
@@ -137,9 +148,18 @@ def read_elastic_state(work: Path, *, sig: str) -> dict | None:
     return data
 
 
-def resolve_worker_role(state: dict | None, pid: int, *, sig: str) -> ElasticRole:
-    """Resolve ``ElasticRole`` for ``pid`` from a published elastic state dict."""
+def resolve_worker_role(state: dict | None, pid: int, *, sig: str, host: str | None = None) -> ElasticRole:
+    """Resolve ``ElasticRole`` for ``(host, pid)`` from a published elastic state dict."""
     if not isinstance(state, dict) or state.get("sig") != sig or not state.get("enabled"):
+        return ElasticRole.SHARED
+    cap_ids = state.get("capture_ids") or ()
+    rnd_ids = state.get("round_ids") or ()
+    if cap_ids or rnd_ids:
+        wid = worker_id(host, pid)
+        if wid in cap_ids:
+            return ElasticRole.CAPTURE
+        if wid in rnd_ids:
+            return ElasticRole.ROUND
         return ElasticRole.SHARED
     p_int = int(pid)
     if p_int in (state.get("capture_pids") or ()):
@@ -190,39 +210,69 @@ def worker_should_yield_for_capture(
     return bool(has_open_capture_fn())
 
 
-def select_topology_balanced_pids(
+def select_topology_balanced_workers(
     lead_pid: int,
     lead_root: str,
     worker_entries: list[dict],
     cap_gpus: int,
-) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Partition ``lead_pid`` + ``worker_entries`` into ``(capture_pids, round_pids)`` balanced across PCIe root ports.
+    *,
+    lead_host: str | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...], tuple[int, ...]]:
+    """Partition lead + ``worker_entries`` by host-qualified ``(host:pid)`` balanced across host+PCIe root ports.
 
-    Spreads PCIe-bandwidth-heavy capture ranks evenly across PLX switches / CPU root complexes
-    (e.g. 2 GPUs on switch 0 + 2 GPUs on switch 1 instead of packing all 4 onto switch 0).
-    Falls back to deterministic ``t_start`` order when topology metadata is absent or single-root.
+    Returns ``(capture_ids, round_ids, capture_pids, round_pids)``. Qualifies ``pcie_root`` by host so
+    multi-host nodes sharing identical PCIe bus addresses or container PIDs never collide.
     """
-    ordered = [e for e in worker_entries if int(e["pid"]) != int(lead_pid)]
-    cap_w = max(0, int(cap_gpus) - 1)
-    if cap_w <= 0 or cap_w >= len(ordered):
-        cap_pids = (int(lead_pid), *(int(e["pid"]) for e in ordered[:cap_w]))
-        rnd_pids = tuple(int(e["pid"]) for e in ordered[cap_w:])
-        return cap_pids, rnd_pids
+    l_host = str(lead_host or "").strip() or platform.node()
+    l_id = worker_id(l_host, lead_pid)
+    items: list[tuple[str, int, str, str]] = []
+    for e in worker_entries:
+        eh = str(e.get("host") or "").strip() or l_host
+        ep = int(e["pid"])
+        eid = worker_id(eh, ep)
+        if eid == l_id:
+            continue
+        items.append((eid, ep, eh, str(e.get("pcie_root") or "")))
 
-    buckets: dict[str, list[int]] = {}
-    for e in ordered:
-        r = str(e.get("pcie_root") or "")
-        buckets.setdefault(r, []).append(int(e["pid"]))
-    distinct_roots = {r for r in buckets if r} | ({lead_root} if lead_root else set())
+    cap_w = max(0, int(cap_gpus) - 1)
+    if cap_w <= 0 or cap_w >= len(items):
+        cap_slice = items[:cap_w]
+        rnd_slice = items[cap_w:]
+        return (
+            (l_id, *(it[0] for it in cap_slice)),
+            tuple(it[0] for it in rnd_slice),
+            (int(lead_pid), *(it[1] for it in cap_slice)),
+            tuple(it[1] for it in rnd_slice),
+        )
+
+    hosts_present = {l_host} | {it[2] for it in items}
+    multi_host = len(hosts_present) > 1
+
+    def _qual_root(h: str, raw_r: str) -> str:
+        if raw_r:
+            return f"{h}:{raw_r}" if multi_host else raw_r
+        return h if multi_host else ""
+
+    l_qroot = _qual_root(l_host, str(lead_root or ""))
+    buckets: dict[str, list[tuple[str, int]]] = {}
+    for eid, ep, eh, raw_r in items:
+        qr = _qual_root(eh, raw_r)
+        buckets.setdefault(qr, []).append((eid, ep))
+    distinct_roots = {r for r in buckets if r} | ({l_qroot} if l_qroot else set())
     if len(distinct_roots) < 2:
-        cap_pids = (int(lead_pid), *(int(e["pid"]) for e in ordered[:cap_w]))
-        rnd_pids = tuple(int(e["pid"]) for e in ordered[cap_w:])
-        return cap_pids, rnd_pids
+        cap_slice = items[:cap_w]
+        rnd_slice = items[cap_w:]
+        return (
+            (l_id, *(it[0] for it in cap_slice)),
+            tuple(it[0] for it in rnd_slice),
+            (int(lead_pid), *(it[1] for it in cap_slice)),
+            tuple(it[1] for it in rnd_slice),
+        )
 
     counts: dict[str, int] = {r: 0 for r in buckets}
-    if lead_root:
-        counts[lead_root] = counts.get(lead_root, 0) + 1
-    chosen: list[int] = []
+    if l_qroot:
+        counts[l_qroot] = counts.get(l_qroot, 0) + 1
+    chosen: list[tuple[str, int]] = []
     root_order = list(buckets.keys())
     while len(chosen) < cap_w:
         avail_roots = [r for r in root_order if buckets[r]]
@@ -231,9 +281,29 @@ def select_topology_balanced_pids(
         best_r = min(avail_roots, key=lambda r: (counts.get(r, 0), root_order.index(r)))
         chosen.append(buckets[best_r].pop(0))
         counts[best_r] = counts.get(best_r, 0) + 1
-    chosen_set = set(chosen)
-    rnd_pids = tuple(int(e["pid"]) for e in ordered if int(e["pid"]) not in chosen_set)
-    return (int(lead_pid), *chosen), rnd_pids
+    chosen_ids = {eid for eid, _ep in chosen}
+    rnd_items = [(eid, ep) for eid, ep, _eh, _rr in items if eid not in chosen_ids]
+    return (
+        (l_id, *(eid for eid, _ep in chosen)),
+        tuple(eid for eid, _ep in rnd_items),
+        (int(lead_pid), *(ep for _eid, ep in chosen)),
+        tuple(ep for _eid, ep in rnd_items),
+    )
+
+
+def select_topology_balanced_pids(
+    lead_pid: int,
+    lead_root: str,
+    worker_entries: list[dict],
+    cap_gpus: int,
+    *,
+    lead_host: str | None = None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Partition ``lead_pid`` + ``worker_entries`` into ``(capture_pids, round_pids)`` balanced across PCIe root ports."""
+    _cids, _rids, cpids, rpids = select_topology_balanced_workers(
+        lead_pid, lead_root, worker_entries, cap_gpus, lead_host=lead_host,
+    )
+    return cpids, rpids
 
 
 class ElasticScheduler:
@@ -246,6 +316,7 @@ class ElasticScheduler:
         *,
         enabled: bool = True,
         lead_pid: int | None = None,
+        lead_host: str | None = None,
         lead_pcie_root: str | None = None,
         idle_min: float = 5.0,
         ema_alpha: float = 0.35,
@@ -256,6 +327,8 @@ class ElasticScheduler:
         self.sig = str(sig)
         self.enabled = bool(enabled and elastic_sched_enabled())
         self.lead_pid = int(os.getpid() if lead_pid is None else lead_pid)
+        self.lead_host = str(platform.node() if lead_host is None else lead_host)
+        self.lead_id = worker_id(self.lead_host, self.lead_pid)
         self.lead_pcie_root = str(gpu_pcie_root_group() if lead_pcie_root is None else lead_pcie_root)
         self.idle_min = max(1.0, float(idle_min))
         self.ema_alpha = min(0.9, max(0.05, float(ema_alpha)))
@@ -286,25 +359,27 @@ class ElasticScheduler:
         self,
         cap_wall_sec: float,
         *,
-        slice_secs_by_pid: dict[int, float] | None = None,
+        slice_secs_by_pid: dict[int | str, float] | None = None,
     ) -> None:
         """Record one layer's capture work (card-seconds) and update ``_cap_ema`` + stolen-capture EMA.
 
-        When ``slice_secs_by_pid`` is supplied (exact measured per-PID slice durations from sharded
-        capture), uses the true sum of slice durations rather than ``cap_wall_sec * cap_gpus``, and
-        tracks capture card-seconds stolen by rounding-affinity workers so ``sync_pending`` never
-        double-counts stolen capture time as rounding work.
+        When ``slice_secs_by_pid`` is supplied (exact measured per-worker slice durations from sharded
+        capture, keyed by ``'host:pid'`` or legacy integer ``pid``), uses the true sum of slice durations
+        rather than ``cap_wall_sec * cap_gpus``, and tracks capture card-seconds stolen by rounding-affinity
+        workers so ``sync_pending`` never double-counts stolen capture time as rounding work.
         """
         if slice_secs_by_pid:
             true_cap = sum(max(0.0, float(v)) for v in slice_secs_by_pid.values())
             if true_cap > 0.0:
                 self.record_timings(cap_sec=true_cap)
                 stolen = 0.0
-                if self._last_plan is not None and self._last_plan.round_pids:
-                    rnd_set = {int(p) for p in self._last_plan.round_pids}
-                    stolen = sum(
-                        max(0.0, float(v)) for pid, v in slice_secs_by_pid.items() if int(pid) in rnd_set
-                    )
+                if self._last_plan is not None and (self._last_plan.round_ids or self._last_plan.round_pids):
+                    rnd_ids = set(self._last_plan.round_ids)
+                    rnd_pids = {int(p) for p in self._last_plan.round_pids}
+                    for wk, v in slice_secs_by_pid.items():
+                        is_rnd = (wk in rnd_ids) if isinstance(wk, str) else (int(wk) in rnd_pids)
+                        if is_rnd:
+                            stolen += max(0.0, float(v))
                 a = self.ema_alpha
                 self._stolen_cap_ema = (
                     stolen if self._stolen_cap_ema == 0.0 else (a * stolen + (1.0 - a) * self._stolen_cap_ema)
@@ -354,9 +429,17 @@ class ElasticScheduler:
         if pending_layers is not None:
             self.sync_pending(pending_layers)
         w_entries = list(self._live_workers_fn(self.work, self.idle_min) if workers is None else workers)
-        w_entries.sort(key=lambda e: (float(e.get("t_start", 0.0)), int(e["pid"])))
-        worker_pids = [int(e["pid"]) for e in w_entries if int(e["pid"]) != self.lead_pid]
-        n_gpus = 1 + len(worker_pids)
+        w_entries.sort(
+            key=lambda e: (float(e.get("t_start", 0.0)), str(e.get("host") or self.lead_host), int(e["pid"]))
+        )
+        non_lead = [
+            (worker_id(str(e.get("host") or "").strip() or self.lead_host, int(e["pid"])), int(e["pid"]))
+            for e in w_entries
+            if worker_id(str(e.get("host") or "").strip() or self.lead_host, int(e["pid"])) != self.lead_id
+        ]
+        worker_ids = [wid for wid, _pid in non_lead]
+        worker_pids = [pid for _wid, pid in non_lead]
+        n_gpus = 1 + len(non_lead)
         win = max(1, int(window))
         pend = max(0, int(pending_count))
 
@@ -364,18 +447,21 @@ class ElasticScheduler:
             plan = ElasticPlan(
                 enabled=False, n_gpus=n_gpus, cap_gpus=n_gpus, round_gpus=0, reason="disabled",
                 capture_pids=(self.lead_pid, *worker_pids), round_pids=(),
+                capture_ids=(self.lead_id, *worker_ids), round_ids=(),
                 pending_count=pend, window=win,
             )
         elif n_gpus < 4:
             plan = ElasticPlan(
                 enabled=False, n_gpus=n_gpus, cap_gpus=n_gpus, round_gpus=0, reason="small_fleet",
                 capture_pids=(self.lead_pid, *worker_pids), round_pids=(),
+                capture_ids=(self.lead_id, *worker_ids), round_ids=(),
                 pending_count=pend, window=win,
             )
         elif win < 2:
             plan = ElasticPlan(
                 enabled=False, n_gpus=n_gpus, cap_gpus=n_gpus, round_gpus=0, reason="sync_window",
                 capture_pids=(self.lead_pid, *worker_pids), round_pids=(),
+                capture_ids=(self.lead_id, *worker_ids), round_ids=(),
                 pending_count=pend, window=win,
             )
         else:
@@ -384,16 +470,18 @@ class ElasticScheduler:
                 plan = ElasticPlan(
                     enabled=False, n_gpus=n_gpus, cap_gpus=n_gpus, round_gpus=0, reason="all_capture",
                     capture_pids=(self.lead_pid, *worker_pids), round_pids=(),
+                    capture_ids=(self.lead_id, *worker_ids), round_ids=(),
                     pending_count=pend, window=win,
                 )
             else:
-                cap_pids, rnd_pids = select_topology_balanced_pids(
-                    self.lead_pid, self.lead_pcie_root, w_entries, c_gpus,
+                cap_ids, rnd_ids, cap_pids, rnd_pids = select_topology_balanced_workers(
+                    self.lead_pid, self.lead_pcie_root, w_entries, c_gpus, lead_host=self.lead_host,
                 )
                 why = "ema_balanced" if (self._cap_ema is not None and self._round_ema is not None) else "default_split"
                 plan = ElasticPlan(
-                    enabled=True, n_gpus=n_gpus, cap_gpus=len(cap_pids), round_gpus=len(rnd_pids),
+                    enabled=True, n_gpus=n_gpus, cap_gpus=len(cap_ids), round_gpus=len(rnd_ids),
                     reason=why, capture_pids=cap_pids, round_pids=rnd_pids,
+                    capture_ids=cap_ids, round_ids=rnd_ids,
                     pending_count=pend, window=win,
                 )
 

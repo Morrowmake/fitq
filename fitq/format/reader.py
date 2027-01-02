@@ -25,6 +25,8 @@ from fitq.format.header import (
     KIND_KEYS_V2,
     MANIFEST_NAME,
     MATRIX_KINDS,
+    RAGGED_BLOCK,
+    RAGGED_FEATURE,
     RETIRED_10,
     ROW_CHUNK,
     ROW_CHUNK_ABOVE,
@@ -39,7 +41,9 @@ from fitq.format.header import (
     _dtypes,
     _int,
     _pow2,
+    _ragged_summary,
     check_partial,
+    check_ragged_experts,
     check_required_features,
     check_safetensors_index,
     check_shards_meta,
@@ -474,6 +478,8 @@ class HxFile:
         self.meta = dict(meta, file_bytes=size, total_bytes=size + sum(int(s["bytes"]) for s in self.shards))
         self.names = Names.of_meta(meta)
         self._index()
+        self.ragged_experts = check_ragged_experts(meta, {n: e for n, e in tensors.items() if n not in self.skipped},
+                                                   what, self.names)
         for (path, saved), f in zip(files.items(), [self._f, *self._shard_fs], strict=True):
             if identity(path, f) != saved or identity(path) != saved:
                 raise HxFormatError(f"{path}: file changed during read")
@@ -995,14 +1001,20 @@ class HxFile:
         return dict(self._lin)
 
     def experts(self, layer):
-        """{'gate_up_proj': [E, 2I, D], 'down_proj': [E, D, I]} fp32 original basis on self.device, or None."""
+        """{'gate_up_proj': [E, 2I, D], 'down_proj': [E, D, I]} fp32 original basis on self.device, or None.
+
+        Experts of different widths come padded to the layer's full width I with zero neurons."""
         key = "mtp.0" if layer == "mtp" else layer
-        if not (_int(key) or (isinstance(key, str) and re.fullmatch(r"mtp\.\d+", key))):
+        if not (_int(key) or (isinstance(key, str) and re.fullmatch(r"mtp\.[0-9]+", key))):
             raise KeyError(f"experts({layer!r}): a decoder layer int, 'mtp' or 'mtp.<i>'")
         ex = self._experts.get(key)
         if ex is None:
             return None
         E = len(ex)
+        if str(key) in self.ragged_experts:
+            I = RAGGED_BLOCK * self.ragged_experts[str(key)]["full_blocks"]
+            gu, dn = zip(*(self._padded_expert(ex[e], I) for e in range(E)))
+            return {"gate_up_proj": torch.stack(gu), "down_proj": torch.stack(dn)}
         if "gate_up" in ex[0]:
             gu = torch.stack([self.weight(ex[e]["gate_up"]) for e in range(E)])
         elif "gate" in ex[0]:
@@ -1015,6 +1027,15 @@ class HxFile:
             "gate_up_proj": gu,
             "down_proj": torch.stack([self.weight(ex[e]["down"]) for e in range(E)]),
         }
+
+    def _padded_expert(self, pr: dict, I: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """(gate_up, down) of one expert with zero neurons added up to width I: zero columns of ``down``, zero rows
+        at the end of the gate half and of the up half."""
+        down = self.weight(pr["down"])
+        n = down.shape[1]
+        rows = torch.cat([self.weight(pr[p]) for p in ("gate_up", "gate", "up") if p in pr])
+        pad = torch.nn.functional.pad
+        return torch.cat([pad(half, (0, 0, 0, I - n)) for half in rows.split(n)]), pad(down, (0, I - n))
 
     def input_rotation(self, layer, name: str):
         """(signs float32 +-1 [in], block) of a matrix's input rotation, or None (rot_in = 1)."""
@@ -1052,6 +1073,72 @@ class HxFile:
             for n in sorted(self.tensors)
             if self.tensors[n]["kind"] == "exact" and n not in self.skipped and n not in scales
         }
+
+
+_DECODER_LAYER_KEY_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+
+def _ragged_decoder_layers(ragged: dict | None) -> list[int]:
+    """Sorted decoder-layer indices listed in ``ragged`` (ignoring drafting ``mtp.*`` layers)."""
+    if not isinstance(ragged, dict):
+        return []
+    out: list[int] = []
+    for k in ragged:
+        if isinstance(k, str) and _DECODER_LAYER_KEY_RE.fullmatch(k):
+            out.append(int(k))
+        elif _int(k) and k >= 0:
+            out.append(int(k))
+    return sorted(out)
+
+
+def refuse_ragged_experts(f, layer, what: str) -> None:
+    """Raise for a consumer that needs every routed expert of ``layer`` stored at the layer's full width."""
+    key = "mtp.0" if layer == "mtp" else str(layer)
+    if key in (getattr(f, "ragged_experts", None) or {}):
+        raise HxFormatError(
+            f"{getattr(f, 'path', '?')}: layer {key} has routed experts of different widths "
+            f"(meta.{RAGGED_FEATURE}), which {what} does not support"
+        )
+
+
+def refuse_ragged_decoder_layers(target, what: str) -> None:
+    """Fail-fast check for consumers that cannot run a checkpoint with ragged decoder-layer routed experts.
+
+    ``target`` may be an open ``HxFile`` or a checkpoint path (folder / ``fitq_manifest.json``).
+    For a path, reads only the manifest JSON (zero full-shard hashing) and ignores drafting-only
+    ``mtp.*`` entries.
+    """
+    if isinstance(target, (str, os.PathLike)):
+        path = resolve_weights_path(target)
+        if not path.is_file():
+            return
+        try:
+            hdr = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(hdr, dict):
+            return
+        meta = hdr.get("meta")
+        tensors = hdr.get("tensors")
+        if not isinstance(meta, dict):
+            return
+        if RAGGED_FEATURE in (meta.get("required_features") or []) or RAGGED_FEATURE in meta:
+            ragged = _ragged_summary(meta, str(path))
+        elif isinstance(tensors, dict) and meta.get("names") is not None:
+            ragged = check_ragged_experts(meta, tensors, str(path))
+        else:
+            ragged = {}
+    else:
+        path = getattr(target, "path", "?")
+        ragged = getattr(target, "ragged_experts", None) or {}
+    layers = _ragged_decoder_layers(ragged)
+    if layers:
+        label = f"layer {layers[0]}" if len(layers) == 1 else f"layers {layers}"
+        verb = "has" if len(layers) == 1 else "have"
+        raise HxFormatError(
+            f"{path}: {label} {verb} routed experts of different widths "
+            f"(meta.{RAGGED_FEATURE}), which {what} does not support"
+        )
 
 
 def read(path, device="cpu", need=None) -> HxFile:
