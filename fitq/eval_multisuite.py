@@ -42,6 +42,7 @@ from fitq.eval_shards import (
     compute_batch_aligned_ranges,
     load_shard_payload,
     model_identity_digests,
+    original_weight_files,
     pack_pass_result,
     parse_eval_gpus,
     parse_shard_spec,
@@ -665,7 +666,7 @@ def merge_multisuite_shard_payloads(
     ordered = [by_idx[i] for i in range(expected_m)]
     ref_meta = ordered[0][0]
     is_multi_host = bool(plan_meta.get("multi_host", False))
-    id_keys = ("orig_config_sha256", "quant_weights_sha256") if is_multi_host else ("orig_model", "quant_model")
+    id_keys = ("orig_config_sha256", "quant_weights_sha256", "orig_weight_files") if is_multi_host else ("orig_model", "quant_model")
     for key in ("plan_signature", *id_keys, "activation", "dtype", "layers_evaluated"):
         if key not in ref_meta:
             raise EvalError(f"Multi-suite eval shard 0 missing required metadata key {key!r}")
@@ -843,6 +844,7 @@ def _build_multisuite_shard_plan(
         plan_meta["multi_host"] = True
         plan_meta["orig_config_sha256"] = orig_cfg_sha
         plan_meta["quant_weights_sha256"] = quant_w_sha
+        plan_meta["orig_weight_files"] = original_weight_files(orig_dir)
     return plan_meta, tensor_dict
 
 
@@ -1052,6 +1054,13 @@ def run_multisuite_shard_worker(
             raise EvalError(
                 f"Multi-host shard quant weights SHA-256 mismatch: {quant_w_sha!r} != {plan_meta.get('quant_weights_sha256')!r}"
             )
+        files = original_weight_files(orig_dir)
+        expected = plan_meta.get("orig_weight_files")
+        if not isinstance(expected, dict):
+            raise EvalError("Multi-host shard plan missing original weight files; use the same FITQ version on all hosts")
+        if files != expected:
+            changed = sorted(k for k in files.keys() | expected.keys() if files.get(k) != expected.get(k))
+            raise EvalError(f"Multi-host shard original weight files mismatch: {changed}; check for a stale index")
     else:
         if str(orig_dir.resolve()) != str(plan_meta.get("orig_model")):
             raise EvalError(f"Shard worker orig_model mismatch: {orig_dir.resolve()} != {plan_meta.get('orig_model')}")
@@ -1247,7 +1256,7 @@ def run_multisuite_shard_worker(
         "orig_model": str(orig_dir.resolve()),
         "quant_model": str(quant_path.resolve()),
         **(
-            {"orig_config_sha256": orig_cfg_sha, "quant_weights_sha256": quant_w_sha}
+            {"orig_config_sha256": orig_cfg_sha, "quant_weights_sha256": quant_w_sha, "orig_weight_files": files}
             if is_multi_host
             else {}
         ),

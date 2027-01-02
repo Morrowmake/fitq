@@ -554,6 +554,20 @@ def pack_pass_result(
     return meta, arrays
 
 
+def original_weight_files(orig_dir: Path) -> dict[str, list[int | str]]:
+    """Compare active shards across hosts without hashing tensor payloads or local paths."""
+    from fitq.convert.ckpt import active_weight_files, read_header_bytes
+
+    try:
+        files = {}
+        for name in active_weight_files(orig_dir):
+            path = orig_dir / name
+            files[name] = [path.stat().st_size, hashlib.sha256(read_header_bytes(path)).hexdigest()]
+        return files
+    except (OSError, ValueError, KeyError) as exc:
+        raise EvalError(f"Multi-host eval could not identify original weight files in {orig_dir}: {exc}") from exc
+
+
 def model_identity_digests(orig_dir: Path, quant_path: Path) -> tuple[str, str]:
     """Compute host-independent SHA-256 digests for ``orig_dir`` config (``config.json`` or ``params.json``) and ``quant_path``.
 

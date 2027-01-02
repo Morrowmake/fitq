@@ -442,6 +442,14 @@ FITQ Held-Out Evaluation Report
 - **Perplexity (`orig` vs. `quant`):** Lower is better; check relative delta (`+0.2%` to `+2%` is typical for strong quants; a sudden `+10%+` jump signals a broken calibration or overly aggressive bit budget).
 - **In-sample overlap warning:** FITQ automatically records compact hashes of whitespace-normalized calibration documents in `manifest.json` and `fitq_stats.json`. If any evaluated document overlaps the calibration corpus — or if the exact same packed calibration file SHA-256 is passed to `fitq eval` — FITQ sets `in_sample_warning: true`, reports the overlap count and domains, and prints a loud warning.
 
+### Local copies in multi-host evaluation
+
+Stage each original checkpoint in a fresh directory. An old `model.safetensors.index.json`
+can still select old shards after you copy in a new `model.safetensors`. With `--shard`,
+each worker checks the active filenames, sizes and safetensors header hashes against the
+lead's plan before scoring. Local paths may differ, but all hosts must use the same shard
+layout. Verify downloads separately because this check does not hash tensor data.
+
 ---
 
 ## 7. Quick Reference & Troubleshooting

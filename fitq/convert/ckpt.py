@@ -53,7 +53,7 @@ class _ShardHandle:
     closed: bool = False
 
 
-def read_header(f) -> dict:
+def read_header_bytes(f) -> bytes:
     with open(f, "rb") as fh:
         raw_len = fh.read(8)
         if len(raw_len) < 8:
@@ -64,10 +64,15 @@ def read_header(f) -> dict:
         raw_hdr = fh.read(n)
         if len(raw_hdr) < n:
             raise ValueError(f"{f}: truncated safetensors header ({len(raw_hdr)} < {n} bytes)")
-        h = json.loads(raw_hdr)
+        return raw_hdr
+
+
+def read_header(f) -> dict:
+    raw_hdr = read_header_bytes(f)
+    h = json.loads(raw_hdr)
     h.pop("__metadata__", None)
     for v in h.values():
-        v["base"] = 8 + n
+        v["base"] = 8 + len(raw_hdr)
     return h
 
 
@@ -97,6 +102,29 @@ def _pread_all(fd: int, mv: memoryview, offset: int, fn: Path, name: str) -> Non
         got += k
 
 
+def read_checkpoint_index(directory: Path) -> dict | None:
+    idx = directory / "model.safetensors.index.json"
+    if not idx.exists():
+        return None
+    index = json.loads(idx.read_text())
+    if not index["weight_map"]:
+        raise FileNotFoundError(f"{directory}: no safetensors tensors found")
+    single = directory / "model.safetensors"
+    if single.is_file() and all(directory / name != single for name in set(index["weight_map"].values())):
+        warnings.warn(f"{idx} ignores model.safetensors; check for a stale index after an update", stacklevel=3)
+    return index
+
+
+def active_weight_files(directory: Path) -> list[str]:
+    """Select the same files as Checkpoint.files() without parsing indexed tensor headers."""
+    index = read_checkpoint_index(directory)
+    if index is not None:
+        # The index still includes companion tensors before Checkpoint separates them.
+        return sorted(set(index["weight_map"].values()))
+    with Checkpoint(directory) as ckpt:
+        return ckpt.files()
+
+
 class Checkpoint:
     """Lazy tensor access over safetensors shards with a bounded LRU shard-handle and header cache."""
 
@@ -108,9 +136,8 @@ class Checkpoint:
             self.map = {k: raw_path.name for k in read_header(raw_path)}
         else:
             self.path = raw_path
-            idx = self.path / "model.safetensors.index.json"
-            if idx.exists():
-                index = json.loads(idx.read_text())
+            index = read_checkpoint_index(self.path)
+            if index is not None:
                 self.map = index["weight_map"]
                 self.metadata = index.get("metadata") or {}
             else:

@@ -187,6 +187,79 @@ def test_multihost_eval_bit_exact_sha256_parity_with_different_orig_symlink(tmp_
         assert lead["suites"][sname]["metrics"] == ref["suites"][sname]["metrics"]
 
 
+def test_multihost_rejects_stale_index_after_single_file_update(tmp_path: Path):
+    import shutil
+    from safetensors.torch import load_file, save_file
+
+    orig, quant = _make_tiny_qwen3_pair(tmp_path)
+    peer = tmp_path / "peer"
+    peer.mkdir()
+    weights = list(load_file(orig / "model.safetensors").items())
+    old_map = {}
+    for i in range(2):
+        filename = f"old-{i}.safetensors"
+        part = {k: v + 1 for k, v in weights[i::2]}
+        save_file(part, peer / filename)
+        old_map.update(dict.fromkeys(part, filename))
+    (peer / "model.safetensors.index.json").write_text(json.dumps({"weight_map": old_map}))
+    shutil.copytree(orig, peer, dirs_exist_ok=True)
+
+    shared = tmp_path / "shared"
+    opts = dict(shard_dir=shared, device="cpu", dtype="bf16", activation="a8", tokenizer=_ByteChatTok(),
+                quiet=True, ref_cache="off", poll_interval_s=0.02, timeout_s=0.1)
+    suites = {"s0": str(next(iter(_make_three_diverse_suites(tmp_path).values())))}
+    with pytest.raises(EvalError, match="timed out waiting for peer"):
+        evaluate_suites_multihost(orig, quant, suites, shard_spec="0/2", seq_len=64, no_long=True, **opts)
+    lead = shared / "shard_0_of_2.npz"
+    saved = lead.read_bytes()
+    with pytest.warns(UserWarning, match="stale index"), pytest.raises(EvalError, match="original weight files mismatch.*old-0"):
+        evaluate_suites_multihost(peer, quant, None, shard_spec="1/2", **opts)
+    out = shared / "shard_1_of_2.npz"
+    assert not out.exists()
+    clean = shutil.copytree(orig, tmp_path / "clean")
+    evaluate_suites_multihost(clean, quant, None, shard_spec="1/2", **opts)
+    assert lead.read_bytes() == saved
+    plan = json.loads((shared / "plan_meta.json").read_text())
+    eval_multisuite.merge_multisuite_shard_payloads([lead, out], plan_meta=plan)
+    meta, arrays = eval_shards.load_shard_payload(out)
+    del meta["orig_weight_files"]  # Simulate a peer running an older version.
+    eval_shards.save_shard_payload(out, meta, arrays)
+    with pytest.raises(EvalError, match="orig_weight_files"):
+        eval_multisuite.merge_multisuite_shard_payloads([lead, out], plan_meta=plan)
+
+
+def test_original_weight_files_include_indexed_companions(tmp_path: Path):
+    from fitq.convert.ckpt import Checkpoint
+    from safetensors.torch import save_file
+
+    files = {"p.weight": "./model.safetensors", "p.qscale_weight": "scales.safetensors"}
+    save_file({"p.weight": torch.ones(2, 2)}, tmp_path / files["p.weight"])
+    save_file({"p.qscale_weight": torch.ones(1)}, tmp_path / files["p.qscale_weight"])
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": files}))
+    with Checkpoint(tmp_path) as ckpt:
+        assert "p.qscale_weight" in ckpt.companions
+        assert list(eval_shards.original_weight_files(tmp_path)) == ckpt.files()
+    index.write_text('{"weight_map": {}}')
+    with pytest.raises(EvalError, match="no safetensors"):
+        eval_shards.original_weight_files(tmp_path)
+
+
+def test_original_weight_files_track_size_and_header(tmp_path: Path):
+    from safetensors.torch import save_file
+
+    path = tmp_path / "model.safetensors"
+    save_file({"a": torch.ones(1)}, path)
+    first = eval_shards.original_weight_files(tmp_path)
+    save_file({"b": torch.ones(1)}, path)
+    assert path.stat().st_size == first[path.name][0]
+    second = eval_shards.original_weight_files(tmp_path)
+    assert second != first
+    with path.open("ab") as f:
+        f.write(b"x")
+    assert eval_shards.original_weight_files(tmp_path) != second
+
+
 def test_multihost_eval_rejects_mismatched_orig_config(tmp_path: Path):
     """Peer shard refuses to join if its orig config.json SHA-256 differs from lead's plan."""
     orig, quant = _make_tiny_qwen3_pair(tmp_path)
