@@ -42,9 +42,10 @@ from fitq.eval_weights import (
     _weight_in_rotated,
 )
 from fitq.format import block_float
-from fitq.format.container import HxFile, refuse_ragged_decoder_layers
+from fitq.format.container import HxFile
 from fitq.format.hadamard import RHT
 from fitq.format.header import FORMAT_VERSION_20
+from fitq.format.reader import full_shape
 from fitq.heal.kernels import (
     DEFAULT_STREAM_EXPERT_CHUNK_BYTES,
     _Plain8MatmulSTEFn,
@@ -181,11 +182,11 @@ def estimate_checkpoint_q_bytes(quant_path: Path) -> tuple[int, int, bool]:
             sh = ent.get("shape") or []
             if kind == "packed":
                 if len(sh) == 2:
-                    q_bytes += int(sh[0]) * int(sh[1])
+                    q_bytes += math.prod(full_shape(hx, tn, sh))
             elif kind == "plain8" and li >= 0:
                 if len(sh) == 2:
                     elem_b = 1 if tn in expert_tnames else 2
-                    q_bytes += int(sh[0]) * int(sh[1]) * elem_b
+                    q_bytes += math.prod(full_shape(hx, tn, sh)) * elem_b
             elif kind == "exact" and li >= 0:
                 n_el = 1
                 for dim in block_float.shape_of(ent):
@@ -500,7 +501,6 @@ class Fitq2SRowHealer:
         self._hx = hx
         keep_hx_open = False
         try:
-            refuse_ragged_decoder_layers(hx, "fitq heal")
             self.container_version = int(hx.version)
             if self.container_version != FORMAT_VERSION_20:
                 raise RuntimeError(
@@ -904,7 +904,7 @@ class Fitq2SRowHealer:
             for d, mk in ((ex.delta_gu, ex.train_mask_gu), (ex.delta_dn, ex.train_mask_dn)):
                 dc = d.detach().float().clamp(-DELTA_CLAMP, DELTA_CLAMP) * mk
                 sq += float(dc.pow(2).sum().item())
-                n_tot += int(mk.sum().item() * d.shape[1])
+                n_tot += int(mk.expand_as(d).sum(dtype=torch.float64).item())
                 mx = max(mx, float(dc.abs().max().item()))
         return {
             "n_params": n_tot,
@@ -1693,7 +1693,6 @@ def heal_checkpoint(
         from fitq.plan import resolve_model_dir
         orig_p = resolve_model_dir(orig_dir)
     quant_p = Path(quant_dir)
-    refuse_ragged_decoder_layers(quant_p, "fitq heal")
     work_p = Path(work_dir) if work_dir is not None else (
         (Path(out_dir).with_suffix(".heal_work") if out_dir is not None else quant_p.with_suffix(".heal_work"))
     )

@@ -26,7 +26,6 @@ from fitq.format.header import (
     MANIFEST_NAME,
     MATRIX_KINDS,
     RAGGED_BLOCK,
-    RAGGED_FEATURE,
     RETIRED_10,
     ROW_CHUNK,
     ROW_CHUNK_ABOVE,
@@ -41,7 +40,6 @@ from fitq.format.header import (
     _dtypes,
     _int,
     _pow2,
-    _ragged_summary,
     check_partial,
     check_ragged_experts,
     check_required_features,
@@ -480,6 +478,7 @@ class HxFile:
         self._index()
         self.ragged_experts = check_ragged_experts(meta, {n: e for n, e in tensors.items() if n not in self.skipped},
                                                    what, self.names)
+        self.narrow_experts = self._index_narrow_experts()
         for (path, saved), f in zip(files.items(), [self._f, *self._shard_fs], strict=True):
             if identity(path, f) != saved or identity(path) != saved:
                 raise HxFormatError(f"{path}: file changed during read")
@@ -989,6 +988,17 @@ class HxFile:
                     f"layer {l}: experts must be 0..E-1, each with gate_up (or gate+up, or up) and down"
                 )
 
+    def _index_narrow_experts(self) -> dict:
+        """{record: (stored neurons, neurons at full width, their dimension)} of every expert narrower than its layer."""
+        out = {}
+        for key, ex in self._experts.items():
+            lay = self.ragged_experts.get(str(key))
+            for e, n in enumerate(lay["blocks"] if lay else ()):
+                if n < lay["full_blocks"]:
+                    for proj, name in ex[e].items():
+                        out[name] = (RAGGED_BLOCK * n, RAGGED_BLOCK * lay["full_blocks"], -1 if proj == "down" else -2)
+        return out
+
     def linears(self):
         """(layer, name, W fp32 original basis) of every packed / plain8 matrix and table."""
         tail = [(-1, "lm_head"), (-1, "embed_tokens")]
@@ -1011,31 +1021,17 @@ class HxFile:
         if ex is None:
             return None
         E = len(ex)
-        if str(key) in self.ragged_experts:
-            I = RAGGED_BLOCK * self.ragged_experts[str(key)]["full_blocks"]
-            gu, dn = zip(*(self._padded_expert(ex[e], I) for e in range(E)))
-            return {"gate_up_proj": torch.stack(gu), "down_proj": torch.stack(dn)}
-        if "gate_up" in ex[0]:
-            gu = torch.stack([self.weight(ex[e]["gate_up"]) for e in range(E)])
-        elif "gate" in ex[0]:
-            gu = torch.stack(
-                [torch.cat([self.weight(ex[e]["gate"]), self.weight(ex[e]["up"])], dim=0) for e in range(E)]
-            )
-        else:
-            gu = torch.stack([self.weight(ex[e]["up"]) for e in range(E)])
-        return {
-            "gate_up_proj": gu,
-            "down_proj": torch.stack([self.weight(ex[e]["down"]) for e in range(E)]),
-        }
 
-    def _padded_expert(self, pr: dict, I: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """(gate_up, down) of one expert with zero neurons added up to width I: zero columns of ``down``, zero rows
-        at the end of the gate half and of the up half."""
-        down = self.weight(pr["down"])
-        n = down.shape[1]
-        rows = torch.cat([self.weight(pr[p]) for p in ("gate_up", "gate", "up") if p in pr])
-        pad = torch.nn.functional.pad
-        return torch.cat([pad(half, (0, 0, 0, I - n)) for half in rows.split(n)]), pad(down, (0, I - n))
+        def full(e: int, proj: str) -> torch.Tensor:
+            return pad_expert(self, ex[e][proj], self.weight(ex[e][proj]))
+
+        if "gate_up" in ex[0]:
+            gu = torch.stack([full(e, "gate_up") for e in range(E)])
+        elif "gate" in ex[0]:
+            gu = torch.stack([torch.cat([full(e, "gate"), full(e, "up")], dim=0) for e in range(E)])
+        else:
+            gu = torch.stack([full(e, "up") for e in range(E)])
+        return {"gate_up_proj": gu, "down_proj": torch.stack([full(e, "down") for e in range(E)])}
 
     def input_rotation(self, layer, name: str):
         """(signs float32 +-1 [in], block) of a matrix's input rotation, or None (rot_in = 1)."""
@@ -1075,70 +1071,39 @@ class HxFile:
         }
 
 
-_DECODER_LAYER_KEY_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+def full_shape(f: HxFile, name: str, shape) -> tuple[int, ...]:
+    """``shape`` of record ``name``, with a narrower routed expert counted at its layer's full width."""
+    shape = [int(x) for x in shape]
+    n, full, dim = getattr(f, "narrow_experts", {}).get(name, (1, 1, 0))
+    shape[dim] = shape[dim] // n * full
+    return tuple(shape)
 
 
-def _ragged_decoder_layers(ragged: dict | None) -> list[int]:
-    """Sorted decoder-layer indices listed in ``ragged`` (ignoring drafting ``mtp.*`` layers)."""
-    if not isinstance(ragged, dict):
-        return []
-    out: list[int] = []
-    for k in ragged:
-        if isinstance(k, str) and _DECODER_LAYER_KEY_RE.fullmatch(k):
-            out.append(int(k))
-        elif _int(k) and k >= 0:
-            out.append(int(k))
-    return sorted(out)
+def pad_expert(f: HxFile, name: str, t: torch.Tensor, *, per_neuron: bool = False, ranks: int = 1) -> torch.Tensor:
+    """``t`` with zeros for the neurons that expert record ``name`` does not store; other records: ``t`` itself.
+
+    ``t`` is the matrix, a batch of such matrices, or (``per_neuron``) a vector along its intermediate side."""
+    narrow = getattr(f, "narrow_experts", {})
+    if name not in narrow:
+        return t
+    n, full, dim = narrow[name]
+    return pad_neurons(t, n, full, -1 if per_neuron else dim, ranks=ranks)
 
 
-def refuse_ragged_experts(f, layer, what: str) -> None:
-    """Raise for a consumer that needs every routed expert of ``layer`` stored at the layer's full width."""
-    key = "mtp.0" if layer == "mtp" else str(layer)
-    if key in (getattr(f, "ragged_experts", None) or {}):
-        raise HxFormatError(
-            f"{getattr(f, 'path', '?')}: layer {key} has routed experts of different widths "
-            f"(meta.{RAGGED_FEATURE}), which {what} does not support"
-        )
+def pad_neurons(t: torch.Tensor, n: int, full: int, dim: int, *, ranks: int = 1) -> torch.Tensor:
+    """Zero-pad ``dim`` of an expert's tensor from ``n`` to ``full`` neurons (FORMAT.md section 1.4): at the end of
+    every run of ``n``, so of the gate half and of the up half of a fused ``gate_up``.
 
-
-def refuse_ragged_decoder_layers(target, what: str) -> None:
-    """Fail-fast check for consumers that cannot run a checkpoint with ragged decoder-layer routed experts.
-
-    ``target`` may be an open ``HxFile`` or a checkpoint path (folder / ``fitq_manifest.json``).
-    For a path, reads only the manifest JSON (zero full-shard hashing) and ignores drafting-only
-    ``mtp.*`` entries.
-    """
-    if isinstance(target, (str, os.PathLike)):
-        path = resolve_weights_path(target)
-        if not path.is_file():
-            return
-        try:
-            hdr = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(hdr, dict):
-            return
-        meta = hdr.get("meta")
-        tensors = hdr.get("tensors")
-        if not isinstance(meta, dict):
-            return
-        if RAGGED_FEATURE in (meta.get("required_features") or []) or RAGGED_FEATURE in meta:
-            ragged = _ragged_summary(meta, str(path))
-        elif isinstance(tensors, dict) and meta.get("names") is not None:
-            ragged = check_ragged_experts(meta, tensors, str(path))
-        else:
-            ragged = {}
-    else:
-        path = getattr(target, "path", "?")
-        ragged = getattr(target, "ragged_experts", None) or {}
-    layers = _ragged_decoder_layers(ragged)
-    if layers:
-        label = f"layer {layers[0]}" if len(layers) == 1 else f"layers {layers}"
-        verb = "has" if len(layers) == 1 else "have"
-        raise HxFormatError(
-            f"{path}: {label} {verb} routed experts of different widths "
-            f"(meta.{RAGGED_FEATURE}), which {what} does not support"
-        )
+    ``ranks``: split the stored blocks of 128 over that many equal parts of ``full`` first, as a tensor-parallel
+    engine does; each part is padded at its own end."""
+    cuts = [RAGGED_BLOCK * (r * (n // RAGGED_BLOCK) // ranks) for r in range(ranks + 1)]
+    out = []
+    for run in t.split(n, dim):
+        for a, b in zip(cuts, cuts[1:]):
+            shape = list(t.shape)
+            shape[dim] = full // ranks - (b - a)
+            out += [run.narrow(dim, a, b - a), t.new_zeros(shape)]
+    return torch.cat(out, dim)
 
 
 def read(path, device="cpu", need=None) -> HxFile:

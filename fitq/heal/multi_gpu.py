@@ -560,7 +560,6 @@ def heal_checkpoint_multi_gpu(
     from dataclasses import asdict
     import torch
 
-    from fitq.format.container import refuse_ragged_decoder_layers
     from fitq.heal.engine import HealResult, load_train_val_tokens, prepare_train_val_splits
     from fitq.heal.patcher import patch_fitq2_srow
     from fitq.heal.teacher import (
@@ -575,7 +574,6 @@ def heal_checkpoint_multi_gpu(
     world_size = len(gpus)
     if world_size < 2:
         raise ValueError(f"heal_checkpoint_multi_gpu requires >= 2 GPUs, got {gpus!r}")
-    refuse_ragged_decoder_layers(quant_dir, "fitq heal")
 
     work_dir.mkdir(parents=True, exist_ok=True)
     run_id = f"{os.getpid()}_{int(time.time() * 1000) % 1000000}"

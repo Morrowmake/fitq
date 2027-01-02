@@ -127,13 +127,8 @@ def test_a_dry_run_prices_a_fresh_scan_and_leaves_the_work_folder_as_it_is(tmp_p
     assert {f.name: f.read_bytes() for f in work.iterdir()} == before
 
 
-def test_heal_and_eval_are_refused_once_the_scan_shows_a_narrower_expert(tmp_path: Path, tiny):
+def test_heal_and_eval_are_scheduled_with_clean_dead_zero(tmp_path: Path, tiny):
     model_dir, calib_dir, _ = tiny
-    for flag in ("--heal", "--eval"):
-        with pytest.raises(fq_quantize.QuantizeError, match=f"{flag} read every routed expert .* zero makes experts narrower"):
-            fq_quantize.build_plan(_args(model_dir, calib_dir, tmp_path, "--bpw", "3.0", "--clean-dead", "zero", flag,
-                                         dry_run=False))
-    assert not (tmp_path / "work").exists()                 # also a real run has written nothing by then
-    # without cleaning both are scheduled as before
-    plan = fq_quantize.build_plan(_args(model_dir, calib_dir, tmp_path, "--bpw", "3.0", "--heal", "--eval"))
-    assert {"heal", "eval"} <= {s["name"] for s in plan["stages"]}
+    for extra in ([], ["--clean-dead", "zero"]):
+        plan = fq_quantize.build_plan(_args(model_dir, calib_dir, tmp_path, "--bpw", "3.0", "--heal", "--eval", *extra))
+        assert {"heal", "eval"} <= {s["name"] for s in plan["stages"]}

@@ -339,7 +339,7 @@ fitq convert ./model ./out --bpw 3.0 --clean-dead zero
 
 **What the target means when neurons are removed.** `--bpw B` is bits per *remaining* weight, so the output is smaller than without cleaning by the removed weights. `--size S` keeps its meaning, the target for the GPU weight bytes (host-side tables are not in it), so the freed bytes go to the remaining weights. When the plan narrows an expert, `fitq plan` prints both averages (over stored and over original weights) and the stored and original weight counts.
 
-The block size (128) and the width step (one block) are fixed by the format and are not options. `fitq eval` and `fitq heal` refuse a checkpoint with narrower experts until part 3 adds support, so `fitq convert --heal` / `--eval` is refused as soon as the scan of the weights shows a narrower expert.
+The block size (128) and the width step (one block) are fixed by the format and are not options. `fitq eval` and `fitq heal` support ragged checkpoints directly (zero-padding at load and exporting stored `s_row` lengths).
 
 ---
 
