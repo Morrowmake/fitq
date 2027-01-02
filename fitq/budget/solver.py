@@ -453,4 +453,7 @@ def build_automap_kwargs(
     eff_itemsize = itemsize if itemsize is not None else opts.get("itemsize")
     if eff_itemsize is not None:
         kw["itemsize"] = int(eff_itemsize)
+    if opts.get("clean_dead_plan") is not None:   # --clean-dead: kept expert widths (plan or its file)
+        kw["clean_dead_plan"] = opts["clean_dead_plan"]
+        kw["clean_dead_mode"] = str(opts.get("clean_dead") or opts.get("clean_dead_mode") or "zero")
     return kw

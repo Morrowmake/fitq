@@ -259,6 +259,10 @@ class AllocUnit:
     scale_bytes_per_row: int = 4
     expert_kind: str | None = None
     out_signs_bytes: int = 0
+    # Set only for a routed-expert unit whose experts differ in width (--clean-dead): stored weights and
+    # row-scale + output-sign bytes of each expert. ``numel`` / ``overhead_bytes`` are their sums.
+    expert_numels: tuple[int, ...] | None = None
+    expert_overheads: tuple[int, ...] | None = None
 
     @property
     def id(self) -> str:
@@ -606,8 +610,62 @@ def _exact_growth_bytes(name: str, tensors: dict[str, dict]) -> float:
     )
 
 
-def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: str = "2.0") -> dict:
+def _clean_dead_layers(plan: dict | None) -> dict[str, dict]:
+    """Layers of a ``--clean-dead`` plan (``fitq.budget.clean_dead_plan``) in which some expert is narrower."""
+    if plan is None:
+        return {}
+    from fitq.budget.clean_dead_plan import CleanDeadPlanError, json_part, validate
+
+    try:
+        validate(json_part(plan))
+    except CleanDeadPlanError as e:
+        raise AutoMapError(str(e)) from None
+    return {
+        str(k): {"full": int(lay["full"]), "kept": [int(w) for w in lay["kept"]]}
+        for k, lay in plan["layers"].items()
+        if any(int(w) < int(lay["full"]) for w in lay["kept"])
+    }
+
+
+def _clean_dead_mtp_shapes(name: str, shape: list[int], st, cd_layers: dict[str, dict], fused_kind) -> list[list[int]] | None:
+    """Per-expert stored shapes of a drafter routed-expert tensor under a ``--clean-dead`` plan, else ``None``."""
+    if st is None or not cd_layers or len(shape) < 2:
+        return None
+    layer = st.layer_of(name)
+    if layer is not None:
+        key = str(int(layer))
+    else:
+        pre = (st.drafting or {}).get("prefix")
+        m = re.match(r"layers\.(\d+)\.", name[len(pre):]) if (pre and name.startswith(pre)) else None
+        key = f"mtp.{int(m.group(1))}" if m else None
+    cd_l = cd_layers.get(key) if key is not None else None
+    xm = st.experts_module
+    if cd_l is None or f".{xm}." not in f".{name}":
+        return None
+    full, kept = cd_l["full"], cd_l["kept"]
+    pe = _PER_EXPERT_RX.match(name)
+    if pe:
+        e = int(pe.group(2))
+        is_down = pe.group(3) in ("down", "w2")
+        widths = [kept[e]] if e < len(kept) else None
+    else:
+        is_down = fused_kind(st, name) == "down"
+        widths = kept if (len(shape) == 3 and int(shape[0]) == len(kept)) else None
+    mat = [int(d) for d in shape[-2:]]
+    halves = 1 if is_down else mat[0] // full
+    if widths is None or (mat[1] != full if is_down else (mat[0] != halves * full or halves not in (1, 2))):
+        raise AutoMapError(
+            f"clean-dead plan layer {key}: tensor {name} {shape} does not match {len(kept)} experts of width {full}")
+    return [[mat[0], w] if is_down else [halves * w, mat[1]] for w in widths]
+
+
+def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: str = "2.0",
+                  clean_dead_plan: dict | None = None) -> dict:
     """Inspect ``config.json`` + safetensors headers only and build allocation units & memory metadata."""
+    cd_layers = _clean_dead_layers(clean_dead_plan)
+    cd_seen: set[str] = set()
+    cd_full_params = cd_kept_params = 0
+    cd_mtp_removed = 0
     if fmt not in ("2.0", "2.0-dev"):
         raise AutoMapError(f"--format {fmt!r}: expected '2.0' or '2.0-dev'")
     scale_bpr = 4
@@ -797,16 +855,31 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 if is_mtp_exp:
                     has_mtp_experts = True
                     mtp_exp_bytes_exact += b_m_ex
-                    mtp_exp_bytes_int8 += float(
-                        mem.tensor_storage_bytes(shape, "plain8", scale_bytes_per_row=scale_bpr, include_out_signs=True)
-                    )
-                    for c_m in _DRAFTER_EXPERTS_PACKED_CODES_20:
-                        mtp_exp_bytes_packed[c_m] += float(
-                            mem.tensor_storage_bytes(
-                                shape, "packed", bits=float(CODES_20[c_m]["bits"]),
-                                scale_bytes_per_row=scale_bpr, include_out_signs=True,
+                    cd_shapes = _clean_dead_mtp_shapes(name, shape, st, cd_layers, fused_kind)
+                    if cd_shapes is not None:
+                        cd_mtp_removed += numel - sum(math.prod(s_m) for s_m in cd_shapes)
+                        for s_m in cd_shapes:
+                            mtp_exp_bytes_int8 += float(
+                                mem.tensor_storage_bytes(s_m, "plain8", scale_bytes_per_row=scale_bpr, include_out_signs=True)
                             )
+                            for c_m in _DRAFTER_EXPERTS_PACKED_CODES_20:
+                                mtp_exp_bytes_packed[c_m] += float(
+                                    mem.tensor_storage_bytes(
+                                        s_m, "packed", bits=float(CODES_20[c_m]["bits"]),
+                                        scale_bytes_per_row=scale_bpr, include_out_signs=True,
+                                    )
+                                )
+                    else:
+                        mtp_exp_bytes_int8 += float(
+                            mem.tensor_storage_bytes(shape, "plain8", scale_bytes_per_row=scale_bpr, include_out_signs=True)
                         )
+                        for c_m in _DRAFTER_EXPERTS_PACKED_CODES_20:
+                            mtp_exp_bytes_packed[c_m] += float(
+                                mem.tensor_storage_bytes(
+                                    shape, "packed", bits=float(CODES_20[c_m]["bits"]),
+                                    scale_bytes_per_row=scale_bpr, include_out_signs=True,
+                                )
+                            )
                 else:
                     mtp_core_bytes_exact += b_m_ex
                     if st_kind == "packed":
@@ -1058,7 +1131,37 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         n_exp_u = max(1, int(_cnt))
         per_exp_out = out_rows // n_exp_u
         out_signs_b = n_exp_u * mem.sign_vector_bytes(per_exp_out)
-        if is_down:
+        cd_l = cd_layers.get(str(layer))
+        exp_numels: tuple[int, ...] | None = None
+        exp_overheads: tuple[int, ...] | None = None
+        if cd_l is not None:
+            # Experts of different widths: a down matrix keeps kept_e columns (and as many input sign bits), a gate /
+            # up matrix kept_e rows per half (and as many row scales and output sign bits).
+            cd_seen.add(str(layer))
+            full_w, kept_w = cd_l["full"], cd_l["kept"]
+            halves = 1 if is_down else per_exp_out // full_w
+            if (
+                len(kept_w) != n_exp_u or out_rows != n_exp_u * per_exp_out or numel != out_rows * in_dim
+                or (in_dim != full_w if is_down else (per_exp_out != halves * full_w or halves not in (1, 2)))
+            ):
+                raise AutoMapError(
+                    f"clean-dead plan layer {layer}: {len(kept_w)} experts of width {full_w} do not match the "
+                    f"checkpoint headers of {mkey} ({n_exp_u} experts, {per_exp_out} rows x {in_dim} columns each)"
+                )
+            cd_full_params += numel
+            if is_down:
+                exp_numels = tuple(per_exp_out * w for w in kept_w)
+                exp_overheads = (per_exp_out * scale_bpr + mem.sign_vector_bytes(per_exp_out),) * n_exp_u
+                in_signs_bytes += float(sum(mem.sign_vector_bytes(w) for w in kept_w))
+            else:
+                exp_numels = tuple(halves * w * in_dim for w in kept_w)
+                exp_overheads = tuple(halves * w * scale_bpr + mem.sign_vector_bytes(halves * w) for w in kept_w)
+                out_rows = sum(halves * w for w in kept_w)
+                out_signs_b = sum(mem.sign_vector_bytes(halves * w) for w in kept_w)
+                in_signs_bytes += float(mem.sign_vector_bytes(in_dim))
+            numel = sum(exp_numels)
+            cd_kept_params += numel
+        elif is_down:
             in_signs_bytes += float(n_exp_u * mem.sign_vector_bytes(in_dim))
         else:
             in_signs_bytes += float(mem.sign_vector_bytes(in_dim))
@@ -1083,10 +1186,17 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             scale_bytes_per_row=scale_bpr,
             expert_kind="down" if is_down else "gate_up",
             out_signs_bytes=out_signs_b,
+            expert_numels=exp_numels, expert_overheads=exp_overheads,
         ))
 
     if not units:
         raise AutoMapError(f"{model_dir}: no mappable transformer weight tensors found in safetensors headers")
+    cd_missing = sorted(k for k in cd_layers if k.isdigit() and int(k) < n_layers and k not in cd_seen)
+    if cd_missing:
+        raise AutoMapError(
+            f"clean-dead plan names routed experts in layer(s) {', '.join(cd_missing)}, which the checkpoint headers "
+            "do not have (the plan belongs to another model)"
+        )
 
     lm_head_unit: AllocUnit | None = None
     if lm_head_shape is not None and len(lm_head_shape) >= 2:
@@ -1185,6 +1295,14 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "fused_gate_up_dims": sorted(set(fused_gate_up_dims)),
         "max_layer_params": max_layer_p, "max_linear_dim": max_linear_dim,
         "role_params": dict(sorted(role_params.items())), "units": units,
+        **({"clean_dead": {
+            "mode": str(clean_dead_plan.get("mode")),
+            "layers": len(cd_seen),
+            "experts_narrowed": sum(sum(w < cd_layers[k]["full"] for w in cd_layers[k]["kept"]) for k in cd_seen),
+            "expert_params_full": int(cd_full_params), "expert_params_kept": int(cd_kept_params),
+            "mapped_params_full": int(sum(u.numel for u in units) + cd_full_params - cd_kept_params),
+            "drafter_params_removed": int(cd_mtp_removed),
+        }} if (cd_seen or cd_mtp_removed) else {}),
     }
 
 

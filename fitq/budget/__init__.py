@@ -5,6 +5,7 @@
 Modules:
   automap.py          Unified mixed-width allocator (DP + convex-hull greedy + per-expert)
   auto_sensitivity.py Streaming layer-by-layer Fisher/KL sensitivity measurement
+  clean_dead_plan.py  Kept widths of routed experts under --clean-dead
   memory.py           Serving VRAM, KV-cache, recurrent state, and disk size accounting
   rules.py            Canonical FITQ width ladder, pinned roles, and protection defaults
   solve.py            Exact multiple-choice knapsack (DP) and convex-hull greedy solvers

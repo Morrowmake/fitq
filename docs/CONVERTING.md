@@ -324,6 +324,23 @@ To run a lead (`--expert-workers`) and remote `--worker` processes across multip
 - **Slow model storage + fast local scratch** (e.g., network/remote checkpoint with local NVMe scratch): pass `--act-spill on` and a larger `--chunk-rows` (such as `64` or `128`) so fewer chunks re-read the checkpoint, keeping peak spill size (`chunk_rows * per_row_spill`) well below free scratch space while leaving host RAM for active layer weights, stand-in cache, and `G_cur`.
 - **Fast local model storage + slow or tight scratch** (e.g., local NVMe model with HDD scratch or limited free disk): pass `--act-spill off` and choose `--chunk-rows` to keep per-chunk activations inside available host RAM (on multi-machine shards, pass identical `--chunk-rows` and `--act-spill` on every host).
 
+### Removing dead routed-expert neurons (`--clean-dead`)
+
+Some MoE checkpoints carry routed-expert neurons that add nothing to their expert's output. `--clean-dead` removes them before rounding. It is off by default, and without it a conversion writes what it wrote before the option existed.
+
+- **`--clean-dead zero`** removes the neurons that are exactly inert by their source weights: an all-zero `down` column, or an all-zero `up` or `gate` row where the family's gate function makes that row's term zero. The expert's output is unchanged for every input.
+
+An expert keeps a whole number of 128-neuron blocks, at least one, and the kept neurons stay in their order. A neuron is dropped only when that frees a whole block. A checkpoint in which some expert is narrower needs a reader that knows the feature `ragged_expert_intermediate` ([`FORMAT.md`](../FORMAT.md) section 1.4); older readers refuse it by name. Requires one-sided routed experts, which is the default (the low-level converter's `--moe-experts twosided` is refused), and an expert width that is a multiple of 128 (other layers are left as they are).
+
+```bash
+fitq plan    ./model --bpw 3.0 --clean-dead zero          # shows stored and original weight counts
+fitq convert ./model ./out --bpw 3.0 --clean-dead zero
+```
+
+**What the target means when neurons are removed.** `--bpw B` is bits per *remaining* weight, so the output is smaller than without cleaning by the removed weights. `--size S` keeps its meaning, the target for the GPU weight bytes (host-side tables are not in it), so the freed bytes go to the remaining weights. When the plan narrows an expert, `fitq plan` prints both averages (over stored and over original weights) and the stored and original weight counts.
+
+The block size (128) and the width step (one block) are fixed by the format and are not options. `fitq eval` and `fitq heal` refuse a checkpoint with narrower experts until part 3 adds support, so `fitq convert --heal` / `--eval` is refused as soon as the scan of the weights shows a narrower expert.
+
 ---
 
 ## 5. Calibration Text — Formats & Best Practices

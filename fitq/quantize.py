@@ -32,9 +32,10 @@ import sys
 import time
 from pathlib import Path
 
-from fitq.budget import automap, rules
+from fitq.budget import automap, clean_dead_plan, rules
 from fitq.budget.fisher_stage import (
     is_looped_architecture as _is_looped_architecture,
+    plan_map_result as _plan_map_result,
     relativize_argv_for_work_dir as _relativize_argv_for_work_dir,
     resolve_sensitivity_method as _resolve_sensitivity_method,
 )
@@ -840,6 +841,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         or (all_roles_pinned and opts["bits"] is None)
     )
 
+    clean_dead_argv = clean_dead_plan.prepare_quantize(a, opts, model_dir, work_dir, is_moe=is_moe, needs_plan=needs_automap, drafter=driver_drafter_val not in ("omit", "exact"), error_cls=QuantizeError)
     if needs_automap:
         eff_bpw = None if (all_roles_pinned and not has_sizing_target) else opts["bpw"]
         am_kw = build_automap_kwargs(
@@ -1263,6 +1265,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(f"--ad-cap {ad_cap}: must be >= 0 (0 = off / unlimited)")
     if ad_cap > 0:
         conv_argv += ["--ad-cap", str(ad_cap)]
+    conv_argv += clean_dead_argv
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_produced_here:
@@ -1631,15 +1634,7 @@ def _run_plan_map_stage(
         gen = automap.generate(model_p, **am_kw)
         s = gen["summary"]
         automap.write_width_map(gen["width_map"], Path(cfg["out_map"]))
-        result_rec = {
-            "head_width": str(s.get("head_width") or rules.HEAD_FAST_DEFAULT),
-            "bits": automap.nearest_valid_bits(s["target_bpw"], fmt=pm_fmt),
-            "needs_lowbit": False,
-            "per_expert": bool(s.get("per_expert", False)),
-            "predicted_bpw": s["predicted_bpw"],
-            "final_bpw": s["final_bpw"],
-            "predicted_gb": s["predicted_gb"],
-        }
+        result_rec = _plan_map_result(cfg, s, pm_fmt)
         atomic_write_json(Path(cfg["out_result"]), result_rec, indent=2, sort_keys=True, trailing_newline=True)
         mec_s = f", max_expert_codes/layer={s['expert_codes_per_layer_max']}" if s.get("expert_codes_per_layer_max") is not None else ""
         print(
