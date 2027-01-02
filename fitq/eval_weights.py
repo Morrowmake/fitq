@@ -49,6 +49,7 @@ from fitq.format.reader import full_shape, pad_expert
 from fitq.format.hadamard import RHT, hadamard_matrix, is_tp_col_sharded, unrotate_weight
 from fitq.format.header import (
     MATRIX_KINDS,
+    RAGGED_BLOCK,
     ROW_CHUNK,
     ROW_CHUNK_ABOVE,
     rht_from_signs,
@@ -763,6 +764,15 @@ def _apply_hx_layer(
                         f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with expert {e_chk} down "
                         f"(K={dn_k}, rot_in={u_chk.b}; K/{eff_sim_tp} must divide by rot_in — "
                         f"re-convert with default FITQ 2.0 universal TP or cap input blocks via --rot-in-max)"
+                    )
+
+        if eff_sim_tp > 1:
+            dn_k = int(dn_shape[-1])
+            if any(ex_map[e]["down"] in getattr(hx, "narrow_experts", ()) for e in range(E)):
+                if dn_k % (eff_sim_tp * RAGGED_BLOCK) != 0:
+                    raise EvalError(
+                        f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with ragged experts "
+                        f"(full width {dn_k} must be a multiple of {eff_sim_tp} * {RAGGED_BLOCK})"
                     )
 
         for e, u_e in enumerate(u_dn_list):   # activations have the full width, so the stored signs are padded like the weights

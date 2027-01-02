@@ -1096,6 +1096,23 @@ def pad_neurons(t: torch.Tensor, n: int, full: int, dim: int, *, ranks: int = 1)
 
     ``ranks``: split the stored blocks of 128 over that many equal parts of ``full`` first, as a tensor-parallel
     engine does; each part is padded at its own end."""
+    if isinstance(ranks, bool) or not isinstance(ranks, int) or ranks < 1:
+        raise ValueError(f"pad_neurons: ranks must be a positive integer, got {ranks!r}")
+    if (
+        isinstance(n, bool) or not isinstance(n, int)
+        or isinstance(full, bool) or not isinstance(full, int)
+        or n <= 0 or full < n or (n % RAGGED_BLOCK) != 0 or (full % RAGGED_BLOCK) != 0
+    ):
+        raise ValueError(
+            f"pad_neurons: n={n!r} and full={full!r} must be positive multiples of {RAGGED_BLOCK} with n <= full"
+        )
+    if t.shape[dim] % n != 0:
+        raise ValueError(f"pad_neurons: dim {dim} size {t.shape[dim]} is not a multiple of n={n}")
+    if ranks > 1 and (full % (ranks * RAGGED_BLOCK)) != 0:
+        raise ValueError(
+            f"pad_neurons: full width {full} must be a multiple of ranks * {RAGGED_BLOCK} "
+            f"({ranks} * {RAGGED_BLOCK} = {ranks * RAGGED_BLOCK}) when ranks > 1"
+        )
     cuts = [RAGGED_BLOCK * (r * (n // RAGGED_BLOCK) // ranks) for r in range(ranks + 1)]
     out = []
     for run in t.split(n, dim):

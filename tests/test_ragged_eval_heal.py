@@ -378,3 +378,174 @@ def test_heal_plans_memory_for_the_full_width(model):
     for folder in (model.cut, model.zeroed):
         healer = Fitq2SRowHealer(model.orig, folder, device=CPU, ckpt_mask=[False, False], quiet=True)
         assert healer.expert_mods[0].resident_q_u8_bytes() == 4 * 3 * 384 * 64
+
+
+def _reference_experts_forward(
+    gu_w: torch.Tensor, dn_w: torch.Tensor, act_fn, x: torch.Tensor, idx: torch.Tensor, wts: torch.Tensor
+) -> torch.Tensor:
+    """Exact dense reference MoE forward from HxFile.experts(0) weights (padded down columns are exact 0)."""
+    out = torch.zeros_like(x, dtype=torch.float32)
+    T, K_top = idx.shape
+    for t in range(T):
+        xt = x[t].float()
+        for k in range(K_top):
+            e = int(idx[t, k])
+            h = act_fn(F.linear(xt, gu_w[e].float()))
+            out[t] += float(wts[t, k]) * F.linear(h, dn_w[e].float())
+    return out
+
+
+class _OffsetActExperts(nn.Module):
+    """Ungated Z2-only experts module whose activation has act(0) = 1.0."""
+
+    act_fn = staticmethod(lambda z: F.silu(z) + 1.0)
+
+    def __init__(self, dtype=torch.bfloat16):
+        super().__init__()
+        self.num_experts = E
+        self._experts_gated = False
+        self.gate_up_proj = nn.Parameter(torch.zeros((E, I, D_SMALL), dtype=dtype))
+        self.down_proj = nn.Parameter(torch.zeros((E, D_SMALL, I), dtype=dtype))
+
+
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+@pytest.mark.parametrize("mode", ["resident", "offload", "stream"])
+@pytest.mark.parametrize("a8_block", [128, None])
+def test_heal_module_masks_unstored_neurons_when_act_at_zero_is_nonzero(tmp_path, device_name, mode, a8_block):
+    """Z2-only activations with act(0) != 0 must get exact 0 on unstored neuron slots in forward and backward."""
+    if device_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    dev = torch.device(device_name)
+    src = _write(tmp_path / "src", {0: [I] * E}, {}, projs=("up",))
+    cut = _variant(src, tmp_path / "cut", {0: KEEP}, cut=True)
+    x_cpu, idx_cpu, wts_cpu = _routes(tokens=24)
+    x = x_cpu.to(dev)
+    idx = idx_cpu.to(dev)
+    wts = wts_cpu.to(dev)
+
+    with fitq_read(cut) as f:
+        ex_ref = f.experts(0)
+        act_fn = lambda z: F.silu(z) + 1.0
+        y_ref = _reference_experts_forward(
+            ex_ref["gate_up_proj"], ex_ref["down_proj"], act_fn, x_cpu, idx_cpu, wts_cpu
+        )
+
+        m = GroupedFitq2PackedExperts(
+            f, 0, _OffsetActExperts(), a8_block_size=a8_block, device=dev,
+            offload_q=(mode == "offload"), stream_packed=(mode == "stream"),
+        )
+        assert m.neuron_mask_dn is not None
+        for e, n in enumerate(KEEP):
+            assert int(m.neuron_mask_dn[e, : 128 * n].sum()) == 128 * n
+            assert not m.neuron_mask_dn[e, 128 * n :].any()
+
+        # Enable all masks to verify zero gradient leaks into unstored gate_up rows even when train_mask_gu == 1.
+        m.train_mask_gu.fill_(1.0)
+        m.train_mask_dn.fill_(1.0)
+        x_in = x.clone().requires_grad_(True)
+        m.delta_gu.requires_grad_(True)
+        m.delta_dn.requires_grad_(True)
+        y = m(x_in, idx, wts)
+        y.square().sum().backward()
+
+        rel_err = float((y.detach().cpu().float() - y_ref).norm() / y_ref.norm())
+        assert rel_err < 0.05, f"mode={mode} dev={device_name} a8={a8_block}: rel_err={rel_err:.4f}"
+        gx0 = x_in.grad.detach().clone()
+        gd0 = m.delta_gu.grad.detach().clone()
+        dn0 = m.delta_dn.grad.detach().clone()
+        for e, n in enumerate(KEEP):
+            assert not gd0[e, 128 * n :].any(), f"expert {e}: non-zero grad on unstored neuron slots"
+
+        # Perturbing padded down q_u8 columns must change neither forward nor backward by a single bit.
+        if mode != "stream":
+            q_dn = m._q_u8_dn_cpu if mode == "offload" else m.q_u8_dn
+            assert q_dn is not None
+            for e, n in enumerate(KEEP):
+                q_dn[e, :, 128 * n :] = 255
+            x_in2 = x.clone().requires_grad_(True)
+            m.delta_gu.grad = None
+            m.delta_dn.grad = None
+            y2 = m(x_in2, idx, wts)
+            y2.square().sum().backward()
+            assert torch.equal(y.detach(), y2.detach())
+            assert torch.equal(gx0, x_in2.grad.detach())
+            if device_name == "cpu":
+                assert torch.equal(gd0, m.delta_gu.grad.detach())
+                assert torch.equal(dn0, m.delta_dn.grad.detach())
+            else:
+                # CUDA index_add_ uses atomicAdd on s_row grads (1-2 FP32 ULPs of tensor scale across runs).
+                gd2 = m.delta_gu.grad.detach()
+                dn2 = m.delta_dn.grad.detach()
+                assert float((gd0 - gd2).abs().max()) <= 1e-5 * float(gd0.abs().max())
+                assert float((dn0 - dn2).abs().max()) <= 1e-5 * float(dn0.abs().max())
+                for e, n in enumerate(KEEP):
+                    assert not gd2[e, 128 * n :].any()
+
+        # Planted fault: without neuron_mask_dn, zero-padded down q_u8 = 0 (-128 * s_row) corrupts the output.
+        if mode == "resident" and a8_block == 128:
+            for e, n in enumerate(KEEP):
+                m.q_u8_dn[e, :, 128 * n :] = 0
+            m.neuron_mask_dn = None
+            with torch.no_grad():
+                y_bad = m(x, idx, wts)
+            bad_rel_err = float((y_bad.cpu().float() - y_ref).norm() / y_ref.norm())
+            assert bad_rel_err > 0.10, f"planted fault should corrupt output, got rel_err={bad_rel_err:.4f}"
+
+
+def test_pad_neurons_validates_ranks_and_block_alignment(tmp_path):
+    """pad_neurons fails closed when ranks > 1 and full % (ranks * 128) != 0, and aligns valid multi-rank splits."""
+    # Exact reproducers for negative pad dim (ranks=4) and 128-block misalignment (ranks=2) at full=384.
+    with pytest.raises(ValueError, match="multiple of ranks \\* 128"):
+        reader_mod.pad_neurons(torch.ones((64, 256)), n=256, full=384, dim=-1, ranks=4)
+    with pytest.raises(ValueError, match="multiple of ranks \\* 128"):
+        reader_mod.pad_neurons(torch.arange(1, 257), n=256, full=384, dim=-1, ranks=2)
+
+    # Other invalid arguments also fail closed.
+    with pytest.raises(ValueError, match="positive integer"):
+        reader_mod.pad_neurons(torch.ones((64, 256)), n=256, full=512, dim=-1, ranks=0)
+    with pytest.raises(ValueError, match="positive integer"):
+        reader_mod.pad_neurons(torch.ones((64, 256)), n=256, full=512, dim=-1, ranks=True)
+    with pytest.raises(ValueError, match="multiples of 128"):
+        reader_mod.pad_neurons(torch.ones((64, 100)), n=100, full=256, dim=-1, ranks=1)
+    with pytest.raises(ValueError, match="multiples of 128"):
+        reader_mod.pad_neurons(torch.ones((64, 256)), n=256, full=128, dim=-1, ranks=1)
+    with pytest.raises(ValueError, match="not a multiple of n"):
+        reader_mod.pad_neurons(torch.ones((64, 300)), n=256, full=512, dim=-1, ranks=1)
+
+    # Valid aligned multi-rank padding keeps every stored block at a 128-aligned boundary.
+    v = torch.arange(1, 257)
+    got2 = reader_mod.pad_neurons(v, n=256, full=512, dim=-1, ranks=2)
+    assert got2.shape == (512,)
+    assert torch.equal(got2[:128], v[:128]) and not got2[128:256].any()
+    assert torch.equal(got2[256:384], v[128:256]) and not got2[384:512].any()
+
+    v3 = torch.arange(1, 385)
+    got4 = reader_mod.pad_neurons(v3, n=384, full=512, dim=-1, ranks=4)
+    assert got4.shape == (512,)
+    assert not got4[:128].any()
+    assert torch.equal(got4[128:256], v3[:128])
+    assert torch.equal(got4[256:384], v3[128:256])
+    assert torch.equal(got4[384:512], v3[256:384])
+
+    # Fused gate_up along dim=-2 with ranks=2 pads each half independently at 128-aligned rank slices.
+    gu = torch.arange(1, 512 * 4 + 1).reshape(512, 4)
+    got_gu = reader_mod.pad_neurons(gu, n=256, full=512, dim=-2, ranks=2)
+    assert got_gu.shape == (1024, 4)
+    assert torch.equal(got_gu[0:128], gu[0:128]) and not got_gu[128:256].any()
+    assert torch.equal(got_gu[256:384], gu[128:256]) and not got_gu[384:512].any()
+    assert torch.equal(got_gu[512:640], gu[256:384]) and not got_gu[640:768].any()
+    assert torch.equal(got_gu[768:896], gu[384:512]) and not got_gu[896:1024].any()
+
+    # _apply_hx_layer also fails closed with EvalError on a 384-wide ragged layer under --sim-tp 2 or 4 (even in A16).
+    src384 = _write(tmp_path / "src384", {0: [384] * E}, {}, projs=("gate_up",))
+    cut384 = _variant(src384, tmp_path / "cut384", {0: [3, 1, 2]}, cut=True)
+    for bad_tp in (2, 4):
+        layer = nn.Module()
+        layer.experts = nn.Module()
+        layer.experts.num_experts = E
+        layer.experts.gate_up_proj = nn.Parameter(torch.zeros((E, 2 * 384, D_SMALL), dtype=torch.float32))
+        layer.experts.down_proj = nn.Parameter(torch.zeros((E, D_SMALL, 384), dtype=torch.float32))
+        arch = types.SimpleNamespace(st=None, dev=CPU, experts=lambda la: la.experts)
+        with fitq_read(cut384) as f:
+            with pytest.raises(EvalError, match=f"--sim-tp {bad_tp} incompatible with ragged experts"):
+                _apply_hx_layer(arch, layer, 0, f, {}, activation="a16", sim_tp=bad_tp)

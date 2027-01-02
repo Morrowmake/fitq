@@ -259,10 +259,13 @@ class GroupedFitq2PackedExperts(nn.Module):
         s_orig_gu = torch.empty((E, N_gu), dtype=torch.float32, device=device)
         s_orig_dn = torch.empty((E, N_dn), dtype=torch.float32, device=device)
         # A layer with narrower experts runs at its full width. Rows that are not stored have scale 0 (1e-30 after the
-        # clamp, which A8 rounds to 0) and mask 0: they are never trained and never exported.
+        # clamp, which A8 rounds to 0) and mask 0: they are never trained and never exported. Intermediate activations
+        # on unstored slots are also masked to exact 0 before down_proj so activations with act(0) != 0 cannot read
+        # zero-padded down q_u8 entries (which dequantize to -centre * unit * s_row, not 0).
         narrow = any(tn in getattr(hx, "narrow_experts", ()) for ex in ex_map.values() for tn in ex.values())
         train_mask_gu = torch.zeros((E, N_gu if narrow else 1), dtype=torch.float32, device=device)
         train_mask_dn = torch.zeros((E, 1), dtype=torch.float32, device=device)
+        neuron_mask_dn = torch.zeros((E, K_dn), dtype=torch.float32, device=device) if narrow else None
         out_signs_gu = torch.empty((E, N_gu), dtype=torch.bfloat16, device=device) if self.has_rot_out_gu else None
         out_signs_dn = torch.empty((E, N_dn), dtype=torch.bfloat16, device=device) if self.has_rot_out_dn else None
         dn_in_signs = torch.empty((E, K_dn), dtype=torch.bfloat16, device=device)
@@ -337,6 +340,8 @@ class GroupedFitq2PackedExperts(nn.Module):
                 if is_gu:
                     gu_sign_in_keys.add(str(ent["sign_in"]))
                 else:
+                    if neuron_mask_dn is not None:
+                        neuron_mask_dn[e].copy_(pad_expert(hx, tn, torch.ones(K_e, device=device), per_neuron=True))
                     neg_in = pad_expert(hx, tn, hx.signs(ent["sign_in"]), per_neuron=True)
                     u_dn = RHT.from_signs(neg_in, int(ent["rot_in"]), device=device)
                     dn_in_signs[e].copy_(u_dn.signs.to(torch.bfloat16))
@@ -421,6 +426,10 @@ class GroupedFitq2PackedExperts(nn.Module):
         self.register_buffer("s_row_orig_dn", s_orig_dn, persistent=False)
         self.register_buffer("train_mask_gu", train_mask_gu, persistent=False)
         self.register_buffer("train_mask_dn", train_mask_dn, persistent=False)
+        if neuron_mask_dn is not None:
+            self.register_buffer("neuron_mask_dn", neuron_mask_dn, persistent=False)
+        else:
+            self.neuron_mask_dn = None
         if out_signs_gu is not None:
             self.register_buffer("out_signs_gu", out_signs_gu, persistent=False)
         else:
@@ -493,6 +502,9 @@ class GroupedFitq2PackedExperts(nn.Module):
         else:
             g, u = gu.chunk(2, dim=-1)
             h = self.act_fn(g) * u
+
+        if self.neuron_mask_dn is not None:
+            h = h * self.neuron_mask_dn[flat_sorted].to(h.dtype)
 
         a_dn = quantize_per_expert_a8_ste(
             h, self.dn_in_signs, flat_sorted, self.u_dn_b, self.a8_block_size, out_dtype=torch.bfloat16
