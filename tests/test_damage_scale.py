@@ -220,8 +220,18 @@ def test_sigma_precedence_damage_scale_skips_inline_shadow(tmp_path: Path) -> No
     assert cfg_ds.sigma_by_layer == {0: 0.012, 1: 0.024}
     assert cfg_ds.boundary_in == 3 and cfg_ds.boundary_out == 3 and cfg_ds.boundary_norm == "auto"
     assert cfg_ds.metadata()["router_sigma_target_bpw"] == 2.8
+    # Metadata must store basename only (never leak local absolute directory paths)
+    assert cfg_ds.metadata()["sigma_json"] == "ds.json"
 
-    # Explicit --router-sigma-json overrides damage_scale
+    cfg_ds_path, _ = build_stein_router_config(
+        router_jacobian_mode="stein_rademacher",
+        damage_scale_doc=ds_doc,
+        damage_scale_path=tmp_path / "subdir" / "damage_scale.json",
+        router_target_bpw=2.8,
+    )
+    assert cfg_ds_path.metadata()["sigma_json"] == "damage_scale.json"
+
+    # Explicit --router-sigma-json overrides damage_scale and also stores basename only
     sig_p = tmp_path / "override_sigma.json"
     sig_p.write_text(json.dumps({"sigma_by_layer": {"0": 0.099}}), encoding="utf-8")
     cfg_ov, _ = build_stein_router_config(
@@ -232,6 +242,7 @@ def test_sigma_precedence_damage_scale_skips_inline_shadow(tmp_path: Path) -> No
     )
     assert cfg_ov.sigma_source == "json"
     assert cfg_ov.sigma_by_layer == {0: 0.099}
+    assert cfg_ov.metadata()["sigma_json"] == "override_sigma.json"
 
 
 def test_automap_router_sigma_bpw_drift_warning_and_r0_silence(tmp_path: Path) -> None:

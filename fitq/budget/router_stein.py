@@ -131,7 +131,7 @@ class SteinRouterConfig:
             meta["target_bpw"] = float(self.target_bpw)
             meta["router_sigma_target_bpw"] = float(self.target_bpw)
         if self.sigma_source in ("json", "damage_scale"):
-            meta["sigma_json"] = str(self.sigma_json_path) if self.sigma_json_path else None
+            meta["sigma_json"] = Path(self.sigma_json_path).name if self.sigma_json_path else None
         else:
             meta["core_bpw"] = float(self.core_bpw)
             meta["calib_rows"] = int(self.calib_rows)
