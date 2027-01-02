@@ -351,6 +351,13 @@ def parser():
                    help="MoE coverage minimum N: coverage pool rows are read while an expert has fewer tokens; also the "
                         "shrink-blend constant (default: 2 x expert input dimension)")
     p.add_argument("--moe-eps", type=float, default=DEFAULTS["moe_eps"])
+    p.add_argument("--clean-dead", default="none", choices=["none", "zero"],
+                   help="remove dead intermediate neurons of routed experts: none (default; the output is what it is "
+                        "without this option) | zero (neurons whose source weights make them exactly inert). An "
+                        "expert keeps a whole number of 128-neuron blocks, at least one, and the kept neurons stay in "
+                        "order. A checkpoint with a narrower expert requires the reader feature "
+                        "ragged_expert_intermediate (FORMAT.md section 1.4). Needs one-sided routed experts "
+                        "(--moe-experts onesided)")
     p.add_argument("--ad-cap", type=_nonneg_int_arg, default=0, metavar="N",
                    help="routed-expert Ad (down-input prior) cap-once-warm threshold in routed tokens per expert "
                         "(0 = off / unlimited, default; e.g. 4096 skips Ad updates once an expert reaches N routed "
@@ -647,6 +654,9 @@ def role_checks(a, moe: bool) -> None:
     ad_cap = int(getattr(a, "ad_cap", 0) or 0)
     if ad_cap < 0:
         raise SystemExit(f"--ad-cap {ad_cap}: must be >= 0 (0 = off / unlimited)")
+    if getattr(a, "clean_dead", "none") != "none" and effective_moe_experts(a) == "twosided":
+        raise SystemExit("--clean-dead needs --moe-experts onesided (per-expert output statistics are kept per "
+                         "128-neuron block of the original neuron order)")
 
 
 def resolve_mtp_choices(a):
@@ -783,6 +793,8 @@ def recipe_of(a, choice, st=None) -> dict:
     ad_cap = int(getattr(a, "ad_cap", 0) or 0)
     if ad_cap > 0:
         r["ad_cap"] = dev["ad_cap"] = ad_cap
+    if getattr(a, "clean_dead", "none") != "none":   # recorded only when on: files without cleaning keep their keys
+        r["clean_dead"] = dev["clean_dead"] = {"mode": a.clean_dead}
     r["deviations"] = dev
     return r
 

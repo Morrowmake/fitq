@@ -908,7 +908,8 @@ def _main(argv=None):
                    up_lambda=a.upstream_lambda, up_rho=a.upstream_rho,
                    moe_keep=(0 if explicit_role_exp_effort else mk),
                    fp32_scales=True, settings=st, ad_cap=int(getattr(a, "ad_cap", 0) or 0),
-                   full_stats=bool(getattr(a, "full_stats", False)), work=work)
+                   full_stats=bool(getattr(a, "full_stats", False)), work=work,
+                   clean_dead=getattr(a, "clean_dead", "none"))
     layer_diag_on = False
     if not (up_on or layer_diag_on):
         ctx.expert_names = file_names_hdr

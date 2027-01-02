@@ -27,7 +27,19 @@ from fitq.convert.expert_batch import (
     batch_expert_post_metrics,
     batch_rotate_weights_and_hessians,
 )
-from fitq.convert.expert_post_fast import _load_expert_proj_weights, fast_stats_active
+from fitq.convert.clean_dead import (
+    CleanDeadError,
+    apply_zero_rows,
+    expert_selection,
+    forget_zero_rows,
+    note_zero_rows,
+)
+from fitq.convert.expert_post_fast import (
+    _load_expert_proj_weights,
+    _note_selection,
+    _stats_in_kept_order,
+    fast_stats_active,
+)
 from fitq.convert.expert_tap_fast import PrecomputedExpertGrams
 from fitq.convert.layer import (
     BLK,
@@ -811,6 +823,8 @@ def _postprocess_expert_variants(
     out: dict[tuple, tuple[object, dict, torch.Tensor | None]] = {}
     if not items:
         return out
+    for it, meta_m in zip(items, work_meta):   # before any statistic or original-basis copy is taken
+        apply_zero_rows(ctx0, meta_m[10], res[it.name], forget=False)
 
     all_no_hob = all(m[6] is None for m in work_meta)
     if fast_post and all_no_hob:
@@ -834,7 +848,11 @@ def _postprocess_expert_variants(
                 raise ValueError(f"{full}: runaway quantization error (wmse={wmse_e:.4g}, proxy=nan); refusing to write damaged tensor")
             p1 = float(wmse_e)
             if w_norm2 > 0.0 and wmse_e > 1.0:
-                Ws_chk = _load_expert_proj_weights(ex, e, down, gated, I, projs, dev) if isinstance(w_store, tuple) else w_store
+                Ws_chk = (
+                    _load_expert_proj_weights(ex, e, down, gated, I, projs, dev,
+                                              expert_selection(ctx0, ex, f"{rk}.{kp}{xm}", e))
+                    if isinstance(w_store, tuple) else w_store
+                )
                 W_chk = torch.cat(Ws_chk)
                 Qparts, r0 = [], 0
                 for rows_p, Vp in zip(part_rows, Vs):
@@ -866,6 +884,7 @@ def _postprocess_expert_variants(
                 ),
                 sec=r.sec,
             )
+            _note_selection(st, ctx0, ex, f"{rk}.{kp}{xm}", e, I, down)
             si_exp = (f"{rk}.in.{kp}{xm}.{e}.down" if down else k_gu) if U.b > 1 else None
             s_row_e = (r.s.to(torch.float32) if ctx0.fp32_scales else r.s.to(torch.float16)).cpu()
             common = dict(
@@ -885,7 +904,11 @@ def _postprocess_expert_variants(
     for idx_u, (it, meta_m) in enumerate(zip(items, work_meta)):
         i, e, kind, w_store, Vs, U, Hob, plain, c, sh_dn, full, vk = meta_m
         r = res[it.name]
-        Ws = _load_expert_proj_weights(ex, e, down, gated, I, projs, dev) if isinstance(w_store, tuple) else w_store
+        Ws = (
+            _load_expert_proj_weights(ex, e, down, gated, I, projs, dev,
+                                      expert_selection(ctx0, ex, f"{rk}.{kp}{xm}", e))
+            if isinstance(w_store, tuple) else w_store
+        )
         W = torch.cat(Ws)
         out_neg = torch.cat([_neg(v) for v in Vs]) if Vs[0].b > 1 else None
         Qparts, r0 = [], 0
@@ -914,6 +937,8 @@ def _postprocess_expert_variants(
         else:
             p1, p2_raw, err_v, w_norm2, diff_norm2 = batched_m[idx_u]
             p2 = p2_raw if sh_dn else None
+        if w_norm2 == 0.0 and ctx0.clean_dead != "none":   # an expert without a live neuron: no relative error
+            p1, p2 = 0.0, (None if p2 is None else 0.0)
         st = dict(
             role="experts", shape=list(W.shape), expert=e, kind=kind,
             proxy=p1, proxy2=p2, err=err_v,
@@ -927,6 +952,7 @@ def _postprocess_expert_variants(
             ),
             sec=r.sec,
         )
+        _note_selection(st, ctx0, ex, f"{rk}.{kp}{xm}", e, I, down)
         if w_norm2 > 0.0:
             wmse_e = diff_norm2 / w_norm2
             if (not (math.isfinite(st["proxy"]) and math.isfinite(wmse_e))) or (wmse_e > 1.0 and st["proxy"] > 1.0):
@@ -1172,6 +1198,10 @@ def round_experts_multi(
                     kind = "down" if down else "gate_up"
                     projs = ("down",) if down else (("gate", "up") if gated else ("up",))
                     Hq, R = expert_hessians(eres, pos_sub, down, ctx0.moe_eps, covN, dev, mode=ctx0.expert_stats, borrow=True)
+                    sels = [expert_selection(ctx0, ex, f"{rk}.{kp}{xm}", e) for e in es_sub]
+                    if any_two and any(s is not None for s in sels):
+                        raise CleanDeadError(f"{pfx}{xm}: --clean-dead needs one-sided routed experts (--moe-experts onesided)")
+                    Hq, R = _stats_in_kept_order(Hq, n_sub, sels, down), _stats_in_kept_order(R, n_sub, sels, down)
                     hb = {p: expert_out_blocks(hx, es_sub, p, D, device=dev) for p in projs} if any_two else None
 
                     W_groups: list[list[torch.Tensor]] = [[] for _ in range(len(projs))]
@@ -1182,11 +1212,12 @@ def round_experts_multi(
                     for i, e in enumerate(es_sub):
                         full = f"{pfx}{xm}.{e}.{kind}"
                         k_dn = f"{rk}.in.{kp}{xm}.{e}.down"
-                        U = ctx0.rots.get(k_dn, I) if down else U_gu
+                        sel = sels[i]
+                        U = ctx0.rots.get(k_dn, I if sel is None else sel[1]) if down else U_gu
                         if down:
                             for oi, c_i in enumerate(ctxs):
                                 _sign_record(c_i, k_dn, U, got_sub_per_out[oi]["records"])
-                        Ws = _load_expert_proj_weights(ex, e, down, gated, I, projs, dev)
+                        Ws = _load_expert_proj_weights(ex, e, down, gated, I, projs, dev, sel)
                         Vs, Hps = [], []
                         for pi_p, (p, Wp) in enumerate(zip(projs, Ws)):
                             Vp = ctx0.rots.get(f"{rk}.out.{kp}{xm}.{e}.{p}", Wp.shape[0])
@@ -1209,6 +1240,8 @@ def round_experts_multi(
 
                     Wrs, Hrs = batch_rotate_weights_and_hessians(W_groups, U_list, V_groups, [Hq[i] for i in range(n_sub)])
                     del W_groups, V_groups
+                    for m_e, Wr_e in zip(meta_e, Wrs):
+                        note_zero_rows(ctx0, m_e[2], Wr_e)
                     drop_raw_w = bool(fast_post and not any_two)
                     w_stores = [
                         (tuple(tuple(int(s) for s in Wp.shape) for Wp in m[3]) if drop_raw_w else m[3])
@@ -1370,6 +1403,7 @@ def round_experts_multi(
                             if orig_q is not None and orig_per_out[oi] is not None:
                                 gs["orig"][(kind, e)] = orig_q
 
+                    forget_zero_rows(ctx0, f"{pfx}{xm}.")
                     chol_cache.clear()
                     del Wrs, Hrs, uo_shared_by_i, hop_shared_f32_by_i, uo_blk_by_i, meta_e, Hq, R, hb
                 if chunks is not None:

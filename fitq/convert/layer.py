@@ -17,7 +17,7 @@ import torch
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.convert.runtime import prof
-from fitq.convert import dead_neurons, expert_fired
+from fitq.convert import clean_dead as _clean_dead, dead_neurons, expert_fired
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.capture import ExpertRouteCache, ExpertTap, cover_summary, expert_hessians, load_loop_etap_chunk, shrink_alpha
 from fitq.format.hadamard import RHT, Rotations, hadamard_matrix, rotate_hessian, rotate_weight, unrotate_weight
@@ -92,6 +92,8 @@ class LayerCtx:
     ad_cap: int = 0                 # --ad-cap: routed-expert Ad cap-once-warm token threshold (0 = off)
     fp32_scales: bool = True        # FITQ 2.0: store linear s_row in fp32 (tables remain fp16)
     full_stats: bool = False        # --full-stats: force original-basis unrotate + proxy/proxy2/err on routed experts
+    clean_dead: str = "none"        # --clean-dead: none | zero (fitq.convert.clean_dead)
+    clean_dead_sel: dict = field(default_factory=dict)   # expert key -> (kept neuron order, kept width) or None
 
     @property
     def up_on(self) -> bool:
@@ -1424,7 +1426,7 @@ def assemble_expert_chunk_outputs(
                 stats.update(got["stats"])
                 if orig is not None:
                     for (kind, e), Q in got["orig"].items():
-                        orig["down_proj" if kind == "down" else "gate_up_proj"][e] = Q
+                        _clean_dead.store_orig_expert(orig, kind, e, Q)
     else:
         gu_asis_by_e: dict[int, object] = {}
         gu_rec_by_e: dict[int, object] = {}
@@ -1438,7 +1440,7 @@ def assemble_expert_chunk_outputs(
                 stats_all.update(got["stats"])
                 if orig is not None:
                     for (kind, e), Q in got["orig"].items():
-                        orig["down_proj" if kind == "down" else "gate_up_proj"][e] = Q
+                        _clean_dead.store_orig_expert(orig, kind, e, Q)
                 for rec in _mat(got["records"]):
                     is_sign = isinstance(rec, SignVector) or (
                         hasattr(rec, "entry") and isinstance(rec.entry, dict) and rec.entry.get("kind") == "signs"
@@ -1848,7 +1850,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
             if decouple_ready:
                 did_round_any = True
                 run_decoupled_expert_sweeps(
-                    unsaved_tasks=unsaved_tasks, ctx=ctx, pfx=pfx, rk=rk, kp=kp, xm=xm,
+                    unsaved_tasks=unsaved_tasks, ctx=ctx, ex=ex, pfx=pfx, rk=rk, kp=kp, xm=xm,
                     I=I, D=D, dev=dev, max_batch_exps=max_batch_exps, max_dn_batch=max_dn_batch,
                     fast_post=fast_post, chunks=chunks, got_by_chunk=got_by_chunk,
                     prep_sub_fn=prep_sub, post_sub_fn=post_sub, round_items_fn=round_items,

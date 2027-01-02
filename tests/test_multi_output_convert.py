@@ -184,7 +184,8 @@ def cpu_trellis(monkeypatch: pytest.MonkeyPatch):
 # ----------------------------------------------------------------------------------------------------------------------
 # Synthetic pure-PyTorch 2-layer MoE checkpoint (Layer 0 dense KDA+MLP, Layer 1 MLA+shared+4 routed experts)
 # ----------------------------------------------------------------------------------------------------------------------
-def _make_tiny_moe_ling3(root: Path, *, seed: int = 13, balanced_router: bool = False, all_dense: bool = False) -> Path:
+def _make_tiny_moe_ling3(root: Path, *, seed: int = 13, balanced_router: bool = False, all_dense: bool = False,
+                         moe_intermediate_size: int = 64) -> Path:
     """Create a 2-layer pure-PyTorch Ling3 model (zero transformers dependency).
 
     By default layer 0 is dense (KDA+MLP) and layer 1 is MoE (MLA + shared experts + 4 routed experts).
@@ -212,7 +213,7 @@ def _make_tiny_moe_ling3(root: Path, *, seed: int = 13, balanced_router: bool = 
         rope_theta=6000000,
         gated_attention_proj_granularity_type="head_wise",
         first_k_dense_replace=(2 if all_dense else 1),
-        moe_intermediate_size=64,
+        moe_intermediate_size=moe_intermediate_size,
         moe_shared_expert_intermediate_size=64,
         num_experts=4,
         num_experts_per_tok=2,
