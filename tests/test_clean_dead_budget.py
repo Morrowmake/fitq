@@ -341,7 +341,7 @@ def test_apply_shares_respects_the_floor_and_only_removes(tmp_path: Path, scanne
     assert emp["mode"] == "empirical" and plan["mode"] == "zero"
     assert emp["layers"]["1"]["live"] == [184, 184, 0, 0]
     assert emp["layers"]["1"]["kept"] == [256, 256, 128, 128]            # never below one block
-    assert emp["empirical"] == {"epsilon": 1e-3, "weight_limit": 1e30, "experts_below_floor": 1, "min_routed_tokens": 2 * D,
+    assert emp["empirical"] == {"epsilon": 0.0, "weight_limit": 1e30, "experts_below_floor": 1, "min_routed_tokens": 2 * D,
                                 "neurons_removed": 200 + 254, "unmeasured_layers": []}
     for e in range(4):
         new, old = emp[cdp.MASKS]["1"][e].bool(), plan[cdp.MASKS]["1"][e].bool()
@@ -540,7 +540,10 @@ def test_the_budget_estimates_with_the_same_rule_and_epsilon(tmp_path: Path, sca
                 for e in range(4)]
         assert emp["layers"]["1"]["live"] == want and emp["empirical"]["epsilon"] == eps
         assert emp["layers"]["1"]["kept"] == [cd.BLOCK * cd.kept_blocks(n, I) for n in want]
-    assert cdp.apply_shares(plan, f)["empirical"]["epsilon"] == cd.DEFAULT_EPSILON
+    dflt = cdp.apply_shares(plan, f)
+    assert dflt["empirical"]["epsilon"] == cd.DEFAULT_EPSILON == 0.0
+    assert dflt["layers"]["1"]["live"] == cdp.apply_shares(plan, f, epsilon=0.0)["layers"]["1"]["live"]
+    assert cdp.apply_shares(plan, f, epsilon=1e-3)["empirical"]["neurons_removed"] > dflt["empirical"]["neurons_removed"]
     with pytest.raises(cdp.CleanDeadPlanError, match="epsilon must be"):
         cdp.apply_shares(plan, f, epsilon=-1.0)
 

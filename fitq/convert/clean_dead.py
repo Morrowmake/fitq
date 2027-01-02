@@ -20,8 +20,8 @@ Non-finite weights are refused, because ``0 * inf`` is NaN and the argument need
 ``empirical`` also removes neurons by what they did on calibration tokens. Each live neuron has an output share
 (``fitq.convert.clean_dead_shares``: its largest share of its expert's output over the tokens of two measurements);
 :func:`marked` holds the whole decision for one expert: with enough routed tokens (the token floor) it marks the
-neurons with the smallest shares whose shares sum to at most epsilon. With epsilon 0 those are the neurons that
-contributed exactly 0 in FP32 on every calibration token. Epsilon bounds the change of the expert's output on the
+neurons with the smallest shares whose shares sum to at most epsilon. With epsilon 0 (the default) those are the
+neurons that contributed exactly 0 in FP32 on every calibration token. Epsilon bounds the change of the expert's
 calibration tokens only: nothing is known about a marked neuron on any other input. For that reason a second
 condition looks at the weights alone (``--clean-dead-weight-limit T``): only a neuron whose ``down`` column has a
 Euclidean norm below ``T`` times the expert's reference norm (:func:`norm_reference`) can be marked at all; the
@@ -42,7 +42,7 @@ BLOCK = 128
 # The summary's ``align_blocks``: kept widths are whole blocks, never a coarser step. The block is what the format's
 # rotations and activation blocks need; no reader was found that needs more, so this is not an option.
 ALIGN_BLOCKS = 1
-DEFAULT_EPSILON = 1e-3      # --clean-dead-epsilon
+DEFAULT_EPSILON = 0.0       # --clean-dead-epsilon
 DEFAULT_WEIGHT_LIMIT = 0.1  # --clean-dead-weight-limit
 DEFAULT_MIN_TOKENS = 1      # --clean-dead-min-tokens: an expert no calibration token reached is never judged
 FEATURE = "ragged_expert_intermediate"

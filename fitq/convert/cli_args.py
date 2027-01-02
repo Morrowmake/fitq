@@ -372,7 +372,7 @@ def parser():
                         "their shares sum to at most EPS and whole 128-neuron blocks are freed; 0 removes only "
                         "neurons that contributed exactly 0 in FP32 on every calibration token. EPS bounds "
                         "the change of the expert's output on the calibration tokens only. A finite number >= 0 "
-                        "(default 1e-3)")
+                        "(default 0)")
     p.add_argument("--clean-dead-weight-limit", type=float, default=None, metavar="T",
                    help="--clean-dead empirical: a neuron can be removed by its share only when the norm of its down "
                         "column is below T times the 90th percentile of its expert's down-column norms (source "

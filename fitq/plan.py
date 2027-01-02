@@ -120,7 +120,7 @@ def add_targeting_arguments(
                        help=H("--clean-dead empirical: per expert, remove the neurons with the smallest output shares "
                               "while they sum to at most EPS; 0 = only neurons that contributed exactly 0 in FP32 on "
                               "every calibration token; EPS bounds the output change on the calibration tokens only; "
-                              "a finite number >= 0 (default 1e-3)"))
+                              "a finite number >= 0 (default 0)"))
 
 
 def _resolve_plan_hw(

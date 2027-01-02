@@ -356,7 +356,7 @@ def test_a_drafter_layer_without_shares_is_cut_by_exact_zeros_in_every_output(tm
 # ----------------------------------------------------------------------------------------------------------------------
 def test_the_defaults_are_the_limits_that_run_and_that_the_package_records(tmp_path: Path, limited, capsys):
     model_dir, calib_dir, _spy, _plan, argv = limited
-    assert (cd.DEFAULT_EPSILON, cd.DEFAULT_WEIGHT_LIMIT, cd.DEFAULT_MIN_TOKENS) == (1e-3, 0.1, 1)
+    assert (cd.DEFAULT_EPSILON, cd.DEFAULT_WEIGHT_LIMIT, cd.DEFAULT_MIN_TOKENS) == (0.0, 0.1, 1)
     base = argv[:argv.index("--clean-dead-epsilon")]            # the mode and the share file, no limit given
     assert base[:2] == ["--clean-dead", "empirical"] and len(base) == 4
 
@@ -365,18 +365,27 @@ def test_the_defaults_are_the_limits_that_run_and_that_the_package_records(tmp_p
 
     capsys.readouterr()
     plain = _convert(tmp_path, model_dir, calib_dir, "plain", base)
-    assert "epsilon 0.001, weight limit 0.1, token floor 1;" in capsys.readouterr().out
+    assert "epsilon 0, weight limit 0.1, token floor 1;" in capsys.readouterr().out
     got = recipe(plain)
-    assert got["mode"] == "empirical" and (got["epsilon"], got["weight_limit"], got["min_tokens"]) == (1e-3, 0.1, 1)
+    assert got["mode"] == "empirical" and (got["epsilon"], got["weight_limit"], got["min_tokens"]) == (0.0, 0.1, 1)
     assert sorted(got) == ["epsilon", "min_tokens", "mode", "shares_sha256", "weight_limit"]
 
     # the same three numbers given by hand: the same weights and the same record
     named = _convert(tmp_path, model_dir, calib_dir, "named", base + [
-        "--clean-dead-epsilon", "1e-3", "--clean-dead-weight-limit", "0.1", "--clean-dead-min-tokens", "1"])
+        "--clean-dead-epsilon", "0", "--clean-dead-weight-limit", "0.1", "--clean-dead-min-tokens", "1"])
     assert recipe(named) == got
     weights = ("model.safetensors", "model.safetensors.index.json")
     assert {k: v for k, v in _file_hashes(named).items() if k in weights} == \
         {k: v for k, v in _file_hashes(plain).items() if k in weights}
+
+    # explicit positive --clean-dead-epsilon remains opt-in and marks small-share firing neurons that default 0 keeps
+    capsys.readouterr()
+    optin = _convert(tmp_path, model_dir, calib_dir, "optin", base + ["--clean-dead-epsilon", "0.05"])
+    assert "epsilon 0.05, weight limit 0.1, token floor 1;" in capsys.readouterr().out
+    assert recipe(optin)["epsilon"] == 0.05
+    plain_both = json.loads((tmp_path / "work_plain" / "run.json").read_text())["clean_dead"]["rule"]["both"]
+    optin_both = json.loads((tmp_path / "work_optin" / "run.json").read_text())["clean_dead"]["rule"]["both"]
+    assert optin_both > plain_both
 
     # and they decide: a limit that lets every column through, or a floor no expert reaches, gives other widths
     loose = _convert(tmp_path, model_dir, calib_dir, "loose", base + ["--clean-dead-weight-limit", EVERY_COLUMN])
