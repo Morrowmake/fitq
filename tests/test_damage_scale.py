@@ -18,10 +18,15 @@ from fitq.budget.damage_scale import (
     DEFAULT_CORE_WIDTHS,
     DEFAULT_EXPERT_WIDTHS,
     DamageScaleError,
+    _solve_small_nnls,
+    _spawn_expert_task_streaming,
+    _spawn_task_branches,
     apply_damage_scale_to_curves,
     build_damage_scale_curve,
     compact_damage_scale_payload,
+    fit_damage_scale_params,
     load_damage_scale_doc,
+    parser as damage_scale_parser,
     resolve_anchor_widths,
     resolve_damage_scale_sigma,
     validate_damage_scale_doc,
@@ -39,14 +44,27 @@ from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
 
 
 def test_anchor_width_resolution_and_min_filters() -> None:
+    assert DEFAULT_EXPERT_WIDTHS == ("fq0p75", "fq1p5", "fq3", "fq6")
+    assert DEFAULT_CORE_WIDTHS == ("fq1", "fq3", "fq6")
+    assert "fq6" in DEFAULT_EXPERT_WIDTHS and "fq6" in DEFAULT_CORE_WIDTHS
     assert resolve_anchor_widths(None, default_widths=DEFAULT_EXPERT_WIDTHS) == DEFAULT_EXPERT_WIDTHS
     assert resolve_anchor_widths(None, default_widths=DEFAULT_EXPERT_WIDTHS, min_width="fq1p25") == (
-        "fq1p25", "fq1p5", "fq1p75", "fq2", "fq3",
+        "fq1p5", "fq3", "fq6",
     )
     assert resolve_anchor_widths("1.5,1.25,3,2", default_widths=DEFAULT_EXPERT_WIDTHS, min_width="1.5") == (
         "fq1p5", "fq2", "fq3",
     )
-    assert resolve_anchor_widths(None, default_widths=DEFAULT_CORE_WIDTHS, min_width="fq4") == ("fq4", "fq6")
+    assert resolve_anchor_widths(None, default_widths=DEFAULT_CORE_WIDTHS, min_width="fq3") == ("fq3", "fq6")
+    assert resolve_anchor_widths(None, default_widths=DEFAULT_CORE_WIDTHS, min_width="fq4") == ("fq6",)
+    help_txt = damage_scale_parser().format_help()
+    assert "fq0p75,fq1p5,fq3,fq6" in help_txt
+    assert "fq1,fq3,fq6" in help_txt
+    parsed_alias = damage_scale_parser().parse_args([
+        "--model", "m", "--text", "t", "--out", "o",
+        "--expert-widths", "fq1,fq3,fq6", "--core-widths", "fq2,fq6",
+    ])
+    assert parsed_alias.widths_expert == "fq1,fq3,fq6"
+    assert parsed_alias.widths_core == "fq2,fq6"
     with pytest.raises(DamageScaleError, match="filtered out"):
         resolve_anchor_widths("fq1p25,fq1p5", default_widths=DEFAULT_EXPERT_WIDTHS, min_width="fq3")
     with pytest.raises(DamageScaleError, match="unsupported width"):
@@ -73,9 +91,9 @@ def test_damage_scale_schema_fail_closed(tmp_path: Path) -> None:
         load_damage_scale_doc(tmp_path / "missing.json")
 
 
-def test_build_damage_scale_curve_monotone_loglog_and_chaos_smoothness() -> None:
-    """Verify exact differences on anchors, monotone log-log interpolation, and C^1 smoothness above w_hi."""
-    # Early MoE layer with strong 0->eps chaos floor (e.g. down_proj)
+def test_build_damage_scale_curve_monotone_wnnls_and_chaos_smoothness() -> None:
+    """Verify physics W-NNLS curve (C + b*sqrt(MSE) + a*MSE), monotonicity, and zero kink/clamp artifacts."""
+    # Early MoE layer with strong 0->eps chaos floor and sublinear routing-flip curvature (e.g. down_proj)
     raw_early_dn = {
         "fq1p25": 0.003162,
         "fq1p5": 0.002627,
@@ -83,33 +101,32 @@ def test_build_damage_scale_curve_monotone_loglog_and_chaos_smoothness() -> None
         "fq2": 0.002286,
         "fq3": 0.001704,
     }
+    c_hat, b_hat, a_hat = fit_damage_scale_params(raw_early_dn)
+    assert c_hat > 0.001 and b_hat > 0.0 and a_hat > 0.0
     c_dn = build_damage_scale_curve(raw_early_dn)
+    c_dn_raw = build_damage_scale_curve(raw_early_dn, subtract_chaos_floor=False)
     assert tuple(c_dn.keys()) == WIDTH_ORDER
 
     # Strictly non-increasing along WIDTH_ORDER
     vals = [c_dn[w] for w in WIDTH_ORDER]
     assert all(vals[i] >= vals[i + 1] >= 0.0 for i in range(len(vals) - 1))
 
-    # Exact preservation of anchor differences D(w_i) - D(w_j) == KL(w_i) - KL(w_j)
-    for w_a, w_b in (("fq1p25", "fq1p5"), ("fq1p5", "fq2"), ("fq2", "fq3")):
-        assert c_dn[w_a] - c_dn[w_b] == pytest.approx(raw_early_dn[w_a] - raw_early_dn[w_b], abs=1e-9)
+    # Chaos-subtracted vs raw differs by exact constant c_hat across all widths
+    for w in ("fq0p75", "fq1p5", "fq3", "fq6"):
+        assert c_dn_raw[w] - c_dn[w] == pytest.approx(c_hat, abs=1e-8)
 
-    # C^1 smoothness across fq3: marginal slope fq3->fq4 MUST be smaller than fq2->fq3 (no false chaos kink!)
-    d_23 = c_dn["fq2"] - c_dn["fq3"]
+    # Smooth curvature across fq3..fq6: slope ratio bounded smoothly between linear-MSE and sqrt-MSE (zero kink)
     d_34 = c_dn["fq3"] - c_dn["fq4"]
-    assert d_34 < d_23
-    # Smooth WIDTH_MSE proportionality above fq3
-    assert c_dn["fq4"] / c_dn["fq3"] == pytest.approx(WIDTH_MSE["fq4"] / WIDTH_MSE["fq3"], rel=1e-4)
-    assert c_dn["fq6"] / c_dn["fq3"] == pytest.approx(WIDTH_MSE["fq6"] / WIDTH_MSE["fq3"], rel=1e-4)
-
-    # Log-log interpolation for fq2p5 strictly between fq2 and fq3
+    d_46 = c_dn["fq4"] - c_dn["fq6"]
+    lin_ratio = (WIDTH_MSE["fq4"] - WIDTH_MSE["fq6"]) / (WIDTH_MSE["fq3"] - WIDTH_MSE["fq4"])
+    sqrt_ratio = (math.sqrt(WIDTH_MSE["fq4"]) - math.sqrt(WIDTH_MSE["fq6"])) / (
+        math.sqrt(WIDTH_MSE["fq3"]) - math.sqrt(WIDTH_MSE["fq4"])
+    )
+    assert lin_ratio - 1e-4 <= (d_46 / d_34) <= sqrt_ratio + 1e-4
     assert c_dn["fq3"] < c_dn["fq2p5"] < c_dn["fq2"]
+    assert c_dn["fq0p5"] > c_dn["fq1"] > c_dn["fq1p25"]
 
-    # Floor-safe extrapolation below fq1p25 never underprices fq1/fq0p5 relative to WIDTH_MSE
-    assert c_dn["fq1"] / c_dn["fq1p25"] >= (WIDTH_MSE["fq1"] / WIDTH_MSE["fq1p25"]) - 1e-4
-    assert c_dn["fq0p5"] > c_dn["fq1"]
-
-    # Late MoE layer with near-zero chaos floor and superlinear sub-2b curvature preserves steep curve
+    # Late MoE layer with near-zero chaos floor recovers clean linear Fisher scaling (c == 0, b == 0)
     raw_late = {
         "fq1p25": 0.019372,
         "fq1p5": 0.011994,
@@ -117,9 +134,110 @@ def test_build_damage_scale_curve_monotone_loglog_and_chaos_smoothness() -> None
         "fq2": 0.005828,
         "fq3": 0.001547,
     }
+    c_l, b_l, a_l = fit_damage_scale_params(raw_late)
+    assert c_l == pytest.approx(0.0, abs=1e-12)
+    assert b_l == pytest.approx(0.0, abs=1e-12)
+    assert a_l > 0.08
     c_late = build_damage_scale_curve(raw_late)
-    assert c_late["fq3"] == pytest.approx(0.001527, abs=5e-5)
-    assert c_late["fq1p25"] > 0.019
+    assert c_late["fq3"] == pytest.approx(a_l * WIDTH_MSE["fq3"], rel=1e-5)
+    assert c_late["fq4"] / c_late["fq3"] == pytest.approx(WIDTH_MSE["fq4"] / WIDTH_MSE["fq3"], rel=1e-4)
+    assert c_late["fq1p25"] > 0.016
+
+
+def test_wnnls_curve_exact_recovery_edge_cases_and_high_chaos_artifacts() -> None:
+    """Verify exact (C, b, a) recovery, 1/2/3/4+ anchor behavior, scale invariance, and high-chaos artifact elimination."""
+    # 1. Exact recovery of synthetic physical KL(w) = C + b*sqrt(MSE) + a*MSE on 4-anchor expert & 3-anchor core grids
+    for c_true, b_true, a_true in (
+        (0.050, 0.025, 0.120),
+        (0.000, 0.000, 0.080),
+        (0.015, 0.040, 0.000),
+        (0.080, 0.005, 0.020),
+    ):
+        for anchors in (DEFAULT_EXPERT_WIDTHS, DEFAULT_CORE_WIDTHS):
+            meas = {w: c_true + b_true * math.sqrt(WIDTH_MSE[w]) + a_true * WIDTH_MSE[w] for w in anchors}
+            c_h, b_h, a_h = fit_damage_scale_params(meas)
+            assert c_h == pytest.approx(c_true, abs=1e-9)
+            assert b_h == pytest.approx(b_true, abs=1e-9)
+            assert a_h == pytest.approx(a_true, abs=1e-9)
+            sub = build_damage_scale_curve(meas, subtract_chaos_floor=True)
+            raw = build_damage_scale_curve(meas, subtract_chaos_floor=False)
+            for w in WIDTH_ORDER:
+                exp_sub = b_true * math.sqrt(WIDTH_MSE[w]) + a_true * WIDTH_MSE[w]
+                assert sub[w] == pytest.approx(exp_sub, abs=1e-8)
+                assert raw[w] == pytest.approx(c_true + exp_sub, abs=1e-8)
+
+    # 2. Scale invariance across 14 orders of magnitude (1e-8 to 1e+4)
+    for scale in (1e-8, 1e-4, 1.0, 1e4):
+        meas = {w: scale * (0.1 + 0.3 * math.sqrt(WIDTH_MSE[w]) + 1.2 * WIDTH_MSE[w]) for w in DEFAULT_EXPERT_WIDTHS}
+        c_h, b_h, a_h = fit_damage_scale_params(meas)
+        assert c_h == pytest.approx(0.1 * scale, rel=1e-6)
+        assert b_h == pytest.approx(0.3 * scale, rel=1e-6)
+        assert a_h == pytest.approx(1.2 * scale, rel=1e-6)
+
+    # 3. 1-anchor proportional & 2-anchor affine (positive slope, super-proportional, and inverted)
+    c1 = build_damage_scale_curve({"fq3": 0.01837767})
+    assert c1["fq1"] / c1["fq3"] == pytest.approx(WIDTH_MSE["fq1"] / WIDTH_MSE["fq3"], rel=1e-5)
+
+    c2_pos = build_damage_scale_curve({"fq4": 0.08450784, "fq6": 0.08029689})
+    assert c2_pos["fq4"] == pytest.approx(WIDTH_MSE["fq4"], rel=1e-4)
+    assert c2_pos["fq6"] == pytest.approx(WIDTH_MSE["fq6"], rel=1e-4)
+
+    # Super-proportional 2-anchor pair (c_raw < 0) clamps C=0 cleanly with positive slope
+    c_sp, b_sp, a_sp = fit_damage_scale_params({"fq3": 0.030, "fq6": 0.0002})
+    assert c_sp == 0.0 and b_sp == 0.0 and a_sp > 0.0
+
+    # High-chaos >95% floor curve (used to trigger 95% cap kink in piecewise estimator) stays C^infty smooth
+    high_chaos = {
+        "fq1": 0.0950, "fq1p25": 0.0905, "fq1p5": 0.0878,
+        "fq2": 0.0848, "fq3": 0.0819, "fq4": 0.0808,
+    }
+    c_hc = build_damage_scale_curve(high_chaos)
+    d34_hc = c_hc["fq3"] - c_hc["fq4"]
+    d46_hc = c_hc["fq4"] - c_hc["fq6"]
+    assert d34_hc > 0.0 and d46_hc > 0.0 and d46_hc < d34_hc
+    # Old 95%-cap left ~0.0040 fake residual at fq4; W-NNLS yields true ~0.0008 marginal damage
+    assert c_hc["fq4"] < 0.0020
+
+    # Chaos-dominated flat/inverted expert (fq1 < fq4) and 2-anchor core (fq4 <= fq6):
+    # W-NNLS returns zero slope (never flat-clamps C=0!), and apply_damage_scale_to_curves retains base Fisher!
+    flat_inv_expert = {"fq1": 0.0730, "fq1p25": 0.1014, "fq1p5": 0.0826, "fq2": 0.0848, "fq3": 0.0836, "fq4": 0.0783}
+    c_fi, b_fi, a_fi = fit_damage_scale_params(flat_inv_expert)
+    assert c_fi > 0.07 and b_fi == 0.0 and a_fi == 0.0
+    assert all(v == 0.0 for v in build_damage_scale_curve(flat_inv_expert).values())
+
+    ds_chaos = {
+        "format": DAMAGE_SCALE_FORMAT,
+        "units": {
+            "L1.experts.down": flat_inv_expert,
+            "L1.experts.gate_up": {"fq0p75": 0.12, "fq1p5": 0.095, "fq3": 0.083, "fq6": 0.080},
+            "L1.attn.wq": {"fq4": 0.040, "fq6": 0.045},
+            "L1.attn.wo": {"fq4": 0.040, "fq6": 0.045},
+        },
+        "core_groups": {
+            "L1.role.attn": {
+                "layer": 1,
+                "role": "attn",
+                "members": ["L1.attn.wq", "L1.attn.wo"],
+                "member_numels": {"L1.attn.wq": 100, "L1.attn.wo": 100},
+                "kl": {"fq4": 0.0815, "fq6": 0.0900},
+            }
+        },
+    }
+    fisher_base = {
+        "L1.experts.down": {w: 0.002 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in WIDTH_ORDER},
+        "L1.experts.gate_up": {w: 0.002 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in WIDTH_ORDER},
+        "L1.attn.wq": {w: 0.0005 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in WIDTH_ORDER},
+        "L1.attn.wo": {w: 0.0003 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in WIDTH_ORDER},
+    }
+    merged = apply_damage_scale_to_curves(fisher_base, ds_chaos)
+    assert merged["L1.experts.down"] == fisher_base["L1.experts.down"]
+    assert merged["L1.attn.wq"] == fisher_base["L1.attn.wq"]
+    assert merged["L1.attn.wo"] == fisher_base["L1.attn.wo"]
+    assert merged["L1.experts.gate_up"]["fq1p5"] > 0.01
+
+    # Direct NNLS helper handles all-zero input cleanly
+    z = _solve_small_nnls(np.zeros((4, 3), dtype=np.float64), np.zeros(4, dtype=np.float64))
+    assert np.all(z == 0.0)
 
 
 def test_apply_damage_scale_splits_core_groups_by_fisher_ratios() -> None:
@@ -620,4 +738,336 @@ def test_end_to_end_run_damage_scale_and_fisher_hout_cpu(tmp_path: Path) -> None
     assert mh["router_sigma_target_bpw"] == 2.8
     with pytest.raises(FisherSensitivityError, match="mismatch on 'router_sigma_target_bpw'"):
         merge_fisher_hout_shards([sh0_h, sh1_bad_h], tmp_path / "hout_merged_bad")
+
+
+
+def test_looped_multipass_damage_scale_bit_exact_and_single_pass_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upgrade #3: 3-pass looped architecture matches standalone full-model perturbed forward bit-exactly."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from fitq.budget import damage_scale as ds_mod
+    from fitq.budget.damage_scale import run_damage_scale
+    from fitq.budget.probe_math import PROBE_SPECS_20, _rotated_standin_2d_multi
+    from fitq.budget.sens_clean import _unit_seed
+    from tests.test_all_adapters_fitq2 import _make_calib_dir
+
+    D, V, n_layers = 32, 64, 4
+    # Preamble L0 (1x), Looped Core L1..L2 (3x passes), Tail L3 (1x) => 8 applications
+    sched: list[tuple[int, int]] = [(0, 0), (1, 0), (2, 0), (1, 1), (2, 1), (1, 2), (2, 2), (3, 0)]
+
+    class _TinyLayer(nn.Module):
+        def __init__(self, w_q: torch.Tensor, w_d: torch.Tensor) -> None:
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(D, D, bias=False)
+            self.self_attn.q_proj.weight = nn.Parameter(w_q.clone())
+            self.mlp = nn.Module()
+            self.mlp.down_proj = nn.Linear(D, D, bias=False)
+            self.mlp.down_proj.weight = nn.Parameter(w_d.clone())
+
+        def forward(self, x: torch.Tensor, pass_i: int) -> torch.Tensor:
+            xn = F.layer_norm(x, (D,))
+            h = x + (0.25 + 0.12 * float(pass_i)) * torch.tanh(self.self_attn.q_proj(xn))
+            hn = F.layer_norm(h, (D,))
+            return h + (0.30 + 0.10 * float(pass_i)) * F.silu(self.mlp.down_proj(hn))
+
+    gen = torch.Generator().manual_seed(1337)
+    base_weights = [
+        (
+            torch.randn(D, D, generator=gen, dtype=torch.float32) * 0.35,
+            torch.randn(D, D, generator=gen, dtype=torch.float32) * 0.35,
+        )
+        for _ in range(n_layers)
+    ]
+    embed_w = torch.randn(V, D, generator=gen, dtype=torch.float32) * 0.5
+    head_w = torch.randn(V, D, generator=gen, dtype=torch.float32) * 0.5
+
+    class _FakeLoopedArch:
+        CODE_PATH = "synthetic_loop"
+
+        def __init__(self) -> None:
+            self.expert_taps_alloc = False
+            self.read_pool = None
+
+        @property
+        def schedule(self) -> list[tuple[int, int]]:
+            return list(sched)
+
+        @property
+        def is_looped(self) -> bool:
+            return True
+
+        @property
+        def has_history(self) -> bool:
+            return False
+
+        def configure_sequence_length(self, _s: int) -> None:
+            pass
+
+        def embed(self, ids: torch.Tensor) -> torch.Tensor:
+            return F.embedding(ids, embed_w)
+
+        def layer_prefix(self, l_i: int) -> str:
+            return f"model.layers.{l_i}."
+
+        def build_layer(self, l_i: int) -> nn.Module:
+            wq, wd = base_weights[l_i]
+            return _TinyLayer(wq, wd)
+
+        def run_layer(
+            self, lmod: nn.Module, l_i: int, x: torch.Tensor, _ids: torch.Tensor, app: int | None = None,
+        ) -> torch.Tensor:
+            assert app is not None
+            sch_l, pass_i = sched[app]
+            assert sch_l == l_i
+            return lmod(x, pass_i)
+
+        def final(self, h: torch.Tensor) -> torch.Tensor:
+            return F.layer_norm(h, (D,))
+
+        def head_weight(self) -> torch.Tensor:
+            return head_w.clone()
+
+        def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+            return F.linear(h, W)
+
+        def experts(self, _lmod: nn.Module) -> None:
+            return None
+
+        def moe_block(self, _lmod: nn.Module) -> None:
+            return None
+
+    units_meta: list[AllocUnit] = []
+    for l_i in range(n_layers):
+        units_meta.append(AllocUnit(
+            f"L{l_i}.attn.q_proj", l_i, "attn", (f"model.layers.{l_i}.self_attn.q_proj.weight",),
+            D * D, D * 4, 3.0 if (1 <= l_i <= 2) else 1.0,
+        ))
+        units_meta.append(AllocUnit(
+            f"L{l_i}.mlp.down_proj", l_i, "mlp", (f"model.layers.{l_i}.mlp.down_proj.weight",),
+            D * D, D * 4, 3.0 if (1 <= l_i <= 2) else 1.0,
+        ))
+    head_u = AllocUnit("head", -1, "lm_head", ("lm_head.weight",), V * D, V * 4, 1.0)
+    fake_info = {
+        "units": units_meta,
+        "lm_head_unit": head_u,
+        "settings": None,
+        "n_layers": n_layers,
+        "n_experts": 0,
+        "is_moe": False,
+    }
+
+    cdir = _make_calib_dir(tmp_path / "calib_loop", n_rows=2, seq_len=8, vocab=V)
+    mdir = tmp_path / "fake_loop_model"
+    mdir.mkdir(parents=True, exist_ok=True)
+    probe_widths = ("fq1", "fq3", "fq6")
+
+    monkeypatch.setattr(ds_mod, "inspect_model", lambda *_a, **_kw: fake_info)
+    import fitq.convert.families as fam_mod
+    monkeypatch.setattr(fam_mod, "load_arch", lambda *_a, **_kw: _FakeLoopedArch())
+
+    # 1. Single-wavefront run (arm_batch=1 for exact bit-level GEMM parity against standalone single-branch oracle)
+    out_single = tmp_path / "ds_loop_single.json"
+    res_single = run_damage_scale(
+        mdir, cdir, out_single,
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="unit", seed=7, arm_batch=1,
+    )
+    doc_single = res_single["document"]
+    assert doc_single["meta"]["wavefronts"] == 1
+
+    # 2. Multi-wavefront run splitting right inside the looped core (L1, L2 start multiple wavefronts sharing start_app!)
+    monkeypatch.setattr(ds_mod, "_choose_wavefront_capacities", lambda **_kw: (4, 4))
+    out_multi = tmp_path / "ds_loop_multi.json"
+    res_multi = run_damage_scale(
+        mdir, cdir, out_multi,
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="unit", seed=7, arm_batch=1,
+    )
+    doc_multi = res_multi["document"]
+    assert doc_multi["meta"]["wavefronts"] >= 4
+    assert doc_multi["meta"]["can_checkpoint_entry"] is True
+    assert doc_multi["units"] == doc_single["units"]
+
+    # 3. Independent standalone full-model 3-pass perturbed forward oracle (and single-final-pass-only bug oracle)
+    ids = torch.load(cdir / "tokens.pt", map_location="cpu", weights_only=True)
+    clean_layers = [_TinyLayer(wq, wd) for wq, wd in base_weights]
+
+    def _run_standalone(
+        pert_layer: int | None = None,
+        pert_attr: str | None = None,
+        pert_w: torch.Tensor | None = None,
+        only_final_pass: bool = False,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            h = F.embedding(ids, embed_w)
+            for l_i, pass_i in sched:
+                lmod = clean_layers[l_i]
+                apply_here = (pert_layer == l_i) and ((not only_final_pass) or (pass_i == 2))
+                if apply_here and pert_attr is not None and pert_w is not None:
+                    sub, leaf = pert_attr.split(".")
+                    param = getattr(getattr(lmod, sub), leaf).weight
+                    orig = param.data
+                    param.data = pert_w
+                    try:
+                        h = lmod(h, pass_i)
+                    finally:
+                        param.data = orig
+                else:
+                    h = lmod(h, pass_i)
+            fin = F.layer_norm(h, (D,))[:, :-1, :].reshape(-1, D)
+            return F.linear(fin, head_w).float()
+
+    clean_logits = _run_standalone()
+    log_p = F.log_softmax(clean_logits, dim=-1)
+    p_dist = log_p.exp()
+
+    specs = [PROBE_SPECS_20[f"{w}_eq"] for w in probe_widths]
+    for l_i in range(n_layers):
+        for role_sfx, attr_name, w_idx in (
+            ("attn.q_proj", "self_attn.q_proj", 0),
+            ("mlp.down_proj", "mlp.down_proj", 1),
+        ):
+            uid = f"L{l_i}.{role_sfx}"
+            W_orig = base_weights[l_i][w_idx]
+            u_seed = _unit_seed(uid, 7)
+            q_list = [
+                r[0] for r in _rotated_standin_2d_multi(W_orig, specs, seed=u_seed, rot_out=True, rot_in_max=128)
+            ]
+            for wk, q_w in zip(probe_widths, q_list):
+                ql = _run_standalone(pert_layer=l_i, pert_attr=attr_name, pert_w=q_w, only_final_pass=False)
+                ref_kl = float((p_dist * (log_p - F.log_softmax(ql, dim=-1))).sum(dim=-1, dtype=torch.float64).clamp_min(0.0).mean().item())
+                assert doc_single["units"][uid][wk] == pytest.approx(ref_kl, abs=5e-7), (
+                    f"single-wf mismatch on {uid}@{wk}: got={doc_single['units'][uid][wk]} ref={ref_kl}"
+                )
+                assert doc_multi["units"][uid][wk] == pytest.approx(ref_kl, abs=5e-7), (
+                    f"multi-wf mismatch on {uid}@{wk}: got={doc_multi['units'][uid][wk]} ref={ref_kl}"
+                )
+                # Regression guard: perturbing ONLY final pass (pass_i==2) severely underestimates looped core KL!
+                if l_i in (1, 2) and wk == "fq1":
+                    ql_p2 = _run_standalone(pert_layer=l_i, pert_attr=attr_name, pert_w=q_w, only_final_pass=True)
+                    p2_kl = float((p_dist * (log_p - F.log_softmax(ql_p2, dim=-1))).sum(dim=-1, dtype=torch.float64).clamp_min(0.0).mean().item())
+                    assert ref_kl > 2.0 * p2_kl, (
+                        f"expected 3-pass KL to exceed single-final-pass KL by >2x on {uid}: 3p={ref_kl} p2={p2_kl}"
+                    )
+
+
+@pytest.mark.parametrize("act_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("seq_sum", [True, False])
+@pytest.mark.parametrize("custom_gate", [False, True])
+def test_streaming_expert_spawn_bit_exact_and_mixed_dtype_parity(
+    act_dtype: torch.dtype,
+    seq_sum: bool,
+    custom_gate: bool,
+) -> None:
+    """Upgrade #4: 1-pass chunked RHT expert-streaming spawn matches unchunked reference bit-exactly across dtypes."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from fitq.budget.probe_math import PROBE_SPECS_20
+    from fitq.budget.sens_clean import _unit_seed
+    from fitq.convert.hout import experts_grouped_forward
+
+    E, D, I_e, K_top = 12, 32, 16, 3
+    B, S = 2, 6
+    widths = ("fq0p75", "fq1p5", "fq3", "fq6")
+    pair_specs = [PROBE_SPECS_20[f"{w}_eq"] for w in widths]
+
+    gen = torch.Generator().manual_seed(2027)
+    gu_w = (torch.randn(E, 2 * I_e, D, generator=gen, dtype=torch.float32) * 0.25).to(act_dtype)
+    dn_w = (torch.randn(E, D, I_e, generator=gen, dtype=torch.float32) * 0.25).to(act_dtype)
+    h_clean = (torch.randn(B, S, D, generator=gen, dtype=torch.float32) * 0.5).to(act_dtype)
+    cal_ids = torch.arange(B * S, dtype=torch.int64).view(B, S)
+
+    # Deterministic routing with expert 5 receiving 0 tokens to exercise empty-expert chunks
+    cand_experts = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11]
+    top_idx_rows = []
+    for t in range(B * S):
+        base = (t * 3) % len(cand_experts)
+        top_idx_rows.append([cand_experts[(base + k) % len(cand_experts)] for k in range(K_top)])
+    top_k_index = torch.tensor(top_idx_rows, dtype=torch.int64)
+    # Keep router top_k_weights in FP32 even for BF16/FP16 activations to directly guard torch.promote_types!
+    top_k_weights = F.softmax(torch.randn(B * S, K_top, generator=gen, dtype=torch.float32), dim=-1)
+
+    class _TinyFusedExperts(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.num_experts = E
+            self.gate_up_proj = nn.Parameter(gu_w.clone())
+            self.down_proj = nn.Parameter(dn_w.clone())
+            self.act_fn = F.silu
+            self._seq_sum = seq_sum
+            if custom_gate:
+                self._apply_gate = self._softcap_gate
+            self.forward = experts_grouped_forward.__get__(self)
+
+        @staticmethod
+        def _softcap_gate(gu: torch.Tensor) -> torch.Tensor:
+            g, u = gu.chunk(2, dim=-1)
+            return F.silu(g.clamp(-3.0, 3.0)) * u.clamp(-3.0, 3.0)
+
+    class _TinyMoELayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.experts = _TinyFusedExperts()
+            self.capture_calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x_flat = x.reshape(-1, D)
+            self.capture_calls += 1
+            y_ex = self.mlp.experts(x_flat, top_k_index, top_k_weights)
+            return (x + y_ex.view_as(x)).to(x.dtype)
+
+    class _TinyArch:
+        def run_layer(self, lmod: nn.Module, _l_i: int, x: torch.Tensor, _ids: torch.Tensor) -> torch.Tensor:
+            return lmod(x)
+
+    lmod = _TinyMoELayer()
+    ex_mod = lmod.mlp.experts
+    arch = _TinyArch()
+    orig_ex_fwd = ex_mod.forward
+    capture_cache: dict[str, object] = {}
+
+    for uid, key_sfx, param in (
+        ("L0.experts.gate_up", "mlp.experts.gate_up_proj", ex_mod.gate_up_proj),
+        ("L0.experts.down", "mlp.experts.down_proj", ex_mod.down_proj),
+    ):
+        unit = AllocUnit(uid, 0, "experts", (f"model.layers.0.{key_sfx}",), param.numel(), 0, 1.0, is_expert=True)
+        task = {"task_id": uid, "layer": 0, "kind": "expert", "units": [unit], "widths": widths}
+        ref_branches = _spawn_task_branches(
+            arch=arch, lmod=lmod, l_i=0, layer_pfx="model.layers.0.", task=task, st=None,
+            h_clean=h_clean, cal_ids=cal_ids, cal_lens=[S] * B, app_idx=0, is_looped=False,
+            fwd_bs_box=[B], dev=torch.device("cpu"), base_seed=11, rot_in_max=128,
+            alloc_branch_fn=lambda t: t.clone(), error_cls=DamageScaleError,
+            ex_mod=None, expert_capture_cache=None,
+        )
+        stream_branches = _spawn_expert_task_streaming(
+            arch=arch, lmod=lmod, ex_mod=ex_mod, l_i=0, task_id=uid,
+            p=param, W_orig=param.data, p_seed=_unit_seed(uid, 11),
+            widths=widths, pair_specs=pair_specs, h_clean=h_clean, cal_ids=cal_ids,
+            cal_lens=[S] * B, app_idx=0, is_looped=False, fwd_bs_box=[B],
+            dev=torch.device("cpu"), rot_in_max=128, alloc_branch_fn=lambda t: t.clone(),
+            expert_capture_cache=capture_cache, expert_batch=4,
+        )
+        assert ex_mod.forward == orig_ex_fwd
+        assert [nm for nm, _ in stream_branches] == [nm for nm, _ in ref_branches]
+        for (nm_s, buf_s), (nm_r, buf_r) in zip(stream_branches, ref_branches):
+            assert nm_s == nm_r
+            assert buf_s.dtype == act_dtype and buf_r.dtype == act_dtype
+            max_diff = float((buf_s.float() - buf_r.float()).abs().max().item())
+            if act_dtype in (torch.bfloat16, torch.float16) or not custom_gate:
+                assert max_diff == 0.0 and torch.equal(buf_s, buf_r), (
+                    f"streaming parity mismatch on {nm_s} dtype={act_dtype} seq={seq_sum} custom={custom_gate}: "
+                    f"max_abs_diff={max_diff}"
+                )
+            else:
+                # On CPU FP32, F.silu on contiguous clamp() chunks can differ by <= 1 FP32 ULP (5.96e-8) across SIMD lengths
+                assert max_diff <= 1e-7, (
+                    f"streaming FP32 custom-gate mismatch on {nm_s}: max_abs_diff={max_diff}"
+                )
+
+    # Confirm expert_capture_cache was populated once and reused across both gate_up and down tasks
+    assert "x_ex" in capture_cache
 

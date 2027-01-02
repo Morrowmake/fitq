@@ -7,11 +7,17 @@ widths per unit using pure-forward ``torch.no_grad()`` wavefront streaming over 
   - Separate ``experts.gate_up`` and ``experts.down`` curves per MoE layer, plus dense/attn/shared
     core units and ``lm_head``, reusing FITQ's exact ``_rotated_standin_3d_multi`` /
     ``_rotated_standin_2d_multi`` and canonical ``inspect_model`` unit naming.
-  - Batches multiple active perturbed branches into each layer forward (auto-halving on OOM) so
-    loaded layer weights are amortized across branches at high GPU utilization.
-  - Keeps active wavefront branches in GPU VRAM up to available headroom (overflowing gracefully to
-    pinned host RAM with async transfers or chunking into multiple start-layer wavefronts so the
-    same command runs cleanly on 24 GB through 96 GB+ GPUs).
+  - Fits the physics-based 3-parameter router-flip + Fisher model
+    ``KL(w) = C + b * sqrt(WIDTH_MSE[w]) + a * WIDTH_MSE[w]`` (``C, b, a >= 0``) via exact
+    relative-weighted non-negative least squares (W-NNLS) over wide-span anchors including ``fq6``,
+    producing smooth, strictly monotone marginal curves ``D(w) = b * sqrt(MSE) + a * MSE`` free of
+    flat-clamp or cap artifacts.
+  - Supports multi-pass looped architectures bit-exactly by spawning perturbed branches on each
+    layer's first visit (``pass_i == 0``), re-applying identical rotated stand-in weights in-place
+    on subsequent loop passes (``pass_i > 0``), and checkpointing clean entry states by first
+    application index.
+  - Streams 3D CUDA BF16 routed-expert stand-ins chunk-by-chunk across all widths in a single RHT
+    pass with zero full-size 3D stand-in allocation.
   - Optionally computes true allocated operating router-margin noise ``sigma_l`` via a fast
     unit-level allocation + one allocated shadow forward pass (``--target-bpw`` / ``--sigma-bpw-grid``),
     eliminating uniform-bpw assumptions and enabling multi-node deterministic ``fisher_sens`` shards.
@@ -27,53 +33,56 @@ import json
 import math
 from pathlib import Path
 import sys
-import tempfile
 import time
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.budget.damage_scale_exec import (
+    _advance_branches_batched,
+    _choose_wavefront_capacities,
+    _extract_scored_final,
+    _plain8_standin,
+    _reapply_task_branches,
+    _resolve_alloc_width_tag,
+    _run_allocated_sigma_pass,
+    _run_layer_rows,
+    _say,
+    _score_final_hiddens,
+    _score_head_widths,
+    _spawn_expert_task_streaming,
+    _spawn_task_branches,
+)
 from fitq.budget.fisher_math import clamp_monotone_curve, compute_next_token_masks
 from fitq.budget.inspect_model import AllocUnit, inspect_model
-from fitq.budget.probe_math import (
-    HEAD_ALLOWED_20,
-    PROBE_SPECS_20,
-    _rotated_standin_2d_multi,
-    _rotated_standin_3d_multi,
-)
+from fitq.budget.probe_math import HEAD_ALLOWED_20, PROBE_SPECS_20
 from fitq.budget.rules import PLAIN8_PINNED_ROLES, SENS_WIDTH_ALIAS, WIDTH_BITS, WIDTH_MSE, WIDTH_ORDER
-from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runner import maths_device
+from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.compat import (
     configure_unified_cuda_allocator,
     disable_matmul_tf32,
     is_unified_memory_device,
-    mem_get_info,
     release_unified_cuda_cache,
 )
 
 DAMAGE_SCALE_FORMAT: str = "fitq-damage-scale/1"
-DEFAULT_EXPERT_WIDTHS: tuple[str, ...] = ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq3")
-DEFAULT_CORE_WIDTHS: tuple[str, ...] = ("fq3", "fq4", "fq6")
+DEFAULT_EXPERT_WIDTHS: tuple[str, ...] = ("fq0p75", "fq1p5", "fq3", "fq6")
+DEFAULT_CORE_WIDTHS: tuple[str, ...] = ("fq1", "fq3", "fq6")
 DEFAULT_MAX_ROWS: int = 16
 DEFAULT_MAX_TOKENS: int = 2048
 DEFAULT_FWD_BS: int = 8
 DEFAULT_SIGMA_CALIB_ROWS: int = 8
 VALID_CORE_GRANULARITIES: tuple[str, ...] = ("layer_role", "unit")
-_CHAOS_SUBTRACT_MAX_FRAC: float = 0.95
-_LOW_EXTRAP_SLOPE_MIN: float = 1.0
-_LOW_EXTRAP_SLOPE_MAX: float = 2.5
+_WNNLS_REL_EPS_CAP: float = 1e-5
+_WNNLS_REL_EPS_FLOOR: float = 1e-12
+_WNNLS_REL_EPS_SCALE: float = 1e-3
 
 
 class DamageScaleError(ValueError):
     """Hard refusal for invalid damage-scale options, malformed schemas, or non-finite measurements."""
-
-
-def _say(msg: str) -> None:
-    print(f"[fitq damage-scale] {msg}", flush=True)
 
 
 def canonicalize_width(raw: str, *, allow_plain8: bool = False) -> str:
@@ -119,31 +128,52 @@ def resolve_anchor_widths(
     return tuple(w for w in WIDTH_ORDER if w in seen)
 
 
-def build_damage_scale_curve(
-    measured: dict[str, float],
-    *,
-    allowed_widths: tuple[str, ...] | None = None,
-    subtract_chaos_floor: bool = True,
-) -> dict[str, float]:
-    """Build a full monotone FITQ 2.0 damage curve across ``WIDTH_ORDER`` from empirical KL anchors.
+def _solve_small_nnls(A: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact global non-negative least squares ``min_{x >= 0} ||A x - b||_2^2`` for small column count ``p <= 4``.
 
-    Properties:
-      1. Canonicalizes anchor keys, rejects non-finite or negative values, and clamps monotone
-         non-increasing along ``WIDTH_ORDER`` (low bits -> high bits).
-      2. When ``subtract_chaos_floor=True`` and ``>= 2`` anchors are present, removes the
-         width-independent ``0 -> eps`` single-layer discrete-routing baseline ``C_hat`` estimated
-         analytically from the highest-bitwidth pair ``(w_a, w_b)``:
-             ``s_top = (KL(w_a) - KL(w_b)) / (MSE(w_a) - MSE(w_b))``
-             ``C_hat = clamp(KL(w_b) - s_top * MSE(w_b), 0.0, 0.95 * KL(w_b))``
-         Subtracting a constant preserves every measured width difference ``D(w_i) - D(w_j)``
-         verbatim while making ``WIDTH_MSE``-proportional extrapolation above ``w_hi`` C^1-smooth
-         (preventing false non-convex kinks at the top anchor).
-      3. Uses monotone log-log piecewise interpolation in ``(log(WIDTH_MSE), log(D))`` between
-         adjacent measured anchors.
-      4. Uses smooth ``WIDTH_MSE``-proportional extrapolation above the highest anchor ``w_hi``,
-         and floor-safe monotone power-law extrapolation (slope clamped to ``[1.0, 2.5]``) below
-         the lowest anchor ``w_lo`` so unmeasured lower widths are never underpriced.
+    Enumerates all ``2^p`` active-set faces on column-normalized normal equations (dependency-free,
+    deterministic, and exact to FP64 precision across extreme scales).
     """
+    A_arr = np.asarray(A, dtype=np.float64)
+    b_arr = np.asarray(b, dtype=np.float64)
+    _n, p = A_arr.shape
+    col_norms = np.linalg.norm(A_arr, axis=0)
+    active_cols = [j for j in range(p) if col_norms[j] > 1e-30]
+    if not active_cols:
+        return np.zeros(p, dtype=np.float64)
+
+    A_sub = A_arr[:, active_cols] / col_norms[active_cols][None, :]
+    q = len(active_cols)
+    AtA = A_sub.T @ A_sub
+    Atb = A_sub.T @ b_arr
+
+    best_x = np.zeros(q, dtype=np.float64)
+    best_err = float(np.dot(b_arr, b_arr))
+    for mask in range(1, 1 << q):
+        cols = [j for j in range(q) if (mask >> j) & 1]
+        try:
+            sol = np.linalg.solve(AtA[np.ix_(cols, cols)], Atb[cols])
+        except np.linalg.LinAlgError:
+            continue
+        if not np.all(np.isfinite(sol)) or np.any(sol < -1e-12):
+            continue
+        sol = np.maximum(sol, 0.0)
+        cand = np.zeros(q, dtype=np.float64)
+        for ci, cj in enumerate(cols):
+            cand[cj] = sol[ci]
+        resid = A_sub @ cand - b_arr
+        err = float(np.dot(resid, resid))
+        if err < best_err:
+            best_err = err
+            best_x = cand
+
+    out = np.zeros(p, dtype=np.float64)
+    for qi, orig_j in enumerate(active_cols):
+        out[orig_j] = best_x[qi] / col_norms[orig_j]
+    return out
+
+
+def _canonicalize_measured_anchors(measured: dict[str, float]) -> tuple[list[str], np.ndarray, np.ndarray]:
     if not isinstance(measured, dict) or not measured:
         raise DamageScaleError("build_damage_scale_curve: empty measured anchor map")
     raw_by_w: dict[str, float] = {}
@@ -157,69 +187,66 @@ def build_damage_scale_curve(
         raw_by_w[cw] = fv
     if not raw_by_w:
         raise DamageScaleError("build_damage_scale_curve: no recognized FITQ 2.0 widths in anchor map")
-
     anchors_w = [w for w in WIDTH_ORDER if w in raw_by_w]
-    anchors_m = [float(WIDTH_MSE[w]) for w in anchors_w]
-    # Enforce monotone non-increasing from narrowest (highest MSE) to widest (lowest MSE)
-    anchors_kl: list[float] = []
-    run_min = math.inf
-    for w in anchors_w:
-        run_min = min(run_min, raw_by_w[w])
-        anchors_kl.append(run_min)
+    anchors_m = np.array([float(WIDTH_MSE[w]) for w in anchors_w], dtype=np.float64)
+    anchors_y = np.array([float(raw_by_w[w]) for w in anchors_w], dtype=np.float64)
+    return anchors_w, anchors_m, anchors_y
 
-    # Estimate non-negative constant chaos baseline C_hat from highest-width active interval
-    c_hat = 0.0
-    if subtract_chaos_floor and len(anchors_w) >= 2:
-        kl_top = anchors_kl[-1]
-        m_top = anchors_m[-1]
-        pair_idx = None
-        for idx in range(len(anchors_w) - 2, -1, -1):
-            if anchors_m[idx] > m_top + 1e-12 and anchors_kl[idx] > kl_top + 1e-15:
-                pair_idx = idx
-                break
-        if pair_idx is not None:
-            s_top = (anchors_kl[pair_idx] - kl_top) / (anchors_m[pair_idx] - m_top)
-            c_raw = max(0.0, kl_top - s_top * m_top)
-            c_hat = min(c_raw, _CHAOS_SUBTRACT_MAX_FRAC * kl_top)
 
-    y_anc = [max(0.0, v - c_hat) for v in anchors_kl]
+def fit_damage_scale_params(measured: dict[str, float]) -> tuple[float, float, float]:
+    """Fit non-negative ``(C, b, a)`` for ``KL(w) = C + b * sqrt(MSE(w)) + a * MSE(w)`` via relative W-NNLS.
+
+    - ``C >= 0``: width-independent routing/finite-sample chaos floor.
+    - ``b >= 0``: sublinear ``O(sqrt(MSE))`` boundary-crossing / router-flip curvature term.
+    - ``a >= 0``: linear ``O(MSE)`` smooth second-order Fisher curvature term.
+
+    Gracefully reduces to 1-anchor proportional scaling ``(0, 0, y0 / m0)`` and 2-anchor
+    non-negative weighted affine ``(C, 0, a)`` so 1-, 2-, 3-, and 4+-anchor inputs are all
+    well-posed and smooth without heuristic clamping or caps.
+    """
+    _anchors_w, xs, ys = _canonicalize_measured_anchors(measured)
+    y_max = float(np.max(ys)) if len(ys) else 0.0
+    if y_max <= 0.0:
+        return 0.0, 0.0, 0.0
+    if len(xs) == 1:
+        return 0.0, 0.0, max(0.0, float(ys[0]) / max(float(xs[0]), 1e-18))
+
+    rel_eps = min(_WNNLS_REL_EPS_CAP, max(_WNNLS_REL_EPS_FLOOR, _WNNLS_REL_EPS_SCALE * y_max))
+    wt = 1.0 / np.maximum(ys, rel_eps)
+    yw = ys * wt
+    if len(xs) == 2:
+        A2 = np.column_stack([np.ones_like(xs), xs]) * wt[:, None]
+        c_hat, a_hat = _solve_small_nnls(A2, yw)
+        return float(c_hat), 0.0, float(a_hat)
+
+    A3 = np.column_stack([np.ones_like(xs), np.sqrt(xs), xs]) * wt[:, None]
+    c_hat, b_hat, a_hat = _solve_small_nnls(A3, yw)
+    return float(c_hat), float(b_hat), float(a_hat)
+
+
+def build_damage_scale_curve(
+    measured: dict[str, float],
+    *,
+    allowed_widths: tuple[str, ...] | None = None,
+    subtract_chaos_floor: bool = True,
+) -> dict[str, float]:
+    """Build a smooth, strictly monotone FITQ 2.0 damage curve across ``WIDTH_ORDER`` via physics W-NNLS.
+
+    Fits ``KL(w) = C + b * sqrt(WIDTH_MSE[w]) + a * WIDTH_MSE[w]`` with ``C, b, a >= 0`` under
+    relative weights ``1 / max(KL, eps)``:
+      1. Strictly non-increasing along ``WIDTH_ORDER`` and ``C^infinity`` smooth for ``MSE > 0``
+         (zero step/flat-clamp or cap-fraction kinks).
+      2. When ``subtract_chaos_floor=True`` (allocator mode), drops the constant chaos offset ``C``
+         and returns marginal damage ``D(w) = b * sqrt(MSE(w)) + a * MSE(w)``.
+      3. When ``subtract_chaos_floor=False``, returns full predicted raw KL ``C + b * sqrt(MSE) + a * MSE``.
+    """
+    c_hat, b_hat, a_hat = fit_damage_scale_params(measured)
     target_ws = tuple(allowed_widths) if allowed_widths is not None else WIDTH_ORDER
-    if max(y_anc, default=0.0) <= 0.0:
-        return {w: 0.0 for w in target_ws}
-
-    # Lower-end power-law exponent (floor-safe >= 1.0 so unmeasured lower widths are never underpriced)
-    p_lo = _LOW_EXTRAP_SLOPE_MIN
-    if len(anchors_w) >= 2 and y_anc[0] > 0.0 and y_anc[1] > 0.0 and anchors_m[0] > anchors_m[1] > 0.0:
-        raw_p = math.log(y_anc[0] / y_anc[1]) / math.log(anchors_m[0] / anchors_m[1])
-        if math.isfinite(raw_p):
-            p_lo = max(_LOW_EXTRAP_SLOPE_MIN, min(_LOW_EXTRAP_SLOPE_MAX, raw_p))
-
+    c_term = 0.0 if subtract_chaos_floor else c_hat
     out: dict[str, float] = {}
     for w in target_ws:
         mw = float(WIDTH_MSE[w])
-        if w in raw_by_w:
-            idx = anchors_w.index(w)
-            val = y_anc[idx]
-        elif mw >= anchors_m[0]:
-            # Below lowest measured bitwidth (higher MSE than lowest anchor)
-            val = y_anc[0] * ((mw / max(anchors_m[0], 1e-18)) ** p_lo)
-        elif mw <= anchors_m[-1]:
-            # Above highest measured bitwidth (lower MSE than highest anchor): smooth WIDTH_MSE scaling
-            val = y_anc[-1] * (mw / max(anchors_m[-1], 1e-18))
-        else:
-            # Strictly between two adjacent measured anchors
-            hi_i = next(i for i in range(1, len(anchors_m)) if anchors_m[i] <= mw)
-            lo_i = hi_i - 1
-            m_lo, m_hi = anchors_m[lo_i], anchors_m[hi_i]
-            y_lo, y_hi = y_anc[lo_i], y_anc[hi_i]
-            if y_lo > 0.0 and y_hi > 0.0 and m_lo > m_hi > 0.0:
-                t = (math.log(mw) - math.log(m_hi)) / (math.log(m_lo) - math.log(m_hi))
-                t = max(0.0, min(1.0, t))
-                val = math.exp(math.log(y_hi) + t * (math.log(y_lo) - math.log(y_hi)))
-            else:
-                t = (mw - m_hi) / max(m_lo - m_hi, 1e-18)
-                t = max(0.0, min(1.0, t))
-                val = y_hi + t * (y_lo - y_hi)
+        val = c_term + b_hat * math.sqrt(mw) + a_hat * mw
         out[w] = round(max(0.0, float(val)), 10)
     return clamp_monotone_curve(out, fmt="2.0")
 
@@ -373,6 +400,12 @@ def resolve_damage_scale_sigma(
     return None, None
 
 
+def _has_positive_curve(curve: Any) -> bool:
+    if not isinstance(curve, dict):
+        return False
+    return any(isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0.0 for v in curve.values())
+
+
 def apply_damage_scale_to_curves(
     base_curves: dict[str, dict[str, float]],
     ds_doc: dict[str, Any],
@@ -385,8 +418,10 @@ def apply_damage_scale_to_curves(
     ``head``, and individual core units), builds ``D_u(w)`` directly via ``build_damage_scale_curve``.
     When ``ds_doc`` used ``core_granularity == "layer_role"``, splits each core group's calibrated
     curve across its member units using the relative Fisher mass from ``base_curves`` (falling back
-    to ``member_numels`` if Fisher curves are absent or zero). Any unit absent from ``ds_doc`` retains
-    its ``base_curves`` entry unchanged.
+    to ``member_numels`` if Fisher curves are absent or zero). If a chaos-dominated unit/group yields
+    zero measurable positive slope above its chaos floor (``b == a == 0``), retains its positive
+    ``base_curves`` Fisher entry when available instead of overwriting it with all zeros. Any unit
+    absent from ``ds_doc`` retains its ``base_curves`` entry unchanged.
     """
     validate_damage_scale_doc(ds_doc)
     out: dict[str, dict[str, float]] = {uid: dict(c) for uid, c in base_curves.items()}
@@ -402,6 +437,12 @@ def apply_damage_scale_to_curves(
         if not members or not isinstance(kl_map, dict) or not kl_map:
             continue
         grp_curve = build_damage_scale_curve(kl_map)
+        if not _has_positive_curve(grp_curve):
+            for m_uid in members:
+                if not _has_positive_curve(base_curves.get(m_uid)):
+                    out[m_uid] = dict(grp_curve)
+                grouped_members.add(m_uid)
+            continue
         numels = grp.get("member_numels") if isinstance(grp.get("member_numels"), dict) else {}
         weights: list[float] = []
         for m_uid in members:
@@ -422,7 +463,9 @@ def apply_damage_scale_to_curves(
             w_sum = sum(weights)
         for m_uid, w_m in zip(members, weights):
             share = float(w_m) / max(w_sum, 1e-30)
-            out[m_uid] = clamp_monotone_curve({wk: round(float(val) * share, 10) for wk, val in grp_curve.items()}, fmt="2.0")
+            out[m_uid] = clamp_monotone_curve(
+                {wk: round(float(val) * share, 10) for wk, val in grp_curve.items()}, fmt="2.0"
+            )
             grouped_members.add(m_uid)
 
     for uid, raw_kl in ds_units.items():
@@ -430,279 +473,14 @@ def apply_damage_scale_to_curves(
         if uid_s in grouped_members:
             continue
         allowed_w = HEAD_ALLOWED_20 if uid_s == "head" else None
-        out[uid_s] = build_damage_scale_curve(raw_kl, allowed_widths=allowed_w)
+        curve = build_damage_scale_curve(raw_kl, allowed_widths=allowed_w)
+        if (not _has_positive_curve(curve)) and _has_positive_curve(base_curves.get(uid_s)):
+            continue
+        out[uid_s] = curve
     return out
 
 
-# ---------------------------------------------------------------------------------------------------- Forward execution helpers
-@torch.no_grad()
-def _run_layer_rows(
-    arch: Any,
-    lmod: nn.Module,
-    l_i: int,
-    h_in: torch.Tensor,
-    h_out: torch.Tensor,
-    cal_ids: torch.Tensor,
-    cal_lens: list[int],
-    app_idx: int,
-    is_looped: bool,
-    fwd_bs_box: list[int],
-) -> None:
-    """Run ``lmod`` over one branch ``h_in -> h_out`` in ``fwd_bs`` row chunks with OOM halving."""
-    n_cal = int(h_in.shape[0])
-    while True:
-        bs = fwd_bs_box[0]
-        try:
-            for i in range(0, n_cal, bs):
-                j = min(n_cal, i + bs)
-                Si = max(cal_lens[i:j])
-                yb = arch.run_layer(lmod, l_i, h_in[i:j, :Si], cal_ids[i:j, :Si], app=app_idx) if is_looped else arch.run_layer(
-                    lmod, l_i, h_in[i:j, :Si], cal_ids[i:j, :Si]
-                )
-                h_out[i:j, :Si].copy_(yb)
-            return
-        except torch.cuda.OutOfMemoryError:
-            if bs <= 1:
-                raise
-            torch.cuda.empty_cache()
-            new_bs = max(1, bs // 2)
-            _say(f"OOM at L{l_i:02d} fwd_bs={bs}; retrying with fwd_bs={new_bs}")
-            fwd_bs_box[0] = new_bs
-
-
-@torch.no_grad()
-def _advance_branches_batched(
-    *,
-    arch: Any,
-    lmod: nn.Module,
-    l_i: int,
-    branches: list[tuple[str, torch.Tensor]],
-    cal_ids: torch.Tensor,
-    cal_lens: list[int],
-    app_idx: int,
-    is_looped: bool,
-    fwd_bs_box: list[int],
-    arm_batch_box: list[int],
-    dev: torch.device,
-) -> None:
-    """Advance ``branches`` through clean ``lmod``, packing up to ``arm_batch`` branches per GPU call.
-
-    Branches may live on GPU VRAM or pinned host RAM; host-resident branches are transferred
-    asymmetrically in bounded ``arm_batch`` packs so peak GPU scratch stays strictly bounded while
-    amortizing layer-weight reads across packed branches.
-    """
-    if not branches:
-        return
-    if getattr(lmod, "_fitq_noop_passthrough", False):
-        return
-    n_cal = int(cal_ids.shape[0])
-    s_max = int(cal_ids.shape[1])
-
-    idx = 0
-    while idx < len(branches):
-        k_pack = max(1, min(int(arm_batch_box[0]), len(branches) - idx))
-        bs = max(1, min(int(fwd_bs_box[0]), n_cal))
-        if k_pack == 1:
-            _name, h_buf = branches[idx]
-            on_cpu = h_buf.device.type != dev.type
-            h_dev = h_buf.to(dev, non_blocking=on_cpu) if on_cpu else h_buf
-            h_tmp = torch.empty_like(h_dev)
-            _run_layer_rows(arch, lmod, l_i, h_dev, h_tmp, cal_ids, cal_lens, app_idx, is_looped, fwd_bs_box)
-            if on_cpu:
-                h_buf.copy_(h_tmp, non_blocking=False)
-                del h_dev, h_tmp
-            else:
-                h_buf.copy_(h_tmp)
-                del h_tmp
-            idx += 1
-            continue
-
-        pack = branches[idx : idx + k_pack]
-        try:
-            for i in range(0, n_cal, bs):
-                j = min(n_cal, i + bs)
-                Si = max(cal_lens[i:j])
-                r_cnt = j - i
-                x_parts = []
-                for _nm, hb in pack:
-                    sl = hb[i:j, :Si]
-                    x_parts.append(sl.to(dev, non_blocking=(sl.device.type == "cpu")) if sl.device != dev else sl)
-                x_cat = torch.cat(x_parts, dim=0)
-                ids_cat = cal_ids[i:j, :Si].repeat(k_pack, 1)
-                y_cat = (
-                    arch.run_layer(lmod, l_i, x_cat, ids_cat, app=app_idx)
-                    if is_looped
-                    else arch.run_layer(lmod, l_i, x_cat, ids_cat)
-                )
-                for b_k in range(k_pack):
-                    y_k = y_cat[b_k * r_cnt : (b_k + 1) * r_cnt]
-                    dst_buf = pack[b_k][1]
-                    if dst_buf.device == dev:
-                        dst_buf[i:j, :Si].copy_(y_k)
-                    else:
-                        dst_buf[i:j, :Si].copy_(y_k.to(dst_buf.device, non_blocking=False))
-                    if Si < s_max:
-                        dst_buf[i:j, Si:].zero_()
-                del x_parts, x_cat, ids_cat, y_cat
-            idx += k_pack
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
-            is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in str(exc).lower()
-            if k_pack <= 1 and not is_oom:
-                raise
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
-            new_k = max(1, k_pack // 2)
-            _say(
-                f"L{l_i:02d}: reducing arm_batch {k_pack} -> {new_k} "
-                f"({'OOM' if is_oom else type(exc).__name__})"
-            )
-            arm_batch_box[0] = new_k
-            if k_pack == 1 and is_oom and fwd_bs_box[0] > 1:
-                fwd_bs_box[0] = max(1, fwd_bs_box[0] // 2)
-            elif k_pack == 1:
-                raise
-
-
-def _choose_wavefront_capacities(
-    *,
-    dev: torch.device,
-    branch_bytes: int,
-    max_layer_bf16_b: int,
-    max_wavefront_gib: float | None,
-    max_host_ram_bytes: int | None,
-) -> tuple[int, int]:
-    """Return ``(gpu_slots, total_wavefront_slots)`` keeping VRAM and host RAM strictly bounded."""
-    from fitq.convert.runner import available_host_ram_bytes
-
-    b_sz = max(1, int(branch_bytes))
-    if dev.type != "cuda" or not torch.cuda.is_available():
-        host_b = available_host_ram_bytes(fallback=(8 << 30), max_host_ram_bytes=max_host_ram_bytes) or (8 << 30)
-        cap_b = int(min(host_b * 0.4, (max_wavefront_gib or 8.0) * float(1 << 30)))
-        slots = max(4, min(64, cap_b // b_sz))
-        return slots, slots
-
-    free_b, total_b = mem_get_info(dev)
-    # Reserve generous headroom for active layer weights + chunked 3D stand-in + packed forward scratch + allocator cushion
-    reserve_b = max(int(16 << 30), int(2.4 * max_layer_bf16_b) + int(10 << 30), int(total_b * 0.35))
-    avail_vram = max(0, int(free_b) - reserve_b)
-    if max_wavefront_gib is not None and float(max_wavefront_gib) > 0.0:
-        gpu_budget_b = min(avail_vram, int(float(max_wavefront_gib) * float(1 << 30)))
-    else:
-        gpu_budget_b = int(avail_vram * 0.58)
-    gpu_slots = max(0, gpu_budget_b // b_sz)
-
-    # Stay 100% GPU-resident when VRAM holds >= 24 branches (avoids PCIe branch bounce); spill only on tighter cards
-    host_b = available_host_ram_bytes(fallback=0, max_host_ram_bytes=max_host_ram_bytes) or 0
-    host_budget_b = max(0, int(host_b * 0.35) - int(12 << 30))
-    cpu_slots = max(0, min(48, host_budget_b // b_sz)) if (gpu_slots < 24 and host_budget_b > b_sz) else 0
-    total_slots = max(4, gpu_slots + cpu_slots)
-    return gpu_slots, total_slots
-
-
-@torch.no_grad()
-def _score_final_hiddens(
-    *,
-    arch: Any,
-    clean_fin: torch.Tensor,
-    arms_fin: dict[str, torch.Tensor],
-    W_head: torch.Tensor,
-    dev: torch.device,
-    logit_chunk: int = 512,
-) -> dict[str, float]:
-    """Compute exact FP32 forward KL ``KL(P_clean || P_pert)`` for every branch in ``arms_fin``."""
-    n_tot = int(clean_fin.shape[0])
-    arm_names = list(arms_fin.keys())
-    if n_tot == 0 or not arm_names:
-        return {}
-    kl_sums = {nm: 0.0 for nm in arm_names}
-    for c0 in range(0, n_tot, logit_chunk):
-        c1 = min(n_tot, c0 + logit_chunk)
-        tl = arch.logits(clean_fin[c0:c1].to(dev, dtype=W_head.dtype), W_head).float()
-        if not torch.isfinite(tl).all():
-            raise DamageScaleError(f"non-finite clean logits at scored token chunk {c0}:{c1}")
-        log_p = F.log_softmax(tl, dim=-1)
-        p = log_p.exp()
-        del tl
-        for nm in arm_names:
-            ql = arch.logits(arms_fin[nm][c0:c1].to(dev, dtype=W_head.dtype), W_head).float()
-            if not torch.isfinite(ql).all():
-                raise DamageScaleError(f"non-finite perturbed logits for {nm!r} at chunk {c0}:{c1}")
-            log_q = F.log_softmax(ql, dim=-1)
-            kl = (p * (log_p - log_q)).sum(dim=-1, dtype=torch.float64).clamp_min(0.0)
-            kl_sums[nm] += float(kl.sum().item())
-            del ql, log_q, kl
-        del log_p, p
-    return {nm: round(kl_sums[nm] / float(n_tot), 10) for nm in arm_names}
-
-
-@torch.no_grad()
-def _score_head_widths(
-    *,
-    arch: Any,
-    clean_fin: torch.Tensor,
-    W_head: torch.Tensor,
-    head_widths: tuple[str, ...],
-    seed: int,
-    rot_in_max: int | None,
-    dev: torch.device,
-    logit_chunk: int = 512,
-) -> dict[str, float]:
-    """Measure exact forward KL for ``lm_head`` across ``head_widths`` directly on ``clean_fin``."""
-    from fitq.budget.sens_clean import _unit_seed
-
-    n_tot = int(clean_fin.shape[0])
-    if n_tot == 0 or not head_widths:
-        return {}
-    specs = [PROBE_SPECS_20[f"{w}_eq"] for w in head_widths]
-    h_seed = _unit_seed("head", seed)
-    res_list = _rotated_standin_2d_multi(
-        W_head, specs, seed=h_seed, rot_out=True, rot_in_max=rot_in_max, chunk_rows=8192,
-    )
-    q_heads = [r[0] for r in res_list]
-    kl_sums = [0.0] * len(head_widths)
-    for c0 in range(0, n_tot, logit_chunk):
-        c1 = min(n_tot, c0 + logit_chunk)
-        cf = clean_fin[c0:c1].to(dev, dtype=W_head.dtype)
-        tl = arch.logits(cf, W_head).float()
-        if not torch.isfinite(tl).all():
-            raise DamageScaleError("non-finite clean logits while scoring lm_head")
-        log_p = F.log_softmax(tl, dim=-1)
-        p = log_p.exp()
-        del tl
-        for wi, qh in enumerate(q_heads):
-            qh_d = qh.to(dev, dtype=W_head.dtype) if (qh.device != dev or qh.dtype != W_head.dtype) else qh
-            ql = arch.logits(cf, qh_d).float()
-            if not torch.isfinite(ql).all():
-                raise DamageScaleError(f"non-finite lm_head logits at width {head_widths[wi]!r}")
-            log_q = F.log_softmax(ql, dim=-1)
-            kl_sums[wi] += float((p * (log_p - log_q)).sum(dim=-1, dtype=torch.float64).clamp_min(0.0).sum().item())
-            del ql, log_q
-        del log_p, p
-    del q_heads, res_list
-    return {w: round(s / float(n_tot), 10) for w, s in zip(head_widths, kl_sums)}
-
-
-@torch.no_grad()
-def _extract_scored_final(
-    arch: Any,
-    h_buf: torch.Tensor,
-    cal_lens: list[int],
-    row_pos_dev: list[torch.Tensor],
-    dev: torch.device,
-) -> torch.Tensor:
-    parts: list[torch.Tensor] = []
-    for r, pos_d in enumerate(row_pos_dev):
-        if int(pos_d.numel()) == 0:
-            continue
-        Sr = cal_lens[r]
-        hr = h_buf[r : r + 1, :Sr]
-        if hr.device != dev:
-            hr = hr.to(dev)
-        fr = arch.final(hr)[0].index_select(0, pos_d)
-        parts.append(fr.to("cpu"))
-    return torch.cat(parts, dim=0)
-
-
+# ---------------------------------------------------------------------------------------------------- Wavefront planning
 def _plan_layer_tasks(
     units_by_layer: dict[int, list[AllocUnit]],
     *,
@@ -797,470 +575,6 @@ def _partition_wavefronts(
     if cur_cnt > 0 and cur_start is not None:
         wavefronts.append({"start_layer": cur_start, "tasks_by_layer": dict(cur_tasks), "n_branches": cur_cnt})
     return wavefronts
-
-
-@torch.no_grad()
-def _spawn_task_branches(
-    *,
-    arch: Any,
-    lmod: nn.Module,
-    l_i: int,
-    layer_pfx: str,
-    task: dict[str, Any],
-    st: Any,
-    h_clean: torch.Tensor,
-    cal_ids: torch.Tensor,
-    cal_lens: list[int],
-    app_idx: int,
-    is_looped: bool,
-    fwd_bs_box: list[int],
-    dev: torch.device,
-    base_seed: int,
-    rot_in_max: int | None,
-    alloc_branch_fn: Any,
-) -> list[tuple[str, torch.Tensor]]:
-    """Build rotated stand-in weights across ``task['widths']`` (chunking large 3D tensors to bound VRAM) and spawn branches."""
-    from fitq.budget.sens_clean import _unit_seed
-    from fitq.convert.runner import resolve_unit_params
-
-    widths: tuple[str, ...] = task["widths"]
-    pair_specs = [PROBE_SPECS_20[f"{w}_eq"] for w in widths]
-    task_id = str(task["task_id"])
-
-    # Resolve all parameters belonging to this task
-    resolved_params: list[tuple[nn.Parameter, torch.Tensor, int]] = []
-    seen_pids: set[int] = set()
-    max_param_bytes = 0
-    has_3d = False
-    for u in task["units"]:
-        params = resolve_unit_params(
-            lmod, l_i, layer_pfx, u.keys, u.role, u.uid, st=st, error_cls=DamageScaleError,
-        )
-        u_seed = _unit_seed(u.uid, base_seed)
-        for p_ord, p in enumerate(params):
-            pid = id(p)
-            if pid in seen_pids:
-                continue
-            seen_pids.add(pid)
-            W_orig = p.data
-            max_param_bytes = max(max_param_bytes, int(W_orig.nbytes))
-            has_3d = has_3d or (W_orig.ndim == 3)
-            resolved_params.append((p, W_orig, u_seed + p_ord * 17))
-
-    # Chunk width specs for large 3D tensors so stand-ins stay in GPU VRAM without CPU/PCIe roundtrip or OOM.
-    # Because _rotated_standin_3d_multi derives signs deterministically from p_seed, chunking is bit-exact.
-    w_chunk = len(widths)
-    if has_3d and dev.type == "cuda" and max_param_bytes > (256 << 20):
-        free_b, _ = mem_get_info(dev)
-        # Keep stand-in chunk <= 32% of currently free VRAM (e.g. 2 widths x 6.44 GiB = 12.9 GiB on 96 GB GPU)
-        w_chunk = max(1, min(len(widths), int(free_b * 0.32) // max(1, max_param_bytes)))
-
-    spawned: list[tuple[str, torch.Tensor]] = []
-    for c0 in range(0, len(widths), w_chunk):
-        c1 = min(len(widths), c0 + w_chunk)
-        sub_widths = widths[c0:c1]
-        sub_specs = pair_specs[c0:c1]
-        param_entries: list[tuple[nn.Parameter, torch.Tensor, list[torch.Tensor]]] = []
-        for p, W_orig, p_seed in resolved_params:
-            if W_orig.ndim == 3:
-                out_dev_3d = W_orig.device
-                if dev.type == "cuda" and W_orig.device.type == "cuda":
-                    free_b, _ = mem_get_info(dev)
-                    if len(sub_specs) * int(W_orig.nbytes) > int(free_b * 0.45):
-                        out_dev_3d = torch.device("cpu")
-                q_list = _rotated_standin_3d_multi(
-                    W_orig, sub_specs, seed=p_seed, rot_out=True, rot_in_max=rot_in_max,
-                    expert_batch=32, compute_dev=dev, out_dev=out_dev_3d, weights_only=True,
-                )
-            elif W_orig.ndim == 2:
-                q_list = [
-                    r[0]
-                    for r in _rotated_standin_2d_multi(
-                        W_orig, sub_specs, seed=p_seed, rot_out=True, rot_in_max=rot_in_max, chunk_rows=8192,
-                    )
-                ]
-            else:
-                q_list = [W_orig.clone() for _ in sub_specs]
-            param_entries.append((p, W_orig, q_list))
-
-        try:
-            for wi, w_key in enumerate(sub_widths):
-                for p, W_orig, q_list in param_entries:
-                    q_t = q_list[wi]
-                    p.data = (
-                        q_t.to(W_orig.device, dtype=W_orig.dtype)
-                        if (q_t.device != W_orig.device or q_t.dtype != W_orig.dtype)
-                        else q_t
-                    )
-                h_tmp = torch.empty_like(h_clean)
-                _run_layer_rows(arch, lmod, l_i, h_clean, h_tmp, cal_ids, cal_lens, app_idx, is_looped, fwd_bs_box)
-                dst_buf = alloc_branch_fn(h_tmp)
-                spawned.append((f"{task_id}@@{w_key}", dst_buf))
-                del h_tmp
-                for p, W_orig, q_list in param_entries:
-                    p.data = W_orig
-                    q_list[wi] = None  # type: ignore[call-overload]
-        finally:
-            for p, W_orig, _q_list in param_entries:
-                p.data = W_orig
-            del param_entries
-            if has_3d and dev.type == "cuda":
-                torch.cuda.empty_cache()
-    return spawned
-
-
-@torch.no_grad()
-def _plain8_standin(W: torch.Tensor) -> torch.Tensor:
-    """Symmetric per-row INT8 stand-in matching FITQ plain8 / int8row quantization."""
-    wf = W.float()
-    sc = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 127.0
-    q = (wf / sc).round().clamp(-127.0, 127.0) * sc
-    return q.to(dtype=W.dtype)
-
-
-def _resolve_alloc_width_tag(wm_groups: dict[str, str], u: AllocUnit) -> str:
-    """Map an ``automap`` width_map entry for ``u`` to ``'exact'``, ``'8'``, or a FITQ 2.0 packed width."""
-    raw = next((wm_groups.get(k) for k in u.keys if k in wm_groups), None)
-    if raw is None:
-        return "exact"
-    s = str(raw).strip().lower()
-    if s == "exact":
-        return "exact"
-    if s in ("8", "plain8", "int8", "int8row"):
-        return "8"
-    cw = SENS_WIDTH_ALIAS.get(s)
-    if cw is not None and f"{cw}_eq" in PROBE_SPECS_20:
-        return cw
-    return "exact"
-
-
-@torch.no_grad()
-def _run_allocated_sigma_pass(
-    *,
-    model_path: Path,
-    arch: Any,
-    prefetcher: Any,
-    sched: list[tuple[int, int]],
-    is_looped: bool,
-    info: dict[str, Any],
-    units_meta: list[AllocUnit],
-    ds_doc: dict[str, Any],
-    bpw_grid: list[float],
-    cal_ids: torch.Tensor,
-    cal_vm: torch.Tensor,
-    cal_lens: list[int],
-    fwd_bs: int,
-    dev: torch.device,
-    dtype: torch.dtype,
-    seed: int,
-    model_settings: str | None,
-    single_node: bool,
-    noise_mode: str = "weight_rms",
-) -> tuple[dict[str, dict[str, float]], dict[str, Any]]:
-    """Run unit-level allocation from ``ds_doc`` + ONE real-rotated-standin shadow forward pass for ``bpw_grid``.
-
-    Applies actual rotated stand-in weights (``_rotated_standin_3d_multi`` for ``experts.gate_up`` and
-    ``experts.down`` at their exact independent allocated widths, ``_rotated_standin_2d_multi`` for
-    quantized core linears, symmetric per-row INT8 for ``plain8``/``int8row``, and clean weights for
-    ``exact``) directly onto ``lmod`` (restored in ``try/finally``) so downstream router-margin noise
-    ``sigma_l`` reflects true non-Gaussian shrinkage and separate ``gate_up`` vs ``down`` width splits.
-    """
-    from fitq.budget import automap
-    from fitq.budget.router_stein import (
-        _compute_choice_and_scores_from_gate_input,
-        _extract_gate_hook_args,
-        resolve_router_module,
-    )
-    from fitq.budget.sens_clean import _unit_seed
-    from fitq.budget.sens_fast import fused_experts_module, release_layer_mod, stage_clean_experts_on_gpu
-    from fitq.convert.families._common import topk_lowest
-    from fitq.convert.runner import ple_ctx, resolve_unit_params, run_app
-
-    rot_in_max: int | None = None if single_node else 128
-    st = info.get("settings")
-    is_moe_model = bool(info.get("is_moe") and int(info.get("n_experts") or 0) > 1)
-    units_by_layer: dict[int, list[AllocUnit]] = defaultdict(list)
-    for u in units_meta:
-        if u.layer is not None and int(u.layer) >= 0:
-            units_by_layer[int(u.layer)].append(u)
-
-    # 1. Build a temporary sensitivity.json from ds_doc and run fast unit-level automap for every target bpw
-    full_curves = apply_damage_scale_to_curves({}, ds_doc)
-    tmp_sens_doc = {
-        "format": "fitq-sensitivity/2",
-        "schema": "fitq-sensitivity/2",
-        "fitq_format": "2.0",
-        "method": "fisher_1bwd",
-        "model": str(model_path),
-        "default_depth_rebalance_beta": 0.0,
-        "units": full_curves,
-    }
-    alloc_summary_by_bpw: dict[str, dict[str, Any]] = {}
-    alloc_expert_widths_by_bpw: dict[str, dict[str, dict[str, str]]] = {}
-    unit_width_by_bpw: dict[str, dict[str, str]] = {}
-    bpw_keys: list[str] = []
-
-    with tempfile.TemporaryDirectory(prefix="fitq_ds_sigma_") as tmpdir:
-        tmp_sens_p = Path(tmpdir) / "sensitivity.json"
-        atomic_write_json(tmp_sens_p, tmp_sens_doc, indent=None, sort_keys=True)
-        for bpw_v in bpw_grid:
-            bk = f"{float(bpw_v):g}"
-            bpw_keys.append(bk)
-            am_res = automap.generate(
-                model_path,
-                bpw=float(bpw_v),
-                alloc="sensitivity",
-                sensitivity_dir=tmp_sens_p,
-                model_settings=model_settings,
-                per_expert=False,
-                depth_rebalance_beta=0.0,
-                rot_in_sharded_max=rot_in_max,
-                fmt="2.0",
-            )
-            wm_groups = am_res["width_map"]["groups"]
-            summ = am_res["summary"]
-            alloc_summary_by_bpw[bk] = {
-                "target_bpw": float(bpw_v),
-                "predicted_bpw": summ.get("predicted_bpw"),
-                "head_width": summ.get("head_width"),
-                "code_shares": summ.get("code_shares"),
-            }
-            u_map: dict[str, str] = {}
-            ex_w_map: dict[str, dict[str, str]] = {}
-            for u in units_meta:
-                if u.layer is None or int(u.layer) < 0:
-                    continue
-                w_tag = _resolve_alloc_width_tag(wm_groups, u)
-                u_map[u.uid] = w_tag
-                if u.is_expert:
-                    lk = str(int(u.layer))
-                    ek = "down" if (u.expert_kind == "down" or u.uid.endswith(".down")) else "gate_up"
-                    ex_w_map.setdefault(lk, {})[ek] = w_tag
-            unit_width_by_bpw[bk] = u_map
-            alloc_expert_widths_by_bpw[bk] = ex_w_map
-
-    # 2. Run ONE clean + G real-rotated-standin shadow forward pass across all layers
-    n_cal = int(cal_ids.shape[0])
-    h_clean = arch.embed(cal_ids).to(dev, dtype=dtype)
-    h_shadows: dict[str, torch.Tensor] = {bk: h_clean.clone() for bk in bpw_keys}
-    sigma_by_bpw: dict[str, dict[str, float]] = {bk: {} for bk in bpw_keys}
-    diag_by_bpw: dict[str, dict[str, Any]] = {bk: {} for bk in bpw_keys}
-
-    A = len(sched)
-    t_sig0 = time.monotonic()
-    for app_idx, (l_i, _pass_i) in enumerate(sched):
-        nxt_l = sched[app_idx + 1][0] if app_idx + 1 < A else None
-        with ple_ctx(arch, [l_i], cal_ids):
-            lmod = prefetcher.build(l_i, nxt_l)
-            if getattr(lmod, "_fitq_noop_passthrough", False):
-                release_layer_mod(arch, lmod)
-                continue
-            if is_moe_model:
-                from fitq.convert.hout import _set_experts
-                _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
-            ex_mod, has_fused_ex = fused_experts_module(arch, lmod, is_moe=is_moe_model)
-            gate_mod = resolve_router_module(lmod, arch)
-            is_moe_l = bool(has_fused_ex and ex_mod is not None and gate_mod is not None)
-
-            try:
-                with (
-                    stage_clean_experts_on_gpu(ex_mod, dev, bwd_bs=fwd_bs)
-                    if (has_fused_ex and ex_mod is not None)
-                    else contextlib.nullcontext(False)
-                ):
-                    # 2a. Single clean pass captures clean gate inputs once for ALL bpw_grid targets
-                    clean_gates: list[tuple[torch.Tensor, torch.Tensor | None]] = []
-                    cl_handles: list[Any] = []
-                    if is_moe_l and gate_mod is not None:
-                        def _cl_pre(_m, args):
-                            xg, eb = _extract_gate_hook_args(args)
-                            if xg is not None:
-                                clean_gates.append((xg.detach(), eb.detach() if eb is not None else None))
-                        cl_handles.append(gate_mod.register_forward_pre_hook(_cl_pre))
-                    h_clean_next = torch.zeros_like(h_clean)
-                    try:
-                        for i in range(0, n_cal, fwd_bs):
-                            j = min(n_cal, i + fwd_bs)
-                            Si = max(cal_lens[i:j])
-                            h_clean_next[i:j, :Si].copy_(
-                                run_app(arch, lmod, l_i, h_clean[i:j, :Si], cal_ids[i:j, :Si], app_idx, is_looped)
-                            )
-                    finally:
-                        for h in cl_handles:
-                            h.remove()
-
-                    # 2b. Build deduplicated real rotated stand-in tensors ONCE per unit across bpw_grid
-                    lpfx = arch.layer_prefix(l_i)
-                    layer_units = units_by_layer.get(int(l_i), [])
-                    param_orig: dict[int, tuple[nn.Parameter, torch.Tensor]] = {}
-                    param_standins: dict[tuple[int, str], torch.Tensor] = {}
-                    param_width_for_bpw: dict[str, list[tuple[int, str]]] = {bk: [] for bk in bpw_keys}
-                    seen_param_units: set[int] = set()
-
-                    for u in layer_units:
-                        w_by_bk = {bk: unit_width_by_bpw[bk].get(u.uid, "exact") for bk in bpw_keys}
-                        active_ws = {w for w in w_by_bk.values() if w != "exact"}
-                        if not active_ws:
-                            continue
-                        params = resolve_unit_params(
-                            lmod, l_i, lpfx, u.keys, u.role, u.uid, st=st, error_cls=DamageScaleError,
-                        )
-                        u_seed = _unit_seed(u.uid, seed)
-                        packed_ws = [w for w in WIDTH_ORDER if w in active_ws and w != "8"]
-                        pair_specs = [PROBE_SPECS_20[f"{w}_eq"] for w in packed_ws]
-                        need_p8 = "8" in active_ws
-
-                        for p_ord, p in enumerate(params):
-                            pid = id(p)
-                            if pid in seen_param_units:
-                                continue
-                            seen_param_units.add(pid)
-                            W_orig = p.data
-                            param_orig[pid] = (p, W_orig)
-                            p_seed = u_seed + p_ord * 17
-                            if packed_ws:
-                                if W_orig.ndim == 3:
-                                    out_dev_3d = W_orig.device
-                                    if dev.type == "cuda" and W_orig.device.type == "cuda":
-                                        free_b, _ = mem_get_info(dev)
-                                        if len(pair_specs) * int(W_orig.nbytes) > int(free_b * 0.45):
-                                            out_dev_3d = torch.device("cpu")
-                                    q_list = _rotated_standin_3d_multi(
-                                        W_orig, pair_specs, seed=p_seed, rot_out=True, rot_in_max=rot_in_max,
-                                        expert_batch=32, compute_dev=dev, out_dev=out_dev_3d, weights_only=True,
-                                    )
-                                elif W_orig.ndim == 2:
-                                    q_list = [
-                                        r[0]
-                                        for r in _rotated_standin_2d_multi(
-                                            W_orig, pair_specs, seed=p_seed, rot_out=True,
-                                            rot_in_max=rot_in_max, chunk_rows=8192,
-                                        )
-                                    ]
-                                else:
-                                    q_list = [W_orig.clone() for _ in pair_specs]
-                                for wk, qt in zip(packed_ws, q_list):
-                                    param_standins[(pid, wk)] = qt
-                            if need_p8:
-                                param_standins[(pid, "8")] = _plain8_standin(W_orig)
-                            for bk in bpw_keys:
-                                wb = w_by_bk[bk]
-                                if wb != "exact":
-                                    param_width_for_bpw[bk].append((pid, wb))
-
-                    # 2c. Advance each bpw_grid shadow trajectory under its exact allocated stand-in weights
-                    for bk in bpw_keys:
-                        shadow_gates: list[tuple[torch.Tensor, torch.Tensor | None]] = []
-                        sh_handles: list[Any] = []
-                        if is_moe_l and gate_mod is not None:
-                            def _sh_pre(_m, args):
-                                xg, eb = _extract_gate_hook_args(args)
-                                if xg is not None:
-                                    shadow_gates.append((xg.detach(), eb.detach() if eb is not None else None))
-                            sh_handles.append(gate_mod.register_forward_pre_hook(_sh_pre))
-                        swapped_pids: list[int] = []
-                        try:
-                            for pid, wb in param_width_for_bpw[bk]:
-                                p, W_orig = param_orig[pid]
-                                qt = param_standins[(pid, wb)]
-                                p.data = (
-                                    qt.to(W_orig.device, dtype=W_orig.dtype)
-                                    if (qt.device != W_orig.device or qt.dtype != W_orig.dtype)
-                                    else qt
-                                )
-                                swapped_pids.append(pid)
-                            h_sh = h_shadows[bk]
-                            h_sh_next = torch.zeros_like(h_sh)
-                            for i in range(0, n_cal, fwd_bs):
-                                j = min(n_cal, i + fwd_bs)
-                                Si = max(cal_lens[i:j])
-                                h_sh_next[i:j, :Si].copy_(
-                                    run_app(arch, lmod, l_i, h_sh[i:j, :Si], cal_ids[i:j, :Si], app_idx, is_looped)
-                                )
-                            h_shadows[bk] = h_sh_next
-                        finally:
-                            for pid in swapped_pids:
-                                p, W_orig = param_orig[pid]
-                                p.data = W_orig
-                            for h in sh_handles:
-                                h.remove()
-
-                        # Exact operating margin noise sigma_l + flip diagnostics on valid tokens
-                        if is_moe_l and gate_mod is not None and clean_gates and len(clean_gates) == len(shadow_gates):
-                            K = int(gate_mod.top_k)
-                            dm_sq_sum = 0.0
-                            n_tok_tot = 0
-                            any_flip_cnt = 0
-                            tot_flips = 0
-                            b_idx = 0
-                            for i in range(0, n_cal, fwd_bs):
-                                j = min(n_cal, i + fwd_bs)
-                                Si = max(cal_lens[i:j])
-                                vm_b = cal_vm[i:j, :Si].reshape(-1)
-                                xg_cl, eb_cl = clean_gates[b_idx]
-                                xg_sh, eb_sh = shadow_gates[b_idx]
-                                b_idx += 1
-                                c_cl, _sc_cl, _ = _compute_choice_and_scores_from_gate_input(
-                                    gate_mod, arch, xg_cl, extra_bias=eb_cl,
-                                )
-                                c_sh, _sc_sh, _ = _compute_choice_and_scores_from_gate_input(
-                                    gate_mod, arch, xg_sh, extra_bias=eb_sh,
-                                )
-                                _, top_cl = topk_lowest(c_cl, K + 1)
-                                _, top_sh = topk_lowest(c_sh, K)
-                                idx_K = top_cl[:, K - 1]
-                                idx_K1 = top_cl[:, K]
-                                m_cl = c_cl.gather(1, idx_K[:, None]).squeeze(-1) - c_cl.gather(1, idx_K1[:, None]).squeeze(-1)
-                                m_sh = c_sh.gather(1, idx_K[:, None]).squeeze(-1) - c_sh.gather(1, idx_K1[:, None]).squeeze(-1)
-                                dm = (m_sh - m_cl)[vm_b].double()
-                                n_v = int(dm.numel())
-                                if n_v > 0:
-                                    dm_sq_sum += float((dm * dm).sum().item())
-                                    n_tok_tot += n_v
-                                    ids_cl = top_cl[vm_b, :K]
-                                    ids_sh = top_sh[vm_b, :K]
-                                    matches = (ids_sh.unsqueeze(2) == ids_cl.unsqueeze(1)).any(dim=2).sum(dim=1)
-                                    flips = K - matches
-                                    any_flip_cnt += int((flips > 0).sum().item())
-                                    tot_flips += int(flips.sum().item())
-                            if n_tok_tot > 0:
-                                sigma_l = max(math.sqrt(dm_sq_sum / float(n_tok_tot)), 1e-6)
-                                sigma_by_bpw[bk][str(int(l_i))] = round(float(sigma_l), 8)
-                                diag_by_bpw[bk][str(int(l_i))] = {
-                                    "sigma_l": round(float(sigma_l), 8),
-                                    "n_tokens": float(n_tok_tot),
-                                    "shadow_any_flip_rate": round(float(any_flip_cnt) / float(n_tok_tot), 6),
-                                    "shadow_mean_flips_per_tok": round(float(tot_flips) / float(n_tok_tot), 6),
-                                    "shadow_slot_flip_rate": round(float(tot_flips) / float(n_tok_tot * K), 6),
-                                }
-
-                    h_clean = h_clean_next
-                    del clean_gates, param_standins, param_orig, param_width_for_bpw
-            finally:
-                release_layer_mod(arch, lmod)
-                del ex_mod, lmod
-                if is_moe_model and dev.type == "cuda":
-                    torch.cuda.empty_cache()
-
-    del h_clean, h_shadows
-    if dev.type == "cuda":
-        torch.cuda.empty_cache()
-
-    sigma_meta = {
-        "sigma_method": "allocated_rotated_standin",
-        "grid": [float(b) for b in bpw_grid],
-        "calib_rows": int(cal_ids.shape[0]),
-        "noise_mode": str(noise_mode),
-        "elapsed_s": round(time.monotonic() - t_sig0, 2),
-        "alloc_summary_by_bpw": alloc_summary_by_bpw,
-        "alloc_expert_widths_by_bpw": alloc_expert_widths_by_bpw,
-        "shadow_diag_by_bpw": diag_by_bpw,
-    }
-    _say(
-        f"allocated rotated-standin shadow sigma_l calibrated for bpw grid {bpw_grid} "
-        f"({len(next(iter(sigma_by_bpw.values()), {}))} MoE layers) in {sigma_meta['elapsed_s']:.1f}s"
-    )
-    return sigma_by_bpw, sigma_meta
 
 
 # ---------------------------------------------------------------------------------------------------- Main production runner
@@ -1425,6 +739,11 @@ def run_damage_scale(
     sigma_by_bpw: dict[str, dict[str, float]] = {}
     sigma_meta: dict[str, Any] = {}
     layer_timings: list[dict[str, Any]] = []
+    wavefront_timings: list[dict[str, Any]] = []
+    carry_w = 0
+    branch_bytes = 0
+    gpu_slots = 0
+    total_slots = 0
 
     disable_matmul_tf32()
     try:
@@ -1443,6 +762,13 @@ def run_damage_scale(
         sched_info = arch_schedule_info(arch, n_layers=n_layers)
         sched, is_looped, has_history = sched_info.sched, sched_info.is_looped, sched_info.has_history
         A = len(sched)
+
+        # First application index of each physical layer (critical for multi-pass looped architectures)
+        first_app_of_layer: dict[int, int] = {}
+        for ai, (li, _pi) in enumerate(sched):
+            if int(li) not in first_app_of_layer:
+                first_app_of_layer[int(li)] = int(ai)
+
         prefetcher = LayerPrefetcher(
             arch, dev=dev, raw_cache_cap_bytes=0,
             vram_reserve_gib=proportional_vram_reserve_gib(dev, max_gib=12.0, frac=0.25),
@@ -1471,9 +797,17 @@ def run_damage_scale(
             f"fwd_bs={eff_fwd_bs}, arm_batch={eff_arm_batch}"
         )
 
-        # Save clean layer-entry checkpoints for wavefronts 1..K-1 on CPU during Wavefront 0 (when non-looped/no-history)
-        can_checkpoint_entry = (not is_looped) and (not has_history)
-        needed_entry_layers = {wf["start_layer"] for wf in wavefronts[1:]} if can_checkpoint_entry else set()
+        # Checkpoint clean layer-entry states by first application index for wavefronts 1..K-1 during WF 0
+        can_checkpoint_entry = not has_history
+        wf_start_apps = [
+            min(first_app_of_layer[int(l)] for l in wf["tasks_by_layer"].keys())
+            for wf in wavefronts
+        ]
+        entry_refcount: dict[int, int] = defaultdict(int)
+        if can_checkpoint_entry:
+            for sa in wf_start_apps[1:]:
+                entry_refcount[int(sa)] += 1
+        needed_entry_apps = set(entry_refcount.keys())
         saved_clean_entry: dict[int, torch.Tensor] = {}
         clean_fin: torch.Tensor | None = None
         W_head_cpu = arch.head_weight().to("cpu", dtype=torch.float32)
@@ -1485,21 +819,29 @@ def run_damage_scale(
             t_wf0 = time.monotonic()
             wf_start_l = int(wf["start_layer"])
             wf_tasks = wf["tasks_by_layer"]
+            wf_start_app = int(wf_start_apps[wf_idx])
             if wf_idx == 0 or not can_checkpoint_entry:
                 start_app = 0
                 h_clean = h_embed.clone()
             else:
-                start_app = next(ai for ai, (li, _pi) in enumerate(sched) if li == wf_start_l)
-                h_clean = saved_clean_entry.pop(wf_start_l).to(dev, dtype=dtype)
+                start_app = wf_start_app
+                entry_refcount[start_app] -= 1
+                entry_t = (
+                    saved_clean_entry.pop(start_app)
+                    if entry_refcount[start_app] <= 0
+                    else saved_clean_entry[start_app]
+                )
+                h_clean = entry_t.to(dev, dtype=dtype, copy=True)
 
             active_branches: list[tuple[str, torch.Tensor]] = []
+            branch_layer: dict[str, int] = {}
+            branch_buf_by_name: dict[str, torch.Tensor] = {}
             gpu_used_slots = [0]
 
             def _alloc_branch(h_tmp: torch.Tensor) -> torch.Tensor:
                 if gpu_used_slots[0] < gpu_slots:
                     gpu_used_slots[0] += 1
                     return h_tmp.clone()
-                # Spill branch to pinned host RAM (or standard CPU RAM on non-CUDA)
                 if dev.type == "cuda":
                     try:
                         dst = torch.empty(h_tmp.shape, dtype=h_tmp.dtype, device="cpu", pin_memory=True)
@@ -1507,20 +849,27 @@ def run_damage_scale(
                         return dst
                     except RuntimeError:
                         pass
-                return h_tmp.detach().to("cpu").contiguous()
+                return h_tmp.detach().to("cpu", copy=True).contiguous()
 
             h_clean_tmp = torch.empty_like(h_clean)
+            wf_load_s = wf_advance_s = wf_spawn_s = wf_reapply_s = wf_clean_s = 0.0
             for app_idx in range(start_app, A):
-                l_i, _pass_i = sched[app_idx]
+                l_i, pass_i = sched[app_idx]
                 nxt_l = sched[app_idx + 1][0] if app_idx + 1 < A else None
-                if wf_idx == 0 and l_i in needed_entry_layers and l_i not in saved_clean_entry:
-                    saved_clean_entry[l_i] = h_clean.detach().to("cpu").contiguous()
+                is_first_visit = (app_idx == first_app_of_layer[int(l_i)])
+                if wf_idx == 0 and app_idx in needed_entry_apps and app_idx not in saved_clean_entry:
+                    saved_clean_entry[app_idx] = h_clean.detach().to("cpu", copy=True).contiguous()
 
                 t_l0 = time.monotonic()
+                dt_load = dt_adv = dt_spw = dt_reapp = dt_cln = 0.0
+                n_spw_out = n_reapp_out = 0
+                other_branches = [(nm, buf) for nm, buf in active_branches if branch_layer[nm] != int(l_i)]
                 with ple_ctx(arch, [l_i], cal_ids, max_bytes=max_host_ram_bytes):
                     if is_uni_cuda:
                         release_unified_cuda_cache(dev)
+                    t_ld0 = time.monotonic()
                     lmod = prefetcher.build(l_i, nxt_l)
+                    dt_load = time.monotonic() - t_ld0
                     if getattr(lmod, "_fitq_noop_passthrough", False):
                         release_layer_mod(arch, lmod)
                         continue
@@ -1534,37 +883,67 @@ def run_damage_scale(
                             if (has_fused_ex and ex_mod is not None)
                             else contextlib.nullcontext(False)
                         ):
-                            # 1. Advance existing perturbed branches in this wavefront through clean lmod
-                            if active_branches:
+                            # 1. Advance existing perturbed branches owned by OTHER layers through clean lmod
+                            if other_branches:
+                                t_a0 = time.monotonic()
                                 _advance_branches_batched(
-                                    arch=arch, lmod=lmod, l_i=l_i, branches=active_branches,
+                                    arch=arch, lmod=lmod, l_i=l_i, branches=other_branches,
                                     cal_ids=cal_ids, cal_lens=cal_lens, app_idx=app_idx, is_looped=is_looped,
                                     fwd_bs_box=fwd_bs_box, arm_batch_box=arm_batch_box, dev=dev,
                                 )
+                                dt_adv = time.monotonic() - t_a0
 
-                            # 2. Spawn new branches for tasks belonging to this layer in this wavefront
+                            # 2. Spawn on first visit (pass 0), or re-apply identical stand-in on loop pass > 0
                             if l_i in wf_tasks:
                                 lpfx = arch.layer_prefix(l_i)
-                                for task in wf_tasks[l_i]:
-                                    new_b = _spawn_task_branches(
-                                        arch=arch, lmod=lmod, l_i=l_i, layer_pfx=lpfx, task=task, st=st,
-                                        h_clean=h_clean, cal_ids=cal_ids, cal_lens=cal_lens,
-                                        app_idx=app_idx, is_looped=is_looped, fwd_bs_box=fwd_bs_box,
-                                        dev=dev, base_seed=seed, rot_in_max=rot_in_max,
-                                        alloc_branch_fn=_alloc_branch,
-                                    )
-                                    active_branches.extend(new_b)
+                                if is_first_visit:
+                                    t_s0 = time.monotonic()
+                                    expert_capture_cache: dict[str, Any] = {}
+                                    for task in wf_tasks[l_i]:
+                                        new_b = _spawn_task_branches(
+                                            arch=arch, lmod=lmod, l_i=l_i, layer_pfx=lpfx, task=task, st=st,
+                                            h_clean=h_clean, cal_ids=cal_ids, cal_lens=cal_lens,
+                                            app_idx=app_idx, is_looped=is_looped, fwd_bs_box=fwd_bs_box,
+                                            dev=dev, base_seed=seed, rot_in_max=rot_in_max,
+                                            alloc_branch_fn=_alloc_branch, error_cls=DamageScaleError,
+                                            ex_mod=(ex_mod if has_fused_ex else None),
+                                            expert_capture_cache=expert_capture_cache,
+                                        )
+                                        n_spw_out += len(new_b)
+                                        for b_nm, b_buf in new_b:
+                                            if b_nm in branch_buf_by_name:
+                                                raise DamageScaleError(f"duplicate branch spawned: {b_nm!r}")
+                                            branch_layer[b_nm] = int(l_i)
+                                            branch_buf_by_name[b_nm] = b_buf
+                                            active_branches.append((b_nm, b_buf))
+                                    expert_capture_cache.clear()
+                                    dt_spw = time.monotonic() - t_s0
+                                else:
+                                    t_r0 = time.monotonic()
+                                    for task in wf_tasks[l_i]:
+                                        n_reapp_out += _reapply_task_branches(
+                                            arch=arch, lmod=lmod, l_i=l_i, layer_pfx=lpfx, task=task, st=st,
+                                            branch_buf_by_name=branch_buf_by_name,
+                                            cal_ids=cal_ids, cal_lens=cal_lens,
+                                            app_idx=app_idx, is_looped=is_looped, fwd_bs_box=fwd_bs_box,
+                                            dev=dev, base_seed=seed, rot_in_max=rot_in_max,
+                                            error_cls=DamageScaleError,
+                                        )
+                                    dt_reapp = time.monotonic() - t_r0
 
-                            # 3. Advance clean trajectory (needed for spawning downstream layers & wf 0 clean_fin)
+                            # 3. Advance clean trajectory (needed for first-visit spawns & wf 0 clean_fin/checkpoints)
                             need_clean = (wf_idx == 0) or any(
-                                sched[k][0] in wf_tasks for k in range(app_idx + 1, A)
+                                (sched[k][0] in wf_tasks) and (k == first_app_of_layer[int(sched[k][0])])
+                                for k in range(app_idx + 1, A)
                             )
                             if need_clean:
+                                t_c0 = time.monotonic()
                                 _run_layer_rows(
                                     arch, lmod, l_i, h_clean, h_clean_tmp, cal_ids, cal_lens,
                                     app_idx, is_looped, fwd_bs_box,
                                 )
                                 h_clean.copy_(h_clean_tmp)
+                                dt_cln = time.monotonic() - t_c0
                     finally:
                         release_layer_mod(arch, lmod)
                         del ex_mod, lmod
@@ -1572,25 +951,40 @@ def run_damage_scale(
                             torch.cuda.empty_cache()
 
                 dt_l = time.monotonic() - t_l0
+                wf_load_s += dt_load
+                wf_advance_s += dt_adv
+                wf_spawn_s += dt_spw
+                wf_reapply_s += dt_reapp
+                wf_clean_s += dt_cln
                 if wf_idx == 0 and len(layer_timings) < 12:
                     layer_timings.append({
-                        "layer": int(l_i), "active_branches": len(active_branches), "elapsed_s": round(dt_l, 3),
+                        "app_idx": int(app_idx), "layer": int(l_i), "pass_i": int(pass_i),
+                        "active_branches": len(active_branches), "elapsed_s": round(dt_l, 3),
                     })
                 if (app_idx == start_app) or ((app_idx + 1) % 12 == 0) or (app_idx + 1 == A):
                     _say(
-                        f"wf {wf_idx + 1}/{len(wavefronts)} L{l_i:02d}/{n_layers - 1:02d}: "
-                        f"active={len(active_branches)} (gpu={gpu_used_slots[0]}) "
+                        f"wf {wf_idx + 1}/{len(wavefronts)} app {app_idx + 1:02d}/{A:02d} L{l_i:02d}(p{pass_i}): "
+                        f"active={len(active_branches)} (gpu={gpu_used_slots[0]}, spw={n_spw_out}, reapp={n_reapp_out}) "
                         f"layer_s={dt_l:.2f}s fwd_bs={fwd_bs_box[0]} arm_batch={arm_batch_box[0]} "
                         f"total_elapsed={time.monotonic() - t0:.1f}s"
                     )
 
+            if len(active_branches) != int(wf["n_branches"]) or len(branch_buf_by_name) != len(active_branches):
+                raise DamageScaleError(
+                    f"wf {wf_idx + 1}: expected {wf['n_branches']} unique branches, "
+                    f"got {len(active_branches)} / {len(branch_buf_by_name)}"
+                )
+
             # Extract scored final hidden states & score wavefront against clean logits
+            t_sc0 = time.monotonic()
             if wf_idx == 0:
                 clean_fin = _extract_scored_final(arch, h_clean, cal_lens, row_pos_dev, dev)
             arms_fin: dict[str, torch.Tensor] = {}
             for b_name, b_buf in active_branches:
                 arms_fin[b_name] = _extract_scored_final(arch, b_buf, cal_lens, row_pos_dev, dev)
             active_branches.clear()
+            branch_layer.clear()
+            branch_buf_by_name.clear()
             del h_clean, h_clean_tmp
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
@@ -1601,20 +995,39 @@ def run_damage_scale(
                 head_kl = _score_head_widths(
                     arch=arch, clean_fin=clean_fin, W_head=W_head_dev,
                     head_widths=eff_widths_core, seed=seed, rot_in_max=rot_in_max, dev=dev,
+                    error_cls=DamageScaleError,
                 )
                 _say(f"lm_head measured: {head_kl}")
             wf_scores = _score_final_hiddens(
                 arch=arch, clean_fin=clean_fin, arms_fin=arms_fin, W_head=W_head_dev, dev=dev,
+                error_cls=DamageScaleError,
             )
+            dt_score_tot = time.monotonic() - t_sc0
             del W_head_dev, arms_fin
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
             for b_name, kl_v in wf_scores.items():
                 tid, wk = b_name.rsplit("@@", 1)
                 raw_task_kl[tid][wk] = float(kl_v)
+            wf_el = time.monotonic() - t_wf0
+            wavefront_timings.append({
+                "wf_idx": int(wf_idx),
+                "start_layer": int(wf_start_l),
+                "start_app": int(start_app),
+                "layers_executed": int(A - start_app),
+                "n_branches": len(wf_scores),
+                "gpu_used_slots": int(gpu_used_slots[0]),
+                "load_s": round(wf_load_s, 2),
+                "advance_s": round(wf_advance_s, 2),
+                "spawn_s": round(wf_spawn_s, 2),
+                "reapply_s": round(wf_reapply_s, 2),
+                "clean_s": round(wf_clean_s, 2),
+                "score_total_s": round(dt_score_tot, 2),
+                "elapsed_s": round(wf_el, 2),
+            })
             _say(
                 f"wf {wf_idx + 1}/{len(wavefronts)} scored {len(wf_scores)} branches in "
-                f"{time.monotonic() - t_wf0:.1f}s (total {time.monotonic() - t0:.1f}s)"
+                f"{wf_el:.1f}s (total {time.monotonic() - t0:.1f}s)"
             )
 
         del h_embed, saved_clean_entry, W_head_cpu, clean_fin
@@ -1624,13 +1037,16 @@ def run_damage_scale(
         # Assemble canonical unit table (splitting core_groups by numel for standalone use while
         # keeping core_groups intact so fisher_sens can split by 256-row Fisher ratios!)
         units_out: dict[str, dict[str, float]] = {}
+        active_core_groups: dict[str, dict[str, Any]] = {}
         for gid, grp in core_groups.items():
             if gid in raw_task_kl:
                 grp["kl"] = {w: raw_task_kl[gid][w] for w in eff_widths_core if w in raw_task_kl[gid]}
-                tot_n = float(max(1, sum(int(grp["member_numels"].get(m, 1)) for m in grp["members"])))
-                for m_uid in grp["members"]:
-                    sh = float(grp["member_numels"].get(m_uid, 1)) / tot_n
-                    units_out[m_uid] = {w: round(v * sh, 10) for w, v in grp["kl"].items()}
+                if grp["kl"]:
+                    active_core_groups[gid] = grp
+                    tot_n = float(max(1, sum(int(grp["member_numels"].get(m, 1)) for m in grp["members"])))
+                    for m_uid in grp["members"]:
+                        sh = float(grp["member_numels"].get(m_uid, 1)) / tot_n
+                        units_out[m_uid] = {w: round(v * sh, 10) for w, v in grp["kl"].items()}
         for tid, wmap in raw_task_kl.items():
             if tid in core_groups:
                 continue
@@ -1638,6 +1054,7 @@ def run_damage_scale(
             units_out[tid] = {w: round(float(wmap[w]), 10) for w in ordered}
         if head_kl:
             units_out["head"] = {w: round(float(head_kl[w]), 10) for w in eff_widths_core if w in head_kl}
+        core_groups = active_core_groups
 
         # Optional allocated shadow sigma_l pass (one fast pass for all bpw_grid targets!)
         ds_partial = {
@@ -1706,10 +1123,16 @@ def run_damage_scale(
             "domains": sorted(set(domains_all)),
             "n_layers": int(n_layers),
             "n_experts": int(n_experts),
+            "carry_w": int(carry_w),
+            "branch_bytes": int(branch_bytes),
+            "gpu_slots": int(gpu_slots),
+            "total_slots": int(total_slots),
+            "can_checkpoint_entry": bool(can_checkpoint_entry),
             "wavefronts": len(wavefronts),
             "total_branches": int(n_tot_branches),
             "bench_layers": int(bench_layers),
             "layer_timings_sample": layer_timings,
+            "wavefront_timings": wavefront_timings,
             "elapsed_s": elapsed_s,
         },
     }
@@ -1751,18 +1174,43 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--fwd-bs", type=int, default=DEFAULT_FWD_BS, help="Per-branch forward row batch size (default: 8)")
     p.add_argument("--min-expert", default=None, help="Optional minimum anchor width for routed experts (e.g. fq1p25)")
     p.add_argument("--min-core", default=None, help="Optional minimum anchor width for dense/attn/shared/head (e.g. fq3)")
-    p.add_argument("--widths-expert", default=None,
-                   help="Comma-separated routed-expert anchor widths (default: fq1,fq1p25,fq1p5,fq1p75,fq2,fq3)")
-    p.add_argument("--widths-core", default=None,
-                   help="Comma-separated core/head anchor widths (default: fq3,fq4,fq6)")
-    p.add_argument("--core-granularity", default="layer_role", choices=list(VALID_CORE_GRANULARITIES),
-                   help="Core probing granularity: layer_role (default, split via Fisher ratios) or unit")
-    p.add_argument("--target-bpw", type=float, default=None,
-                   help="Optional target bpw to run a unit-level allocation + allocated shadow pass for sigma_l")
-    p.add_argument("--sigma-bpw-grid", default=None,
-                   help="Optional comma-separated bpw grid (e.g. 2.5,2.8,3.5) for multi-target sigma_l storage")
-    p.add_argument("--sigma-calib-rows", type=int, default=DEFAULT_SIGMA_CALIB_ROWS,
-                   help="Rows used in the allocated shadow sigma_l forward pass (default: 8)")
+    p.add_argument(
+        "--widths-expert",
+        "--expert-widths",
+        dest="widths_expert",
+        default=None,
+        help="Comma-separated routed-expert anchor widths (default: fq0p75,fq1p5,fq3,fq6)",
+    )
+    p.add_argument(
+        "--widths-core",
+        "--core-widths",
+        dest="widths_core",
+        default=None,
+        help="Comma-separated core/head anchor widths (default: fq1,fq3,fq6)",
+    )
+    p.add_argument(
+        "--core-granularity",
+        default="layer_role",
+        choices=list(VALID_CORE_GRANULARITIES),
+        help="Core probing granularity: layer_role (default, split via Fisher ratios) or unit",
+    )
+    p.add_argument(
+        "--target-bpw",
+        type=float,
+        default=None,
+        help="Optional target bpw to run a unit-level allocation + allocated shadow pass for sigma_l",
+    )
+    p.add_argument(
+        "--sigma-bpw-grid",
+        default=None,
+        help="Optional comma-separated bpw grid (e.g. 2.5,2.8,3.5) for multi-target sigma_l storage",
+    )
+    p.add_argument(
+        "--sigma-calib-rows",
+        type=int,
+        default=DEFAULT_SIGMA_CALIB_ROWS,
+        help="Rows used in the allocated shadow sigma_l forward pass (default: 8)",
+    )
     p.add_argument("--sigma-noise-mode", default="weight_rms", choices=["weight_rms", "output_rms"])
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--single-node", action="store_true")
