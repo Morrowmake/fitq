@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+from fitq.convert import clean_dead_shares as _cds
 from fitq.convert.expert_fired import FiredAccum
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.runner import wide_fp64_to_host
@@ -603,6 +604,7 @@ class ExpertRecorder:
         *,
         online: bool | None = None,
         ad_cap: int = 0,
+        shares: bool = False,
     ):
         from fitq.convert.expert_tap_fast import OnlineExpertTap, should_enable_online_etap
 
@@ -625,7 +627,7 @@ class ExpertRecorder:
         self._replay_pool = False
         self._on_stop_at_cb = None
         self._online = (
-            OnlineExpertTap(ex, ad_cap=ad_cap_i)
+            OnlineExpertTap(ex, ad_cap=ad_cap_i, shares=shares)   # shares: --clean-dead empirical (clean_dead_shares)
             if should_enable_online_etap(ex, inputs=inputs, spill=spill, online=online)
             else None
         )
@@ -1246,6 +1248,10 @@ class ExpertTap:
         self._can_batch_dn = bool(dev.type == "cuda" and can_batch_down_input(ex))
         self._r_buf = BufferedGramAccum(E, D) if (dev.type == "cuda" and E > 0 and D >= 512) else None
         self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
+        # a share sink on the experts module (clean_dead_shares, --clean-dead empirical): each neuron's largest share
+        # of its expert's output, from the activations this tap computes for Rd; without a sink nothing is allocated
+        self._share_sink = _cds.sink_of(ex)
+        self._shares = _cds.accum_for(ex, E, I, dev, self.ids)
         if self._offloaded and E > 0:
             single_gu_b = int(ex.gate_up_proj[0].numel()) * int(ex.gate_up_proj.element_size())
             chunk_budget = min(2 << 30, int(getattr(ex, "_offload_chunk_budget_bytes", 4 << 30)))
@@ -1322,6 +1328,8 @@ class ExpertTap:
 
         def _accum_rd(j: int, a: torch.Tensor, sw: torch.Tensor) -> None:
             self.fired.note(j, a, routed=not is_topup)   # the activations as computed, before cast and weights
+            if self._shares is not None and not is_topup:
+                self._shares.note(j, a)
             ar = a.float() * sw
             if rd_buf is not None:
                 rd_buf.add(j, ar, self.Rd)
@@ -1484,6 +1492,9 @@ class ExpertTap:
         self.Ad = None
         gbar_out = self.gsum.div_(N).float()
         self.gsum = None
+        if self._shares is not None:
+            self._share_sink.deposit(self.ids, self._shares.state())
+            self._shares = None
         return {"Hall": hall_out, "R": R_out, "Rd": Rd_out,
                 "Ad": Ad_out, "gbar": gbar_out, "n": self.n.cpu(), "ntok": self.N,
                 "experts": self.ids}
@@ -1514,6 +1525,10 @@ class ExpertTap:
         self.N = int(state["N"])
         self.Wsum = None if state.get("Wsum") is None else float(state["Wsum"])
         self.fired.load(state.get("fired"))   # a state saved without flags: these experts are not recorded
+        if self._shares is not None:
+            if state.get("shares") is None:
+                self._share_sink.no_shares("the saved expert sums of a looped layer's earlier applications")
+            self._shares.load(state["shares"], what="ExpertTap.load_state")
         if self.Hall is not None:
             hsrc = hall_state if hall_state is not None else state
             if hsrc.get("Hall") is None:
@@ -1568,6 +1583,8 @@ class ExpertTap:
             out["ad_tok"] = self.ad_tok.cpu().clone()
             if self.ad_wsum is not None:
                 out["ad_wsum"] = self.ad_wsum.cpu().clone()
+        if self._shares is not None:
+            out["shares"] = self._shares.state()
         if meta:
             out.update(meta)
         return out

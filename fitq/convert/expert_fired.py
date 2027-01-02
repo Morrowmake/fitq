@@ -169,6 +169,16 @@ def counts(never: list[int | None], floor: int) -> dict:
     return {"never_fired": sum(judged), "experts_below_floor": len(never) - len(judged), "min_tokens": int(floor)}
 
 
+def write(path: Path, tensors: dict, metadata: dict | None = None) -> None:
+    """Write ``path`` atomically; with nothing to write, remove it (an earlier run's file would look current)."""
+    from safetensors.torch import save
+
+    if not tensors:
+        return path.unlink(missing_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(path, save({k: torch.as_tensor(v).cpu().contiguous() for k, v in tensors.items()}, metadata))
+
+
 # ---------------------------------------------------------------------------------------------------------- converter
 def start(log, work, todo, recording: dict, *, resumed: bool, quiet: bool) -> dead_neurons.Report:
     """The report of a conversion of the layers ``todo``. A new one starts without the counts of an earlier one in the
@@ -228,13 +238,13 @@ def resume(saved, rep) -> dict | None:
     return {ls: FiredAccum(0, 0, 0).load(st) for ls, st in saved["accs"].items()}
 
 
-def side_file(result) -> Path:
-    """The flags of a shard, beside its result ``shard_<i>_of_<n>.json``. A directory stands for its result as in
-    ``merge_fisher_shards``."""
+def side_file(result, name: str = "expert_fired") -> Path:
+    """The side file ``name`` of a stage result: ``<name>.safetensors`` beside ``sensitivity.json``, and
+    ``<stem>.<name>.safetensors`` beside any other result (a shard's ``shard_<i>_of_<n>.json``)."""
     p = Path(result)
     if p.is_dir():
-        p = next(iter(sorted(p.glob("shard_*_of_*.json")) or sorted(p.glob("*.json"))), p / "shard.json")
-    return p.with_name(f"{p.stem}.expert_fired.safetensors")
+        p = next(iter(sorted(p.glob("shard_*_of_*.json")) or sorted(p.glob("*.json"))), p / "sensitivity.json")
+    return p.with_name(f"{name}.safetensors" if p.stem == "sensitivity" else f"{p.stem}.{name}.safetensors")
 
 
 def finish(result, accs: dict | None, rep, log) -> None:

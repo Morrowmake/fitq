@@ -92,8 +92,12 @@ class LayerCtx:
     ad_cap: int = 0                 # --ad-cap: routed-expert Ad cap-once-warm token threshold (0 = off)
     fp32_scales: bool = True        # FITQ 2.0: store linear s_row in fp32 (tables remain fp16)
     full_stats: bool = False        # --full-stats: force original-basis unrotate + proxy/proxy2/err on routed experts
-    clean_dead: str = "none"        # --clean-dead: none | zero (fitq.convert.clean_dead)
+    clean_dead: str = "none"        # --clean-dead: none | zero | empirical (fitq.convert.clean_dead)
     clean_dead_sel: dict = field(default_factory=dict)   # expert key -> (kept neuron order, kept width) or None
+    clean_dead_epsilon: float = 0.0    # --clean-dead-epsilon (set by clean_dead_shares.Converter)
+    clean_dead_weight_limit: float = 0.1   # --clean-dead-weight-limit (set there too)
+    clean_dead_report: dict = field(default_factory=dict)   # empirical: expert key -> clean_dead.mark_report + dropped
+    clean_dead_shares: dict = field(default_factory=dict)   # empirical: expert key -> clean_dead.Measured (none: by weights)
 
     @property
     def up_on(self) -> bool:

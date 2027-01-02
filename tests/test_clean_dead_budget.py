@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""--clean-dead zero in the bit budget: the kept expert widths are known before the allocation and priced exactly."""
+"""--clean-dead in the bit budget: the kept expert widths are known before the allocation and priced exactly."""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,7 @@ from fitq.budget import automap, clean_dead_plan as cdp
 from fitq.budget import memory as mem
 from fitq.budget.inspect_model import _width_bits, inspect_model
 from fitq.convert import clean_dead as cd
+from fitq.convert import clean_dead_shares as cds
 from fitq.format.container import MANIFEST_NAME
 from tests.test_clean_dead_convert import I, P, _convert, tiny  # noqa: F401  (fixture)
 from tests.test_multi_output_convert import (  # noqa: F401  (fixtures)
@@ -24,6 +25,13 @@ D = 64                                  # expert input width of the tiny model
 LIVE = [384, 184, 254, 0]
 KEPT = [384, 256, 256, 128]
 REMOVED = sum(I - k for k in KEPT)      # neurons
+
+
+@pytest.fixture(autouse=True)
+def _share_rule_alone(monkeypatch):
+    """These tests pin what the shares decide; the weight limit has its own tests. No option switches the limit
+    off, so the default is set so high here that every neuron with a non-zero down column counts as small."""
+    monkeypatch.setattr(cd, "DEFAULT_WEIGHT_LIMIT", 1e30)
 
 
 @pytest.fixture
@@ -213,6 +221,9 @@ def test_a_size_target_is_filled_and_gives_the_remaining_weights_more_bits(scann
         assert cs_s["expert_bpw_stored_weights"] > cs_r["expert_bpw_stored_weights"]
         assert size["summary"]["target_bpw"] > base["summary"]["target_bpw"]        # more bits for what remains
         assert rate["summary"]["target_bpw"] == bpw
+        print(f"bpw {bpw}: uncleaned {tot_base:.0f} B; cleaned at the same bpw {tot_rate:.0f} B "
+              f"({cs_r['bpw_stored_weights']} stored / {cs_r['bpw_original_weights']} original bpw); cleaned at the same "
+              f"size {tot_size:.0f} B ({cs_s['bpw_stored_weights']} / {cs_s['bpw_original_weights']} bpw)")
 
 
 def _solve_bytes_per_expert(units, groups: dict, n_experts: int) -> float:
@@ -276,6 +287,9 @@ def test_per_expert_allocation_prices_every_expert_by_its_own_width(tmp_path: Pa
     assert cs_s["expert_bpw_stored_weights"] > cs_n["expert_bpw_stored_weights"]
     assert cs_n["bpw_stored_weights"] == pytest.approx(3.2, abs=0.02)
     assert cs_n["removed_params"] == 4 * 3 * D * 12 * 128
+    print(f"per-expert, bpw 3.2: uncleaned {b_base:.0f} B; cleaned at the same bpw {b_none:.0f} B "
+          f"({cs_n['bpw_stored_weights']} stored / {cs_n['bpw_original_weights']} original bpw); cleaned at the same size "
+          f"{b_size:.0f} B ({cs_s['bpw_stored_weights']} / {cs_s['bpw_original_weights']} bpw)")
     # The per-layer (not global) per-expert search needs equal experts: a ragged unit keeps one width there.
     silo = automap.generate(mdir, **kw, per_expert_global=False, clean_dead_plan=plan)
     assert _solve_bytes(clean["units"], silo["width_map"]["groups"]) == silo["summary"]["clean_dead"]["solve_bytes"]
@@ -305,6 +319,91 @@ def test_a_plan_for_another_model_is_refused(scanned):
         inspect_model(model_dir, clean_dead_plan={**doc, "layers": {"1": {"full": I, "live": [1] * 3, "kept": [128] * 3}}})
     with pytest.raises(automap.AutoMapError, match="which the checkpoint headers do not have"):
         inspect_model(model_dir, clean_dead_plan={**doc, "layers": {"0": doc["layers"]["1"]}})
+
+
+def _fired_file(path: Path, fired: torch.Tensor, routed: list[int], key: str = "1") -> Path:
+    """A share file of a sensitivity stage in which a neuron that fired carried its expert's whole output on some
+    token (share 1) and one that did not has share 0."""
+    save_file({f"share_max.{key}": fired.to(torch.float32), f"tokens.{key}": torch.tensor(routed, dtype=torch.int64)},
+              str(path), metadata={"format": cds.SHARES_FORMAT})
+    return path
+
+
+def test_apply_shares_respects_the_floor_and_only_removes(tmp_path: Path, scanned):
+    _, _, live, plan = scanned
+    fired = torch.ones((4, I), dtype=torch.bool)
+    fired[0, live[0].nonzero().flatten()[:200]] = False      # expert 0: 200 live neurons never fired -> 184 left
+    fired[1] = False                                         # expert 1: too few routed tokens to be judged
+    fired[2] = False                                         # expert 2: judged, nothing fired
+    fired[3] = True                                          # expert 3: fired flags cannot revive a dead neuron
+    f = _fired_file(tmp_path / cdp.SHARES_FILE, fired, [1000, 2 * D - 1, 2 * D, 10 ** 6])
+    emp = cdp.apply_shares(plan, f, min_routed_tokens=2 * D)
+    assert emp["mode"] == "empirical" and plan["mode"] == "zero"
+    assert emp["layers"]["1"]["live"] == [184, 184, 0, 0]
+    assert emp["layers"]["1"]["kept"] == [256, 256, 128, 128]            # never below one block
+    assert emp["empirical"] == {"epsilon": 0.0, "weight_limit": 1e30, "experts_below_floor": 1, "min_routed_tokens": 2 * D,
+                                "neurons_removed": 200 + 254, "unmeasured_layers": []}
+    for e in range(4):
+        new, old = emp[cdp.MASKS]["1"][e].bool(), plan[cdp.MASKS]["1"][e].bool()
+        assert not bool((new & ~old).any())                              # only ever removes
+        assert torch.equal(emp[cdp.STRUCTURAL]["1"][e].bool(), old)
+    assert torch.equal(emp[cdp.MASKS]["1"][1], plan[cdp.MASKS]["1"][1])  # below the floor: structural result
+    # Other floors; the default is one routed token.
+    assert cdp.apply_shares(plan, f, min_routed_tokens=2 * D - 1)["layers"]["1"]["live"] == [184, 0, 0, 0]
+    assert cdp.apply_shares(plan, f, min_routed_tokens=10 ** 7)["layers"] == plan["layers"]
+    dflt = cdp.apply_shares(plan, f)
+    assert dflt["layers"]["1"]["live"] == [184, 0, 0, 0] and dflt["empirical"]["min_routed_tokens"] == cd.DEFAULT_MIN_TOKENS == 1
+    # An expert no token reached is not judged under any floor, and a floor below 1 is refused.
+    none_routed = _fired_file(tmp_path / "none_routed.safetensors", torch.zeros((4, I)), [0] * 4)
+    unjudged = cdp.apply_shares(plan, none_routed, min_routed_tokens=1)
+    assert unjudged["layers"] == plan["layers"] and unjudged["empirical"]["experts_below_floor"] == 4
+    for bad in (0, -1, False):
+        with pytest.raises(cdp.CleanDeadPlanError, match="token floor .*: an integer of at least 1"):
+            cdp.apply_shares(plan, f, min_routed_tokens=bad)
+    for bad in (0.0, -1.0, float("inf"), "off"):
+        with pytest.raises(cdp.CleanDeadPlanError, match="a finite number above 0$"):
+            cdp.apply_shares(plan, f, weight_limit=bad)
+    # The tightened plan round-trips with both mask sets, and the allocator takes it.
+    p = cdp.write(emp, tmp_path / "clean_dead_plan.empirical.json")
+    back = cdp.read(p, masks=True)
+    assert back["layers"] == emp["layers"] and torch.equal(back[cdp.STRUCTURAL]["1"], plan[cdp.MASKS]["1"])
+    assert cdp.read(p)["empirical"]["neurons_removed"] == 454
+    # Missing or foreign files fail clearly; a plan without masks cannot be tightened.
+    with pytest.raises(cdp.CleanDeadPlanError, match="not found"):
+        cdp.apply_shares(plan, tmp_path / "absent.safetensors")
+    with pytest.raises(cdp.CleanDeadPlanError, match="none of the plan's layers"):
+        cdp.apply_shares(plan, _fired_file(tmp_path / "other.safetensors", fired, [1] * 4, key="7"))
+    with pytest.raises(cdp.CleanDeadPlanError, match=r"needs share_max\.1 \[4, 384\]"):
+        cdp.apply_shares(plan, _fired_file(tmp_path / "short.safetensors", fired[:3], [1] * 3))
+    with pytest.raises(cdp.CleanDeadPlanError, match="no per-neuron masks"):
+        cdp.apply_shares(cdp.json_part(plan), f)
+
+
+def test_the_budget_reads_the_share_file_with_the_converters_checks(tmp_path: Path, scanned):
+    _, _, _, plan = scanned
+    text = tmp_path / "text.safetensors"
+    text.write_text("not a share file\n")
+    other = tmp_path / "other.safetensors"
+    save_file({"share_max.1": torch.zeros((4, 384)), "tokens.1": torch.ones(4, dtype=torch.int64)}, str(other))
+    f64 = tmp_path / "f64.safetensors"
+    save_file({"share_max.1": torch.zeros((4, 384), dtype=torch.float64), "tokens.1": torch.ones(4, dtype=torch.int64)},
+              str(f64), metadata={"format": cds.SHARES_FORMAT})
+    for bad, said in ((text, "not a fitq.clean_dead_contrib/1 file"), (other, "not a fitq.clean_dead_contrib/1 file"),
+                      (f64, "share_max torch.float64")):
+        with pytest.raises(cdp.CleanDeadPlanError, match=said):
+            cdp.apply_shares(plan, bad)
+
+
+def test_empirical_plan_shrinks_the_budget_further(tmp_path: Path, scanned):
+    model_dir, _, _, plan = scanned
+    fired = torch.ones((4, I), dtype=torch.bool)
+    fired[0, :300] = False
+    emp = cdp.apply_shares(plan, _fired_file(tmp_path / cdp.SHARES_FILE, fired, [10 ** 4] * 4))
+    assert emp["layers"]["1"]["kept"] == [128, 256, 256, 128]
+    zero = automap.generate(model_dir, uniform_bits=4, clean_dead_plan=plan)["summary"]["clean_dead"]
+    got = automap.generate(model_dir, uniform_bits=4, clean_dead_plan=emp)["summary"]["clean_dead"]
+    assert got["mode"] == "empirical" and got["removed_params"] - zero["removed_params"] == 3 * D * 256
+    assert got["solve_bytes"] < zero["solve_bytes"]
 
 
 def test_fitq_plan_reports_both_averages_and_the_weight_counts(tmp_path: Path, tiny, capsys):
@@ -343,6 +442,56 @@ def test_fitq_plan_reports_both_averages_and_the_weight_counts(tmp_path: Path, t
         fq_plan.main([str(model_dir), "--bpw", "3.0", "--clean-dead", "zero", "--clean-dead-plan", str(tmp_path / "p.json")])
 
 
+def test_fitq_plan_has_no_option_for_the_sensitivity_stage(tiny, capsys):
+    from fitq import plan as fq_plan
+
+    model_dir, _, _ = tiny
+    with pytest.raises(SystemExit) as stop:      # fitq plan runs no sensitivity stage: not accepted and ignored
+        fq_plan.main([str(model_dir), "--bpw", "3.0", "--record-shares"])
+    assert stop.value.code == 2 and "unrecognized arguments: --record-shares" in capsys.readouterr().err
+
+
+def test_fitq_plan_refuses_rule_options_that_cannot_apply(tiny, capsys):
+    import argparse
+
+    from fitq import plan as fq_plan
+
+    model_dir, _, _ = tiny
+    opts = dict(clean_dead="empirical", clean_dead_epsilon=None, clean_dead_weight_limit=None, clean_dead_min_tokens=None)
+
+    def parse(**kw):
+        return fq_plan._parse_clean_dead_options(argparse.Namespace(**{**opts, **kw}))
+
+    # the rule's numbers belong to 'empirical'
+    for mode in ("zero", "none"):
+        for name, value in (("min_tokens", 5), ("epsilon", 0.0), ("weight_limit", 0.1)):
+            flag = "--clean-dead-" + name.replace("_", "-")
+            with pytest.raises(fq_plan.PlanError, match=f"^{flag}: only with --clean-dead empirical$"):
+                parse(clean_dead=mode, **{f"clean_dead_{name}": value})
+    assert parse(clean_dead="none") == {} and parse(clean_dead="zero") == {"clean_dead": "zero"}
+    # a token floor below 1, a weight limit that is not a positive finite number, a negative epsilon
+    for bad in (0, -3):
+        with pytest.raises(fq_plan.PlanError, match=f"--clean-dead-min-tokens: token floor {bad}: an integer of at least 1"):
+            parse(clean_dead_min_tokens=bad)
+    for bad in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(fq_plan.PlanError, match="--clean-dead-weight-limit: weight limit .*: a finite number above 0$"):
+            parse(clean_dead_weight_limit=bad)
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(fq_plan.PlanError, match="--clean-dead-epsilon .*: a finite number >= 0"):
+            parse(clean_dead_epsilon=bad)
+    assert parse() == {"clean_dead": "empirical"}                       # nothing given: every side uses its default
+    assert parse(clean_dead_min_tokens=1, clean_dead_epsilon=0.0, clean_dead_weight_limit=0.25) == {
+        "clean_dead": "empirical", "clean_dead_min_tokens": 1, "clean_dead_epsilon": 0.0, "clean_dead_weight_limit": 0.25}
+    # through the command: exit code 2 and the reason
+    capsys.readouterr()
+    assert fq_plan.main([str(model_dir), "--bpw", "3.0", "--clean-dead", "zero", "--clean-dead-min-tokens", "5"]) == 2
+    assert "only with --clean-dead empirical" in capsys.readouterr().err
+    assert fq_plan.main([str(model_dir), "--bpw", "3.0", "--clean-dead", "empirical", "--clean-dead-min-tokens", "0"]) == 2
+    assert "an integer of at least 1" in capsys.readouterr().err
+    with pytest.raises(SystemExit):         # 'off' is not a number
+        fq_plan.main([str(model_dir), "--bpw", "3.0", "--clean-dead", "empirical", "--clean-dead-weight-limit", "off"])
+
+
 def test_drafter_experts_are_sized_at_their_kept_widths():
     from types import SimpleNamespace
 
@@ -372,6 +521,144 @@ def test_drafter_experts_are_sized_at_their_kept_widths():
         _clean_dead_mtp_shapes("mtp.layers.0.mlp.experts.down_proj", [3, 64, 256], st, layers, kind)
 
 
+# ----------------------------------------------------------------------------------------------------------------------
+# The budget's estimate for 'empirical': the converter's rule on the sensitivity stage's shares
+# ----------------------------------------------------------------------------------------------------------------------
+def _share_file(path: Path, share: torch.Tensor, routed: int, key: str = "1") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _fired_file(path, share, [routed] * share.shape[0], key=key)
+
+
+def test_the_budget_estimates_with_the_same_rule_and_epsilon(tmp_path: Path, scanned):
+    _, _, live, plan = scanned
+    g = torch.Generator().manual_seed(4)
+    share = torch.rand((4, I), generator=g).pow(8.0)
+    f = _share_file(tmp_path / "s" / cdp.SHARES_FILE, share, 10 ** 4)
+    for eps in (0.0, 1e-3, 0.5):
+        emp = cdp.apply_shares(plan, f, epsilon=eps)
+        want = [int(live[e].sum()) - int(cd.marked(share[e], live[e], epsilon=eps, tokens=1, min_tokens=1).numel())
+                for e in range(4)]
+        assert emp["layers"]["1"]["live"] == want and emp["empirical"]["epsilon"] == eps
+        assert emp["layers"]["1"]["kept"] == [cd.BLOCK * cd.kept_blocks(n, I) for n in want]
+    dflt = cdp.apply_shares(plan, f)
+    assert dflt["empirical"]["epsilon"] == cd.DEFAULT_EPSILON == 0.0
+    assert dflt["layers"]["1"]["live"] == cdp.apply_shares(plan, f, epsilon=0.0)["layers"]["1"]["live"]
+    assert cdp.apply_shares(plan, f, epsilon=1e-3)["empirical"]["neurons_removed"] > dflt["empirical"]["neurons_removed"]
+    with pytest.raises(cdp.CleanDeadPlanError, match="epsilon must be"):
+        cdp.apply_shares(plan, f, epsilon=-1.0)
+
+
+def test_the_budget_applies_the_weight_limit_from_the_scanned_column_norms(tmp_path: Path, scanned, monkeypatch):
+    from safetensors.torch import load_file
+
+    model_dir, _, live, plan = scanned
+    monkeypatch.setattr(cd, "DEFAULT_WEIGHT_LIMIT", 0.1)        # the real default (this file's fixture lifts it)
+    # The scan keeps the down-column norms, and they survive the plan file (in the masks file, not in the JSON).
+    t = load_file(str(model_dir / "model.safetensors"))
+    for e in range(4):
+        assert torch.equal(plan[cdp.NORMS]["1"][e], cd.column_norms(t[P + f"{e}.down_proj.weight"]))
+    back = cdp.read(cdp.write(plan, tmp_path / "p" / "clean_dead_plan.json"), masks=True)
+    assert torch.equal(back[cdp.NORMS]["1"], plan[cdp.NORMS]["1"]) and back[cdp.NORMS]["1"].dtype == torch.float32
+    assert cdp.NORMS not in json.loads((tmp_path / "p" / "clean_dead_plan.json").read_text())
+    # Expert 0 (every neuron live): 140 neurons never contributed; 130 of them have a column a thousand times smaller.
+    silent = torch.arange(100, 240)
+    norms = {"1": plan[cdp.NORMS]["1"].clone()}
+    norms["1"][0, silent[:130]] *= 1e-3
+    scaled = {**back, cdp.NORMS: norms}
+    share = torch.ones((4, I))
+    share[0, silent] = 0.0
+    f = _share_file(tmp_path / "est" / cdp.SHARES_FILE, share, 1000)
+    with_limit = cdp.apply_shares(scaled, f, epsilon=0.0)                   # the default limit, 0.1
+    assert with_limit["empirical"]["weight_limit"] == 0.1
+    want = list(LIVE)
+    want[0] -= 130
+    assert with_limit["layers"]["1"]["live"] == want
+    loose = cdp.apply_shares(scaled, f, epsilon=0.0, weight_limit=1e30)     # every column small: the shares alone
+    want_loose = list(LIVE)
+    want_loose[0] -= 140
+    assert loose["layers"]["1"]["live"] == want_loose and loose["empirical"]["weight_limit"] == 1e30
+    assert cdp.apply_shares(scaled, f, epsilon=0.0, weight_limit=0.25)["empirical"]["weight_limit"] == 0.25
+    assert torch.equal(cdp.structural_of(with_limit)[cdp.NORMS]["1"], norms["1"])
+    # a plan without the norms cannot apply the limit (it is scanned again by 'fitq quantize')
+    bare = {k: v for k, v in back.items() if k != cdp.NORMS}
+    with pytest.raises(cdp.CleanDeadPlanError, match="carries no norms of the experts' down columns"):
+        cdp.apply_shares(bare, f, epsilon=0.0)
+
+
+def test_an_empirical_plan_is_not_taken_over_by_another_run(tmp_path: Path, scanned, capsys):
+    model_dir, _, live, plan = scanned
+    fired = torch.ones((4, I), dtype=torch.bool)
+    fired[0, live[0].nonzero().flatten()[:200]] = False
+    sens = tmp_path / "sens"
+    sens.mkdir()
+    emp = cdp.apply_shares(plan, _fired_file(sens / cdp.SHARES_FILE, fired, [1000] * 4))
+    assert emp["layers"]["1"]["kept"] != plan["layers"]["1"]["kept"]
+    stored = cdp.write(emp, tmp_path / "w" / cdp.EMPIRICAL_PLAN_NAME)
+    want_zero = automap.generate(model_dir, uniform_bits=4, clean_dead_plan=plan)["summary"]["clean_dead"]
+    # 'zero' with the empirical plan of an earlier run: priced from its structural masks.
+    capsys.readouterr()
+    back = cdp.for_allocation(stored, mode="zero")
+    assert "starting again from its structural widths" in capsys.readouterr().err
+    assert back["mode"] == "zero" and back["layers"] == plan["layers"] and "empirical" not in back
+    assert torch.equal(back[cdp.MASKS]["1"], plan[cdp.MASKS]["1"])
+    got = automap.generate(model_dir, uniform_bits=4, clean_dead_plan=str(stored), clean_dead_mode="zero")
+    assert got["summary"]["clean_dead"] == want_zero
+    # 'empirical' with other shares, or another floor, tightens the structural masks again.
+    other = torch.ones((4, I), dtype=torch.bool)
+    other[2] = False
+    sens2 = tmp_path / "sens2"
+    sens2.mkdir()
+    f2 = _fired_file(sens2 / cdp.SHARES_FILE, other, [1000] * 4)
+    again = cdp.for_allocation(stored, mode="empirical", sensitivity_dir=sens2)
+    assert again["layers"] == cdp.apply_shares(plan, f2)["layers"] != emp["layers"]
+    floor = cdp.for_allocation(stored, mode="empirical", sensitivity_dir=sens, min_routed_tokens=10 ** 6)
+    assert floor["layers"] == plan["layers"] and floor["empirical"]["min_routed_tokens"] == 10 ** 6
+    # Without its structural masks an empirical plan cannot serve another run.
+    with pytest.raises(cdp.CleanDeadPlanError, match="carries no structural masks"):
+        cdp.for_allocation(cdp.json_part(emp), mode="zero")
+    with pytest.raises(automap.AutoMapError, match="carries no structural masks"):
+        automap.generate(model_dir, uniform_bits=4, clean_dead_plan=cdp.json_part(emp), clean_dead_mode="empirical")
+
+
+def test_an_empirical_estimate_says_what_it_is_and_what_a_size_target_does_with_it(tmp_path: Path, scanned, capsys):
+    model_dir, _, live, plan = scanned
+    sens = tmp_path / "sens"
+    sens.mkdir()
+    fired = torch.ones((4, I), dtype=torch.bool)
+    fired[0, live[0].nonzero().flatten()[:200]] = False
+    _fired_file(sens / cdp.SHARES_FILE, fired, [1000] * 4)
+    both = "This is an estimate in both directions"
+    size = "A --size target is filled from this estimate, so the package can end slightly above or below it"
+    # without a sensitivity directory: the widths the weights alone leave, the bound no conversion exceeds
+    bound = cdp.for_allocation(plan, mode="empirical")
+    assert bound[cdp.PRICED] == cdp.BOUND == "structural_bound" and bound["layers"] == plan["layers"]
+    assert capsys.readouterr().err == ""
+    est = cdp.for_allocation(plan, mode="empirical", sensitivity_dir=sens)
+    err = capsys.readouterr().err
+    assert est[cdp.PRICED] == cdp.ESTIMATE == "phase1_estimate" and est["layers"]["1"]["live"][0] == LIVE[0] - 200
+    assert both in err and "the package can be larger or smaller than planned" in err and size not in err
+    cdp.for_allocation(plan, mode="empirical", sensitivity_dir=sens, size_target=True)
+    err = capsys.readouterr().err
+    assert both in err and size in err
+    # the allocator: a size request says so, a bits-per-weight request does not
+    gb = _size_gb(model_dir, 3.0)
+    kw = dict(clean_dead_plan=plan, clean_dead_mode="empirical", sensitivity_dir=sens, alloc="fast")
+    capsys.readouterr()
+    by_rate = automap.generate(model_dir, bpw=3.0, **kw)
+    assert size not in capsys.readouterr().err
+    by_size = automap.generate(model_dir, target_gb=gb, **kw)
+    assert size in capsys.readouterr().err
+    cs_r, cs_s = by_rate["summary"]["clean_dead"], by_size["summary"]["clean_dead"]
+    assert cs_r["priced_from"] == cs_s["priced_from"] == cdp.ESTIMATE
+    assert cs_r["expert_params_stored"] == cs_s["expert_params_stored"] == 3 * D * (256 + 256 + 256 + 128)
+    assert abs(cs_r["bpw_stored_weights"] - 3.0) <= 1e-4 and cs_s["bpw_stored_weights"] > cs_r["bpw_stored_weights"]
+    # 'zero' never reads the shares, and says nothing
+    assert cdp.for_allocation(plan, mode="zero", sensitivity_dir=sens)["layers"] == plan["layers"]
+    assert capsys.readouterr().err == ""
+    with pytest.raises(cdp.CleanDeadPlanError, match="did not write"):
+        cdp.for_allocation(plan, mode="empirical", sensitivity_dir=tmp_path / "empty")
+
+
 def test_written_bits_per_stored_weight_are_the_allocations(tmp_path: Path, tiny, cpu_trellis, capsys):
     """The allocation's ``bpw_stored_weights`` and ``expert_bpw_stored_weights`` against what the conversion wrote
     with the allocation's width map: the same numbers, since ``zero`` keeps exactly the planned widths."""
@@ -396,5 +683,16 @@ def test_written_bits_per_stored_weight_are_the_allocations(tmp_path: Path, tiny
     # the same numbers from the written manifest
     tens = json.loads((out / MANIFEST_NAME).read_text())["tensors"]
     assert cd.stored_bpw(tens)["bpw_stored_weights"] == cs["bpw_stored_weights"]
+    # the allocation's result file carries nothing for 'zero', and the share file's digest for 'empirical'
     assert cdp.plan_map_record({}, got["summary"]) == {}
     assert cdp.plan_map_record({"clean_dead_plan": "p", "clean_dead_mode": "zero"}, got["summary"]) == {}
+    assert cdp.plan_map_record({"clean_dead_plan": "p", "clean_dead_mode": "empirical", "sensitivity_dir": str(tmp_path)},
+                               got["summary"]) == {"shares_sha256": None}
+
+
+def test_the_sensitivity_stage_records_shares_when_asked_or_needed():
+    from fitq.budget import fisher_stage
+
+    assert fisher_stage.record_shares_argv({"clean_dead": "empirical"}) == ["--record-shares"]
+    assert fisher_stage.record_shares_argv({"record_shares": True, "clean_dead": "none"}) == ["--record-shares"]
+    assert fisher_stage.record_shares_argv({"clean_dead": "zero"}) == [] and fisher_stage.record_shares_argv({}) == []

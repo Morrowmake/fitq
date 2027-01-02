@@ -1058,11 +1058,14 @@ def _score_fused_experts_chunked(
     dn_seed: int | None = None,
     rot_in_max: int | None = 128,
     fired_acc=None,
+    share_acc=None,
 ) -> None:
     """Single-pass chunked MoE expert scorer fusing routing energy, clean output, and gate_up/down stand-ins.
 
     ``fired_acc`` (``fitq.convert.expert_fired.FiredAccum`` over the layer's experts): notes which neurons of
-    ``h_clean`` are non-zero on a valid token routed to their expert.
+    ``h_clean`` are non-zero on a valid token routed to their expert. ``share_acc``
+    (``fitq.budget.expert_contrib.ContribAccum``, ``--record-shares``): notes each neuron's share of its expert's
+    output on those tokens.
 
     For CPU-offloaded experts (e.g. 25+ GiB/layer), streams each expert chunk once to ``dev`` via
     ``F.grouped_mm``, reuses ``W_dn_clean`` for ``gate_up`` stand-ins, and reuses ``h_clean`` for
@@ -1143,6 +1146,8 @@ def _score_fused_experts_chunked(
             w_gu_c = None
         if fired_acc is not None:
             fired_acc.note_sorted(h_clean, counts_loc, first=e0, valid=vm_sorted[s0:s1])
+        if share_acc is not None:
+            share_acc.note_sorted(h_clean, w_dn_c, counts_loc.tolist(), first=e0, valid=vm_sorted[s0:s1])
         y_clean = y_clean_unw * w_c[:, None]
 
         # Fuse free-routing energy from the exact clean intermediates we just computed!

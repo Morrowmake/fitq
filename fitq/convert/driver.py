@@ -263,7 +263,7 @@ def _main(argv=None):
     if a.tap_chunk < 1 or a.tap_chunk % a.expert_chunk:   # part keys (finish_layer, workers): whole parts per tap
         raise SystemExit(f"--tap-chunk {a.tap_chunk}: a positive multiple of the {a.expert_chunk} experts of a part")
 
-    from fitq.convert import dead_neurons, expert_fired, multi_output as _mo
+    from fitq.convert import clean_dead_shares, dead_neurons, expert_fired, multi_output as _mo
     from fitq.format.container import FILE_EXT, MANIFEST_NAME, SAFETENSORS_EXT
     folder = Path(a.out)
     if folder.suffix in (FILE_EXT, SAFETENSORS_EXT) or (folder.exists() and not folder.is_dir()):
@@ -272,6 +272,7 @@ def _main(argv=None):
     out = folder / MANIFEST_NAME
     from fitq.convert.runtime import low_disk
     work = Path(a.work) if a.work else folder.with_name(folder.name + ".work")
+    clean_dead_shares.check_options(a)   # bad --clean-dead* values, a share file that is none: before the work folder
     also_specs = _mo.init_multi_output_startup(a, folder, out, work)
     work.mkdir(parents=True, exist_ok=True)
     a.work_dir = str(work)
@@ -915,6 +916,7 @@ def _main(argv=None):
         ctx.expert_names = file_names_hdr
         ctx.map_expert_parts = bool(reuse_chunks)
     _mo.bind_primary_ctx(multi_plan, ctx)
+    cds = clean_dead_shares.Converter(ctx, a, log)   # --clean-dead empirical; several outputs: one measurement for all
     _load_layer_recs = lambda j: torch.load(work / "layers" / f"L{j:03d}.pt", weights_only=False)["records"]   # noqa: E731
 
     # ---- --upstream-lambda / --upstream-rho (study option): the compressed model's stream of the base rows
@@ -1091,7 +1093,7 @@ def _main(argv=None):
                 commit_primary_fn=_commit_layer, log=log, prior_etap=prior_etap, prior_etap_apps=prior_etap_apps,
                 store=m_store, hall_path=((capd / f"L{l:03d}.hall.pt") if a.expert_workers else None),
                 n_workers_hint=(_dense_shard_n_gpus() if a.expert_workers else 1),
-                dense_sharded_fn=(dense_part_multi if a.expert_workers else None))
+                dense_sharded_fn=(dense_part_multi if a.expert_workers else None), cds=cds)
         if (work / "layers" / f"L{l:03d}.pt").exists():
             if shared_expert_store is not None:
                 shared_expert_store.unlink_layer(f"L{l:03d}")
@@ -1141,14 +1143,12 @@ def _main(argv=None):
                 k_gu = f"L{l}.in.{st.experts_module}.gate_up"
                 had = k_gu in ctx.signs_done
                 try:
-                    r2, s2, o2 = round_experts(ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctx, log,
-                                               tap_chunk=a.tap_chunk, chunks=store,
-                                               shared_down_hout=shared_dn_hout,
-                                               prior_etap=prior_etap,
-                                               prior_etap_sig=(sig if prior_etap is not None else None),
-                                               prior_etap_apps=prior_etap_apps,
-                                               hall_path=((capd / f"L{l:03d}.hall.pt") if a.expert_workers else None),
-                                               n_workers_hint=(_dense_shard_n_gpus() if a.expert_workers else 1))
+                    r2, s2, o2 = cds.measured(round_experts)(
+                        ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctx, log,
+                        tap_chunk=a.tap_chunk, chunks=store, shared_down_hout=shared_dn_hout, prior_etap=prior_etap,
+                        prior_etap_sig=(sig if prior_etap is not None else None), prior_etap_apps=prior_etap_apps,
+                        hall_path=((capd / f"L{l:03d}.hall.pt") if a.expert_workers else None),
+                        n_workers_hint=(_dense_shard_n_gpus() if a.expert_workers else 1))
                 except Pending:
                     if not had:
                         ctx.signs_done.discard(k_gu)   # its sign record goes with the layer when it is assembled
@@ -1601,7 +1601,7 @@ def _main(argv=None):
                 drop_spill(capd, f"L{l:03d}")              # first (sharded: open_layer_plan)
             if ex is not None and not shards:
                 ensure_superbatch_proxy(ex)
-            recd = (ExpertRecorder(ex, inputs=l in todo, ad_cap=int(getattr(a, "ad_cap", 0) or 0),
+            recd = (ExpertRecorder(ex, inputs=l in todo, ad_cap=int(getattr(a, "ad_cap", 0) or 0), shares=cds.on and l in todo,
                                    spill=spill_dir(capd, f"L{l:03d}") if a.capture_spill and l in todo
                                    else None) if ex is not None and not shards else None)
 
@@ -1915,7 +1915,7 @@ def _main(argv=None):
         dead.layer(dead_neurons.label(ml, kp), exm)
         hooks = HessianHooks(m)
         recd = (ExpertRecorder(exm, spill=spill_dir(tdir / "capture", "MTP") if a.capture_spill else None,
-                               ad_cap=int(getattr(a, "ad_cap", 0) or 0)) if exm is not None else None)
+                               ad_cap=int(getattr(a, "ad_cap", 0) or 0), shares=cds.on) if exm is not None else None)
 
         from fitq.convert.ends import run_mtp_stream
 
@@ -1959,11 +1959,11 @@ def _main(argv=None):
                 shared_dn_mtp = shared_down_hout_from_dense(
                     hm.get("dense"), int(exm.gate_up_proj.shape[2]), st, ml, kp=kp
                 )
-                r2, s2, mo2 = round_experts(exm, ml, st.drafting["prefix"] + kp, "MTP", kp,
-                                            recd.calls, hm["experts"],
-                                            ctx_m, log, tap_chunk=a.tap_chunk, chunks=store_m,
-                                            shared_down_hout=shared_dn_mtp,
-                                            n_workers_hint=(_dense_shard_n_gpus() if a.expert_workers else 1))
+                r2, s2, mo2 = cds.measured(round_experts)(exm, ml, st.drafting["prefix"] + kp, "MTP", kp,
+                                                          recd.calls, hm["experts"],
+                                                          ctx_m, log, tap_chunk=a.tap_chunk, chunks=store_m,
+                                                          shared_down_hout=shared_dn_mtp,
+                                                          n_workers_hint=(_dense_shard_n_gpus() if a.expert_workers else 1))
                 del shared_dn_mtp
                 records += r2
                 stats.update(s2)

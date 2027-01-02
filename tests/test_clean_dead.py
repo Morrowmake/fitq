@@ -64,7 +64,7 @@ def _forward_fixed_tree(gu, dn, act, x):
 
 
 def test_modes_and_feature_name():
-    assert cd.MODES == ("none", "zero")
+    assert cd.MODES == ("none", "zero", "empirical")
     assert cd.FEATURE == "ragged_expert_intermediate"
 
 
