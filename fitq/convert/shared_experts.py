@@ -45,8 +45,16 @@ import numpy as np
 import torch
 
 from fitq.convert.runner import available_host_ram_bytes
-from fitq.convert.runtime.atomic import atomic_write_json
-from fitq.convert.runtime.workers import pid_alive
+from fitq.convert.runtime.atomic import atomic_write_json, fsync_file, host_tag, tmp_tag
+from fitq.convert.runtime.workers import (
+    _find_workers_dir,
+    _fs_now,
+    _remote_heartbeat_fresh,
+    file_lock,
+    multi_host_enabled,
+    pid_alive,
+    remote_worker_ttl_min,
+)
 
 MAGIC = b"FITQSHX1"
 VERSION = 1
@@ -76,6 +84,7 @@ _NAME_TO_TORCH: dict[str, torch.dtype] = {
 }
 _TORCH_TO_NAME: dict[torch.dtype, str] = {v: k for k, v in _NAME_TO_TORCH.items()}
 _LAYER_WHERE_RE = re.compile(r"^layer\s+(\d+)\b", re.IGNORECASE)
+_TMP_HOST_PID_RE = re.compile(r"\.bin\.([^.]+)\.(\d+)\.\d+\.tmp$")
 _TMP_PID_RE = re.compile(r"\.bin\.(\d+)\.\d+\.tmp$")
 
 
@@ -368,6 +377,7 @@ class SharedExpertStore:
         is_lead: bool = True,
         log: Callable[[str], None] | None = None,
         max_blobs: int | None = None,
+        work_dir: Path | None = None,
     ):
         self.root = Path(root)
         self.sig = str(sig)
@@ -376,6 +386,7 @@ class SharedExpertStore:
         self.is_lead = bool(is_lead)
         self.log = log
         self.max_blobs = int(max_blobs) if (max_blobs is not None and int(max_blobs) > 0) else None
+        self.work_dir = Path(work_dir) if work_dir is not None else None
         self._tlock = threading.Lock()
         self._cleaned = False
         # Diagnostics counters (per process)
@@ -391,14 +402,73 @@ class SharedExpertStore:
     def has_layer(self, layer: int | str) -> bool:
         return self.blob_path(layer).is_file()
 
-    def prune_stale_tmps(self) -> int:
-        """Remove orphaned ``*.bin.<deadpid>.*.tmp`` files left by crashed writers."""
+    def prune_stale_tmps(self, *, now: float | None = None, work: Path | None = None) -> int:
+        """Remove orphaned ``*.bin.[<host>.]<deadpid>.*.tmp`` files left by crashed writers.
+
+        Under ``FITQ_MULTI_HOST=1``, never deletes live remote hosts' in-progress temp files (checks
+        worker heartbeats and FS-clock-anchored file mtime against ``remote_worker_ttl_min()``).
+        """
         if not self.root.is_dir():
             return 0
         removed = 0
+        mh_on = multi_host_enabled()
+        ttl_sec = 60.0 * remote_worker_ttl_min()
+        my_host = host_tag()
+        wdir = _find_workers_dir(self.root, work=(work if work is not None else self.work_dir)) if mh_on else None
         for p in self.root.glob("*.bin.*.tmp"):
+            mh = _TMP_HOST_PID_RE.search(p.name)
+            if mh:
+                host, pid = mh.group(1), int(mh.group(2))
+                if host == my_host:
+                    reclaim = not pid_alive(pid)
+                elif not mh_on:
+                    reclaim = False
+                else:
+                    if _remote_heartbeat_fresh(wdir, host, pid, ttl_sec, now=now):
+                        reclaim = False
+                    else:
+                        try:
+                            mt = float(p.stat().st_mtime)
+                        except OSError:
+                            continue
+                        if now is not None:
+                            reclaim = (float(now) - mt) >= ttl_sec
+                        else:
+                            age = time.time() - mt
+                            if 0.0 <= age < ttl_sec:
+                                reclaim = False
+                            else:
+                                ref = _fs_now(self.root)
+                                reclaim = ((ref if ref is not None else time.time()) - mt) >= ttl_sec
+                if reclaim:
+                    try:
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+                continue
             m = _TMP_PID_RE.search(p.name)
-            if m and not pid_alive(int(m.group(1))):
+            if m:
+                pid = int(m.group(1))
+                if mh_on:
+                    if pid_alive(pid):
+                        continue
+                    try:
+                        mt = float(p.stat().st_mtime)
+                    except OSError:
+                        continue
+                    if now is not None:
+                        if (float(now) - mt) < ttl_sec:
+                            continue
+                    else:
+                        age = time.time() - mt
+                        if 0.0 <= age < ttl_sec:
+                            continue
+                        ref = _fs_now(self.root)
+                        if ((ref if ref is not None else time.time()) - mt) < ttl_sec:
+                            continue
+                elif pid_alive(pid):
+                    continue
                 try:
                     p.unlink(missing_ok=True)
                     removed += 1
@@ -447,34 +517,27 @@ class SharedExpertStore:
         keep_name = f"{keep_tag}.bin"
         evict_lp = self.root / ".evict.lock"
         freed = 0
-        lfd = os.open(evict_lp, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            _flock_ex(lfd)
-            try:
-                others: list[tuple[float, Path]] = []
-                for p in self.root.glob("*.bin"):
-                    if p.name == keep_name:
-                        continue
-                    try:
-                        others.append((float(p.stat().st_mtime), p))
-                    except OSError:
-                        pass
-                others.sort(key=lambda x: x[0])
-                max_other = max(0, (int(self.max_blobs) - 1) if max_other_override is None else int(max_other_override))
-                while len(others) > max_other:
-                    _, victim = others.pop(0)
-                    try:
-                        freed += int(victim.stat().st_size)
-                    except OSError:
-                        pass
-                    try:
-                        victim.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            finally:
-                _flock_un(lfd)
-        finally:
-            os.close(lfd)
+        with file_lock(evict_lp, stale_sec=600.0):
+            others: list[tuple[float, Path]] = []
+            for p in self.root.glob("*.bin"):
+                if p.name == keep_name:
+                    continue
+                try:
+                    others.append((float(p.stat().st_mtime), p))
+                except OSError:
+                    pass
+            others.sort(key=lambda x: x[0])
+            max_other = max(0, (int(self.max_blobs) - 1) if max_other_override is None else int(max_other_override))
+            while len(others) > max_other:
+                _, victim = others.pop(0)
+                try:
+                    freed += int(victim.stat().st_size)
+                except OSError:
+                    pass
+                try:
+                    victim.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return freed
 
     def evict_standin_blobs(self) -> int:
@@ -483,23 +546,16 @@ class SharedExpertStore:
             return 0
         evict_lp = self.root / ".evict.lock"
         freed = 0
-        lfd = os.open(evict_lp, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            _flock_ex(lfd)
-            try:
-                for p in list(self.root.glob("*_std_*.bin")):
-                    try:
-                        freed += int(p.stat().st_size)
-                    except OSError:
-                        pass
-                    try:
-                        p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            finally:
-                _flock_un(lfd)
-        finally:
-            os.close(lfd)
+        with file_lock(evict_lp, stale_sec=600.0):
+            for p in list(self.root.glob("*_std_*.bin")):
+                try:
+                    freed += int(p.stat().st_size)
+                except OSError:
+                    pass
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return freed
 
     @staticmethod
@@ -535,31 +591,24 @@ class SharedExpertStore:
             created = False
             fallback_private = False
             with self._tlock:
-                lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    _flock_ex(lfd)
-                    try:
-                        if not bp.is_file():
-                            self._evict_old_blobs(tag)
-                            try:
-                                self._create_locked(tag, bp, specs, populate_fn)
-                                created = True
-                                self.created_count += 1
-                            except OSError as exc:
-                                if self.is_shm and exc.errno in (errno.EDQUOT, errno.ENOSPC):
-                                    warnings.warn(
-                                        f"SharedExpertStore: /dev/shm quota/space exhausted on {tag} "
-                                        f"(errno={exc.errno}); falling back to private CPU buffer.",
-                                        RuntimeWarning,
-                                        stacklevel=2,
-                                    )
-                                    fallback_private = True
-                                else:
-                                    raise
-                    finally:
-                        _flock_un(lfd)
-                finally:
-                    os.close(lfd)
+                with file_lock(lp, stale_sec=600.0):
+                    if not bp.is_file():
+                        self._evict_old_blobs(tag)
+                        try:
+                            self._create_locked(tag, bp, specs, populate_fn)
+                            created = True
+                            self.created_count += 1
+                        except OSError as exc:
+                            if self.is_shm and exc.errno in (errno.EDQUOT, errno.ENOSPC):
+                                warnings.warn(
+                                    f"SharedExpertStore: /dev/shm quota/space exhausted on {tag} "
+                                    f"(errno={exc.errno}); falling back to private CPU buffer.",
+                                    RuntimeWarning,
+                                    stacklevel=2,
+                                )
+                                fallback_private = True
+                            else:
+                                raise
             if fallback_private:
                 priv = self._allocate_private_cpu(specs)
                 populate_fn(priv)
@@ -710,7 +759,7 @@ class SharedExpertStore:
         """
         if not specs:
             raise ValueError("SharedExpertStore.get_or_create_striped requires at least one tensor spec")
-        if int(sh_num) <= 1 or os.name != "posix":
+        if int(sh_num) <= 1 or os.name != "posix" or multi_host_enabled():
             return self.get_or_create(layer, specs, lambda dst: populate_slice_fn(dst, 0, 1))
         import fcntl
 
@@ -887,7 +936,7 @@ class SharedExpertStore:
         populate_fn: Callable[[dict[str, torch.Tensor]], None],
     ) -> None:
         prefix, hdr_bytes, entries, total_bytes = self._build_blob_layout(tag, specs)
-        tmp_p = self.root / f"{tag}.bin.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_p = self.root / f"{tag}.bin.{tmp_tag()}.{threading.get_ident()}.tmp"
         mms: list[np.memmap] = []
         dst_map: dict[str, torch.Tensor] = {}
         try:
@@ -895,6 +944,8 @@ class SharedExpertStore:
             dst_map, mms = self._map_blob_rw(tmp_p, entries)
             populate_fn(dst_map)
             self._close_mmaps(dst_map, mms, flush=True)
+            if multi_host_enabled() and not self.is_shm:
+                fsync_file(tmp_p)
             os.replace(tmp_p, bp)
         except BaseException:
             self._close_mmaps(dst_map, mms, flush=False)
@@ -946,7 +997,7 @@ class SharedExpertStore:
                     pass
         else:
             if self.root.is_dir():
-                for pat in ("*.bin", "*.lock", "*.bin.*.tmp"):
+                for pat in ("*.bin", "*.lock", "*.excl", "*.excl.reclaim", "*.bin.*.tmp"):
                     for p in self.root.glob(pat):
                         try:
                             p.unlink(missing_ok=True)
@@ -1005,45 +1056,38 @@ def attach_peer_shared_experts(
     est_b = int(est_layer_bytes) if (est_layer_bytes is not None and int(est_layer_bytes) > 0) else estimate_layer_expert_bytes(arch)
     eff_blobs = int(max_blobs) if (max_blobs is not None and int(max_blobs) > 0) else (2 if est_b >= (12 << 30) else 3)
     init_lp = root / ".shared_experts_init.lock"
-    lfd = os.open(init_lp, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        _flock_ex(lfd)
-        try:
-            place_p = root / "shared_experts" / PLACEMENT_FILE
-            is_peer = False
-            if place_p.is_file():
-                try:
-                    pdoc = json.loads(place_p.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    pdoc = None
-                if (
-                    isinstance(pdoc, dict)
-                    and pdoc.get("sig") == eff_sig
-                    and isinstance(pdoc.get("dir"), str)
-                    and ((not bool(pdoc.get("is_shm", False))) or Path(pdoc["dir"]).is_dir())
-                ):
-                    is_peer = True
-            store, _ = resolve_shared_experts_store(
-                work=root,
-                tdir=root,
-                sig=eff_sig,
-                est_layer_bytes=est_b,
-                pipeline_slots=eff_blobs,
-                is_worker=is_peer,
-                max_blobs=eff_blobs,
-                log=log,
-            )
-            if max_blobs is None and store is not None and not store.is_shm and store.max_blobs is not None:
-                try:
-                    dfree = int(shutil.disk_usage(store.root if store.root.exists() else root).free)
-                    if dfree >= 4 * est_b + (64 << 30):
-                        store.max_blobs = max(int(store.max_blobs), 4)
-                except OSError:
-                    pass
-        finally:
-            _flock_un(lfd)
-    finally:
-        os.close(lfd)
+    with file_lock(init_lp, stale_sec=600.0):
+        place_p = root / "shared_experts" / PLACEMENT_FILE
+        is_peer = False
+        if place_p.is_file():
+            try:
+                pdoc = json.loads(place_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pdoc = None
+            if (
+                isinstance(pdoc, dict)
+                and pdoc.get("sig") == eff_sig
+                and isinstance(pdoc.get("dir"), str)
+                and ((not bool(pdoc.get("is_shm", False))) or Path(pdoc["dir"]).is_dir())
+            ):
+                is_peer = True
+        store, _ = resolve_shared_experts_store(
+            work=root,
+            tdir=root,
+            sig=eff_sig,
+            est_layer_bytes=est_b,
+            pipeline_slots=eff_blobs,
+            is_worker=is_peer,
+            max_blobs=eff_blobs,
+            log=log,
+        )
+        if max_blobs is None and store is not None and not store.is_shm and store.max_blobs is not None:
+            try:
+                dfree = int(shutil.disk_usage(store.root if store.root.exists() else root).free)
+                if dfree >= 4 * est_b + (64 << 30):
+                    store.max_blobs = max(int(store.max_blobs), 4)
+            except OSError:
+                pass
     if store is not None:
         arch.configure_shared_experts(store)
         if (
@@ -1145,6 +1189,7 @@ def resolve_shared_experts_store(
                     is_lead=(not is_worker),
                     log=log,
                     max_blobs=max_blobs,
+                    work_dir=work,
                 )
                 if not is_worker:
                     store.prune_stale_tmps()
@@ -1158,12 +1203,15 @@ def resolve_shared_experts_store(
         # Fallback if a worker started before placement.json was written (or standalone worker test).
         disk_dir.mkdir(parents=True, exist_ok=True)
         return SharedExpertStore(
-            disk_dir, sig=sig, is_shm=False, placement_path=place_p, is_lead=False, log=log, max_blobs=max_blobs
+            disk_dir, sig=sig, is_shm=False, placement_path=place_p, is_lead=False, log=log, max_blobs=max_blobs,
+            work_dir=work,
         ), None
+
+    from fitq.convert.runtime.workers import multi_host_enabled
 
     chosen_dir = disk_dir
     chosen_shm = False
-    if env_flag != "disk" and os.name == "posix" and int(est_layer_bytes) > 0:
+    if env_flag != "disk" and not multi_host_enabled() and os.name == "posix" and int(est_layer_bytes) > 0:
         shm_base = Path("/dev/shm") if shm_root is None else Path(shm_root)
         if shm_base.is_dir() and os.access(shm_base, os.W_OK | os.X_OK):
             try:
@@ -1201,7 +1249,8 @@ def resolve_shared_experts_store(
     disk_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(place_p, {"dir": str(chosen_dir), "sig": sig, "is_shm": chosen_shm})
     store = SharedExpertStore(
-        chosen_dir, sig=sig, is_shm=chosen_shm, placement_path=place_p, is_lead=True, log=log, max_blobs=max_blobs
+        chosen_dir, sig=sig, is_shm=chosen_shm, placement_path=place_p, is_lead=True, log=log, max_blobs=max_blobs,
+        work_dir=work,
     )
     store.prune_stale_tmps()
     return store, (chosen_dir if chosen_shm else None)

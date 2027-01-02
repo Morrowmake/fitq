@@ -306,12 +306,14 @@ def effective_looped_disk_scratch_bytes(
     ``keep_work`` is set, ``FITQ_SHM_STREAMS`` disables tmpfs routing, ``/dev/shm`` is
     unavailable, or ``/dev/shm`` / cgroup / host RAM headroom cannot safely hold the streams.
     """
+    from fitq.convert.runtime.workers import multi_host_enabled
+
     total_b = max(0, int(total_scratch_bytes))
     streams_2p = max(0, min(total_b, int(streams_bytes)))
     work_loop_b = total_b - streams_2p
     if streams_2p <= 0 or keep_work:
         return total_b, False
-    if os.environ.get("FITQ_SHM_STREAMS", "auto").strip().lower() in ("0", "off", "false", "no"):
+    if multi_host_enabled() or os.environ.get("FITQ_SHM_STREAMS", "auto").strip().lower() in ("0", "off", "false", "no"):
         return total_b, False
     shm_base = Path("/dev/shm") if shm_root is None else Path(shm_root)
     if shm_free_override is None and not (shm_base.is_dir() and os.access(shm_base, os.W_OK | os.X_OK)):
@@ -374,7 +376,7 @@ def resolve_cgroup_aware_stream_roots(
     Preserves explicit ``--stream-dirs``, existing ``placement.json`` (resume / worker), existing disk
     stream files, ``--keep-work``, and ``FITQ_SHM_STREAMS=0|off|false|no`` contracts verbatim.
     """
-    from fitq.convert.runtime.workers import PLACEMENT, stream_roots
+    from fitq.convert.runtime.workers import PLACEMENT, multi_host_enabled, stream_roots
 
     if stream_dirs is not None:
         return stream_roots(stream_dirs, tdir), None
@@ -397,7 +399,7 @@ def resolve_cgroup_aware_stream_roots(
     if is_worker or keep_work or resumed or int(est_stream_bytes) <= 0:
         return stream_roots(None, tdir), None
     env_flag = os.environ.get("FITQ_SHM_STREAMS", "auto").strip().lower()
-    if env_flag in ("0", "off", "false", "no"):
+    if multi_host_enabled() or env_flag in ("0", "off", "false", "no"):
         return stream_roots(None, tdir), None
 
     shm_base = Path("/dev/shm") if shm_root is None else Path(shm_root)

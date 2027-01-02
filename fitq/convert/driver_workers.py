@@ -68,6 +68,7 @@ from fitq.convert.runtime.workers import (
     TaskStatus,
     claim_file,
     claim_owner,
+    claims_lock,
     is_claimable,
     live_workers,
     load_dense_task,
@@ -281,19 +282,13 @@ class SharedChunkStore(ChunkStore):
 
     def release_claim(self, tag: str) -> bool:
         """Atomically release a claim held by this process so sibling GPUs can pick up unfinished sub-chunks."""
-        import fcntl
-
         p = self.dir / f"{tag}.claim"
         try:
-            with open(self.dir / ".claims.lock", "a") as lk:
-                fcntl.flock(lk, fcntl.LOCK_EX)
-                try:
-                    if p.exists() and claim_owner(p) == "me":
-                        p.unlink(missing_ok=True)
-                        return True
-                    return False
-                finally:
-                    fcntl.flock(lk, fcntl.LOCK_UN)
+            with claims_lock(self.dir):
+                if p.exists() and claim_owner(p) == "me":
+                    p.unlink(missing_ok=True)
+                    return True
+                return False
         except FileNotFoundError:
             return False
 
@@ -419,7 +414,7 @@ class CaptureShardCoordinator:
         self._active_accum_dirs: set[Path] = set()
         self.last_stream_receipts: dict | None = None
         self.last_sidecar_receipts: dict | None = None
-        self.last_capture_slice_secs: dict[int, float] = {}
+        self.last_capture_slice_secs: dict[int | str, float] = {}
 
     @staticmethod
     def _drop_accum_dir(d: Path) -> None:
@@ -1036,12 +1031,12 @@ class CaptureShardCoordinator:
                 capshard.cleanup_accum(d)
                 self._active_accum_dirs.discard(d)
             by: dict[str, list[str]] = {}
-            per_pid_sec: dict[int, float] = {}
+            per_worker_sec: dict[int | str, float] = {}
             for p in parts:
+                wkey: int | str = f"{p['host']}:{int(p.get('pid') or 0)}" if p.get("host") else int(p.get("pid") or 0)
                 by.setdefault(f"{p['by']}:{p['pid']}", []).append(f"{p['slice']}:{p['sec']:.0f}s")
-                pid_i = int(p.get("pid") or 0)
-                per_pid_sec[pid_i] = per_pid_sec.get(pid_i, 0.0) + max(0.0, float(p.get("sec") or 0.0))
-            self.last_capture_slice_secs = per_pid_sec
+                per_worker_sec[wkey] = per_worker_sec.get(wkey, 0.0) + max(0.0, float(p.get("sec") or 0.0))
+            self.last_capture_slice_secs = per_worker_sec
             self.log(f"layer {l}: captured in {self.a.capture_shards} slices in {t1 - t0:.0f}s, merged in {time.time() - t1:.1f}s "
                      f"({'; '.join(f'{k} {v}' for k, v in by.items())})")
             from fitq.convert.runtime.stream_budget import build_capshard_stream_receipts
@@ -1697,7 +1692,7 @@ class WorkerCoordinator:
             while True:
                 self.poll_part_errors()
                 e_state = read_elastic_state(self.work, sig=self.sig)
-                e_role = resolve_worker_role(e_state, os.getpid(), sig=self.sig)
+                e_role = resolve_worker_role(e_state, os.getpid(), sig=self.sig, host=platform.node())
                 pend = sorted({p.name.split(".")[0] for g in ("*.calls.pt", "*.dense.pt") for p in self.capd.glob(g)}
                               if self.capd.exists() and not self.a.record_to else ())
                 pend = [n for n in pend if (n == "MTP" or int(n[1:]) in self.todo)

@@ -313,6 +313,12 @@ python -m fitq.budget.fisher_sens --merge s0 s1 --out WORK/sensitivity
 - Looped models use `fitq.budget.looped_hybrid_sens` with the same options. If the merging machine keeps the model at another path than shard 0 did, add `--model MODEL` to `--merge`.
 - Tested with tiny models on CPU only, not yet with a full-size model.
 
+### Multi-host conversion over shared storage (`FITQ_MULTI_HOST=1`)
+To run a lead (`--expert-workers`) and remote `--worker` processes across multiple hosts sharing a single `--work` directory over NFSv4 (avoid FUSE/SSHFS for heavy capture), set `FITQ_MULTI_HOST=1` on every host:
+- Routes cross-host accumulators and buffers onto shared `--work` instead of host-local `/dev/shm`, switches locks to atomic cross-host `.excl` locks, serializes `etap_base.bin` stripes, and calls `os.fsync()` on `MAP_SHARED` files before lock release.
+- **Clock sync requirement:** Keep all participating hosts and the NFS server synchronized via NTP/`chrony`/`systemd-timesyncd`. Lock and spill staleness additionally anchor to shared-filesystem probe mtimes, while remote worker heartbeat/claim TTLs (`FITQ_REMOTE_WORKER_TTL_MIN`, default `15` min) rely on synchronized wall clocks.
+- Local CPU thread caps use `LOCAL_WORLD_SIZE` (or `FITQ_LOCAL_RANKS`) rather than global multi-host `WORLD_SIZE`.
+
 ### Tuning Fisher chunk size and activation spill (`--chunk-rows`, `--act-spill`)
 `fitq.budget.fisher_sens` accepts `--chunk-rows N|auto` (env `FITQ_FISHER_CHUNK_ROWS`) and `--act-spill auto|on|off` (env `FITQ_FISHER_ACT_SPILL`). Each chunk reads the model weights twice (forward and backward), so pick the pair based on your storage and memory balance:
 - **Slow model storage + fast local scratch** (e.g., network/remote checkpoint with local NVMe scratch): pass `--act-spill on` and a larger `--chunk-rows` (such as `64` or `128`) so fewer chunks re-read the checkpoint, keeping peak spill size (`chunk_rows * per_row_spill`) well below free scratch space while leaving host RAM for active layer weights, stand-in cache, and `G_cur`.
