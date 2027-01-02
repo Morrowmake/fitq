@@ -734,7 +734,9 @@ def assemble_all_outputs(
         if out_idx not in done_set:
             if shared_mtp_stats is None:
                 shared_mtp_stats = _shared_mtp_stats(state, st, shared_mtp)
-            sec_stats = dict(state["also"][sec.index]["stats"])
+            cleaning = getattr(a, "clean_dead", "none") != "none"
+            mtp_stats = (torch.load(shared_mtp[0], weights_only=False).get("stats") or {}) if shared_mtp and cleaning else {}
+            sec_stats = {**mtp_stats, **state["also"][sec.index]["stats"]}
             if shared_mtp_stats:
                 sec_stats.update(shared_mtp_stats)
             sec_state = {

@@ -100,6 +100,12 @@ def add_targeting_arguments(
                        help=H("Explicit model settings JSON path"))
     g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
                        help=H("Restrict or pin widths per role (e.g. core=6,experts=4 or experts=fq3,fq4)"))
+    g_adv.add_argument("--clean-dead", choices=["none", "zero"], default="none",
+                       help=H("Remove dead intermediate neurons of routed experts: none (default) | zero (exactly "
+                              "inert by their weights). An expert keeps whole 128-neuron blocks, at least one. Needs "
+                              "the model weights. The target then applies to what is stored: --bpw is bits per "
+                              "remaining weight (the output gets smaller by the removed weights), --size stays the "
+                              "target for the GPU weight bytes (the freed bytes go to the remaining weights)"))
 
 
 def _resolve_plan_hw(
@@ -189,6 +195,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     vision_mode = normalize_vision_mode(getattr(a, "vision", automap.rules.VISION_DEFAULT))
     embedding_mode = normalize_embedding_mode(getattr(a, "embedding", "int8"))
     table_mode = normalize_table_mode(getattr(a, "table", None))
+    clean_dead_opts = _parse_clean_dead_options(a)
 
     n_gpus_hw, free_vram_b, is_unified_hw, itemsize_hw = _resolve_plan_hw(
         getattr(a, "gpus", None), getattr(a, "device", None),
@@ -224,7 +231,36 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         **({"itemsize": itemsize_hw} if itemsize_hw != 2 else {}),
         "model_settings": a.model_settings,
         "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
+        **clean_dead_opts,
     }
+
+
+def _parse_clean_dead_options(a: argparse.Namespace) -> dict:
+    """``--clean-dead`` as option keys; empty when cleaning is off, so nothing downstream changes."""
+    mode = str(getattr(a, "clean_dead", None) or "none")
+    return {} if mode == "none" else {"clean_dead": mode}
+
+
+def attach_clean_dead_plan(model_dir: Path, opts: dict) -> None:
+    """Put the kept expert widths of ``--clean-dead`` into ``opts`` for the allocator, from a scan of the weights.
+    Does nothing when cleaning is off."""
+    if not opts.get("clean_dead") or opts.get("clean_dead_plan") is not None:
+        return
+    from fitq.budget import clean_dead_plan as cd_plan
+    from fitq.convert.clean_dead import CleanDeadError
+
+    try:
+        if not cd_plan.weights_present(model_dir):
+            raise PlanError(
+                "--clean-dead reads the routed-expert weights to find dead neurons, and only the headers of "
+                f"{model_dir} are here; pass a local model directory with weights")
+        plan = cd_plan.scan(
+            model_dir, opts.get("model_settings"),
+            log=lambda m: print(f"[fitq plan] {m}", file=sys.stderr, flush=True),
+        )
+    except (cd_plan.CleanDeadPlanError, CleanDeadError) as e:
+        raise PlanError(f"--clean-dead: {e}") from None
+    opts["clean_dead_plan"] = cd_plan.json_part(plan)
 
 
 def _validate_plan_options(opts: dict) -> None:
@@ -343,7 +379,23 @@ def format_plan_table(plan: dict) -> str:
             if host_tbl_gb > 0.0
             else []
         ),
-        f"  {'Average width:':30s} {disp_bpw:7.2f} bpw",
+        f"  {'Average width:':30s} {disp_bpw:7.2f} bpw"
+        + (" over stored weights" if s.get("clean_dead") else ""),
+        *(
+            [
+                f"  {'  over original weights:':30s} {float(s['clean_dead']['bpw_original_weights']):7.2f} bpw  "
+                f"(--clean-dead {s['clean_dead']['mode']}: {100.0 * float(s['clean_dead']['removed_expert_fraction']):.2f}% "
+                f"of routed-expert weights removed)",
+                f"  {'  routed experts:':30s} {float(s['clean_dead']['expert_bpw_stored_weights']):7.2f} bpw stored / "
+                f"{float(s['clean_dead']['expert_bpw_original_weights']):.2f} bpw over original weights",
+                f"  {'  routed-expert weights:':30s} {int(s['clean_dead']['expert_params_stored']):,d} stored of "
+                f"{int(s['clean_dead']['expert_params_original']):,d} original "
+                f"({int(s['clean_dead']['removed_params']):,d} removed; all mapped weights: "
+                f"{int(s['clean_dead']['mapped_params_stored']):,d} of {int(s['clean_dead']['mapped_params_original']):,d})",
+            ]
+            if s.get("clean_dead")
+            else []
+        ),
         f"  {'Width breakdown:':30s} {codes_str}",
         *(
             [
@@ -608,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
         _validate_plan_options(opts)
         model_dir = resolve_model_dir(a.model, headers_only=not bool(getattr(a, "time_probe", False)))
         _validate_model_dir(model_dir)
+        attach_clean_dead_plan(model_dir, opts)
         no_target = all(opts.get(k) is None for k in ("target_gb", "bpw", "bits"))
         all_pinned = False
         if no_target and opts.get("role_widths"):

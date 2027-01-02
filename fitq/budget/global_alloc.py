@@ -528,6 +528,9 @@ def _unit_expert_curves(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build exact per-expert ``(obj, dmg, cost_bytes, r1, r8)`` arrays of shape ``[E, M]``."""
     M = len(cands)
+    exp_numels = getattr(u, "expert_numels", None)
+    exp_overheads = getattr(u, "expert_overheads", None)
+    ragged = exp_numels is not None and exp_overheads is not None and len(exp_numels) == n_experts
     per_exp_numel = u.numel // n_experts
     per_exp_scale = float(getattr(u, "overhead_bytes", u.scale_bytes)) / float(n_experts)
     w_sum = max(1e-30, float(weights_e.sum()))
@@ -546,8 +549,14 @@ def _unit_expert_curves(
 
     dmg = w_share[:, None] * unit_dmg[None, :]
     bits = np.array([float(width_bits[w]) for w in cands], dtype=np.float64)
-    payload_b = (float(per_exp_numel) / 8.0) * bits
-    cost_b = np.broadcast_to(payload_b[None, :] + per_exp_scale, (n_experts, M)).copy()
+    if ragged:   # experts of different widths: every expert is priced by its own stored size
+        cost_b = (
+            (np.asarray(exp_numels, dtype=np.float64) / 8.0)[:, None] * bits[None, :]
+            + np.asarray(exp_overheads, dtype=np.float64)[:, None]
+        )
+    else:
+        payload_b = (float(per_exp_numel) / 8.0) * bits
+        cost_b = np.broadcast_to(payload_b[None, :] + per_exp_scale, (n_experts, M)).copy()
 
     eff_topk = float(max(1, topk)) if topk > 0 else 1.0
     f_e = np.minimum(1.0, eff_topk * p_true)
@@ -1020,7 +1029,7 @@ def solve_global_per_expert(
     for u in solve_units:
         if (
             u.is_expert
-            and u.numel % n_experts == 0
+            and (u.numel % n_experts == 0 or getattr(u, "expert_numels", None) is not None)
             and u.uid in expert_weights_by_uid
             and len(expert_weights_by_uid[u.uid]) == n_experts
             and u.layer in p_true_by_layer

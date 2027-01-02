@@ -12,6 +12,14 @@ from typing import Any, Callable
 import torch
 
 from fitq.convert.capture import expert_hessians, shrink_alpha
+from fitq.convert.clean_dead import (
+    CleanDeadError,
+    apply_zero_rows,
+    expert_selection,
+    note_zero_rows,
+    select_stats,
+    select_weight,
+)
 from fitq.convert.expert_batch import (
     batch_expert_fast_wmse,
     batch_expert_post_metrics,
@@ -45,7 +53,9 @@ def yield_batch_cap(max_batch_exps: int, expert_chunk: int, I: int, D: int, dev)
     return min(int(max_batch_exps), max(int(expert_chunk), 16, tile_floor))
 
 
-def _load_expert_proj_weights(ex, e: int, down: bool, gated: bool, I: int, projs: tuple[str, ...], dev) -> list[torch.Tensor]:
+def _load_expert_proj_weights(ex, e: int, down: bool, gated: bool, I: int, projs: tuple[str, ...], dev,
+                              sel=None) -> list[torch.Tensor]:
+    """The projections of expert ``e`` in fp32; ``sel`` (clean_dead.expert_selection) rearranges its neurons."""
     Ws: list[torch.Tensor] = []
     for p in projs:
         src = (
@@ -54,7 +64,23 @@ def _load_expert_proj_weights(ex, e: int, down: bool, gated: bool, I: int, projs
             else (ex.gate_up_proj[e] if not gated else (ex.gate_up_proj[e, :I] if p == "gate" else ex.gate_up_proj[e, I:]))
         )
         Ws.append(expert_to_device(src, dev, torch.float32))
+        if sel is not None:
+            Ws[-1] = select_weight(Ws[-1], sel, down=down)
     return Ws
+
+
+def _note_selection(st: dict, ctx, ex, key: str, e: int, I: int, down: bool = False) -> None:
+    """Record in a rearranged expert's statistics how many of its ``I`` neurons it kept (nothing otherwise)."""
+    sel = expert_selection(ctx, ex, key, e)
+    if sel is not None:
+        st["clean_dead"] = {"full": int(I), "kept": int(sel[0].numel())}
+
+
+def _stats_in_kept_order(S, pos_n: int, sels: list, down: bool):
+    """Per-expert ``[I, I]`` statistics of ``down`` rearranged like its neurons (unchanged when nothing is)."""
+    if not down or all(s is None for s in sels):
+        return S
+    return [select_stats(S[i], sels[i]) for i in range(pos_n)]
 
 
 @torch.no_grad()
@@ -92,6 +118,10 @@ def batch_prep_expert_sub(
     projs = ("down",) if down else (("gate", "up") if gated else ("up",))
     _ps = prof.start("experts.hessians")
     Hq, R = expert_hessians_fn(eres, pos_sub, down, ctx.moe_eps, covN, dev, mode=ctx.expert_stats, borrow=True)
+    sels = [expert_selection(ctx, ex, f"{rk}.{kp}{xm}", e) for e in es_sub]
+    if two and any(s is not None for s in sels):
+        raise CleanDeadError(f"{pfx}{xm}: --clean-dead needs one-sided routed experts (--moe-experts onesided)")
+    Hq, R = _stats_in_kept_order(Hq, len(es_sub), sels, down), _stats_in_kept_order(R, len(es_sub), sels, down)
     prof.stop(_ps)
     _ps = prof.start("experts.hout_blocks")
     hb = {p: expert_out_blocks_fn(hx, es_sub, p, D, device=dev) for p in projs} if two else None
@@ -120,13 +150,14 @@ def batch_prep_expert_sub(
         full = f"{pfx}{xm}.{e}.{kind}"
         c = ctx.choice_of("experts", full)
         k_dn = f"{rk}.in.{kp}{xm}.{e}.down"
-        U = ctx.rots.get(k_dn, I) if down else U_gu
+        sel = sels[i]
+        U = ctx.rots.get(k_dn, I if sel is None else sel[1]) if down else U_gu
         if down:
             sign_record_fn(ctx, k_dn, U, srec)
         plain = c if c == "plain8" else None
         two_e = two and not plain
         shared_dn_e = down and use_shared_down and not plain
-        Ws = _load_expert_proj_weights(ex, e, down, gated, I, projs, dev)
+        Ws = _load_expert_proj_weights(ex, e, down, gated, I, projs, dev, sel)
         Vs, Hps = [], []
         for pi, (p, Wp) in enumerate(zip(projs, Ws)):
             Vp = ctx.rots.get(f"{rk}.out.{kp}{xm}.{e}.{p}", Wp.shape[0])
@@ -157,6 +188,7 @@ def batch_prep_expert_sub(
     drop_raw_w = bool(fast_post and not two)
     for (i, e, kind, full, Ws, Vs, U, Hob, plain, c, two_e, shared_dn_e), Wr, Hr in zip(meta_rows, Wrs, Hrs):
         hop_item = Hob if two_e else None
+        note_zero_rows(ctx, full, Wr)
         use_srow_refit = bool(ctx.fp32_scales and int(eres["n"][pos_sub[i]]) >= 2048)
         q = (
             Plain8Quantizer(full, fp32_scales=ctx.fp32_scales)
@@ -219,6 +251,8 @@ def expert_post_sub(
     got_sub["records"].extend(srec)
     if not items:
         return
+    for it in items:   # before any statistic or original-basis copy is taken from the result
+        apply_zero_rows(ctx, it.name, res[it.name])
 
     projs = ("down",) if down else (("gate", "up") if gated else ("up",))
     if fast_post and all(aux[it.name][6] is None for it in items):
@@ -253,7 +287,8 @@ def expert_post_sub(
             if w_norm2 > 0.0 and wmse_e > 1.0:
                 # Rare runaway-error slow path: unrotate and verify exact proxy before refusing.
                 Ws_chk = (
-                    _load_expert_proj_weights(ex, e, down, gated, I, projs, dev)
+                    _load_expert_proj_weights(ex, e, down, gated, I, projs, dev,
+                                              expert_selection(ctx, ex, f"{rk}.{kp}{xm}", e))
                     if isinstance(w_store, tuple)
                     else w_store
                 )
@@ -291,6 +326,7 @@ def expert_post_sub(
                 ),
                 sec=r.sec,
             )
+            _note_selection(st, ctx, ex, f"{rk}.{kp}{xm}", e, I, down)
             got_sub["stats"][it.name] = st
             si_exp = (f"{rk}.in.{kp}{xm}.{e}.down" if down else k_gu) if U.b > 1 else None
             s_row_raw = r.s.to(torch.float32) if ctx.fp32_scales else r.s.to(torch.float16)
@@ -328,7 +364,8 @@ def expert_post_sub(
         r = res[it.name]
         i, e, kind, w_store, Vs, U, Hob, plain, c, _shared_dn_e = aux[it.name]
         Ws = (
-            _load_expert_proj_weights(ex, e, down, gated, I, projs, dev)
+            _load_expert_proj_weights(ex, e, down, gated, I, projs, dev,
+                                      expert_selection(ctx, ex, f"{rk}.{kp}{xm}", e))
             if isinstance(w_store, tuple)
             else w_store
         )
@@ -362,6 +399,8 @@ def expert_post_sub(
             diff_norm2 = float((W - Q).pow(2).sum())
         else:
             p1, p2, err_v, w_norm2, diff_norm2 = batched_metrics[idx_u]
+        if w_norm2 == 0.0 and ctx.clean_dead != "none":   # an expert without a live neuron: no relative error
+            p1, p2 = 0.0, (None if p2 is None else 0.0)
         st = dict(
             role="experts",
             shape=list(W.shape),
@@ -380,6 +419,7 @@ def expert_post_sub(
             ),
             sec=r.sec,
         )
+        _note_selection(st, ctx, ex, f"{rk}.{kp}{xm}", e, I, down)
         if w_norm2 > 0.0:
             wmse_e = diff_norm2 / w_norm2
             if (not (math.isfinite(st["proxy"]) and math.isfinite(wmse_e))) or (wmse_e > 1.0 and st["proxy"] > 1.0):
@@ -558,6 +598,7 @@ def run_decoupled_expert_sweeps(
     *,
     unsaved_tasks: list[tuple[int, int, str, list[int], list[int]]],
     ctx,
+    ex,
     pfx: str,
     rk: str,
     kp: str,
@@ -601,11 +642,13 @@ def run_decoupled_expert_sweeps(
         stat_by_e: dict[int, tuple[str, dict]] = {}
         orig_by_e: dict[int, torch.Tensor] = {}
 
-        # Pre-resolve deterministic rotations on the main thread before optional chunk-ahead prep
+        # Pre-resolve deterministic rotations on the main thread before optional chunk-ahead prep. A rotation's
+        # width is fixed at its first use: an expert narrowed by --clean-dead has its kept width, as prep asks for it.
         if down:
             for kb in kind_batches:
                 for _p, e_i in kb:
-                    ctx.rots.get(f"{rk}.in.{kp}{xm}.{e_i}.down", I)
+                    sel = expert_selection(ctx, ex, f"{rk}.{kp}{xm}", e_i)
+                    ctx.rots.get(f"{rk}.in.{kp}{xm}.{e_i}.down", I if sel is None else sel[1])
                     ctx.rots.get(f"{rk}.out.{kp}{xm}.{e_i}.down", D)
 
         est_chunk_b = lim_k * (D * I * 12 + (D * D * 8 if down else D * D * 4))

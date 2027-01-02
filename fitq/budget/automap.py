@@ -724,6 +724,11 @@ def _evaluate_per_expert_option(
 
     if n_experts <= 1 or layer_width == "8":
         return None
+    if u.expert_numels is not None:
+        # A mean width over experts is a byte budget only when the experts are equally large; a unit with
+        # experts of different widths (--clean-dead) keeps one width here. The global per-expert solver prices
+        # every expert by its own size.
+        return None
     target_mean = _width_bits(layer_width)
 
     w_res = _compute_per_expert_weights(
@@ -802,6 +807,13 @@ def _evaluate_per_expert_option(
     }
 
 
+def _expert_sizes(u: AllocUnit, n_experts: int) -> tuple[list[int], list[float]]:
+    """Stored weights and row-scale + output-sign bytes of every expert of a routed-expert unit."""
+    if u.expert_numels is not None and u.expert_overheads is not None and len(u.expert_numels) == n_experts:
+        return list(u.expert_numels), [float(b) for b in u.expert_overheads]
+    return [u.numel // n_experts] * n_experts, [float(u.overhead_bytes) / float(n_experts)] * n_experts
+
+
 def _active_read_bytes(
     u: AllocUnit,
     width: str,
@@ -814,6 +826,14 @@ def _active_read_bytes(
     if u.is_expert and n_experts > 0 and topk > 0:
         if p_true is not None and len(p_true) == n_experts:
             eff_topk = float(max(1, topk))
+            if u.expert_numels is not None:   # experts of different widths: each one's own bytes
+                e_num, e_over = _expert_sizes(u, n_experts)
+                bits_8 = _width_bits(width) / 8.0
+                return sum(
+                    (1.0 - (1.0 - min(1.0, eff_topk * float(p_e))) ** users)
+                    * (n_e * bits_8 + o_e) * float(u.passes) / float(users)
+                    for p_e, n_e, o_e in zip(p_true, e_num, e_over)
+                )
             b_e = (u.storage_bytes(width) / float(n_experts)) * float(u.passes)
             return sum(
                 (1.0 - (1.0 - min(1.0, eff_topk * float(p_e))) ** users) * b_e / float(users)
@@ -983,8 +1003,16 @@ def generate(
     gpu_free_vram_bytes: int | None = None,
     unified_memory: bool = False,
     itemsize: int = 2,
+    clean_dead_plan: dict | str | Path | None = None,
+    clean_dead_mode: str | None = None,
 ) -> dict:
-    """Generate a deterministic FITQ 2.0 mixed-width (or uniform-bits) map + size plan from headers only."""
+    """Generate a deterministic FITQ 2.0 mixed-width (or uniform-bits) map + size plan from headers only.
+
+    ``clean_dead_plan`` (a ``fitq.budget.clean_dead_plan`` plan or its file) gives the kept width of every routed
+    expert under ``--clean-dead``. The request then applies to the weights that are stored: ``bpw`` is bits per
+    remaining weight (the output gets smaller by the removed weights), ``target_gb`` is the size on disk (the freed
+    bytes go to the remaining weights).
+    """
     if (
         personal_reserve_tol_pct is not None and personal_sensitivity_dir is not None
         and sensitivity_dir is not None and (bpw is not None or target_gb is not None)
@@ -1063,7 +1091,15 @@ def generate(
         except StatsRepoError as e:
             raise AutoMapError(str(e)) from None
 
-    info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
+    if clean_dead_plan is not None:
+        from fitq.budget import clean_dead_plan as cd_plan
+
+        try:
+            clean_dead_plan = cd_plan.for_allocation(clean_dead_plan, mode=clean_dead_mode)
+        except cd_plan.CleanDeadPlanError as e:
+            raise AutoMapError(str(e)) from None
+    info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt, clean_dead_plan=clean_dead_plan)
+    clean_info: dict | None = info.get("clean_dead")
     mtp = resolve_drafter_mode(mtp, info["settings"], info["has_mtp"])
     drafter_experts = validate_drafter_experts_mode(drafter_experts, mtp, error_cls=AutoMapError)
     validate_drafter_experts_for_model(info, drafter_experts, error_cls=AutoMapError)
@@ -1528,7 +1564,7 @@ def generate(
                     for w in base_al:
                         if w != "8":
                             pe_cache[(u.uid, w)] = _eval_pe(w)
-                    if u.numel % n_experts == 0:
+                    if u.numel % n_experts == 0 and u.expert_numels is None:
                         extra_frac: list[str] = []
                         for fm in _PE_FRAC_MEAN_WIDTHS:
                             fb = float(fm)
@@ -1590,6 +1626,8 @@ def generate(
     role_widths: dict[str, Counter[str]] = {}
     mapped_payload = actual_solve_bytes = read_1u = read_8u = total_damage = 0.0
     lowbit_params = 0
+    expert_stored_params = 0
+    expert_payload_bytes = 0.0
     head_default_kind = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
     head_width = head_default_kind
     per_expert_applied = False
@@ -1610,6 +1648,12 @@ def generate(
             total_damage += raw_q(u, w)
             pe_opt = pe_cache.get((u.uid, w)) if (use_per_expert and u.is_expert) else None
             pe_widths = pe_opt["widths"] if pe_opt is not None else None
+        if u.is_expert:
+            expert_stored_params += u.numel
+            expert_payload_bytes += (
+                sum(n_e * (w_bits[w_e] / 8.0) for n_e, w_e in zip(_expert_sizes(u, n_experts)[0], pe_widths))
+                if (pe_widths is not None and len(set(pe_widths)) > 1) else u.payload_bytes(w)
+            )
         if u.role == "lm_head":
             cname = w_code[w]
             head_width = cname
@@ -1624,10 +1668,11 @@ def generate(
             per_expert_applied = True
             if u.is_expert:
                 expert_codes_by_layer.setdefault(int(u.layer), set()).update(pe_widths)
-            per_exp_numel = u.numel // n_experts
+            exp_numels, _ = _expert_sizes(u, n_experts)
             base_k, kind_suf = u.keys[0].rsplit(".", 1)
             unit_payload = 0.0
             for e_idx, w_e in enumerate(pe_widths):
+                per_exp_numel = exp_numels[e_idx]
                 groups[f"{base_k}.{e_idx}.{kind_suf}"] = w_e
                 cn_e = w_code[w_e]
                 role_widths.setdefault(u.role, Counter())[cn_e] += 1
@@ -1802,6 +1847,31 @@ def generate(
             "protect_exact_bytes": int(round(protect_exact_bytes)),
         } if protect_exact_tensors > 0 else {}),
     }
+    if clean_info is not None:
+        # Two averages, so the number is not misread: over the weights the file stores, and over the weights the
+        # model has (removed neurons count with zero bits).
+        # The removed count comes from the narrowed layers; the routed-expert totals count every MoE layer, also
+        # those in which nothing is narrower.
+        removed = int(clean_info["expert_params_full"]) - int(clean_info["expert_params_kept"])
+        mapped_full = int(mapped_params) + removed
+        expert_original = int(expert_stored_params) + removed
+        summary["clean_dead"] = {
+            "mode": clean_info["mode"],
+            "layers": clean_info["layers"], "experts_narrowed": clean_info["experts_narrowed"],
+            "expert_params_original": expert_original,
+            "expert_params_stored": int(expert_stored_params),
+            "removed_params": removed,
+            "removed_expert_fraction": round(removed / float(max(1, expert_original)), 6),
+            "drafter_params_removed": int(clean_info["drafter_params_removed"]),
+            "mapped_params_stored": int(mapped_params), "mapped_params_original": mapped_full,
+            "bpw_stored_weights": round(mapped_payload * 8.0 / float(max(1, mapped_params)), 4),
+            "bpw_original_weights": round(mapped_payload * 8.0 / float(max(1, mapped_full)), 4),
+            "expert_bpw_stored_weights": round(expert_payload_bytes * 8.0 / float(max(1, expert_stored_params)), 4),
+            "expert_bpw_original_weights": round(
+                expert_payload_bytes * 8.0 / float(max(1, expert_original)), 4),
+            "solve_bytes": int(round(cur_bytes)),
+            "disk_bytes": int(round(predicted_disk_bytes)),
+        }
     ret: dict[str, Any] = {"width_map": width_map, "summary": summary}
     if _return_floor_widths:
         if global_pe_res is not None:

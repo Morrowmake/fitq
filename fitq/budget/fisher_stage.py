@@ -446,6 +446,22 @@ def relativize_argv_for_work_dir(argv: list[str], work_dir: Path | str | None) -
     return out
 
 
+def plan_map_result(cfg: dict[str, Any], summary: dict[str, Any], fmt: str) -> dict[str, Any]:
+    """What the ``plan_map`` stage writes to its ``out_result`` file for the conversion that follows."""
+    from fitq.budget import automap, clean_dead_plan, rules
+
+    return {
+        "head_width": str(summary.get("head_width") or rules.HEAD_FAST_DEFAULT),
+        "bits": automap.nearest_valid_bits(summary["target_bpw"], fmt=fmt),
+        "needs_lowbit": False,
+        "per_expert": bool(summary.get("per_expert", False)),
+        "predicted_bpw": summary["predicted_bpw"],
+        "final_bpw": summary["final_bpw"],
+        "predicted_gb": summary["predicted_gb"],
+        **clean_dead_plan.plan_map_record(cfg, summary),
+    }
+
+
 def build_fisher_sensitivity_stages(
     *,
     model_dir: Path,
