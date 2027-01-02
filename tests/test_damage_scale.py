@@ -18,6 +18,9 @@ from fitq.budget.damage_scale import (
     DEFAULT_CORE_WIDTHS,
     DEFAULT_EXPERT_WIDTHS,
     DamageScaleError,
+    _parse_damage_scale_shard,
+    _score_final_hiddens,
+    _score_head_widths,
     _solve_small_nnls,
     _spawn_expert_task_streaming,
     _spawn_task_branches,
@@ -26,6 +29,7 @@ from fitq.budget.damage_scale import (
     compact_damage_scale_payload,
     fit_damage_scale_params,
     load_damage_scale_doc,
+    merge_damage_scale_shards,
     parser as damage_scale_parser,
     resolve_anchor_widths,
     resolve_damage_scale_sigma,
@@ -61,10 +65,11 @@ def test_anchor_width_resolution_and_min_filters() -> None:
     assert "fq1,fq3,fq6" in help_txt
     parsed_alias = damage_scale_parser().parse_args([
         "--model", "m", "--text", "t", "--out", "o",
-        "--expert-widths", "fq1,fq3,fq6", "--core-widths", "fq2,fq6",
+        "--expert-widths", "fq1,fq3,fq6", "--core-widths", "fq2,fq6", "--width-shard", "0/2",
     ])
     assert parsed_alias.widths_expert == "fq1,fq3,fq6"
     assert parsed_alias.widths_core == "fq2,fq6"
+    assert parsed_alias.shard == "0/2"
     with pytest.raises(DamageScaleError, match="filtered out"):
         resolve_anchor_widths("fq1p25,fq1p5", default_widths=DEFAULT_EXPERT_WIDTHS, min_width="fq3")
     with pytest.raises(DamageScaleError, match="unsupported width"):
@@ -1070,4 +1075,364 @@ def test_streaming_expert_spawn_bit_exact_and_mixed_dtype_parity(
 
     # Confirm expert_capture_cache was populated once and reused across both gate_up and down tasks
     assert "x_ex" in capture_cache
+
+
+def _build_synthetic_standard_arch_fixture(n_layers: int = 4, D: int = 32, V: int = 64):
+    """Build a deterministic standard (non-looped) synthetic arch + AllocUnit metadata for Phase B tests."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class _StdLayer(nn.Module):
+        def __init__(self, wq: torch.Tensor, wo: torch.Tensor, wd: torch.Tensor) -> None:
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(D, D, bias=False)
+            self.self_attn.q_proj.weight = nn.Parameter(wq.clone())
+            self.self_attn.o_proj = nn.Linear(D, D, bias=False)
+            self.self_attn.o_proj.weight = nn.Parameter(wo.clone())
+            self.mlp = nn.Module()
+            self.mlp.down_proj = nn.Linear(D, D, bias=False)
+            self.mlp.down_proj.weight = nn.Parameter(wd.clone())
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xn = F.layer_norm(x, (D,))
+            h = x + 0.25 * self.self_attn.o_proj(torch.tanh(self.self_attn.q_proj(xn)))
+            hn = F.layer_norm(h, (D,))
+            return h + 0.30 * F.silu(self.mlp.down_proj(hn))
+
+    gen = torch.Generator().manual_seed(4242)
+    layer_ws = [
+        (
+            torch.randn(D, D, generator=gen, dtype=torch.float32) * 0.35,
+            torch.randn(D, D, generator=gen, dtype=torch.float32) * 0.35,
+            torch.randn(D, D, generator=gen, dtype=torch.float32) * 0.35,
+        )
+        for _ in range(n_layers)
+    ]
+    embed_w = torch.randn(V, D, generator=gen, dtype=torch.float32) * 0.5
+    head_w = torch.randn(V, D, generator=gen, dtype=torch.float32) * 0.5
+
+    class _StdArch:
+        CODE_PATH = "decoder"
+
+        def __init__(self) -> None:
+            self.expert_taps_alloc = False
+            self.read_pool = None
+            self.build_calls: list[int] = []
+
+        @property
+        def schedule(self) -> list[tuple[int, int]]:
+            return [(l, 0) for l in range(n_layers)]
+
+        @property
+        def is_looped(self) -> bool:
+            return False
+
+        @property
+        def has_history(self) -> bool:
+            return False
+
+        def configure_sequence_length(self, _s: int) -> None:
+            pass
+
+        def embed(self, ids: torch.Tensor) -> torch.Tensor:
+            return F.embedding(ids, embed_w)
+
+        def layer_prefix(self, l_i: int) -> str:
+            return f"model.layers.{l_i}."
+
+        def build_layer(self, l_i: int) -> nn.Module:
+            self.build_calls.append(int(l_i))
+            return _StdLayer(*layer_ws[l_i])
+
+        def run_layer(self, lmod: nn.Module, _l_i: int, x: torch.Tensor, _ids: torch.Tensor) -> torch.Tensor:
+            return lmod(x)
+
+        def final(self, h: torch.Tensor) -> torch.Tensor:
+            return F.layer_norm(h, (D,))
+
+        def head_weight(self) -> torch.Tensor:
+            return head_w.clone()
+
+        def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+            return F.linear(h, W)
+
+        def experts(self, _lmod: nn.Module) -> None:
+            return None
+
+        def moe_block(self, _lmod: nn.Module) -> None:
+            return None
+
+    units_meta: list[AllocUnit] = []
+    for l_i in range(n_layers):
+        units_meta.append(AllocUnit(
+            f"L{l_i}.attn.q_proj", l_i, "attn", (f"model.layers.{l_i}.self_attn.q_proj.weight",), D * D, D * 4, 1.0,
+        ))
+        units_meta.append(AllocUnit(
+            f"L{l_i}.attn.o_proj", l_i, "attn", (f"model.layers.{l_i}.self_attn.o_proj.weight",), D * D, D * 4, 1.0,
+        ))
+        units_meta.append(AllocUnit(
+            f"L{l_i}.mlp.down_proj", l_i, "mlp", (f"model.layers.{l_i}.mlp.down_proj.weight",), D * D, D * 4, 1.0,
+        ))
+    head_u = AllocUnit("head", -1, "lm_head", ("lm_head.weight",), V * D, V * 4, 1.0)
+    info = {
+        "units": units_meta,
+        "lm_head_unit": head_u,
+        "settings": None,
+        "n_layers": n_layers,
+        "n_experts": 0,
+        "is_moe": False,
+    }
+    return _StdArch, info
+
+
+def test_damage_scale_sharding_and_merge_bit_exact_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase B #1: task & width sharding + CLI merge match unsharded run bit-exactly and fail closed on bad shards."""
+    from fitq import cli as fitq_cli
+    from fitq.budget import damage_scale as ds_mod
+    from fitq.budget.damage_scale import run_damage_scale
+    from tests.test_all_adapters_fitq2 import _make_calib_dir
+
+    # Shard spec parsing fail-closed checks
+    assert _parse_damage_scale_shard("0/4", None, None) == (0, 4)
+    assert _parse_damage_scale_shard(None, 2, 4) == (2, 4)
+    assert _parse_damage_scale_shard("1/3", 1, 3) == (1, 3)
+    for bad_args in (
+        ("bad", None, None),
+        ("2/2", None, None),
+        ("-1/2", None, None),
+        ("0/0", None, None),
+        (None, 0, None),
+        ("0/2", 1, 2),
+    ):
+        with pytest.raises(DamageScaleError):
+            _parse_damage_scale_shard(*bad_args)
+
+    assert fitq_cli.main(["damage-scale", "merge", "--help"]) == 0
+
+    arch_cls, fake_info = _build_synthetic_standard_arch_fixture(n_layers=4, D=32, V=64)
+    cdir = _make_calib_dir(tmp_path / "calib_shard", n_rows=2, seq_len=8, vocab=64)
+    mdir = tmp_path / "fake_shard_model"
+    mdir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(ds_mod, "inspect_model", lambda *_a, **_kw: fake_info)
+    import fitq.convert.families as fam_mod
+    monkeypatch.setattr(fam_mod, "load_arch", lambda *_a, **_kw: arch_cls())
+
+    # Unsharded baseline (arm_batch=1 guarantees exact deterministic batching parity)
+    unsh_p = tmp_path / "unsharded.json"
+    unsh_doc = run_damage_scale(
+        mdir, cdir, unsh_p,
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="layer_role", seed=5, arm_batch=1,
+    )["document"]
+
+    # Sharded + sigma_bpw_grid / target_bpw fails closed
+    with pytest.raises(DamageScaleError, match="cannot be combined"):
+        run_damage_scale(
+            mdir, cdir, tmp_path / "bad_sigma_shard.json",
+            device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+            widths_core="fq1,fq3,fq6", shard="0/2", target_bpw=2.8,
+        )
+
+    # 1. Task-balanced sharding (2 shards via --shard K/N and --shard-index/--shard-count) + CLI merge
+    t_paths = [tmp_path / "task_s0.json", tmp_path / "task_s1.json"]
+    run_damage_scale(
+        mdir, cdir, t_paths[0],
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="layer_role", seed=5, arm_batch=1,
+        shard="0/2", shard_mode="task",
+    )
+    run_damage_scale(
+        mdir, cdir, t_paths[1],
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="layer_role", seed=5, arm_batch=1,
+        shard_index=1, shard_count=2, shard_mode="task",
+    )
+    merged_t_p = tmp_path / "merged_task.json"
+    assert fitq_cli.main(["damage-scale", "merge", str(t_paths[1]), str(t_paths[0]), "--out", str(merged_t_p)]) == 0
+    merged_t = load_damage_scale_doc(merged_t_p)
+    assert "shard" not in merged_t
+    assert merged_t["meta"]["merged_from_shards"] == 2
+    assert merged_t["units"] == unsh_doc["units"]
+    assert merged_t["core_groups"] == unsh_doc["core_groups"]
+
+    # 2. Width sharding (3 shards across fq1, fq3, fq6) -> bit-exact match!
+    w_paths = [tmp_path / f"width_s{i}.json" for i in range(3)]
+    for i in range(3):
+        run_damage_scale(
+            mdir, cdir, w_paths[i],
+            device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+            widths_core="fq1,fq3,fq6", core_granularity="layer_role", seed=5, arm_batch=1,
+            shard=f"{i}/3", shard_mode="width",
+        )
+    merged_w = merge_damage_scale_shards(w_paths, out_path=tmp_path / "merged_width.json")["document"]
+    assert merged_w["meta"]["merged_from_shards"] == 3
+    assert merged_w["meta"]["shard_mode"] == "width"
+    assert merged_w["units"] == unsh_doc["units"]
+    assert merged_w["core_groups"] == unsh_doc["core_groups"]
+
+    # 3. Fail-closed merge guards: missing shard, duplicate shard, metadata mismatch, conflicting duplicate measurement
+    with pytest.raises(DamageScaleError, match="missing shard indices"):
+        merge_damage_scale_shards([w_paths[0], w_paths[2]])
+    with pytest.raises(DamageScaleError, match="duplicate shard index"):
+        merge_damage_scale_shards([t_paths[0], t_paths[0]])
+    with pytest.raises(DamageScaleError, match="missing 'shard' metadata"):
+        merge_damage_scale_shards([unsh_p])
+
+    bad_seed_p = tmp_path / "bad_seed.json"
+    bad_seed_doc = json.loads(t_paths[1].read_text(encoding="utf-8"))
+    bad_seed_doc["meta"]["seed"] = 999
+    bad_seed_p.write_text(json.dumps(bad_seed_doc), encoding="utf-8")
+    with pytest.raises(DamageScaleError, match="mismatch on meta.'seed'"):
+        merge_damage_scale_shards([t_paths[0], bad_seed_p])
+
+    bad_dup_p = tmp_path / "bad_dup_unit.json"
+    bad_dup_doc = json.loads(t_paths[1].read_text(encoding="utf-8"))
+    bad_dup_doc["units"]["head"] = {"fq1": 0.123}
+    bad_dup_p.write_text(json.dumps(bad_dup_doc), encoding="utf-8")
+    with pytest.raises(DamageScaleError, match="duplicate measurement"):
+        merge_damage_scale_shards([t_paths[0], bad_dup_p])
+
+
+def test_batched_inplace_kl_scoring_exact_parity_large_vocab_and_nonfinite() -> None:
+    """Phase B #2: batched in-place exact KL scoring matches naive reference on 65K vocab and fails closed on NaN."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(2028)
+    T, D, V = 64, 32, 65536
+    W_head = torch.randn(V, D, dtype=torch.float32) * 0.2
+    clean_fin = torch.randn(T, D, dtype=torch.float32)
+    scales = (1e-3, 3e-3, 1e-2, 3e-2, 0.08, 0.15, 0.30, 0.60, 1.0, 1.5)
+    arms_fin = {f"arm_{i}": clean_fin + s * torch.randn(T, D, dtype=torch.float32) for i, s in enumerate(scales)}
+
+    for softcap in (None, 30.0):
+        class _LogitArch:
+            def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+                y = F.linear(h, W).float()
+                return torch.tanh(y / softcap) * softcap if softcap is not None else y
+
+        arch = _LogitArch()
+        # Naive FP32/FP64 reference
+        tl = arch.logits(clean_fin, W_head).float()
+        lp = F.log_softmax(tl, dim=-1)
+        p = lp.exp()
+        ref: dict[str, float] = {}
+        for nm, h in arms_fin.items():
+            ql = arch.logits(h, W_head).float()
+            lq = F.log_softmax(ql, dim=-1)
+            ref[nm] = round(float((p * (lp - lq)).sum(dim=-1, dtype=torch.float64).clamp_min(0.0).mean().item()), 10)
+
+        got_pack1 = _score_final_hiddens(
+            arch=arch, clean_fin=clean_fin, arms_fin=arms_fin, W_head=W_head,
+            dev=torch.device("cpu"), error_cls=DamageScaleError, logit_chunk=32, arm_pack=1,
+        )
+        got_pack4 = _score_final_hiddens(
+            arch=arch, clean_fin=clean_fin, arms_fin=arms_fin, W_head=W_head,
+            dev=torch.device("cpu"), error_cls=DamageScaleError, logit_chunk=32, arm_pack=4,
+        )
+        got_auto = _score_final_hiddens(
+            arch=arch, clean_fin=clean_fin, arms_fin=arms_fin, W_head=W_head,
+            dev=torch.device("cpu"), error_cls=DamageScaleError, logit_chunk=32, arm_pack=0,
+        )
+        for nm in arms_fin:
+            assert got_pack1[nm] == pytest.approx(ref[nm], abs=2e-7)
+            assert got_pack4[nm] == pytest.approx(ref[nm], abs=2e-7)
+            assert got_auto[nm] == pytest.approx(ref[nm], abs=2e-7)
+
+    # _score_head_widths exact parity on smaller vocab
+    W_small = W_head[:2048].contiguous()
+    class _LinArch:
+        def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+            return F.linear(h, W).float()
+
+    hd_got = _score_head_widths(
+        arch=_LinArch(), clean_fin=clean_fin, W_head=W_small, head_widths=("fq1", "fq3", "fq6"),
+        seed=3, rot_in_max=128, dev=torch.device("cpu"), error_cls=DamageScaleError, logit_chunk=32,
+    )
+    assert hd_got["fq1"] > hd_got["fq3"] > hd_got["fq6"] > 0.0
+
+    # Non-finite logits fail closed with offending arm name
+    bad_arms = {"ok_arm": arms_fin["arm_0"], "nan_arm": torch.full_like(clean_fin, float("nan"))}
+    with pytest.raises(DamageScaleError, match="nan_arm"):
+        _score_final_hiddens(
+            arch=_LinArch(), clean_fin=clean_fin, arms_fin=bad_arms, W_head=W_small,
+            dev=torch.device("cpu"), error_cls=DamageScaleError, logit_chunk=32, arm_pack=2,
+        )
+
+
+def test_multi_wavefront_in_ram_entry_checkpointing_standard_bit_exact_and_skips_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase B #3: in-RAM clean-entry checkpointing is bit-exact vs uncheckpointed and skips prefix layer loads."""
+    from fitq.budget import damage_scale as ds_mod
+    from fitq.budget.damage_scale import run_damage_scale
+    from tests.test_all_adapters_fitq2 import _make_calib_dir
+
+    arch_cls, fake_info = _build_synthetic_standard_arch_fixture(n_layers=4, D=32, V=64)
+    cdir = _make_calib_dir(tmp_path / "calib_ckpt", n_rows=2, seq_len=8, vocab=64)
+    mdir = tmp_path / "fake_ckpt_model"
+    mdir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(ds_mod, "inspect_model", lambda *_a, **_kw: fake_info)
+    # Force 4+ wavefronts across L0..L3 (each layer has 2 tasks x 3 widths = 6 branches; slots=4 splits every task!)
+    monkeypatch.setattr(ds_mod, "_choose_wavefront_capacities", lambda **_kw: (4, 4))
+    import fitq.convert.families as fam_mod
+
+    arch_ckpt = arch_cls()
+    monkeypatch.setattr(fam_mod, "load_arch", lambda *_a, **_kw: arch_ckpt)
+    doc_ckpt = run_damage_scale(
+        mdir, cdir, tmp_path / "ds_ckpt_on.json",
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="layer_role", seed=9, arm_batch=1,
+        checkpoint_entry=True,
+    )["document"]
+
+    arch_nockpt = arch_cls()
+    monkeypatch.setattr(fam_mod, "load_arch", lambda *_a, **_kw: arch_nockpt)
+    doc_nockpt = run_damage_scale(
+        mdir, cdir, tmp_path / "ds_ckpt_off.json",
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="layer_role", seed=9, arm_batch=1,
+        checkpoint_entry=False,
+    )["document"]
+
+    assert doc_ckpt["meta"]["wavefronts"] == 8
+    assert doc_ckpt["meta"]["can_checkpoint_entry"] is True
+    assert doc_nockpt["meta"]["can_checkpoint_entry"] is False
+    # Bit-exact match across every unit and core group
+    assert doc_ckpt["units"] == doc_nockpt["units"]
+    assert doc_ckpt["core_groups"] == doc_nockpt["core_groups"]
+    # Prefix layers skipped: 8 WFs x 4 layers = 32 without ckpt vs 2*(4+3+2+1) = 20 with ckpt!
+    assert len(arch_nockpt.build_calls) == 32
+    assert len(arch_ckpt.build_calls) == 20
+    assert len(arch_ckpt.build_calls) < len(arch_nockpt.build_calls)
+
+    # Tight host RAM budget gracefully disables entry checkpointing without crashing
+    arch_tight = arch_cls()
+    monkeypatch.setattr(fam_mod, "load_arch", lambda *_a, **_kw: arch_tight)
+    doc_tight = run_damage_scale(
+        mdir, cdir, tmp_path / "ds_ckpt_tight.json",
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="layer_role", seed=9, arm_batch=1,
+        checkpoint_entry=True, max_host_ram_bytes=1024,
+    )["document"]
+    assert doc_tight["meta"]["can_checkpoint_entry"] is False
+    assert doc_tight["units"] == doc_ckpt["units"]
+
+    # Architecture declaring uncapturable cross-layer state falls back cleanly while remaining bit-exact
+    arch_stateful = arch_cls()
+    arch_stateful.stateful_cross_layer = True
+    monkeypatch.setattr(fam_mod, "load_arch", lambda *_a, **_kw: arch_stateful)
+    doc_stateful = run_damage_scale(
+        mdir, cdir, tmp_path / "ds_ckpt_stateful.json",
+        device="cpu", max_rows=2, max_tokens=8, fwd_bs=2,
+        widths_core="fq1,fq3,fq6", core_granularity="layer_role", seed=9, arm_batch=1,
+        checkpoint_entry=True,
+    )["document"]
+    assert doc_stateful["meta"]["can_checkpoint_entry"] is False
+    assert doc_stateful["units"] == doc_ckpt["units"]
+    assert len(arch_stateful.build_calls) == 32
 

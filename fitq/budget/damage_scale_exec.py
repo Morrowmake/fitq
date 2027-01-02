@@ -205,31 +205,93 @@ def _score_final_hiddens(
     dev: torch.device,
     error_cls: type[Exception] = ValueError,
     logit_chunk: int = 512,
+    arm_pack: int = 0,
 ) -> dict[str, float]:
-    """Compute exact FP32/FP64 forward KL ``KL(P_clean || P_pert)`` in logit chunks."""
+    """Compute exact FP32/FP64 forward KL ``KL(P_clean || P_pert)`` via batched ``lm_head`` GEMM and in-place reduction.
+
+    Packs up to ``arm_pack`` branches per ``arch.logits`` call (amortizing ``W_head`` HBM reads across
+    branches), computes ``log_q``, ``log_p - log_q``, and ``p * (log_p - log_q)`` in-place on the
+    transient logit buffer (zero extra full-vocab allocations), accumulates per-branch KL and finiteness
+    flags on ``dev`` with zero inner-loop host syncs, and auto-halves ``arm_pack`` / ``logit_chunk`` on OOM.
+    """
     n_tot = int(clean_fin.shape[0])
     arm_names = list(arms_fin.keys())
-    if n_tot == 0 or not arm_names:
+    n_arms = len(arm_names)
+    if n_tot == 0 or n_arms == 0:
         return {}
-    kl_sums = {nm: 0.0 for nm in arm_names}
-    for c0 in range(0, n_tot, logit_chunk):
-        c1 = min(n_tot, c0 + logit_chunk)
-        tl = arch.logits(clean_fin[c0:c1].to(dev, dtype=W_head.dtype), W_head).float()
-        if not torch.isfinite(tl).all():
-            raise error_cls(f"non-finite clean logits at scored token chunk {c0}:{c1}")
-        log_p = F.log_softmax(tl, dim=-1)
-        p = log_p.exp()
-        del tl
-        for nm in arm_names:
-            ql = arch.logits(arms_fin[nm][c0:c1].to(dev, dtype=W_head.dtype), W_head).float()
-            if not torch.isfinite(ql).all():
-                raise error_cls(f"non-finite perturbed logits for {nm!r} at chunk {c0}:{c1}")
-            log_q = F.log_softmax(ql, dim=-1)
-            kl = (p * (log_p - log_q)).sum(dim=-1, dtype=torch.float64).clamp_min(0.0)
-            kl_sums[nm] += float(kl.sum().item())
-            del ql, log_q, kl
-        del log_p, p
-    return {nm: round(kl_sums[nm] / float(n_tot), 10) for nm in arm_names}
+
+    vocab_sz = max(1, int(W_head.shape[0]))
+    if int(arm_pack) > 0:
+        eff_pack = max(1, min(n_arms, int(arm_pack)))
+    else:
+        # Target <= ~512 MiB transient FP32 logit pack (e.g. 1024 rows on 128K vocab, 512 rows on 248K vocab)
+        target_rows = max(64, min(2048, (128 << 20) // vocab_sz))
+        eff_pack = max(1, min(n_arms, 8, max(1, target_rows // max(1, min(n_tot, int(logit_chunk))))))
+    eff_chunk = max(1, min(n_tot, int(logit_chunk)))
+    if int(arm_pack) <= 0 and eff_pack == 1 and vocab_sz >= 131072 and eff_chunk > 256:
+        # Prefer packing 2-4 branches over wider single-branch token chunks to cut W_head reads 2-4x
+        eff_chunk = 256
+        target_rows = max(64, min(2048, (256 << 20) // vocab_sz))
+        eff_pack = max(1, min(n_arms, 8, max(1, target_rows // eff_chunk)))
+
+    while True:
+        try:
+            kl_sums_dev = torch.zeros(n_arms, dtype=torch.float64, device=dev)
+            bad_arms_dev = torch.zeros(n_arms, dtype=torch.bool, device=dev)
+            for c0 in range(0, n_tot, eff_chunk):
+                c1 = min(n_tot, c0 + eff_chunk)
+                c_len = c1 - c0
+                tl = arch.logits(clean_fin[c0:c1].to(dev, dtype=W_head.dtype), W_head).float()
+                if not torch.isfinite(tl).all():
+                    raise error_cls(f"non-finite clean logits at scored token chunk {c0}:{c1}")
+                log_p = F.log_softmax(tl, dim=-1)
+                p = log_p.exp()
+                del tl
+
+                for b0 in range(0, n_arms, eff_pack):
+                    b1 = min(n_arms, b0 + eff_pack)
+                    k_pack = b1 - b0
+                    if k_pack == 1:
+                        h_in = arms_fin[arm_names[b0]][c0:c1].to(dev, dtype=W_head.dtype)
+                    else:
+                        h_in = torch.cat(
+                            [arms_fin[arm_names[bi]][c0:c1] for bi in range(b0, b1)], dim=0,
+                        ).to(dev, dtype=W_head.dtype)
+                    ql_pack = arch.logits(h_in, W_head).float()
+                    del h_in
+                    if not ql_pack.is_contiguous():
+                        ql_pack = ql_pack.contiguous()
+                    ql_3d = ql_pack.view(k_pack, c_len, -1)
+                    bad_arms_dev[b0:b1] |= (~torch.isfinite(ql_3d)).any(dim=(1, 2))
+                    for ki in range(k_pack):
+                        ql = ql_3d[ki]
+                        lse = torch.logsumexp(ql, dim=-1, keepdim=True)
+                        ql.sub_(lse)
+                        torch.sub(log_p, ql, out=ql)
+                        ql.mul_(p)
+                        kl_sums_dev[b0 + ki] += ql.sum(dim=-1, dtype=torch.float64).clamp_min_(0.0).sum()
+                    del ql_3d, ql_pack
+                del log_p, p
+
+            bad_flags = bad_arms_dev.to("cpu").tolist()
+            for bi, is_bad in enumerate(bad_flags):
+                if is_bad:
+                    raise error_cls(f"non-finite perturbed logits for {arm_names[bi]!r}")
+            kl_vals = (kl_sums_dev / float(n_tot)).to("cpu").tolist()
+            return {nm: round(float(v), 10) for nm, v in zip(arm_names, kl_vals)}
+        except torch.cuda.OutOfMemoryError:
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+            if eff_pack > 1:
+                new_pack = max(1, eff_pack // 2)
+                _say(f"OOM in KL scoring (arm_pack={eff_pack}, chunk={eff_chunk}); retrying arm_pack={new_pack}")
+                eff_pack = new_pack
+            elif eff_chunk > 32:
+                new_chunk = max(32, eff_chunk // 2)
+                _say(f"OOM in KL scoring (chunk={eff_chunk}); retrying chunk={new_chunk}")
+                eff_chunk = new_chunk
+            else:
+                raise
 
 
 @torch.no_grad()
@@ -257,7 +319,9 @@ def _score_head_widths(
         W_head, specs, seed=h_seed, rot_out=True, rot_in_max=rot_in_max, chunk_rows=8192,
     )
     q_heads = [r[0] for r in res_list]
-    kl_sums = [0.0] * len(head_widths)
+    n_w = len(head_widths)
+    kl_sums_dev = torch.zeros(n_w, dtype=torch.float64, device=dev)
+    bad_w_dev = torch.zeros(n_w, dtype=torch.bool, device=dev)
     for c0 in range(0, n_tot, logit_chunk):
         c1 = min(n_tot, c0 + logit_chunk)
         cf = clean_fin[c0:c1].to(dev, dtype=W_head.dtype)
@@ -270,14 +334,20 @@ def _score_head_widths(
         for wi, qh in enumerate(q_heads):
             qh_d = qh.to(dev, dtype=W_head.dtype) if (qh.device != dev or qh.dtype != W_head.dtype) else qh
             ql = arch.logits(cf, qh_d).float()
-            if not torch.isfinite(ql).all():
-                raise error_cls(f"non-finite lm_head logits at width {head_widths[wi]!r}")
-            log_q = F.log_softmax(ql, dim=-1)
-            kl_sums[wi] += float((p * (log_p - log_q)).sum(dim=-1, dtype=torch.float64).clamp_min(0.0).sum().item())
-            del ql, log_q
+            bad_w_dev[wi] |= (~torch.isfinite(ql)).any()
+            lse = torch.logsumexp(ql, dim=-1, keepdim=True)
+            ql.sub_(lse)
+            torch.sub(log_p, ql, out=ql)
+            ql.mul_(p)
+            kl_sums_dev[wi] += ql.sum(dim=-1, dtype=torch.float64).clamp_min_(0.0).sum()
+            del ql, lse
         del log_p, p
     del q_heads, res_list
-    return {w: round(s / float(n_tot), 10) for w, s in zip(head_widths, kl_sums)}
+    for wi, is_bad in enumerate(bad_w_dev.to("cpu").tolist()):
+        if is_bad:
+            raise error_cls(f"non-finite lm_head logits at width {head_widths[wi]!r}")
+    kl_vals = (kl_sums_dev / float(n_tot)).to("cpu").tolist()
+    return {w: round(float(v), 10) for w, v in zip(head_widths, kl_vals)}
 
 
 @torch.no_grad()

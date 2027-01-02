@@ -76,6 +76,7 @@ DEFAULT_MAX_TOKENS: int = 2048
 DEFAULT_FWD_BS: int = 8
 DEFAULT_SIGMA_CALIB_ROWS: int = 8
 VALID_CORE_GRANULARITIES: tuple[str, ...] = ("layer_role", "unit")
+VALID_SHARD_MODES: tuple[str, ...] = ("auto", "task", "width")
 _WNNLS_REL_EPS_CAP: float = 1e-5
 _WNNLS_REL_EPS_FLOOR: float = 1e-12
 _WNNLS_REL_EPS_SCALE: float = 1e-3
@@ -577,6 +578,306 @@ def _partition_wavefronts(
     return wavefronts
 
 
+# ---------------------------------------------------------------------------------------------------- Sharding & merge
+def _parse_damage_scale_shard(
+    shard: str | None,
+    shard_index: int | None,
+    shard_count: int | None,
+) -> tuple[int, int] | None:
+    """Parse ``--shard K/N`` or ``--shard-index K --shard-count N`` with fail-closed validation."""
+    has_spec = shard is not None and str(shard).strip() != ""
+    has_pair = (shard_index is not None) or (shard_count is not None)
+    if not has_spec and not has_pair:
+        return None
+    spec_pair: tuple[int, int] | None = None
+    if has_spec:
+        parts = str(shard).strip().split("/")
+        if len(parts) != 2:
+            raise DamageScaleError(f"--shard {shard!r}: expected 'INDEX/COUNT' (e.g. 0/4)")
+        try:
+            k_s, n_s = int(parts[0].strip()), int(parts[1].strip())
+        except ValueError:
+            raise DamageScaleError(f"--shard {shard!r}: index and count must be integers") from None
+        spec_pair = (k_s, n_s)
+    explicit_pair: tuple[int, int] | None = None
+    if has_pair:
+        if shard_index is None or shard_count is None:
+            raise DamageScaleError("--shard-index and --shard-count must be supplied together")
+        explicit_pair = (int(shard_index), int(shard_count))
+    if spec_pair is not None and explicit_pair is not None and spec_pair != explicit_pair:
+        raise DamageScaleError(
+            f"--shard {spec_pair[0]}/{spec_pair[1]} conflicts with "
+            f"--shard-index {explicit_pair[0]} --shard-count {explicit_pair[1]}"
+        )
+    idx, cnt = spec_pair if spec_pair is not None else explicit_pair  # type: ignore[misc]
+    if cnt < 1 or idx < 0 or idx >= cnt:
+        raise DamageScaleError(f"invalid shard {idx}/{cnt}: require count >= 1 and 0 <= index < count")
+    return idx, cnt
+
+
+def _partition_tasks_for_shard(
+    tasks_by_layer: dict[int, list[dict[str, Any]]],
+    *,
+    widths_expert: tuple[str, ...],
+    widths_core: tuple[str, ...],
+    first_app_of_layer: dict[int, int],
+    total_apps: int,
+    shard_index: int,
+    shard_count: int,
+    shard_mode: str = "auto",
+) -> tuple[dict[int, list[dict[str, Any]]], tuple[str, ...], str]:
+    """Deterministically partition tasks/widths for shard ``shard_index/shard_count``.
+
+    Returns ``(shard_tasks_by_layer, shard_head_widths, resolved_mode)``.
+      - ``"task"`` (default for ``"auto"``): LPT-balances tasks across shards weighted by propagation
+        depth ``(total_apps - first_app) * len(widths)`` so all widths of a unit stay together for
+        1-pass chunked RHT streaming; falls back to single-width sub-tasks only if ``shard_count``
+        exceeds total tasks. Shard 0 owns ``lm_head``.
+      - ``"width"``: partitions expert and core/head anchor widths round-robin across shards.
+    """
+    mode_raw = str(shard_mode or "auto").strip().lower()
+    if mode_raw not in VALID_SHARD_MODES:
+        raise DamageScaleError(f"--shard-mode must be one of {VALID_SHARD_MODES}, got {shard_mode!r}")
+    eff_mode = "task" if mode_raw == "auto" else mode_raw
+
+    if shard_count <= 1:
+        return tasks_by_layer, widths_core, eff_mode
+
+    if eff_mode == "width":
+        max_w = max(len(widths_expert), len(widths_core))
+        if shard_count > max_w:
+            raise DamageScaleError(
+                f"--shard-mode width with shard_count={shard_count} exceeds max width count {max_w}; "
+                "use --shard-mode task for more workers than anchor widths"
+            )
+        exp_keep = {w for i, w in enumerate(widths_expert) if i % shard_count == shard_index}
+        core_keep = {w for i, w in enumerate(widths_core) if i % shard_count == shard_index}
+        sh_tasks: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for l_i in sorted(tasks_by_layer.keys()):
+            for task in tasks_by_layer[l_i]:
+                keep_set = exp_keep if task["kind"] == "expert" else core_keep
+                sub_ws = tuple(w for w in task["widths"] if w in keep_set)
+                if sub_ws:
+                    sh_tasks[l_i].append({**task, "widths": sub_ws})
+        sh_head = tuple(w for w in widths_core if w in core_keep)
+        return dict(sh_tasks), sh_head, eff_mode
+
+    # Balanced task mode (LPT scheduling by propagation depth * width count)
+    flat_items: list[tuple[int, int, dict[str, Any]]] = []
+    for l_i in sorted(tasks_by_layer.keys()):
+        for t_ord, task in enumerate(tasks_by_layer[l_i]):
+            flat_items.append((l_i, t_ord, task))
+
+    if len(flat_items) < shard_count:
+        # Fine-grained fallback: expand into single-width sub-tasks so every shard stays active
+        expanded: list[tuple[int, int, dict[str, Any]]] = []
+        ord_seq = 0
+        for l_i, _t_ord, task in flat_items:
+            for wk in task["widths"]:
+                expanded.append((l_i, ord_seq, {**task, "widths": (wk,)}))
+                ord_seq += 1
+        flat_items = expanded
+
+    if len(flat_items) < shard_count:
+        raise DamageScaleError(
+            f"--shard {shard_index}/{shard_count}: only {len(flat_items)} schedulable branches across model"
+        )
+
+    weighted = [
+        (
+            max(1, int(total_apps) - int(first_app_of_layer.get(l_i, 0))) * len(task["widths"]),
+            int(l_i),
+            int(t_ord),
+            str(task["task_id"]),
+            task,
+        )
+        for l_i, t_ord, task in flat_items
+    ]
+    weighted.sort(key=lambda x: (-x[0], x[1], x[2], x[3]))
+
+    loads = [0] * shard_count
+    chosen: list[tuple[int, int, dict[str, Any]]] = []
+    for wt_val, l_i, t_ord, _tid, task in weighted:
+        target_s = min(range(shard_count), key=lambda s: (loads[s], s))
+        loads[target_s] += wt_val
+        if target_s == shard_index:
+            chosen.append((l_i, t_ord, task))
+
+    chosen.sort(key=lambda x: (x[0], x[1]))
+    sh_tasks_out: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for l_i, _t_ord, task in chosen:
+        sh_tasks_out[l_i].append(task)
+    sh_head = widths_core if shard_index == 0 else ()
+    return dict(sh_tasks_out), sh_head, eff_mode
+
+
+def merge_damage_scale_shards(
+    shard_paths: list[Path | str] | tuple[Path | str, ...],
+    out_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Deterministically merge sharded ``fitq-damage-scale/1`` JSON files with strict fail-closed validation."""
+    if not shard_paths:
+        raise DamageScaleError("merge_damage_scale_shards: no shard files supplied")
+    docs = [(Path(p), load_damage_scale_doc(p)) for p in shard_paths]
+
+    first_p, ref = docs[0]
+    ref_shard = ref.get("shard")
+    if not isinstance(ref_shard, dict):
+        raise DamageScaleError(f"{first_p}: missing 'shard' metadata; cannot merge unsharded document")
+    try:
+        sh_count = int(ref_shard["count"])
+        sh_mode = str(ref_shard["mode"])
+    except (KeyError, TypeError, ValueError):
+        raise DamageScaleError(f"{first_p}: malformed 'shard' metadata {ref_shard!r}") from None
+    if sh_count < 1:
+        raise DamageScaleError(f"{first_p}: invalid shard count {sh_count}")
+
+    seen_indices: set[int] = set()
+    ref_meta = ref.get("meta") if isinstance(ref.get("meta"), dict) else {}
+    top_keys_match = ("format", "fitq_format", "widths_expert", "widths_core", "min_expert", "min_core", "core_granularity")
+    meta_keys_match = (
+        "n_rows", "max_tokens", "seed", "rot_in_max", "n_layers", "n_experts",
+        "selected_row_indices", "valid_tokens", "scored_tokens", "domains",
+    )
+
+    ordered_docs: list[tuple[int, Path, dict[str, Any]]] = []
+    for sp, doc in docs:
+        sh = doc.get("shard")
+        if not isinstance(sh, dict):
+            raise DamageScaleError(f"{sp}: missing 'shard' metadata")
+        try:
+            k_i = int(sh["index"])
+            n_i = int(sh["count"])
+            m_i = str(sh["mode"])
+        except (KeyError, TypeError, ValueError):
+            raise DamageScaleError(f"{sp}: malformed 'shard' metadata {sh!r}") from None
+        if n_i != sh_count or m_i != sh_mode:
+            raise DamageScaleError(
+                f"{sp}: shard descriptor ({k_i}/{n_i}, mode={m_i!r}) mismatches "
+                f"{first_p} (count={sh_count}, mode={sh_mode!r})"
+            )
+        if k_i < 0 or k_i >= sh_count:
+            raise DamageScaleError(f"{sp}: shard index {k_i} out of range 0..{sh_count - 1}")
+        if k_i in seen_indices:
+            raise DamageScaleError(f"{sp}: duplicate shard index {k_i}/{sh_count}")
+        seen_indices.add(k_i)
+
+        for tk in top_keys_match:
+            if doc.get(tk) != ref.get(tk):
+                raise DamageScaleError(
+                    f"{sp}: mismatch on {tk!r} ({doc.get(tk)!r} != {ref.get(tk)!r} from {first_p})"
+                )
+        d_meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+        for mk in meta_keys_match:
+            if d_meta.get(mk) != ref_meta.get(mk):
+                raise DamageScaleError(
+                    f"{sp}: mismatch on meta.{mk!r} ({d_meta.get(mk)!r} != {ref_meta.get(mk)!r} from {first_p})"
+                )
+        ordered_docs.append((k_i, sp, doc))
+
+    missing = sorted(set(range(sh_count)) - seen_indices)
+    if missing:
+        raise DamageScaleError(f"missing shard indices for count={sh_count}: {missing}")
+    ordered_docs.sort(key=lambda t: t[0])
+
+    # Merge core_groups first (fail closed on conflicting duplicate (gid, width))
+    merged_core_groups: dict[str, dict[str, Any]] = {}
+    grouped_members: set[str] = set()
+    for _k_i, sp, doc in ordered_docs:
+        cgs = doc.get("core_groups")
+        if not isinstance(cgs, dict):
+            continue
+        for gid, grp in cgs.items():
+            if not isinstance(grp, dict):
+                continue
+            members = [str(m) for m in (grp.get("members") or ())]
+            numels = {str(m): int(v) for m, v in (grp.get("member_numels") or {}).items()}
+            grouped_members.update(members)
+            if gid not in merged_core_groups:
+                merged_core_groups[gid] = {
+                    "layer": int(grp["layer"]),
+                    "role": str(grp["role"]),
+                    "members": members,
+                    "member_numels": numels,
+                    "kl": {},
+                }
+            else:
+                dst_g = merged_core_groups[gid]
+                if dst_g["members"] != members or dst_g["member_numels"] != numels:
+                    raise DamageScaleError(f"{sp}: core_group {gid!r} membership mismatch across shards")
+            for wk, val in (grp.get("kl") or {}).items():
+                if wk in merged_core_groups[gid]["kl"]:
+                    raise DamageScaleError(f"{sp}: duplicate measurement for core_group {gid!r}[{wk!r}]")
+                merged_core_groups[gid]["kl"][str(wk)] = round(float(val), 10)
+
+    # Sort core_group widths along WIDTH_ORDER and build member numel splits identically to single-node runs
+    units_out: dict[str, dict[str, float]] = {}
+    for gid in sorted(merged_core_groups.keys()):
+        grp = merged_core_groups[gid]
+        grp["kl"] = {w: grp["kl"][w] for w in WIDTH_ORDER if w in grp["kl"]}
+        tot_n = float(max(1, sum(int(grp["member_numels"].get(m, 1)) for m in grp["members"])))
+        for m_uid in grp["members"]:
+            sh = float(grp["member_numels"].get(m_uid, 1)) / tot_n
+            units_out[m_uid] = {w: round(v * sh, 10) for w, v in grp["kl"].items()}
+
+    # Merge non-grouped units (experts, standalone core units, head)
+    raw_units: dict[str, dict[str, float]] = defaultdict(dict)
+    for _k_i, sp, doc in ordered_docs:
+        for uid, wmap in doc["units"].items():
+            uid_s = str(uid)
+            if uid_s in grouped_members:
+                continue
+            for wk, val in wmap.items():
+                if wk in raw_units[uid_s]:
+                    raise DamageScaleError(f"{sp}: duplicate measurement for unit {uid_s!r}[{wk!r}]")
+                raw_units[uid_s][str(wk)] = round(float(val), 10)
+
+    for uid_s, wmap in raw_units.items():
+        units_out[uid_s] = {w: wmap[w] for w in WIDTH_ORDER if w in wmap}
+
+    shard_elapsed = [float((d.get("meta") or {}).get("elapsed_s") or 0.0) for _, _, d in ordered_docs]
+    tot_branches = sum(int((d.get("meta") or {}).get("total_branches") or 0) for _, _, d in ordered_docs)
+    max_wf = max((int((d.get("meta") or {}).get("wavefronts") or 0) for _, _, d in ordered_docs), default=0)
+
+    merged_meta = dict(ref_meta)
+    merged_meta.update({
+        "merged_from_shards": int(sh_count),
+        "shard_mode": sh_mode,
+        "total_branches": int(tot_branches),
+        "wavefronts_max_per_shard": int(max_wf),
+        "shard_elapsed_s_max": round(max(shard_elapsed, default=0.0), 2),
+        "shard_elapsed_s_sum": round(sum(shard_elapsed), 2),
+    })
+    merged_meta.pop("layer_timings_sample", None)
+    merged_meta.pop("wavefront_timings", None)
+
+    merged_doc: dict[str, Any] = {
+        "format": DAMAGE_SCALE_FORMAT,
+        "schema": DAMAGE_SCALE_FORMAT,
+        "fitq_format": str(ref.get("fitq_format") or "2.0"),
+        "model": str(ref.get("model") or ""),
+        "widths_expert": list(ref.get("widths_expert") or ()),
+        "widths_core": list(ref.get("widths_core") or ()),
+        "min_expert": ref.get("min_expert"),
+        "min_core": ref.get("min_core"),
+        "core_granularity": str(ref.get("core_granularity") or "layer_role"),
+        "units": {k: units_out[k] for k in sorted(units_out.keys())},
+        **({"core_groups": {k: merged_core_groups[k] for k in sorted(merged_core_groups.keys())}} if merged_core_groups else {}),
+        "meta": merged_meta,
+    }
+    validate_damage_scale_doc(merged_doc, source=str(out_path or "merged"))
+    out_str: str | None = None
+    if out_path is not None:
+        out_p = Path(out_path)
+        if out_p.suffix.lower() != ".json":
+            out_p = out_p / "damage_scale.json"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(out_p, merged_doc, indent=2, sort_keys=True, trailing_newline=True)
+        out_str = str(out_p)
+        _say(f"merged {sh_count} shards ({sh_mode}) -> {out_p} ({len(units_out)} units)")
+    return {"path": out_str, "document": merged_doc}
+
+
 # ---------------------------------------------------------------------------------------------------- Main production runner
 def run_damage_scale(
     model_dir: Path | str,
@@ -603,7 +904,13 @@ def run_damage_scale(
     max_host_ram_bytes: int | None = None,
     max_wavefront_gib: float | None = None,
     arm_batch: int = 0,
+    kl_arm_pack: int = 0,
     bench_layers: int = 0,
+    shard: str | None = None,
+    shard_index: int | None = None,
+    shard_count: int | None = None,
+    shard_mode: str = "auto",
+    checkpoint_entry: bool = True,
 ) -> dict[str, Any]:
     """Run Pass 0.5 pure-forward multi-width empirical KL calibration and write ``damage_scale.json``."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan
@@ -612,6 +919,7 @@ def run_damage_scale(
     from fitq.convert.runner import (
         LayerPrefetcher,
         arch_schedule_info,
+        available_host_ram_bytes,
         free_cuda_mem,
         ple_ctx,
         proportional_vram_reserve_gib,
@@ -622,6 +930,7 @@ def run_damage_scale(
     cg = str(core_granularity or "layer_role").strip().lower()
     if cg not in VALID_CORE_GRANULARITIES:
         raise DamageScaleError(f"--core-granularity must be one of {VALID_CORE_GRANULARITIES}, got {core_granularity!r}")
+    shard_pair = _parse_damage_scale_shard(shard, shard_index, shard_count)
     eff_widths_expert = resolve_anchor_widths(
         widths_expert, default_widths=DEFAULT_EXPERT_WIDTHS, min_width=min_expert, label="widths-expert",
     )
@@ -647,6 +956,11 @@ def run_damage_scale(
             raise DamageScaleError(f"--target-bpw: invalid bpw {target_bpw!r}")
         if tbf not in bpw_grid:
             bpw_grid.insert(0, tbf)
+    if shard_pair is not None and shard_pair[1] > 1 and bpw_grid:
+        raise DamageScaleError(
+            "--shard cannot be combined with --target-bpw or --sigma-bpw-grid; "
+            "run shards first and merge with 'fitq damage-scale merge'"
+        )
 
     model_path, text_path = Path(model_dir), Path(text_dir)
     out_p = Path(out_path)
@@ -744,6 +1058,9 @@ def run_damage_scale(
     branch_bytes = 0
     gpu_slots = 0
     total_slots = 0
+    can_checkpoint_entry = False
+    resolved_shard_mode = "task"
+    eff_head_widths: tuple[str, ...] = eff_widths_core
 
     disable_matmul_tf32()
     try:
@@ -769,6 +1086,18 @@ def run_damage_scale(
             if int(li) not in first_app_of_layer:
                 first_app_of_layer[int(li)] = int(ai)
 
+        if shard_pair is not None:
+            tasks_by_layer, eff_head_widths, resolved_shard_mode = _partition_tasks_for_shard(
+                tasks_by_layer,
+                widths_expert=eff_widths_expert,
+                widths_core=eff_widths_core,
+                first_app_of_layer=first_app_of_layer,
+                total_apps=A,
+                shard_index=shard_pair[0],
+                shard_count=shard_pair[1],
+                shard_mode=shard_mode,
+            )
+
         prefetcher = LayerPrefetcher(
             arch, dev=dev, raw_cache_cap_bytes=0,
             vram_reserve_gib=proportional_vram_reserve_gib(dev, max_gib=12.0, frac=0.25),
@@ -783,26 +1112,50 @@ def run_damage_scale(
         )
         wavefronts = _partition_wavefronts(tasks_by_layer, total_slots)
         n_tot_branches = sum(w["n_branches"] for w in wavefronts)
+        if n_tot_branches <= 0 and not (head_unit is not None and eff_head_widths):
+            raise DamageScaleError("selected shard/configuration produced 0 perturbation tasks")
 
         # Default multi-arm batching: pack branches up to <= 16 stacked rows per layer call (bounds scratch safely)
         eff_fwd_bs = min(int(fwd_bs), B)
         eff_arm_batch = int(arm_batch) if int(arm_batch) > 0 else (
             max(1, min(4, 16 // max(1, eff_fwd_bs))) if dev.type == "cuda" else 1
         )
+        shard_lbl = f", shard={shard_pair[0]}/{shard_pair[1]}({resolved_shard_mode})" if shard_pair is not None else ""
         _say(
             f"start: B={B} rows x S={s_cal} tok (valid={n_valid_tot:,}, scored={n_scored_tot:,}), "
             f"carry_w={carry_w} ({branch_bytes / float(1 << 20):.1f} MiB/branch), "
-            f"expert_w={list(eff_widths_expert)}, core_w={list(eff_widths_core)} ({cg}), "
+            f"expert_w={list(eff_widths_expert)}, core_w={list(eff_widths_core)} ({cg}{shard_lbl}), "
             f"branches={n_tot_branches}, wavefronts={len(wavefronts)} (gpu_slots={gpu_slots}, total_slots={total_slots}), "
             f"fwd_bs={eff_fwd_bs}, arm_batch={eff_arm_batch}"
         )
 
-        # Checkpoint clean layer-entry states by first application index for wavefronts 1..K-1 during WF 0
-        can_checkpoint_entry = not has_history
+        # Checkpoint clean layer-entry states in CPU RAM by first application index for wavefronts 1..K-1 during WF 0.
+        # Safe whenever inter-layer state is self-contained inside h_clean (full carry width arch.W, no active sidecar
+        # or explicit stateful_cross_layer opt-out), bounded to <= 25% of available host RAM.
+        sc_slot = getattr(arch, "_sidecar", None)
+        sidecar_active = bool(
+            sc_slot is not None
+            and callable(getattr(sc_slot, "get", None))
+            and sc_slot.get() is not None
+        )
+        arch_w = int(getattr(arch, "W", carry_w) or carry_w)
+        arch_supports_ckpt = (
+            not sidecar_active
+            and not bool(getattr(arch, "stateful_cross_layer", False))
+            and int(carry_w) == arch_w
+        )
         wf_start_apps = [
             min(first_app_of_layer[int(l)] for l in wf["tasks_by_layer"].keys())
             for wf in wavefronts
         ]
+        unique_entry_apps = set(wf_start_apps[1:])
+        host_avail_b = available_host_ram_bytes(fallback=(8 << 30), max_host_ram_bytes=max_host_ram_bytes) or (8 << 30)
+        entry_ram_need = len(unique_entry_apps) * int(branch_bytes)
+        can_checkpoint_entry = bool(
+            checkpoint_entry
+            and arch_supports_ckpt
+            and (len(unique_entry_apps) == 0 or entry_ram_need <= int(host_avail_b * 0.25))
+        )
         entry_refcount: dict[int, int] = defaultdict(int)
         if can_checkpoint_entry:
             for sa in wf_start_apps[1:]:
@@ -810,7 +1163,7 @@ def run_damage_scale(
         needed_entry_apps = set(entry_refcount.keys())
         saved_clean_entry: dict[int, torch.Tensor] = {}
         clean_fin: torch.Tensor | None = None
-        W_head_cpu = arch.head_weight().to("cpu", dtype=torch.float32)
+        W_head_cpu = arch.head_weight().to("cpu", dtype=dtype)
 
         fwd_bs_box = [eff_fwd_bs]
         arm_batch_box = [eff_arm_batch]
@@ -991,16 +1344,16 @@ def run_damage_scale(
 
             assert clean_fin is not None
             W_head_dev = W_head_cpu.to(dev)
-            if wf_idx == 0 and head_unit is not None:
+            if wf_idx == 0 and head_unit is not None and eff_head_widths:
                 head_kl = _score_head_widths(
                     arch=arch, clean_fin=clean_fin, W_head=W_head_dev,
-                    head_widths=eff_widths_core, seed=seed, rot_in_max=rot_in_max, dev=dev,
+                    head_widths=eff_head_widths, seed=seed, rot_in_max=rot_in_max, dev=dev,
                     error_cls=DamageScaleError,
                 )
                 _say(f"lm_head measured: {head_kl}")
             wf_scores = _score_final_hiddens(
                 arch=arch, clean_fin=clean_fin, arms_fin=arms_fin, W_head=W_head_dev, dev=dev,
-                error_cls=DamageScaleError,
+                error_cls=DamageScaleError, arm_pack=int(kl_arm_pack),
             )
             dt_score_tot = time.monotonic() - t_sc0
             del W_head_dev, arms_fin
@@ -1053,7 +1406,7 @@ def run_damage_scale(
             ordered = [w for w in WIDTH_ORDER if w in wmap]
             units_out[tid] = {w: round(float(wmap[w]), 10) for w in ordered}
         if head_kl:
-            units_out["head"] = {w: round(float(head_kl[w]), 10) for w in eff_widths_core if w in head_kl}
+            units_out["head"] = {w: round(float(head_kl[w]), 10) for w in eff_head_widths if w in head_kl}
         core_groups = active_core_groups
 
         # Optional allocated shadow sigma_l pass (one fast pass for all bpw_grid targets!)
@@ -1105,6 +1458,11 @@ def run_damage_scale(
         "min_expert": (canonicalize_width(min_expert) if min_expert else None),
         "min_core": (canonicalize_width(min_core) if min_core else None),
         "core_granularity": cg,
+        **(
+            {"shard": {"index": int(shard_pair[0]), "count": int(shard_pair[1]), "mode": resolved_shard_mode}}
+            if shard_pair is not None
+            else {}
+        ),
         "units": {k: units_out[k] for k in sorted(units_out.keys())},
         **({"core_groups": {k: core_groups[k] for k in sorted(core_groups.keys())}} if core_groups else {}),
         **({"sigma_by_layer": primary_sigma} if primary_sigma else {}),
@@ -1218,12 +1576,54 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--max-host-ram", default=None, help="Optional host RAM cap in bytes")
     p.add_argument("--max-wavefront-gib", type=float, default=None, help="Optional VRAM wavefront budget in GiB")
     p.add_argument("--arm-batch", type=int, default=0, help="Branches packed per layer forward (0 = auto)")
+    p.add_argument("--kl-arm-pack", type=int, default=0, help="Branches packed per final lm_head KL GEMM (0 = auto)")
     p.add_argument("--bench-layers", type=int, default=0, help="Measure only first N active layers for quick throughput profiling")
+    p.add_argument(
+        "--shard",
+        "--width-shard",
+        dest="shard",
+        default=None,
+        metavar="K/N",
+        help="Run shard K of N (0-indexed; merge via 'fitq damage-scale merge')",
+    )
+    p.add_argument("--shard-index", type=int, default=None, help="Zero-based shard index (alternative to --shard K/N)")
+    p.add_argument("--shard-count", type=int, default=None, help="Total shard count N (alternative to --shard K/N)")
+    p.add_argument(
+        "--shard-mode",
+        default="auto",
+        choices=list(VALID_SHARD_MODES),
+        help="Sharding strategy: auto/task (LPT-balanced tasks preserving 1-pass RHT) or width (round-robin anchor widths)",
+    )
+    p.add_argument(
+        "--no-checkpoint-entry",
+        action="store_true",
+        help="Disable in-RAM clean-entry checkpointing across multi-wavefront runs (diagnostic ablation)",
+    )
+    return p
+
+
+def _merge_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="fitq damage-scale merge",
+        description="Merge sharded fitq-damage-scale/1 JSON files into one unified damage_scale.json.",
+    )
+    p.add_argument("shards", nargs="+", help="Shard damage_scale JSON paths")
+    p.add_argument("--out", required=True, help="Merged output JSON path (or directory for damage_scale.json)")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    a = parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "merge":
+        ma = _merge_parser().parse_args(raw_argv[1:])
+        try:
+            merge_damage_scale_shards(ma.shards, out_path=ma.out)
+            return 0
+        except Exception as e:
+            print(f"fitq damage-scale merge: {e}", file=sys.stderr)
+            return 2
+
+    a = parser().parse_args(raw_argv)
     try:
         max_host_b = int(str(a.max_host_ram).strip()) if a.max_host_ram else None
         grid = _parse_bpw_grid(a.sigma_bpw_grid)
@@ -1238,7 +1638,9 @@ def main(argv: list[str] | None = None) -> int:
             sigma_calib_rows=a.sigma_calib_rows, sigma_noise_mode=a.sigma_noise_mode,
             seed=a.seed, single_node=a.single_node, offload_experts=a.offload_experts,
             max_host_ram_bytes=max_host_b, max_wavefront_gib=a.max_wavefront_gib,
-            arm_batch=a.arm_batch, bench_layers=a.bench_layers,
+            arm_batch=a.arm_batch, kl_arm_pack=a.kl_arm_pack, bench_layers=a.bench_layers,
+            shard=a.shard, shard_index=a.shard_index, shard_count=a.shard_count,
+            shard_mode=a.shard_mode, checkpoint_entry=(not bool(a.no_checkpoint_entry)),
         )
         return 0
     except Exception as e:
