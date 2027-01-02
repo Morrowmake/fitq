@@ -94,6 +94,8 @@ def add_targeting_arguments(
                        help=H("Allow wider input rotations for single-node serving (default stays multi-node TP safe)"))
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help=H("Precomputed sensitivity table directory (skips sensitivity pass)"))
+    g_adv.add_argument("--damage-scale", default=None, metavar="JSON",
+                       help=H("Optional Pass 0.5 damage_scale.json path (empirical multi-width forward-KL curves)"))
     g_adv.add_argument("--sensitivity-method", choices=["auto", "fisher", "hybrid"], default="auto",
                        help=H("Sensitivity engine: auto (default), fisher, or hybrid (looped MoE)"))
     g_adv.add_argument("--model-settings", default=None, metavar="FILE",
@@ -213,6 +215,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "single_node": single_node,
         "alloc": eff_alloc,
         "sensitivity": a.sensitivity,
+        **({"damage_scale": a.damage_scale} if getattr(a, "damage_scale", None) is not None else {}),
         "sensitivity_method": str(getattr(a, "sensitivity_method", "auto") or "auto"),
         "fmt": DEFAULT_FORMAT,
         "fast_conversion": bool(getattr(a, "fast_conversion", False)),

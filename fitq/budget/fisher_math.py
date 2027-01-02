@@ -12,6 +12,7 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
+import sys
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -629,6 +630,7 @@ def _finalize_fisher_document(
     row_session_ids: list[str] | None = None,
     a_shrink_by_uid: dict[str, np.ndarray] | None = None,
     shrink_gated_uids: set[str] | list[str] | None = None,
+    damage_scale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-row signed Fisher scores + per-expert Fisher + EB shrinkage into ``fitq-sensitivity/2``."""
     use_session = str(domain_weighting).strip().lower() == "session"
@@ -851,6 +853,25 @@ def _finalize_fisher_document(
         if has_any_ef:
             expert_fisher_out = ef_doc
 
+    fisher_units_backup: dict[str, dict[str, float]] | None = None
+    ds_embed: dict[str, Any] | None = None
+    ds_chaos_fallbacks: list[dict[str, Any]] = []
+    if damage_scale is not None:
+        from fitq.budget.damage_scale import apply_damage_scale_to_curves, compact_damage_scale_payload
+
+        ds_embed = compact_damage_scale_payload(damage_scale)
+        fisher_units_backup = {u: dict(c) for u, c in units_out.items()}
+        ds_chaos_warnings: list[str] = []
+        units_out = apply_damage_scale_to_curves(
+            units_out,
+            ds_embed,
+            ref_width=ref_w,
+            diagnostics_out=ds_chaos_fallbacks,
+            warnings_out=ds_chaos_warnings,
+        )
+        for w_msg in ds_chaos_warnings:
+            print(f"[fitq sensitivity] WARNING: {w_msg}", file=sys.stderr)
+
     return {
         "format": FISHER_SENS_SCHEMA,
         "schema": FISHER_SENS_SCHEMA,
@@ -878,6 +899,8 @@ def _finalize_fisher_document(
         **({"domain_weights": dict(domain_weights)} if domain_weights is not None else {}),
         **({"kl_mask": kl_mask_summary} if kl_mask_summary is not None else {}),
         "units": units_out,
+        **({"fisher_units": fisher_units_backup, "damage_scale": ds_embed} if ds_embed is not None else {}),
+        **({"damage_scale_chaos_fallbacks": ds_chaos_fallbacks} if ds_chaos_fallbacks else {}),
         "domain_units": domain_units,
         "domain_signed_diagnostics": domain_signed_diag,
         **({"shrink_kl_pricing": True} if use_shrink_pricing and shrink_diag else {}),
@@ -931,7 +954,8 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         for k in (
             *model_key(docs), "ref_spec", "specs", "probes", "seed", "seq_len", "n_layers", "n_experts",
             "unit_uids", "has_head", "within_layer_mode", "expert_accum_mode", "eb_k0",
-            "domain_weights", "domain_weighting", "kl_mask",
+            "domain_weights", "domain_weighting", "kl_mask", "damage_scale",
+            "router_jacobian", "router_sigma_target_bpw",
         ):
             if doc.get(k) != ref.get(k):
                 raise FisherSensitivityError(f"merge_fisher_shards: shard {doc.get('shard')} mismatch on {k!r}")
@@ -1066,7 +1090,12 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         row_session_ids=row_session_ids_merged,
         a_shrink_by_uid=a_shrink_by_uid,
         shrink_gated_uids=shrink_gated_uids,
+        damage_scale=(ref.get("damage_scale") if isinstance(ref.get("damage_scale"), dict) else None),
     )
+    if isinstance(ref.get("router_jacobian"), dict):
+        merged["router_jacobian"] = dict(ref["router_jacobian"])
+    if isinstance(ref.get("router_sigma_target_bpw"), (int, float)) and not isinstance(ref.get("router_sigma_target_bpw"), bool):
+        merged["router_sigma_target_bpw"] = float(ref["router_sigma_target_bpw"])
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     target_p = out_path / "sensitivity.json"

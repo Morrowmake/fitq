@@ -12,6 +12,7 @@ Core commands:
 
 Utilities:
     fitq probe [--json]                Inspect local GPUs, RAM, disk, and fast kernels
+    fitq damage-scale [args...]        Optional Pass 0.5 multi-width forward-KL damage calibration
     fitq stats export|verify|info ...  Export or verify model calibration statistics repos
     fitq eval-compare A B [args...]    Paired statistical comparison of two fitq eval JSON reports
     fitq drafter SRC TARGET OUT        Convert a speculative drafter to FITQ 2.0
@@ -80,6 +81,8 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_module("fitq.convert.repair_exact", rest)
     if cmd == "stats":
         return _dispatch_module("fitq.stats_repo", rest)
+    if cmd == "damage-scale":
+        return _dispatch_module("fitq.budget.damage_scale", rest)
     # Internal / advanced module dispatch aliases (intentionally omitted from top-level --help)
     if cmd == "patch-header":
         return _dispatch_module("fitq.format.patch_header", rest)

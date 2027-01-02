@@ -312,6 +312,7 @@ class FisherHoutAccumulator:
         n_chunks: int | None = None,
         use_act_spill: bool = False,
         has_existing_ckpt: bool = False,
+        router_jacobian_meta: dict[str, Any] | None = None,
     ) -> None:
         if sums not in SUM_MODES:
             raise FisherSensitivityError(f"--hout-sums must be one of {SUM_MODES}, got {sums!r}")
@@ -334,6 +335,7 @@ class FisherHoutAccumulator:
         self.spike_cap = resolve_hout_spike_cap(spike_cap)
         self.arith = arith_record("off", self.sums)
         self.wm_groups, self.wm_sha = _load_width_map_groups(width_map)
+        self.router_jacobian_meta = dict(router_jacobian_meta) if router_jacobian_meta else None
 
         ids_cpu = ids_all.detach().cpu().contiguous()
         self.full_rows_sha = ids_sha256(ids_cpu)
@@ -850,10 +852,15 @@ class FisherHoutAccumulator:
                 },
                 "arithmetic": arith_desc, "signature": sig,
             }
+            rj_mode = str(self.router_jacobian_meta.get("mode")) if isinstance(self.router_jacobian_meta, dict) and self.router_jacobian_meta.get("mode") else None
+            rj_bpw = self.router_jacobian_meta.get("router_sigma_target_bpw") if isinstance(self.router_jacobian_meta, dict) else None
             for k, v in (
                 ("kl_mask_sha256", self.full_kl_sha),
                 ("valid_mask_sha256", self.full_vm_sha),
                 ("width_map_sha256", self.wm_sha),
+                ("router_jacobian", self.router_jacobian_meta),
+                ("router_jacobian_mode", rj_mode),
+                ("router_sigma_target_bpw", rj_bpw),
             ):
                 if v is not None:
                     sig[k] = man[k] = v
@@ -871,6 +878,11 @@ class FisherHoutAccumulator:
                 "arithmetic": arith_desc, "arith": dict(self.arith) if self.arith else None,
                 "kl_mask_sha256": self.full_kl_sha, "valid_mask_sha256": self.full_vm_sha,
                 "width_map_sha256": self.wm_sha,
+                **({"router_jacobian": self.router_jacobian_meta} if self.router_jacobian_meta is not None else {}),
+                **({"router_jacobian_mode": str(self.router_jacobian_meta["mode"])}
+                   if isinstance(self.router_jacobian_meta, dict) and self.router_jacobian_meta.get("mode") else {}),
+                **({"router_sigma_target_bpw": self.router_jacobian_meta["router_sigma_target_bpw"]}
+                   if isinstance(self.router_jacobian_meta, dict) and self.router_jacobian_meta.get("router_sigma_target_bpw") is not None else {}),
             }
             target = self.out_dir / SHARD_MANIFEST_NAME
             atomic_write_json(target, shard_man, indent=1)
@@ -1045,6 +1057,7 @@ def merge_fisher_hout_shards(
         for k in (
             "version", "estimator", "probes", "seq_len", "seed", "total_rows",
             "full_rows_sha256", "arith", "kl_mask_sha256", "valid_mask_sha256", "width_map_sha256",
+            "router_jacobian_mode", "router_sigma_target_bpw",
         ):
             if pathfree(m.get(k)) != pathfree(ref.get(k)):
                 raise FisherSensitivityError(f"merge_fisher_hout_shards: {d} mismatch on {k!r}")
@@ -1170,6 +1183,9 @@ def merge_fisher_hout_shards(
         if merged_lin:
             sg_merged["clamped_linears"] = {k: dict(sorted(v.items())) for k, v in sorted(merged_lin.items())}
         man_out["spike_guard"] = sg_merged
+    for k in ("router_jacobian", "router_jacobian_mode", "router_sigma_target_bpw"):
+        if ref.get(k) is not None:
+            sig[k] = man_out[k] = ref[k]
     for opt in ("kl_mask_sha256", "valid_mask_sha256", "width_map_sha256"):
         if ref.get(opt) is not None:
             sig[opt] = man_out[opt] = ref[opt]

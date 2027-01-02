@@ -343,6 +343,8 @@ def validate_targeting_opts(
 
             if not is_hf_stats_repo_spec(opts["sensitivity"]):
                 raise error_cls(f"--sensitivity {opts['sensitivity']}: path not found")
+        if opts.get("damage_scale") and not Path(opts["damage_scale"]).exists():
+            raise error_cls(f"--damage-scale {opts['damage_scale']}: path not found")
     validate_target_values(opts.get("bpw"), opts.get("target_gb"), error_cls=error_cls)
     mec = opts.get("max_expert_codes_per_layer")
     if mec is not None and (isinstance(mec, bool) or int(mec) not in (0, 1, 2, 3)):
@@ -432,6 +434,8 @@ def build_automap_kwargs(
         kw["expert_safe_floor"] = True
     if opts.get("personal_sensitivity_dir") is not None:
         kw["personal_sensitivity_dir"] = Path(opts["personal_sensitivity_dir"])
+    if opts.get("damage_scale") is not None:
+        kw["damage_scale"] = Path(opts["damage_scale"])
     eff_n_gpus = n_gpus if n_gpus is not None else opts.get("n_gpus")
     if eff_n_gpus is not None:
         kw["n_gpus"] = max(1, int(eff_n_gpus))

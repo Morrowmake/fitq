@@ -431,6 +431,21 @@ def apply_dense_dip_shrinkage(
     return shrunk
 
 
+def _detect_router_sigma_target_bpw(sensitivity_dir: Path | str | None) -> float | None:
+    """Return calibrated router-sigma target bpw when sensitivity was built with ``stein_rademacher``."""
+    for _fp, doc in _iter_sens_docs(sensitivity_dir):
+        rj = doc.get("router_jacobian")
+        if isinstance(rj, dict) and str(rj.get("mode") or "off").strip().lower() == "stein_rademacher":
+            for raw in (doc.get("router_sigma_target_bpw"), rj.get("router_sigma_target_bpw"), rj.get("target_bpw")):
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                    return float(raw)
+        elif isinstance(doc.get("router_sigma_target_bpw"), (int, float)) and not isinstance(doc.get("router_sigma_target_bpw"), bool):
+            val = float(doc["router_sigma_target_bpw"])
+            if math.isfinite(val):
+                return val
+    return None
+
+
 def _load_route_counts(sensitivity_dir: Path | str | None) -> dict[str, dict[int, list[float]]] | None:
     """Load optional per-domain, per-layer MoE expert routing counts from ``sensitivity_dir``."""
     merged: dict[str, dict[int, list[float]]] = {}
@@ -959,6 +974,7 @@ def generate(
     embedding: str = rules.EMBEDDING_DEFAULT, table: str | None = None,
     require_table: bool = False,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
+    damage_scale: Path | str | None = None,
     model_settings: str | None = None, per_expert: bool | None = None,
     per_expert_global: bool = True,
     per_expert_beta: float = 0.5, per_expert_max_weight: float = 0.7,
@@ -1118,6 +1134,7 @@ def generate(
     head_in_solver = False
     depth_rebal_mults: dict[int, float] = {}
     dense_dip_shrunk: dict[str, dict[str, float]] = {}
+    ds_chaos_fallbacks: list[dict[str, Any]] = []
     warnings: list[str] = []
     if norm_uniform_bits is None and alloc == "sensitivity":
         if sensitivity_dir is None:
@@ -1126,6 +1143,25 @@ def generate(
             Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
             fmt=fmt,
         )
+        if damage_scale is not None:
+            from fitq.budget.damage_scale import apply_damage_scale_to_curves, load_damage_scale_doc
+            ds_ext = load_damage_scale_doc(damage_scale)
+            ds_chaos_warnings: list[str] = []
+            sens_curves = apply_damage_scale_to_curves(
+                sens_curves,
+                ds_ext,
+                diagnostics_out=ds_chaos_fallbacks,
+                warnings_out=ds_chaos_warnings,
+            )
+            for w_msg in ds_chaos_warnings:
+                warnings.append(w_msg)
+                print(f"[fitq automap] WARNING: {w_msg}", file=sys.stderr)
+            eff_depth_beta = 0.0 if depth_rebalance_beta is None else float(depth_rebalance_beta)
+        else:
+            for _fp_s, doc_s in _iter_sens_docs(sensitivity_dir):
+                emb_fb = doc_s.get("damage_scale_chaos_fallbacks")
+                if isinstance(emb_fb, list) and emb_fb:
+                    ds_chaos_fallbacks.extend(rec for rec in emb_fb if isinstance(rec, dict))
         dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
         if is_moe and abs(eff_depth_beta) > 1e-12:
             from fitq.budget.global_alloc import apply_depth_rebalance
@@ -1414,6 +1450,17 @@ def generate(
         strict_cap, target_gb_val = budget_res["strict_cap"], budget_res["target_gb_val"]
         allowed, cap_level = budget_res["allowed"], budget_res["cap_level"]
         floor_relax, end_floor_relax = budget_res["floor_relax"], budget_res["end_floor_relax"]
+
+        router_sigma_bpw = _detect_router_sigma_target_bpw(sensitivity_dir) if sensitivity_dir is not None else None
+        if router_sigma_bpw is not None and abs(float(target_bpw) - router_sigma_bpw) >= 0.75 - 1e-9:
+            msg = (
+                f"router sigma_l / H_out weighting was calibrated at {router_sigma_bpw:.2f} bpw, "
+                f"which differs from requested target {float(target_bpw):.2f} bpw by "
+                f"{abs(float(target_bpw) - router_sigma_bpw):.2f} bpw (>= 0.75 bpw); "
+                "re-run sensitivity at a closer --router-target-bpw for optimal router-boundary pricing"
+            )
+            warnings.append(msg)
+            print(f"[fitq automap] WARNING: {msg}", file=sys.stderr)
 
         def proxy_q(u: AllocUnit, w: str) -> float:
             if (not is_moe) and u.layer >= 0 and n_layers > 1:
@@ -1782,6 +1829,22 @@ def generate(
         "tp_safe": eff_tp_safe, "rot_in_sharded_max": eff_rot_in_sharded_max, "native_tp": native_tp,
         "conversion_resources": conv_est,
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
+        **(
+            {
+                "damage_scale": str(damage_scale),
+                "damage_scale_chaos_fallback_count": len(ds_chaos_fallbacks),
+                "damage_scale_chaos_fallbacks": ds_chaos_fallbacks,
+            }
+            if damage_scale is not None
+            else (
+                {
+                    "damage_scale_chaos_fallback_count": len(ds_chaos_fallbacks),
+                    "damage_scale_chaos_fallbacks": ds_chaos_fallbacks,
+                }
+                if ds_chaos_fallbacks
+                else {}
+            )
+        ),
         **({"dense_dip_shrunk_units": dense_dip_shrunk} if dense_dip_shrunk else {}),
         **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if is_fisher_sens else {})),
         **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if is_fisher_sens else {}),
