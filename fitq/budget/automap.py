@@ -1134,6 +1134,7 @@ def generate(
     head_in_solver = False
     depth_rebal_mults: dict[int, float] = {}
     dense_dip_shrunk: dict[str, dict[str, float]] = {}
+    ds_chaos_fallbacks: list[dict[str, Any]] = []
     warnings: list[str] = []
     if norm_uniform_bits is None and alloc == "sensitivity":
         if sensitivity_dir is None:
@@ -1145,8 +1146,22 @@ def generate(
         if damage_scale is not None:
             from fitq.budget.damage_scale import apply_damage_scale_to_curves, load_damage_scale_doc
             ds_ext = load_damage_scale_doc(damage_scale)
-            sens_curves = apply_damage_scale_to_curves(sens_curves, ds_ext)
+            ds_chaos_warnings: list[str] = []
+            sens_curves = apply_damage_scale_to_curves(
+                sens_curves,
+                ds_ext,
+                diagnostics_out=ds_chaos_fallbacks,
+                warnings_out=ds_chaos_warnings,
+            )
+            for w_msg in ds_chaos_warnings:
+                warnings.append(w_msg)
+                print(f"[fitq automap] WARNING: {w_msg}", file=sys.stderr)
             eff_depth_beta = 0.0 if depth_rebalance_beta is None else float(depth_rebalance_beta)
+        else:
+            for _fp_s, doc_s in _iter_sens_docs(sensitivity_dir):
+                emb_fb = doc_s.get("damage_scale_chaos_fallbacks")
+                if isinstance(emb_fb, list) and emb_fb:
+                    ds_chaos_fallbacks.extend(rec for rec in emb_fb if isinstance(rec, dict))
         dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
         if is_moe and abs(eff_depth_beta) > 1e-12:
             from fitq.budget.global_alloc import apply_depth_rebalance
@@ -1814,7 +1829,22 @@ def generate(
         "tp_safe": eff_tp_safe, "rot_in_sharded_max": eff_rot_in_sharded_max, "native_tp": native_tp,
         "conversion_resources": conv_est,
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
-        **({"damage_scale": str(damage_scale)} if damage_scale is not None else {}),
+        **(
+            {
+                "damage_scale": str(damage_scale),
+                "damage_scale_chaos_fallback_count": len(ds_chaos_fallbacks),
+                "damage_scale_chaos_fallbacks": ds_chaos_fallbacks,
+            }
+            if damage_scale is not None
+            else (
+                {
+                    "damage_scale_chaos_fallback_count": len(ds_chaos_fallbacks),
+                    "damage_scale_chaos_fallbacks": ds_chaos_fallbacks,
+                }
+                if ds_chaos_fallbacks
+                else {}
+            )
+        ),
         **({"dense_dip_shrunk_units": dense_dip_shrunk} if dense_dip_shrunk else {}),
         **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if is_fisher_sens else {})),
         **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if is_fisher_sens else {}),

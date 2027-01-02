@@ -29,16 +29,13 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import gc
-import json
 import math
 from pathlib import Path
 import sys
 import time
 from typing import Any
 
-import numpy as np
 import torch
-import torch.nn.functional as F
 
 from fitq.budget.damage_scale_exec import (
     _advance_branches_batched,
@@ -55,10 +52,33 @@ from fitq.budget.damage_scale_exec import (
     _spawn_expert_task_streaming,
     _spawn_task_branches,
 )
-from fitq.budget.fisher_math import clamp_monotone_curve, compute_next_token_masks
+from fitq.budget.damage_scale_fit import (
+    CHAOS_FLOOR_MIN,
+    CHAOS_R2_MAX,
+    CHAOS_SNR_MIN,
+    DAMAGE_SCALE_FORMAT,
+    DamageScaleError,
+    _canonicalize_measured_anchors,
+    _coarse_task_family,
+    _emit_damage_scale_chaos_warning,
+    _has_positive_curve,
+    _parse_sigma_map,
+    _parse_task_layer_role,
+    _solve_small_nnls,
+    apply_damage_scale_to_curves,
+    build_damage_scale_curve,
+    compact_damage_scale_payload,
+    diagnose_damage_scale_fit,
+    fit_damage_scale_params,
+    load_damage_scale_doc,
+    resolve_damage_scale_sigma,
+    summarize_damage_scale_chaos,
+    validate_damage_scale_doc,
+)
+from fitq.budget.fisher_math import compute_next_token_masks
 from fitq.budget.inspect_model import AllocUnit, inspect_model
-from fitq.budget.probe_math import HEAD_ALLOWED_20, PROBE_SPECS_20
-from fitq.budget.rules import PLAIN8_PINNED_ROLES, SENS_WIDTH_ALIAS, WIDTH_BITS, WIDTH_MSE, WIDTH_ORDER
+from fitq.budget.probe_math import PROBE_SPECS_20
+from fitq.budget.rules import PLAIN8_PINNED_ROLES, SENS_WIDTH_ALIAS, WIDTH_BITS, WIDTH_ORDER
 from fitq.convert.runner import maths_device
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.compat import (
@@ -68,7 +88,6 @@ from fitq.convert.runtime.compat import (
     release_unified_cuda_cache,
 )
 
-DAMAGE_SCALE_FORMAT: str = "fitq-damage-scale/1"
 DEFAULT_EXPERT_WIDTHS: tuple[str, ...] = ("fq0p75", "fq1p5", "fq3", "fq6")
 DEFAULT_CORE_WIDTHS: tuple[str, ...] = ("fq1", "fq3", "fq6")
 DEFAULT_MAX_ROWS: int = 16
@@ -77,13 +96,6 @@ DEFAULT_FWD_BS: int = 8
 DEFAULT_SIGMA_CALIB_ROWS: int = 8
 VALID_CORE_GRANULARITIES: tuple[str, ...] = ("layer_role", "unit")
 VALID_SHARD_MODES: tuple[str, ...] = ("auto", "task", "width")
-_WNNLS_REL_EPS_CAP: float = 1e-5
-_WNNLS_REL_EPS_FLOOR: float = 1e-12
-_WNNLS_REL_EPS_SCALE: float = 1e-3
-
-
-class DamageScaleError(ValueError):
-    """Hard refusal for invalid damage-scale options, malformed schemas, or non-finite measurements."""
 
 
 def canonicalize_width(raw: str, *, allow_plain8: bool = False) -> str:
@@ -127,358 +139,6 @@ def resolve_anchor_widths(
                 f"--{label}: all widths filtered out by minimum width {min_w!r}"
             )
     return tuple(w for w in WIDTH_ORDER if w in seen)
-
-
-def _solve_small_nnls(A: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Exact global non-negative least squares ``min_{x >= 0} ||A x - b||_2^2`` for small column count ``p <= 4``.
-
-    Enumerates all ``2^p`` active-set faces on column-normalized normal equations (dependency-free,
-    deterministic, and exact to FP64 precision across extreme scales).
-    """
-    A_arr = np.asarray(A, dtype=np.float64)
-    b_arr = np.asarray(b, dtype=np.float64)
-    _n, p = A_arr.shape
-    col_norms = np.linalg.norm(A_arr, axis=0)
-    active_cols = [j for j in range(p) if col_norms[j] > 1e-30]
-    if not active_cols:
-        return np.zeros(p, dtype=np.float64)
-
-    A_sub = A_arr[:, active_cols] / col_norms[active_cols][None, :]
-    q = len(active_cols)
-    AtA = A_sub.T @ A_sub
-    Atb = A_sub.T @ b_arr
-
-    best_x = np.zeros(q, dtype=np.float64)
-    best_err = float(np.dot(b_arr, b_arr))
-    for mask in range(1, 1 << q):
-        cols = [j for j in range(q) if (mask >> j) & 1]
-        try:
-            sol = np.linalg.solve(AtA[np.ix_(cols, cols)], Atb[cols])
-        except np.linalg.LinAlgError:
-            continue
-        if not np.all(np.isfinite(sol)) or np.any(sol < -1e-12):
-            continue
-        sol = np.maximum(sol, 0.0)
-        cand = np.zeros(q, dtype=np.float64)
-        for ci, cj in enumerate(cols):
-            cand[cj] = sol[ci]
-        resid = A_sub @ cand - b_arr
-        err = float(np.dot(resid, resid))
-        if err < best_err:
-            best_err = err
-            best_x = cand
-
-    out = np.zeros(p, dtype=np.float64)
-    for qi, orig_j in enumerate(active_cols):
-        out[orig_j] = best_x[qi] / col_norms[orig_j]
-    return out
-
-
-def _canonicalize_measured_anchors(measured: dict[str, float]) -> tuple[list[str], np.ndarray, np.ndarray]:
-    if not isinstance(measured, dict) or not measured:
-        raise DamageScaleError("build_damage_scale_curve: empty measured anchor map")
-    raw_by_w: dict[str, float] = {}
-    for wk, raw_v in measured.items():
-        cw = SENS_WIDTH_ALIAS.get(str(wk).strip().lower())
-        if cw is None or cw not in WIDTH_MSE:
-            continue
-        fv = float(raw_v)
-        if not math.isfinite(fv) or fv < 0.0:
-            raise DamageScaleError(f"build_damage_scale_curve: invalid KL {raw_v!r} at width {wk!r}")
-        raw_by_w[cw] = fv
-    if not raw_by_w:
-        raise DamageScaleError("build_damage_scale_curve: no recognized FITQ 2.0 widths in anchor map")
-    anchors_w = [w for w in WIDTH_ORDER if w in raw_by_w]
-    anchors_m = np.array([float(WIDTH_MSE[w]) for w in anchors_w], dtype=np.float64)
-    anchors_y = np.array([float(raw_by_w[w]) for w in anchors_w], dtype=np.float64)
-    return anchors_w, anchors_m, anchors_y
-
-
-def fit_damage_scale_params(measured: dict[str, float]) -> tuple[float, float, float]:
-    """Fit non-negative ``(C, b, a)`` for ``KL(w) = C + b * sqrt(MSE(w)) + a * MSE(w)`` via relative W-NNLS.
-
-    - ``C >= 0``: width-independent routing/finite-sample chaos floor.
-    - ``b >= 0``: sublinear ``O(sqrt(MSE))`` boundary-crossing / router-flip curvature term.
-    - ``a >= 0``: linear ``O(MSE)`` smooth second-order Fisher curvature term.
-
-    Gracefully reduces to 1-anchor proportional scaling ``(0, 0, y0 / m0)`` and 2-anchor
-    non-negative weighted affine ``(C, 0, a)`` so 1-, 2-, 3-, and 4+-anchor inputs are all
-    well-posed and smooth without heuristic clamping or caps.
-    """
-    _anchors_w, xs, ys = _canonicalize_measured_anchors(measured)
-    y_max = float(np.max(ys)) if len(ys) else 0.0
-    if y_max <= 0.0:
-        return 0.0, 0.0, 0.0
-    if len(xs) == 1:
-        return 0.0, 0.0, max(0.0, float(ys[0]) / max(float(xs[0]), 1e-18))
-
-    rel_eps = min(_WNNLS_REL_EPS_CAP, max(_WNNLS_REL_EPS_FLOOR, _WNNLS_REL_EPS_SCALE * y_max))
-    wt = 1.0 / np.maximum(ys, rel_eps)
-    yw = ys * wt
-    if len(xs) == 2:
-        A2 = np.column_stack([np.ones_like(xs), xs]) * wt[:, None]
-        c_hat, a_hat = _solve_small_nnls(A2, yw)
-        return float(c_hat), 0.0, float(a_hat)
-
-    A3 = np.column_stack([np.ones_like(xs), np.sqrt(xs), xs]) * wt[:, None]
-    c_hat, b_hat, a_hat = _solve_small_nnls(A3, yw)
-    return float(c_hat), float(b_hat), float(a_hat)
-
-
-def build_damage_scale_curve(
-    measured: dict[str, float],
-    *,
-    allowed_widths: tuple[str, ...] | None = None,
-    subtract_chaos_floor: bool = True,
-) -> dict[str, float]:
-    """Build a smooth, strictly monotone FITQ 2.0 damage curve across ``WIDTH_ORDER`` via physics W-NNLS.
-
-    Fits ``KL(w) = C + b * sqrt(WIDTH_MSE[w]) + a * WIDTH_MSE[w]`` with ``C, b, a >= 0`` under
-    relative weights ``1 / max(KL, eps)``:
-      1. Strictly non-increasing along ``WIDTH_ORDER`` and ``C^infinity`` smooth for ``MSE > 0``
-         (zero step/flat-clamp or cap-fraction kinks).
-      2. When ``subtract_chaos_floor=True`` (allocator mode), drops the constant chaos offset ``C``
-         and returns marginal damage ``D(w) = b * sqrt(MSE(w)) + a * MSE(w)``.
-      3. When ``subtract_chaos_floor=False``, returns full predicted raw KL ``C + b * sqrt(MSE) + a * MSE``.
-    """
-    c_hat, b_hat, a_hat = fit_damage_scale_params(measured)
-    target_ws = tuple(allowed_widths) if allowed_widths is not None else WIDTH_ORDER
-    c_term = 0.0 if subtract_chaos_floor else c_hat
-    out: dict[str, float] = {}
-    for w in target_ws:
-        mw = float(WIDTH_MSE[w])
-        val = c_term + b_hat * math.sqrt(mw) + a_hat * mw
-        out[w] = round(max(0.0, float(val)), 10)
-    return clamp_monotone_curve(out, fmt="2.0")
-
-
-def load_damage_scale_doc(path: Path | str) -> dict[str, Any]:
-    """Load and validate a ``fitq-damage-scale/1`` JSON file (or directory containing ``damage_scale.json``)."""
-    p = Path(path)
-    if p.is_dir():
-        cand = p / "damage_scale.json"
-        if not cand.is_file():
-            raise DamageScaleError(f"--damage-scale {p}: damage_scale.json not found in directory")
-        p = cand
-    if not p.is_file():
-        raise DamageScaleError(f"--damage-scale {p}: file not found")
-    try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        raise DamageScaleError(f"--damage-scale {p}: invalid JSON ({e})") from None
-    validate_damage_scale_doc(doc, source=str(p))
-    return doc
-
-
-def validate_damage_scale_doc(doc: Any, *, source: str = "damage_scale") -> None:
-    """Fail-closed validation for a ``fitq-damage-scale/1`` document."""
-    if not isinstance(doc, dict):
-        raise DamageScaleError(f"{source}: expected JSON object")
-    fmt = doc.get("format") or doc.get("schema")
-    if fmt != DAMAGE_SCALE_FORMAT:
-        raise DamageScaleError(f"{source}: unexpected format {fmt!r}, expected {DAMAGE_SCALE_FORMAT!r}")
-    units = doc.get("units")
-    if not isinstance(units, dict) or not units:
-        raise DamageScaleError(f"{source}: missing non-empty 'units' table")
-    for uid, wmap in units.items():
-        if not isinstance(wmap, dict) or not wmap:
-            raise DamageScaleError(f"{source}: unit {uid!r} must map to a non-empty width dict")
-        for wk, val in wmap.items():
-            cw = SENS_WIDTH_ALIAS.get(str(wk).strip().lower())
-            if cw is None or cw not in WIDTH_MSE:
-                raise DamageScaleError(f"{source}: unit {uid!r} has unknown width {wk!r}")
-            try:
-                fv = float(val)
-            except (TypeError, ValueError):
-                raise DamageScaleError(f"{source}: unit {uid!r}[{wk!r}] is not numeric: {val!r}") from None
-            if not math.isfinite(fv) or fv < 0.0:
-                raise DamageScaleError(f"{source}: unit {uid!r}[{wk!r}] must be finite and >= 0, got {val!r}")
-
-
-def compact_damage_scale_payload(ds_doc: dict[str, Any]) -> dict[str, Any]:
-    """Return a clean self-contained subset of ``ds_doc`` suitable for embedding in ``sensitivity.json``."""
-    validate_damage_scale_doc(ds_doc)
-    out: dict[str, Any] = {
-        "format": DAMAGE_SCALE_FORMAT,
-        "schema": DAMAGE_SCALE_FORMAT,
-        "widths_expert": list(ds_doc.get("widths_expert") or ()),
-        "widths_core": list(ds_doc.get("widths_core") or ()),
-        "min_expert": ds_doc.get("min_expert"),
-        "min_core": ds_doc.get("min_core"),
-        "core_granularity": str(ds_doc.get("core_granularity") or "unit"),
-        "units": {str(u): {str(w): float(v) for w, v in wm.items()} for u, wm in sorted(ds_doc["units"].items())},
-    }
-    if isinstance(ds_doc.get("core_groups"), dict) and ds_doc["core_groups"]:
-        out["core_groups"] = dict(ds_doc["core_groups"])
-    if isinstance(ds_doc.get("sigma_by_layer"), dict) and ds_doc["sigma_by_layer"]:
-        out["sigma_by_layer"] = {str(k): float(v) for k, v in ds_doc["sigma_by_layer"].items()}
-    if isinstance(ds_doc.get("sigma_by_bpw"), dict) and ds_doc["sigma_by_bpw"]:
-        out["sigma_by_bpw"] = {
-            str(bk): {str(lk): float(lv) for lk, lv in bm.items()}
-            for bk, bm in ds_doc["sigma_by_bpw"].items()
-            if isinstance(bm, dict)
-        }
-    if isinstance(ds_doc.get("sigma_meta"), dict) and ds_doc["sigma_meta"]:
-        out["sigma_meta"] = dict(ds_doc["sigma_meta"])
-    if isinstance(ds_doc.get("meta"), dict):
-        m = ds_doc["meta"]
-        out["meta"] = {
-            k: m[k]
-            for k in ("n_rows", "max_tokens", "seed", "valid_tokens", "scored_tokens", "domains", "n_layers", "n_experts")
-            if k in m
-        }
-    return out
-
-
-def _parse_sigma_map(raw: dict[str, Any]) -> dict[int, float]:
-    out: dict[int, float] = {}
-    for k, v in raw.items():
-        li = int(str(k).lstrip("Ll"))
-        fv = float(v)
-        if not math.isfinite(fv) or fv <= 0.0:
-            raise DamageScaleError(f"damage_scale: invalid sigma_l for layer {li}: {v!r}")
-        out[li] = fv
-    return out
-
-
-def resolve_damage_scale_sigma(
-    ds_doc: dict[str, Any],
-    *,
-    target_bpw: float | None = None,
-) -> tuple[dict[int, float] | None, float | None]:
-    """Resolve ``(sigma_by_layer, calibration_bpw)`` from ``ds_doc`` with fail-closed bitrate matching.
-
-    - If ``sigma_by_bpw`` is present:
-      - When ``target_bpw`` is given: requires a match within ``1e-3`` bpw (fails closed otherwise).
-      - When ``target_bpw`` is ``None`` and exactly one grid bitrate is stored: selects it automatically.
-      - When ``target_bpw`` is ``None`` and multiple bitrates are stored: fails closed asking for
-        ``--router-target-bpw``.
-    - Else if ``sigma_by_layer`` is present: returns it along with ``sigma_meta.target_bpw`` (or
-      ``target_bpw`` if supplied; fails closed if both are present and disagree by ``> 1e-3`` bpw).
-    """
-    if not isinstance(ds_doc, dict):
-        return None, None
-    by_bpw = ds_doc.get("sigma_by_bpw")
-    if isinstance(by_bpw, dict) and by_bpw:
-        parsed_grid: list[tuple[float, str, dict[int, float]]] = []
-        for bk, bmap in by_bpw.items():
-            if not isinstance(bmap, dict) or not bmap:
-                continue
-            try:
-                bf = float(bk)
-            except (TypeError, ValueError):
-                continue
-            parsed_grid.append((bf, str(bk), _parse_sigma_map(bmap)))
-        if parsed_grid:
-            parsed_grid.sort(key=lambda t: t[0])
-            avail_str = ", ".join(bk for _bf, bk, _m in parsed_grid)
-            if target_bpw is None:
-                if len(parsed_grid) == 1:
-                    return parsed_grid[0][2], parsed_grid[0][0]
-                raise DamageScaleError(
-                    f"damage_scale contains multiple sigma_by_bpw bitrates ({avail_str}); "
-                    "pass --router-target-bpw matching one of them"
-                )
-            tb = float(target_bpw)
-            if not math.isfinite(tb) or tb <= 0.0:
-                raise DamageScaleError(f"invalid --router-target-bpw {target_bpw!r}")
-            for bf, _bk, smap in parsed_grid:
-                if abs(bf - tb) <= 1e-3:
-                    return smap, bf
-            raise DamageScaleError(
-                f"--router-target-bpw {tb:g} not found in damage_scale sigma_by_bpw (available: {avail_str})"
-            )
-    raw_sig = ds_doc.get("sigma_by_layer")
-    if isinstance(raw_sig, dict) and raw_sig:
-        meta_bpw = (ds_doc.get("sigma_meta") or {}).get("target_bpw") if isinstance(ds_doc.get("sigma_meta"), dict) else None
-        rec_bpw = float(meta_bpw) if isinstance(meta_bpw, (int, float)) and not isinstance(meta_bpw, bool) else None
-        if target_bpw is not None and rec_bpw is not None and abs(float(target_bpw) - rec_bpw) > 1e-3:
-            raise DamageScaleError(
-                f"--router-target-bpw {float(target_bpw):g} does not match damage_scale sigma_by_layer target_bpw {rec_bpw:g}"
-            )
-        eff_bpw = rec_bpw if rec_bpw is not None else (float(target_bpw) if target_bpw is not None else None)
-        return _parse_sigma_map(raw_sig), eff_bpw
-    return None, None
-
-
-def _has_positive_curve(curve: Any) -> bool:
-    if not isinstance(curve, dict):
-        return False
-    return any(isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0.0 for v in curve.values())
-
-
-def apply_damage_scale_to_curves(
-    base_curves: dict[str, dict[str, float]],
-    ds_doc: dict[str, Any],
-    *,
-    ref_width: str = "fq3",
-) -> dict[str, dict[str, float]]:
-    """Build calibrated full-ladder unit damage curves from ``ds_doc`` while preserving Fisher within-group ratios.
-
-    For units measured directly in ``ds_doc["units"]`` (every routed-expert ``gate_up`` / ``down``,
-    ``head``, and individual core units), builds ``D_u(w)`` directly via ``build_damage_scale_curve``.
-    When ``ds_doc`` used ``core_granularity == "layer_role"``, splits each core group's calibrated
-    curve across its member units using the relative Fisher mass from ``base_curves`` (falling back
-    to ``member_numels`` if Fisher curves are absent or zero). If a chaos-dominated unit/group yields
-    zero measurable positive slope above its chaos floor (``b == a == 0``), retains its positive
-    ``base_curves`` Fisher entry when available instead of overwriting it with all zeros. Any unit
-    absent from ``ds_doc`` retains its ``base_curves`` entry unchanged.
-    """
-    validate_damage_scale_doc(ds_doc)
-    out: dict[str, dict[str, float]] = {uid: dict(c) for uid, c in base_curves.items()}
-    ds_units = ds_doc["units"]
-    core_groups = ds_doc.get("core_groups") if isinstance(ds_doc.get("core_groups"), dict) else {}
-
-    grouped_members: set[str] = set()
-    for _gid, grp in core_groups.items():
-        if not isinstance(grp, dict):
-            continue
-        members = [str(m) for m in (grp.get("members") or ()) if str(m)]
-        kl_map = grp.get("kl")
-        if not members or not isinstance(kl_map, dict) or not kl_map:
-            continue
-        grp_curve = build_damage_scale_curve(kl_map)
-        if not _has_positive_curve(grp_curve):
-            for m_uid in members:
-                if not _has_positive_curve(base_curves.get(m_uid)):
-                    out[m_uid] = dict(grp_curve)
-                grouped_members.add(m_uid)
-            continue
-        numels = grp.get("member_numels") if isinstance(grp.get("member_numels"), dict) else {}
-        weights: list[float] = []
-        for m_uid in members:
-            bc = base_curves.get(m_uid)
-            fv = 0.0
-            if isinstance(bc, dict):
-                v_ref = bc.get(ref_width)
-                if isinstance(v_ref, (int, float)) and math.isfinite(float(v_ref)) and float(v_ref) > 0.0:
-                    fv = float(v_ref)
-                else:
-                    pos = [float(x) for x in bc.values() if isinstance(x, (int, float)) and float(x) > 0.0]
-                    if pos:
-                        fv = sum(pos) / float(len(pos))
-            weights.append(fv)
-        w_sum = sum(weights)
-        if w_sum <= 1e-18:
-            weights = [max(1.0, float(numels.get(m_uid, 1.0))) for m_uid in members]
-            w_sum = sum(weights)
-        for m_uid, w_m in zip(members, weights):
-            share = float(w_m) / max(w_sum, 1e-30)
-            out[m_uid] = clamp_monotone_curve(
-                {wk: round(float(val) * share, 10) for wk, val in grp_curve.items()}, fmt="2.0"
-            )
-            grouped_members.add(m_uid)
-
-    for uid, raw_kl in ds_units.items():
-        uid_s = str(uid)
-        if uid_s in grouped_members:
-            continue
-        allowed_w = HEAD_ALLOWED_20 if uid_s == "head" else None
-        curve = build_damage_scale_curve(raw_kl, allowed_widths=allowed_w)
-        if (not _has_positive_curve(curve)) and _has_positive_curve(base_curves.get(uid_s)):
-            continue
-        out[uid_s] = curve
-    return out
 
 
 # ---------------------------------------------------------------------------------------------------- Wavefront planning
@@ -865,7 +525,11 @@ def merge_damage_scale_shards(
         **({"core_groups": {k: merged_core_groups[k] for k in sorted(merged_core_groups.keys())}} if merged_core_groups else {}),
         "meta": merged_meta,
     }
+    chaos_masked, total_tasks = summarize_damage_scale_chaos(merged_doc)
+    merged_meta["chaos_masked_count"] = int(len(chaos_masked))
+    merged_meta["chaos_masked"] = chaos_masked
     validate_damage_scale_doc(merged_doc, source=str(out_path or "merged"))
+    _emit_damage_scale_chaos_warning(chaos_masked, total_tasks=total_tasks)
     out_str: str | None = None
     if out_path is not None:
         out_p = Path(out_path)
@@ -874,7 +538,7 @@ def merge_damage_scale_shards(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(out_p, merged_doc, indent=2, sort_keys=True, trailing_newline=True)
         out_str = str(out_p)
-        _say(f"merged {sh_count} shards ({sh_mode}) -> {out_p} ({len(units_out)} units)")
+        _say(f"merged {sh_count} shards ({sh_mode}) -> {out_p} ({len(units_out)} units, chaos_masked={len(chaos_masked)})")
     return {"path": out_str, "document": merged_doc}
 
 
@@ -1494,10 +1158,14 @@ def run_damage_scale(
             "elapsed_s": elapsed_s,
         },
     }
+    chaos_masked, total_tasks = summarize_damage_scale_chaos(doc)
+    doc["meta"]["chaos_masked_count"] = int(len(chaos_masked))
+    doc["meta"]["chaos_masked"] = chaos_masked
     validate_damage_scale_doc(doc, source=str(out_p))
+    _emit_damage_scale_chaos_warning(chaos_masked, total_tasks=total_tasks)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(out_p, doc, indent=2, sort_keys=True, trailing_newline=True)
-    _say(f"saved {out_p} ({len(units_out)} units, elapsed={elapsed_s:.1f}s)")
+    _say(f"saved {out_p} ({len(units_out)} units, chaos_masked={len(chaos_masked)}, elapsed={elapsed_s:.1f}s)")
     return {"path": str(out_p), "document": doc}
 
 

@@ -27,12 +27,14 @@ from fitq.budget.damage_scale import (
     apply_damage_scale_to_curves,
     build_damage_scale_curve,
     compact_damage_scale_payload,
+    diagnose_damage_scale_fit,
     fit_damage_scale_params,
     load_damage_scale_doc,
     merge_damage_scale_shards,
     parser as damage_scale_parser,
     resolve_anchor_widths,
     resolve_damage_scale_sigma,
+    summarize_damage_scale_chaos,
     validate_damage_scale_doc,
 )
 from fitq.budget.fisher_math import (
@@ -234,11 +236,23 @@ def test_wnnls_curve_exact_recovery_edge_cases_and_high_chaos_artifacts() -> Non
         "L1.attn.wq": {w: 0.0005 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in WIDTH_ORDER},
         "L1.attn.wo": {w: 0.0003 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in WIDTH_ORDER},
     }
-    merged = apply_damage_scale_to_curves(fisher_base, ds_chaos)
-    assert merged["L1.experts.down"] == fisher_base["L1.experts.down"]
-    assert merged["L1.attn.wq"] == fisher_base["L1.attn.wq"]
-    assert merged["L1.attn.wo"] == fisher_base["L1.attn.wo"]
+    diags_chaos: list[dict] = []
+    warns_chaos: list[str] = []
+    merged = apply_damage_scale_to_curves(
+        fisher_base, ds_chaos, diagnostics_out=diags_chaos, warnings_out=warns_chaos,
+    )
+    # L1.experts.down falls back via coarse-family neighbor L1.experts.gate_up DS/Fisher ratio;
+    # L1.role.attn has no valid core neighbor so it retains unscaled Fisher (ratio=1.0).
+    gu_ratio = merged["L1.experts.gate_up"]["fq3"] / fisher_base["L1.experts.gate_up"]["fq3"]
+    assert merged["L1.experts.down"]["fq3"] == pytest.approx(fisher_base["L1.experts.down"]["fq3"] * gu_ratio, rel=1e-6)
+    assert merged["L1.attn.wq"]["fq3"] == pytest.approx(fisher_base["L1.attn.wq"]["fq3"], abs=1e-9)
+    assert merged["L1.attn.wo"]["fq3"] == pytest.approx(fisher_base["L1.attn.wo"]["fq3"], abs=1e-9)
     assert merged["L1.experts.gate_up"]["fq1p5"] > 0.01
+    assert {d["task_id"]: d["fallback_mode"] for d in diags_chaos} == {
+        "L1.experts.down": "neighbor_ratio_family",
+        "L1.role.attn": "unscaled_fisher",
+    }
+    assert len(warns_chaos) == 2
 
     # Direct NNLS helper handles all-zero input cleanly
     z = _solve_small_nnls(np.zeros((4, 3), dtype=np.float64), np.zeros(4, dtype=np.float64))
@@ -1435,4 +1449,334 @@ def test_multi_wavefront_in_ram_entry_checkpointing_standard_bit_exact_and_skips
     assert doc_stateful["meta"]["can_checkpoint_entry"] is False
     assert doc_stateful["units"] == doc_ckpt["units"]
     assert len(arch_stateful.build_calls) == 32
+
+
+def test_diagnose_damage_scale_fit_chaos_detection_and_zero_false_positives() -> None:
+    """Verify butterfly-chaos detector triggers on zero_slope, negative_r2, and low_snr with zero false positives."""
+    # 1. Exact zero slope (all-zero, flat, inverted 2-anchor, and real-like inverted 4-anchor)
+    d_zero = diagnose_damage_scale_fit({"fq0p75": 0.0, "fq1p5": 0.0, "fq3": 0.0, "fq6": 0.0})
+    assert d_zero["zero_slope"] is True
+    assert d_zero["chaos_masked"] is True
+    assert d_zero["chaos_reason"] == "zero_slope"
+
+    d_inv2 = diagnose_damage_scale_fit({"fq4": 0.0815, "fq6": 0.0900})
+    assert d_inv2["zero_slope"] is True
+    assert d_inv2["chaos_masked"] is True
+    assert d_inv2["chaos_reason"] == "zero_slope"
+
+    # Real-like butterfly-chaos tasks (exact empirical patterns: L2.gate_up zero_slope, L1.gate_up & L1.down negative_r2)
+    l2_gu = {"fq0p75": 0.09081287, "fq1p5": 0.0964587131, "fq3": 0.1042664017, "fq6": 0.0902427627}
+    d_l2_gu = diagnose_damage_scale_fit(l2_gu)
+    assert d_l2_gu["zero_slope"] is True
+    assert d_l2_gu["chaos_masked"] is True
+    assert d_l2_gu["chaos_reason"] == "zero_slope"
+    assert d_l2_gu["r2"] < 0.0 and d_l2_gu["snr"] == 0.0 and d_l2_gu["C"] > 0.09
+
+    l1_gu = {"fq0p75": 0.0882283591, "fq1p5": 0.0638198915, "fq3": 0.085358424, "fq6": 0.0795228119}
+    d_l1_gu = diagnose_damage_scale_fit(l1_gu)
+    assert d_l1_gu["zero_slope"] is False
+    assert d_l1_gu["chaos_masked"] is True
+    assert d_l1_gu["chaos_reason"] == "negative_r2"
+    assert d_l1_gu["r2"] < 0.0 and d_l1_gu["snr"] < 0.10 and d_l1_gu["C"] > 0.07
+
+    l1_dn = {"fq0p75": 0.088687247, "fq1p5": 0.0833090195, "fq3": 0.0836687735, "fq6": 0.0928495646}
+    d_l1_dn = diagnose_damage_scale_fit(l1_dn)
+    assert d_l1_dn["zero_slope"] is False
+    assert d_l1_dn["chaos_masked"] is True
+    assert d_l1_dn["chaos_reason"] == "negative_r2"
+    assert d_l1_dn["r2"] < 0.0 and d_l1_dn["snr"] < 0.02 and d_l1_dn["C"] > 0.08
+
+    # 2. Pure low_snr trigger (monotone positive fit with R2 > 0.05 but tiny marginal signal above huge chaos floor)
+    low_snr_meas = {
+        w: 0.1000 + 0.0080 * WIDTH_MSE[w] for w in DEFAULT_EXPERT_WIDTHS
+    }
+    d_low_snr = diagnose_damage_scale_fit(low_snr_meas)
+    assert d_low_snr["zero_slope"] is False
+    assert d_low_snr["r2"] > 0.99
+    assert d_low_snr["snr"] < 0.15
+    assert d_low_snr["chaos_masked"] is True
+    assert d_low_snr["chaos_reason"] == "low_snr"
+
+    # 3. Zero false positives on valid noisy/sublinear curves and legitimate 2-anchor curves
+    noisy_valid_l6 = {"fq0p75": 0.1225447776, "fq1p5": 0.0970288102, "fq3": 0.1200617412, "fq6": 0.071985373}
+    d_l6 = diagnose_damage_scale_fit(noisy_valid_l6)
+    assert d_l6["chaos_masked"] is False and d_l6["chaos_reason"] is None
+    assert d_l6["r2"] > 0.25 and d_l6["snr"] > 0.40
+
+    noisy_valid_l3 = {"fq0p75": 0.0977859451, "fq1p5": 0.1089279329, "fq3": 0.0764260631, "fq6": 0.0734514248}
+    d_l3 = diagnose_damage_scale_fit(noisy_valid_l3)
+    assert d_l3["chaos_masked"] is False and d_l3["chaos_reason"] is None
+    assert d_l3["r2"] > 0.50 and d_l3["snr"] > 0.40
+
+    clean_zero_floor = {w: 0.05 * WIDTH_MSE[w] for w in DEFAULT_EXPERT_WIDTHS}
+    d_clean = diagnose_damage_scale_fit(clean_zero_floor)
+    assert d_clean["chaos_masked"] is False and math.isinf(d_clean["snr"])
+
+    # 2-anchor positive-slope curve with high chaos floor stays valid (statistical r2/snr requires n_anchors >= 3)
+    d_2a = diagnose_damage_scale_fit({"fq4": 0.08450784, "fq6": 0.08029689})
+    assert d_2a["n_anchors"] == 2
+    assert d_2a["chaos_masked"] is False and d_2a["chaos_reason"] is None
+
+
+def test_apply_damage_scale_neighbor_ratio_and_pure_pass05_fallbacks() -> None:
+    """Verify nearest-neighbor, equidistant geometric mean, family, head, core-group, and pure-Pass-0.5 fallbacks."""
+    def _lin_curve(d_fq3: float) -> dict[str, float]:
+        return {w: d_fq3 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in WIDTH_ORDER}
+
+    def _ds_meas(d_fq3: float, c_floor: float = 0.001, ws: tuple[str, ...] = DEFAULT_EXPERT_WIDTHS) -> dict[str, float]:
+        return {w: c_floor + d_fq3 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in ws}
+
+    chaos_neg = {"fq0p75": 0.0882, "fq1p5": 0.0638, "fq3": 0.0854, "fq6": 0.0795}
+    chaos_zero = {"fq0p75": 0.0908, "fq1p5": 0.0965, "fq3": 0.1043, "fq6": 0.0902}
+
+    # 1. Nearest single neighbor, equidistant geometric mean (ratios 4x and 16x -> 8x), core group, and head unscaled
+    ds_doc = {
+        "format": DAMAGE_SCALE_FORMAT,
+        "units": {
+            "L1.experts.gate_up": _ds_meas(0.0040),          # Fisher 0.0010 -> ratio 4.0x
+            "L2.experts.gate_up": chaos_neg,                 # nearest is L1 (dist 1, 4.0x)
+            "L3.experts.gate_up": chaos_zero,                # equidistant L1 (4.0x) & L5 (16.0x) -> geom mean 8.0x!
+            "L5.experts.gate_up": _ds_meas(0.0160),          # Fisher 0.0010 -> ratio 16.0x
+            "L3.experts.down": chaos_zero,                   # no valid experts.down -> family fallback L1 & L5 (dist 2 -> 8.0x)
+            "L1.attn.wq": {"fq1": 0.01, "fq3": 0.001, "fq6": 0.0001},
+            "L1.attn.wo": {"fq1": 0.01, "fq3": 0.001, "fq6": 0.0001},
+            "L2.attn.wq": {"fq1": 0.01, "fq3": 0.001, "fq6": 0.0001},
+            "L2.attn.wo": {"fq1": 0.01, "fq3": 0.001, "fq6": 0.0001},
+            "head": {"fq1": 0.09, "fq3": 0.095, "fq6": 0.092},  # masked head -> unscaled_fisher (never trunk!)
+        },
+        "core_groups": {
+            "L1.role.attn": {
+                "layer": 1, "role": "attn",
+                "members": ["L1.attn.wq", "L1.attn.wo"],
+                "member_numels": {"L1.attn.wq": 100, "L1.attn.wo": 100},
+                "kl": _ds_meas(0.0100, c_floor=0.0, ws=DEFAULT_CORE_WIDTHS),  # Fisher sum 0.0010 -> ratio 10.0x
+            },
+            "L2.role.attn": {
+                "layer": 2, "role": "attn",
+                "members": ["L2.attn.wq", "L2.attn.wo"],
+                "member_numels": {"L2.attn.wq": 100, "L2.attn.wo": 100},
+                "kl": {"fq1": 0.080, "fq3": 0.085, "fq6": 0.082},  # masked core group -> L1.role.attn 10.0x!
+            },
+        },
+    }
+    fisher_base = {
+        "L1.experts.gate_up": _lin_curve(0.0010),
+        "L2.experts.gate_up": _lin_curve(0.0005),
+        "L3.experts.gate_up": _lin_curve(0.0005),
+        "L5.experts.gate_up": _lin_curve(0.0010),
+        "L3.experts.down": _lin_curve(0.0002),
+        "L1.attn.wq": _lin_curve(0.0008),
+        "L1.attn.wo": _lin_curve(0.0002),
+        "L2.attn.wq": _lin_curve(0.0006),
+        "L2.attn.wo": _lin_curve(0.0002),
+        "head": {w: 0.0040 * (WIDTH_MSE[w] / WIDTH_MSE["fq4"]) for w in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")},
+    }
+    diags: list[dict] = []
+    warns: list[str] = []
+    out = apply_damage_scale_to_curves(fisher_base, ds_doc, ref_width="fq3", diagnostics_out=diags, warnings_out=warns)
+    by_tid = {d["task_id"]: d for d in diags}
+    assert set(by_tid.keys()) == {"head", "L2.experts.gate_up", "L2.role.attn", "L3.experts.down", "L3.experts.gate_up"}
+    assert len(warns) == 5
+
+    # Nearest single same-role neighbor (L2 -> L1 at 4.0x)
+    assert by_tid["L2.experts.gate_up"]["fallback_mode"] == "neighbor_ratio_same_role"
+    assert by_tid["L2.experts.gate_up"]["neighbor_sources"] == ["L1.experts.gate_up"]
+    assert by_tid["L2.experts.gate_up"]["scale_ratio"] == pytest.approx(4.0, rel=1e-4)
+    assert out["L2.experts.gate_up"]["fq3"] == pytest.approx(0.0005 * 4.0, rel=1e-4)
+
+    # Equidistant same-role geometric mean (L3 -> L1=4x, L5=16x => 8x)
+    assert by_tid["L3.experts.gate_up"]["fallback_mode"] == "neighbor_ratio_same_role"
+    assert by_tid["L3.experts.gate_up"]["neighbor_sources"] == ["L1.experts.gate_up", "L5.experts.gate_up"]
+    assert by_tid["L3.experts.gate_up"]["scale_ratio"] == pytest.approx(8.0, rel=1e-4)
+    assert out["L3.experts.gate_up"]["fq3"] == pytest.approx(0.0005 * 8.0, rel=1e-4)
+
+    # Cross-role coarse family fallback (L3.experts.down -> equidistant L1 & L5 experts.gate_up => 8x)
+    assert by_tid["L3.experts.down"]["fallback_mode"] == "neighbor_ratio_family"
+    assert by_tid["L3.experts.down"]["neighbor_sources"] == ["L1.experts.gate_up", "L5.experts.gate_up"]
+    assert by_tid["L3.experts.down"]["scale_ratio"] == pytest.approx(8.0, rel=1e-4)
+    assert out["L3.experts.down"]["fq3"] == pytest.approx(0.0002 * 8.0, rel=1e-4)
+
+    # Core-group same-role ratio fallback preserving 3:1 member Fisher split (0.0006 vs 0.0002 scaled by 10x)
+    assert by_tid["L2.role.attn"]["fallback_mode"] == "neighbor_ratio_same_role"
+    assert by_tid["L2.role.attn"]["neighbor_sources"] == ["L1.role.attn"]
+    assert by_tid["L2.role.attn"]["scale_ratio"] == pytest.approx(10.0, rel=1e-4)
+    assert out["L2.attn.wq"]["fq3"] == pytest.approx(0.0060, rel=1e-4)
+    assert out["L2.attn.wo"]["fq3"] == pytest.approx(0.0020, rel=1e-4)
+
+    # Masked head NEVER borrows trunk layer ratios -> unscaled_fisher (1.0x)
+    assert by_tid["head"]["fallback_mode"] == "unscaled_fisher"
+    assert by_tid["head"]["neighbor_sources"] == []
+    assert by_tid["head"]["scale_ratio"] == pytest.approx(1.0, rel=1e-6)
+    assert out["head"]["fq4"] == pytest.approx(0.0040, rel=1e-5)
+
+    # 2. Pure Pass 0.5 without Fisher (base_curves={}): neighbor_ds_curve + equidistant geom mean + numel scale + zero_no_fallback
+    ds_pure = {
+        "format": DAMAGE_SCALE_FORMAT,
+        "units": {
+            "L1.experts.gate_up": _ds_meas(0.0040, c_floor=0.0),
+            "L3.experts.gate_up": chaos_zero,  # equidistant L1 (0.004) & L5 (0.016) -> geom mean 0.008!
+            "L5.experts.gate_up": _ds_meas(0.0160, c_floor=0.0),
+            "L3.experts.down": chaos_neg,      # no valid experts.down -> zero_no_fallback!
+            "L1.attn.wq": {"fq1": 0.01, "fq3": 0.001, "fq6": 0.0001},
+            "L1.attn.wo": {"fq1": 0.01, "fq3": 0.001, "fq6": 0.0001},
+            "L2.attn.wq": {"fq1": 0.01, "fq3": 0.001, "fq6": 0.0001},
+            "L2.attn.wo": {"fq1": 0.01, "fq3": 0.001, "fq6": 0.0001},
+        },
+        "core_groups": {
+            "L1.role.attn": {
+                "layer": 1, "role": "attn",
+                "members": ["L1.attn.wq", "L1.attn.wo"],
+                "member_numels": {"L1.attn.wq": 100, "L1.attn.wo": 100},
+                "kl": _ds_meas(0.0050, c_floor=0.0, ws=DEFAULT_CORE_WIDTHS),
+            },
+            "L2.role.attn": {
+                "layer": 2, "role": "attn",
+                "members": ["L2.attn.wq", "L2.attn.wo"],
+                "member_numels": {"L2.attn.wq": 300, "L2.attn.wo": 100},  # total 400 = 2.0x L1's 200!
+                "kl": {"fq1": 0.080, "fq3": 0.085, "fq6": 0.082},
+            },
+        },
+    }
+    diags_p: list[dict] = []
+    out_p = apply_damage_scale_to_curves({}, ds_pure, ref_width="fq3", diagnostics_out=diags_p)
+    by_p = {d["task_id"]: d for d in diags_p}
+    assert by_p["L3.experts.gate_up"]["fallback_mode"] == "neighbor_ds_curve"
+    assert by_p["L3.experts.gate_up"]["neighbor_sources"] == ["L1.experts.gate_up", "L5.experts.gate_up"]
+    assert out_p["L3.experts.gate_up"]["fq3"] == pytest.approx(0.0080, rel=1e-4)
+    assert by_p["L3.experts.down"]["fallback_mode"] == "zero_no_fallback"
+    assert all(v == 0.0 for v in out_p["L3.experts.down"].values())
+    assert by_p["L2.role.attn"]["fallback_mode"] == "neighbor_ds_curve"
+    assert by_p["L2.role.attn"]["scale_ratio"] == pytest.approx(2.0, rel=1e-6)
+    # 0.0050 * 2.0 = 0.0100 split 300/100 => 0.0075 and 0.0025!
+    assert out_p["L2.attn.wq"]["fq3"] == pytest.approx(0.0075, rel=1e-4)
+    assert out_p["L2.attn.wo"]["fq3"] == pytest.approx(0.0025, rel=1e-4)
+
+
+def test_chaos_logging_and_json_observability_in_merge_automap_and_fisher(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify loud stderr warnings and structured JSON metadata across merge, automap, and fisher_math."""
+    # 1. merge_damage_scale_shards emits meta["chaos_masked"] + stderr warning iff count > 0
+    s0 = tmp_path / "sh0.json"
+    s1 = tmp_path / "sh1.json"
+    base_shard = {
+        "format": DAMAGE_SCALE_FORMAT,
+        "schema": DAMAGE_SCALE_FORMAT,
+        "fitq_format": "2.0",
+        "model": "tiny",
+        "widths_expert": list(DEFAULT_EXPERT_WIDTHS),
+        "widths_core": list(DEFAULT_CORE_WIDTHS),
+        "min_expert": None,
+        "min_core": None,
+        "core_granularity": "layer_role",
+        "meta": {
+            "n_rows": 2, "max_tokens": 16, "seed": 0, "rot_in_max": 128,
+            "n_layers": 2, "n_experts": 4, "selected_row_indices": [0, 1],
+            "valid_tokens": 32, "scored_tokens": 30, "domains": ["code"],
+        },
+    }
+    s0.write_text(json.dumps({
+        **base_shard,
+        "shard": {"index": 0, "count": 2, "mode": "task"},
+        "units": {
+            "L0.experts.gate_up": {"fq0p75": 0.0882, "fq1p5": 0.0638, "fq3": 0.0854, "fq6": 0.0795},
+            "head": {"fq1": 0.030, "fq3": 0.003, "fq6": 0.0002},
+        },
+    }), encoding="utf-8")
+    s1.write_text(json.dumps({
+        **base_shard,
+        "shard": {"index": 1, "count": 2, "mode": "task"},
+        "units": {
+            "L1.experts.gate_up": {"fq0p75": 0.060, "fq1p5": 0.025, "fq3": 0.006, "fq6": 0.0005},
+        },
+    }), encoding="utf-8")
+    capsys.readouterr()
+    merged = merge_damage_scale_shards([s0, s1], out_path=tmp_path / "merged_chaos.json")["document"]
+    err_merge = capsys.readouterr().err
+    assert "[fitq damage-scale] WARNING: butterfly-chaos masked 1/3 task(s)" in err_merge
+    assert "L0.experts.gate_up" in err_merge
+    assert merged["meta"]["chaos_masked_count"] == 1
+    assert [r["task_id"] for r in merged["meta"]["chaos_masked"]] == ["L0.experts.gate_up"]
+    comp = compact_damage_scale_payload(merged)
+    assert comp["meta"]["chaos_masked_count"] == 1
+    assert len(comp["meta"]["chaos_masked"]) == 1
+
+    # Clean merge with 0 masked tasks keeps stderr completely silent and records chaos_masked_count=0
+    s0_clean = tmp_path / "sh0_clean.json"
+    s0_clean.write_text(json.dumps({
+        **base_shard,
+        "shard": {"index": 0, "count": 2, "mode": "task"},
+        "units": {
+            "L0.experts.gate_up": {"fq0p75": 0.050, "fq1p5": 0.020, "fq3": 0.005, "fq6": 0.0004},
+            "head": {"fq1": 0.030, "fq3": 0.003, "fq6": 0.0002},
+        },
+    }), encoding="utf-8")
+    merged_clean = merge_damage_scale_shards([s0_clean, s1], out_path=tmp_path / "merged_clean.json")["document"]
+    assert capsys.readouterr().err == ""
+    assert merged_clean["meta"]["chaos_masked_count"] == 0
+    assert merged_clean["meta"]["chaos_masked"] == []
+
+    # 2. automap.generate emits loud stderr warning + summary["damage_scale_chaos_fallbacks"]
+    mdir = _write_synthetic_moe_headers(tmp_path / "moe_chaos", n_layers=4, n_exp=8)
+    from fitq.budget.inspect_model import inspect_model
+
+    info = inspect_model(mdir, fmt="2.0")
+    f_units = {u.uid: {w: 0.0002 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in WIDTH_ORDER} for u in info["units"]}
+    f_units["head"] = {w: 0.0030 * (WIDTH_MSE[w] / WIDTH_MSE["fq6"]) for w in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")}
+    ds_units: dict[str, dict[str, float]] = {}
+    for u in info["units"]:
+        if u.uid == "L1.experts.gate_up":
+            ds_units[u.uid] = {"fq0p75": 0.0882, "fq1p5": 0.0638, "fq3": 0.0854, "fq6": 0.0795}
+        elif u.is_expert:
+            ds_units[u.uid] = {w: 0.001 + 0.006 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in DEFAULT_EXPERT_WIDTHS}
+        else:
+            ds_units[u.uid] = {w: 0.0005 * (WIDTH_MSE[w] / WIDTH_MSE["fq3"]) for w in DEFAULT_CORE_WIDTHS}
+    ds_units["head"] = {"fq1": 0.12, "fq3": 0.04, "fq6": 0.003}
+    sens_p = tmp_path / "sens_chaos" / "sensitivity.json"
+    sens_p.parent.mkdir(parents=True, exist_ok=True)
+    sens_p.write_text(json.dumps({
+        "format": "fitq-sensitivity/2", "schema": "fitq-sensitivity/2", "fitq_format": "2.0",
+        "method": FISHER_METHOD, "units": f_units,
+    }), encoding="utf-8")
+    ds_p = tmp_path / "ds_chaos.json"
+    ds_p.write_text(json.dumps({"format": DAMAGE_SCALE_FORMAT, "schema": DAMAGE_SCALE_FORMAT, "units": ds_units}), encoding="utf-8")
+    capsys.readouterr()
+    am_res = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=sens_p.parent, damage_scale=ds_p)
+    err_am = capsys.readouterr().err
+    assert "[fitq automap] WARNING: damage-scale butterfly-chaos masked L1.experts.gate_up" in err_am
+    assert "fallback=neighbor_ratio_same_role" in err_am
+    assert am_res["summary"]["damage_scale_chaos_fallback_count"] == 1
+    fb_list = am_res["summary"]["damage_scale_chaos_fallbacks"]
+    assert len(fb_list) == 1 and fb_list[0]["task_id"] == "L1.experts.gate_up"
+    assert fb_list[0]["reason"] == "negative_r2"
+    assert fb_list[0]["scale_ratio"] == pytest.approx(30.0, rel=1e-2)
+    assert any("L1.experts.gate_up" in w for w in am_res["summary"]["warnings"])
+
+    # 3. _finalize_fisher_document emits stderr warning + embeds damage_scale_chaos_fallbacks
+    units_meta = [
+        AllocUnit("L0.experts.gate_up", 0, "experts", ("L0.ex.gu",), 1024, 16, 1.0, is_expert=True, expert_kind="gate_up"),
+        AllocUnit("L1.experts.gate_up", 1, "experts", ("L1.ex.gu",), 1024, 16, 1.0, is_expert=True, expert_kind="gate_up"),
+    ]
+    a_u = {
+        "fq3_eq": {
+            "L0.experts.gate_up": np.full((2, 4), 0.1, dtype=np.float64),
+            "L1.experts.gate_up": np.full((2, 4), 0.1, dtype=np.float64),
+        }
+    }
+    capsys.readouterr()
+    f_doc = _finalize_fisher_document(
+        model_path="m", units_meta=units_meta, head_unit=None, specs=["fq3_eq"], ref_spec="fq3_eq",
+        domains=["code"], row_domains=["code"] * 4, row_scored_tokens=np.full(4, 100.0),
+        a_unit_by_spec=a_u, a_head_by_spec=None, route_counts=None, routed_energy=None,
+        exp_fisher_dom=None, exp_hits_dom=None, n_layers=2, n_experts=0, n_probes=2, seq_len=128, seed=0,
+        within_layer_mode="direct_fisher", expert_accum_mode="incoherent", eb_k0=64.0, kl_mask_summary=None,
+        damage_scale=merged,
+    )
+    err_f = capsys.readouterr().err
+    assert "[fitq sensitivity] WARNING: damage-scale butterfly-chaos masked L0.experts.gate_up" in err_f
+    assert len(f_doc["damage_scale_chaos_fallbacks"]) == 1
+    assert f_doc["damage_scale_chaos_fallbacks"][0]["neighbor_sources"] == ["L1.experts.gate_up"]
+    # Verify summary also surfaces chaos_masked_count=0 cleanly when using a clean damage_scale
+    masked_check, tot_check = summarize_damage_scale_chaos(merged)
+    assert len(masked_check) == 1 and tot_check == 3
 

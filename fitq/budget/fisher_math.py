@@ -12,6 +12,7 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
+import sys
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -854,12 +855,22 @@ def _finalize_fisher_document(
 
     fisher_units_backup: dict[str, dict[str, float]] | None = None
     ds_embed: dict[str, Any] | None = None
+    ds_chaos_fallbacks: list[dict[str, Any]] = []
     if damage_scale is not None:
         from fitq.budget.damage_scale import apply_damage_scale_to_curves, compact_damage_scale_payload
 
         ds_embed = compact_damage_scale_payload(damage_scale)
         fisher_units_backup = {u: dict(c) for u, c in units_out.items()}
-        units_out = apply_damage_scale_to_curves(units_out, ds_embed, ref_width=ref_w)
+        ds_chaos_warnings: list[str] = []
+        units_out = apply_damage_scale_to_curves(
+            units_out,
+            ds_embed,
+            ref_width=ref_w,
+            diagnostics_out=ds_chaos_fallbacks,
+            warnings_out=ds_chaos_warnings,
+        )
+        for w_msg in ds_chaos_warnings:
+            print(f"[fitq sensitivity] WARNING: {w_msg}", file=sys.stderr)
 
     return {
         "format": FISHER_SENS_SCHEMA,
@@ -889,6 +900,7 @@ def _finalize_fisher_document(
         **({"kl_mask": kl_mask_summary} if kl_mask_summary is not None else {}),
         "units": units_out,
         **({"fisher_units": fisher_units_backup, "damage_scale": ds_embed} if ds_embed is not None else {}),
+        **({"damage_scale_chaos_fallbacks": ds_chaos_fallbacks} if ds_chaos_fallbacks else {}),
         "domain_units": domain_units,
         "domain_signed_diagnostics": domain_signed_diag,
         **({"shrink_kl_pricing": True} if use_shrink_pricing and shrink_diag else {}),
