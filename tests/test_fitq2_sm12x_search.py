@@ -5,7 +5,11 @@ GPU the same states as the reference encoder in both launch sizes, at short and 
 1, 2 and 4 starts. The GPU part runs on every card; only sm_120 / sm_121 builds contain the headers."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import re
+import shutil
+import subprocess
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -45,6 +49,75 @@ def test_header_is_guarded_and_part_of_the_build_key(name, monkeypatch, tmp_path
     with open(tmp_path / "enc" / header, "ab") as f:
         f.write(b"\n")
     assert build.kernel_sha(name) != before
+
+
+def _find_sm120_nvcc() -> str | None:
+    if build.is_hip():
+        return None
+    nvcc = shutil.which("nvcc")
+    if not nvcc:
+        try:
+            cand = Path(build.cuda_home()) / "bin" / "nvcc"
+            if cand.is_file():
+                nvcc = str(cand)
+        except RuntimeError:
+            return None
+    if not nvcc:
+        return None
+    probe = subprocess.run([nvcc, "--list-gpu-arch"], capture_output=True, text=True, check=False)
+    if probe.returncode != 0 or "compute_120" not in probe.stdout.splitlines():
+        return None
+    return nvcc
+
+
+def test_sm120_ptx_has_no_cvta_param(tmp_path):
+    """CUDA 13.1 emits cvta.param.u64 when kernel params are passed by const T& to __noinline__ callees,
+    which faults with CUDA_ERROR_ILLEGAL_ADDRESS on Blackwell sm_120. Guard both sm12x and generic paths."""
+    nvcc = _find_sm120_nvcc()
+    if nvcc is None:
+        pytest.skip("nvcc with sm_120 support is unavailable")
+    from torch.utils import cpp_extension
+
+    try:
+        torch_incs = list(cpp_extension.include_paths("cuda"))
+    except TypeError:
+        torch_incs = list(cpp_extension.include_paths(cuda=True))
+    py_inc = sysconfig.get_path("include")
+    if not py_inc or not (Path(py_inc) / "Python.h").is_file():
+        pytest.skip("Python.h development headers are unavailable")
+    if not any((Path(p) / "torch" / "extension.h").is_file() for p in torch_incs):
+        pytest.skip("PyTorch C++ extension headers are unavailable")
+
+    aten_h = next((Path(p) / "ATen" / "ATen.h" for p in torch_incs if (Path(p) / "ATen" / "ATen.h").is_file()), None)
+    std_flag = "-std=c++20" if (aten_h is not None and "C++20" in aten_h.read_text(encoding="utf-8", errors="ignore")) else "-std=c++17"
+    inc_flags = [flag for p in (*torch_incs, py_inc) for flag in ("-I", p)]
+    common_flags = list(getattr(cpp_extension, "COMMON_NVCC_FLAGS", ()))
+
+    targets = [
+        ("v8_sm12x", "fitq2_v8_fused.cu", ["-DFITQ2_SM12X"]),
+        ("v8_generic", "fitq2_v8_fused.cu", []),
+        ("v16_sm12x", "fitq2_v16_fused.cu", ["-DFITQ2_SM12X"]),
+        ("v16_generic", "fitq2_v16_fused.cu", []),
+    ]
+
+    def _compile_and_check(target: tuple[str, str, list[str]]) -> tuple[str, list[str]]:
+        label, fname, extra = target
+        out_ptx = tmp_path / f"{label}.ptx"
+        cmd = [
+            nvcc, "-O3", std_flag, *common_flags, "-ptx", "-arch=sm_120",
+            *extra, *inc_flags, "-o", str(out_ptx), str(ENC / fname),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"{label} nvcc -ptx failed (rc={res.returncode}):\n{res.stderr[-1000:]}"
+        ptx = out_ptx.read_text(encoding="utf-8", errors="ignore")
+        hits = [ln.strip() for ln in ptx.splitlines() if re.search(r"\bcvta\.param\b", ln)]
+        return label, hits
+
+    with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+        results = list(ex.map(_compile_and_check, targets))
+
+    bad = {label: hits for label, hits in results if hits}
+    assert not bad, f"Unexpected cvta.param instructions in sm_120 PTX: { {k: len(v) for k, v in bad.items()} }"
 
 
 def _tiles(batch: int, steps: int, c: CodeChoice) -> torch.Tensor:

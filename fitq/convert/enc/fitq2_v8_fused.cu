@@ -50,7 +50,10 @@ namespace {
 
 #define V8_QINF FITQ2_INF
 #define V8_FULL WARP_MASK
-#define V8_GRID_CONST FITQ2_GRID_CONST
+// Avoid __grid_constant__ (and pass a local copy of V8FastIO to __noinline__
+// callees): on CUDA 13.1 + sm_120, taking the address of a kernel parameter
+// emits cvta.param.u64 and faults with CUDA_ERROR_ILLEGAL_ADDRESS.
+#define V8_GRID_CONST
 #define V8_SYNCWARP() FITQ2_SYNCWARP()
 
 constexpr int V8_MAX_K = FITQ2_MAX_K;
@@ -3182,7 +3185,7 @@ __device__ __noinline__ void run_pass_v8(const V8FastIO& io) {
 
 template <int MODE, int KSC, int KM, int NT, int MIN_BLKS>
 __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v8_fast_kernel(
-    const V8_GRID_CONST V8FastIO io) {
+    V8FastIO io) {
     using L = LayV8<MODE, KSC, KM, NT>;
     FixedV8<MODE>* const F = L::F();
     const int tid = threadIdx.x;
@@ -3252,13 +3255,16 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v8_fast_kernel(
         const int roll0 = io.rolls[s_idx];
         const int roll1 = (roll0 + (nsteps >> 1)) % nsteps;
 
+        // Local copy prevents CUDA 13.1 from emitting cvta.param.u64 when passing
+        // io by const reference to __noinline__ run_pass_v8 (faults on sm_120).
+        V8FastIO io_copy = io;
         // Pass 1 & Pass 2 in a single non-unrolled loop (halves SASS I-cache footprint!)
         #pragma unroll 1
         for (int pass = 0; pass < 2; ++pass) {
             if (pass == 1 && !F->tile_ok) break;
             if (tid == 0) { F->pass_is2 = pass; F->pass_roll = (pass == 0) ? roll1 : roll0; }
             __syncthreads();
-            run_pass_v8<MODE, KSC, KM, NT>(io);
+            run_pass_v8<MODE, KSC, KM, NT>(io_copy);
         }
 
         if (!F->tile_ok) {

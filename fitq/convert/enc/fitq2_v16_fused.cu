@@ -53,7 +53,10 @@ namespace {
 
 #define V16_INF FITQ2_INF
 #define V16_FULL WARP_MASK
-#define V16_GRID_CONST FITQ2_GRID_CONST
+// Avoid __grid_constant__: on CUDA 13.1 + sm_120, passing __grid_constant__
+// kernel parameters by const T& to __noinline__ callees emits cvta.param.u64
+// and faults with CUDA_ERROR_ILLEGAL_ADDRESS.
+#define V16_GRID_CONST
 #define V16_SYNCWARP() FITQ2_SYNCWARP()
 
 constexpr int NT_FB = FITQ2_NT_FB;     // Fallback kernel block size
