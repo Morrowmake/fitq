@@ -618,7 +618,7 @@ def _make_tiny_qwen35_moe_dir(root: Path, *, D: int = 64, V: int = 128, E: int =
     return root
 
 
-def _make_tiny_qwen4x_dir(root: Path, *, D: int = 64, V: int = 128, E: int = 4) -> Path:
+def _make_tiny_qwen4x_dir(root: Path, *, D: int = 64, V: int = 128, E: int = 4, I: int = 32) -> Path:
     import copy as _copy
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
     from transformers.models.qwen4_exp import modeling_qwen4_exp as q4m
