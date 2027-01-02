@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Kept widths of routed experts under ``--clean-dead zero``, known before the bit allocation.
+"""Kept widths of routed experts under ``--clean-dead``, known before the bit allocation.
 
 The converter decides which intermediate neurons of a routed expert it keeps when it rounds the expert
 (``fitq.convert.clean_dead``). The allocator needs the same widths earlier, so that the bytes of the removed
@@ -15,7 +15,21 @@ width is a multiple of 128 are listed; other layers are never cleaned.
 
 In memory a plan also carries ``plan["masks"]``: per layer a U8 ``[E, I]`` tensor, 1 = the neuron is kept as live.
 :func:`write` stores the masks in a safetensors file beside the JSON (``live.<key>``); the JSON names that file and
-its hash.
+its hash. :func:`apply_shares` tightens a plan with the output shares of a calibration pass
+(``--clean-dead empirical``, the rule of ``fitq.convert.clean_dead.marked``). The rule's weight limit needs the norms
+of the experts' down columns, so the scan keeps them as ``plan["norms"]`` (F32 ``[E, I]`` per layer, ``norm.<key>`` in
+the masks file); a plan without them is scanned again.
+
+The sensitivity stage's shares are one of two measurements, and the converter decides by the larger one: a neuron
+with a larger share in the converter's own statistics pass stays there, and the converter applies the token floor
+to the tokens its own pass routes (an expert below the floor there keeps its structural width; one below the floor
+in the sensitivity stage alone is judged). A plan tightened with the first measurement alone is therefore an
+estimate that the conversion can exceed or stay under; the structural plan is the bound it never exceeds.
+:func:`for_allocation` picks between them and names its choice in ``plan["priced_from"]``.
+
+A run of ``fitq quantize`` remembers the digest of the share file its allocation was made from and its package was
+converted with; :func:`check_resume` compares them with the file before finished stages are skipped. The file must
+not change while an invocation runs.
 """
 from __future__ import annotations
 
@@ -27,11 +41,17 @@ from typing import Any, Callable
 
 FORMAT = "fitq-clean-dead-plan/1"
 MASKS = "masks"                 # in-memory only: {"<key>": U8 [E, I]}
+STRUCTURAL = "structural"       # in-memory only, empirical plans: the masks before the shares were applied
+NORMS = "norms"                 # in-memory only: per layer F32 [E, I], the norms of the experts' down columns
+SHARES_FILE = "clean_dead_contrib.safetensors"   # written by the sensitivity stage into its output directory
 PLAN_NAME = "clean_dead_plan.json"                       # in a work directory: the scan of the weights
-_MEMORY_ONLY = (MASKS,)
+EMPIRICAL_PLAN_NAME = "clean_dead_plan.empirical.json"   # ... and that plan tightened with the output shares
+_MEMORY_ONLY = (MASKS, STRUCTURAL, NORMS)
+PRICED = "priced_from"          # empirical runs: which widths the allocator was given
+BOUND, ESTIMATE = "structural_bound", "phase1_estimate"
 # The plan of a dry run, by the path a real run keeps it at. A dry run writes nothing: its plan (scanned, or read
-# from that path when it is still valid) is held here, and :func:`read` returns it in place of whatever is at the
-# path. A real run removes the entry.
+# from that path when it is still valid) is held here, :func:`read` returns it in place of whatever is at the path,
+# and :func:`for_allocation` writes no tightened plan beside it. A real run removes the entry.
 _PENDING: dict[str, dict] = {}
 
 
@@ -55,7 +75,8 @@ def _mtp_key(arch) -> str:
 
 
 def _scan_experts(ex, key: str, log: Callable[[str], None] | None):
-    """``(layer entry, U8 [E, I] live mask)`` of one experts module, or ``None`` when the layer is never cleaned."""
+    """``(layer entry, U8 [E, I] live mask, F32 [E, I] down-column norms)`` of one experts module, or ``None`` when
+    the layer is never cleaned."""
     import torch
 
     from fitq.convert import clean_dead as cd
@@ -73,17 +94,19 @@ def _scan_experts(ex, key: str, log: Callable[[str], None] | None):
 
         cd.check_gate_rules(lambda z: _apply_expert_gate(ex, z, gated=gated), rules, gated=gated)
     mask = torch.zeros((n_exp, width), dtype=torch.uint8)
+    norms = torch.zeros((n_exp, width), dtype=torch.float32)
     live_n, kept = [], []
     for e in range(n_exp):
         live = cd.structural_live(gu_all[e], dn_all[e], gated=gated, rules=rules, what=f"{key}.{e}").cpu()
         mask[e] = live.to(torch.uint8)
+        norms[e] = cd.column_norms(dn_all[e]).cpu()
         n = int(live.sum())
         live_n.append(n)
         kept.append(cd.BLOCK * cd.kept_blocks(n, width))
     if log is not None:
         log(f"clean-dead scan: layer {key}: {n_exp} experts x {width} neurons, {sum(live_n)} live, "
             f"{sum(kept)} kept ({100.0 * (1.0 - sum(kept) / float(n_exp * width)):.2f}% removed)")
-    return {"full": width, "in_dim": int(gu_all.shape[2]), "live": live_n, "kept": kept}, mask
+    return {"full": width, "in_dim": int(gu_all.shape[2]), "live": live_n, "kept": kept}, mask, norms
 
 
 def scan(model_dir: Path | str, model_settings: str | Path | None = None, *,
@@ -100,13 +123,14 @@ def scan(model_dir: Path | str, model_settings: str | Path | None = None, *,
     arch = load_arch(model_dir, device, settings=model_settings, offload_experts="never")
     layers: dict[str, dict] = {}
     masks: dict[str, Any] = {}
+    norms: dict[str, Any] = {}
 
     def _take(ex, key: str) -> None:
         if ex is None:
             return
         got = _scan_experts(ex, key, log)
         if got is not None:
-            layers[key], masks[key] = got
+            layers[key], masks[key], norms[key] = got
 
     with torch.no_grad():
         for l in range(int(arch.n_layers)):
@@ -123,7 +147,7 @@ def scan(model_dir: Path | str, model_settings: str | Path | None = None, *,
         "format": FORMAT, "mode": "zero",
         "model_fingerprint": model_fingerprint(model_dir, model_settings),
         "layers": dict(sorted(layers.items())),
-        MASKS: masks,
+        MASKS: masks, NORMS: norms,
     }
 
 
@@ -133,8 +157,8 @@ def validate(plan: Any) -> dict:
 
     if not isinstance(plan, dict) or plan.get("format") != FORMAT:
         raise CleanDeadPlanError(f"not a clean-dead plan (expected format {FORMAT!r})")
-    if plan.get("mode") != "zero":
-        raise CleanDeadPlanError(f"clean-dead plan: mode {plan.get('mode')!r} is not 'zero'")
+    if plan.get("mode") not in ("zero", "empirical"):
+        raise CleanDeadPlanError(f"clean-dead plan: mode {plan.get('mode')!r} is not 'zero' or 'empirical'")
     layers = plan.get("layers")
     if not isinstance(layers, dict):
         raise CleanDeadPlanError("clean-dead plan: 'layers' is not an object")
@@ -200,15 +224,18 @@ def write(plan: dict, path: Path | str) -> Path:
     doc = {k: v for k, v in json_part(plan).items() if k != "masks_file"}
     validate(doc)
     tensors = {f"live.{k}": v for k, v in sorted((plan.get(MASKS) or {}).items())}
+    tensors.update({f"structural.{k}": v for k, v in sorted((plan.get(STRUCTURAL) or {}).items())})
     if tensors:
         import torch
         from safetensors.torch import save_file
+
+        norms = {f"norm.{k}": v.to(torch.float32).contiguous() for k, v in sorted((plan.get(NORMS) or {}).items())}
 
         mp = masks_path(p)
         mp.parent.mkdir(parents=True, exist_ok=True)
         tmp = mp.with_name(f".{mp.name}.{host_tag()}.{os.getpid()}.tmp")
         try:
-            save_file({k: v.to(torch.uint8).contiguous() for k, v in tensors.items()}, str(tmp))
+            save_file({**{k: v.to(torch.uint8).contiguous() for k, v in tensors.items()}, **norms}, str(tmp))
             fsync_file(tmp)
             os.replace(tmp, mp)
         except BaseException:
@@ -248,6 +275,12 @@ def read(path: Path | str, *, masks: bool = False) -> dict:
         raise CleanDeadPlanError(f"{p}: masks file {mp.name} does not match the hash in the plan")
     got = load_file(str(mp))
     plan[MASKS] = {k[len("live."):]: v for k, v in got.items() if k.startswith("live.")}
+    structural = {k[len("structural."):]: v for k, v in got.items() if k.startswith("structural.")}
+    if structural:
+        plan[STRUCTURAL] = structural
+    norms = {k[len("norm."):]: v for k, v in got.items() if k.startswith("norm.")}
+    if norms:
+        plan[NORMS] = norms
     _check_masks(plan, str(p))
     return plan
 
@@ -269,27 +302,286 @@ def reusable(plan: dict, *, fingerprint: str) -> bool:
     return bool(plan.get("mode") == "zero" and plan.get("model_fingerprint") == fingerprint)
 
 
-def for_allocation(plan: dict | str | Path, *, mode: str | None = None) -> dict:
+def apply_shares(plan: dict, shares_path: Path | str, *, epsilon: float | None = None,
+                 min_routed_tokens: int | None = None, weight_limit: float | None = None) -> dict:
+    """Tighten a structural plan with the output shares of a calibration pass and return the new plan.
+
+    ``shares_path`` holds ``share_max.<key>`` (F32 ``[E, I]``, the largest share of each neuron in its expert's
+    output over the tokens routed to the expert) and ``tokens.<key>`` (I64 ``[E]``, those tokens). An expert loses
+    the structurally live neurons that ``fitq.convert.clean_dead.marked`` marks at ``epsilon`` (default
+    ``clean_dead.DEFAULT_EPSILON``) and ``weight_limit`` (``clean_dead.weight_limit``: a number, default
+    ``clean_dead.DEFAULT_WEIGHT_LIMIT``; needs ``plan["norms"]``) with the token floor ``min_routed_tokens``
+    (``clean_dead.min_tokens``: at least 1, default ``clean_dead.DEFAULT_MIN_TOKENS``). An expert below that floor,
+    and every expert of a layer the file does not hold, keeps its structural result. Neurons are only ever removed,
+    and no expert goes below one block.
+    """
+    import torch
+
+    from fitq.convert import clean_dead as cd
+    from fitq.convert.clean_dead_shares import CleanDeadSharesError, load_shares
+
+    validate(json_part(plan))
+    _check_masks(plan, "apply_shares")
+    eps = cd.DEFAULT_EPSILON if epsilon is None else float(epsilon)
+    if not 0.0 <= eps < float("inf"):
+        raise CleanDeadPlanError(f"epsilon must be a finite number >= 0, got {epsilon!r}")
+    try:
+        limit, floor = cd.weight_limit(weight_limit), cd.min_tokens(min_routed_tokens)
+    except cd.CleanDeadError as e:
+        raise CleanDeadPlanError(str(e)) from None
+    norms = plan.get(NORMS) or {}
+    if any(k not in norms or tuple(norms[k].shape) != tuple(plan[MASKS][k].shape) for k in plan["layers"]):
+        raise CleanDeadPlanError("the plan carries no norms of the experts' down columns, which the weight limit "
+                                 "needs; scan the model again (a plan of an earlier version has none)")
+    fp = Path(shares_path)
+    if not fp.is_file():
+        raise CleanDeadPlanError(f"output shares file {fp} not found")
+    try:
+        shares = load_shares(fp)      # the checks the converter applies to the same file
+    except CleanDeadSharesError as e:
+        raise CleanDeadPlanError(str(e)) from None
+    layers: dict[str, dict] = {}
+    masks: dict[str, Any] = {}
+    unmeasured: list[str] = []
+    below = removed = 0
+    for key, lay in plan["layers"].items():
+        base = plan[MASKS][key].to(torch.bool)
+        n_exp, width = base.shape
+        f, r = shares.get(key, (None, None))
+        new = base.clone()
+        if f is None:
+            unmeasured.append(key)
+        else:
+            if tuple(f.shape) != (n_exp, width) or tuple(r.shape) != (n_exp,):
+                raise CleanDeadPlanError(
+                    f"{fp}: layer {key} needs share_max.{key} [{n_exp}, {width}] and tokens.{key} [{n_exp}]")
+            for e in range(n_exp):
+                below += int(r[e]) < floor
+                new[e, cd.marked(f[e], base[e], epsilon=eps, tokens=int(r[e]), min_tokens=floor,
+                                 down_norm=norms[key][e], weight_limit=limit)] = False
+        removed += int(base.sum()) - int(new.sum())
+        live_n = [int(n) for n in new.sum(dim=1).tolist()]
+        layers[key] = {**lay, "live": live_n, "kept": [cd.BLOCK * cd.kept_blocks(n, width) for n in live_n]}
+        masks[key] = new.to(torch.uint8)
+    if plan["layers"] and len(unmeasured) == len(plan["layers"]):
+        raise CleanDeadPlanError(f"{fp}: holds output shares for none of the plan's layers ({', '.join(unmeasured[:4])}, ...)")
+    out = {k: v for k, v in json_part(plan).items() if k != "masks_file"}
+    out.update(
+        mode="empirical", layers=layers,
+        empirical={
+            "epsilon": eps,
+            "weight_limit": limit,
+            "experts_below_floor": below,
+            "min_routed_tokens": floor,
+            "neurons_removed": removed,
+            "unmeasured_layers": unmeasured,
+        },
+    )
+    out[MASKS] = masks
+    out[STRUCTURAL] = {k: v.to(torch.uint8) for k, v in plan[MASKS].items()}
+    if norms:
+        out[NORMS] = norms
+    return out
+
+
+def structural_of(plan: dict) -> dict:
+    """The structural (``zero``) plan an empirical plan was tightened from, rebuilt from its structural masks."""
+    from fitq.convert import clean_dead as cd
+
+    if plan.get("mode") != "empirical":
+        return plan
+    base = plan.get(STRUCTURAL)
+    if not isinstance(base, dict) or any(
+        k not in base or tuple(base[k].shape) != (len(lay["kept"]), lay["full"]) for k, lay in plan["layers"].items()
+    ):
+        raise CleanDeadPlanError(
+            "an empirical clean-dead plan belongs to the output shares, limits and token floor it was made with, and this "
+            "one carries no structural masks to start again from; use the clean_dead_plan.json of the scan")
+    layers: dict[str, dict] = {}
+    for key, lay in plan["layers"].items():
+        live_n = [int(n) for n in base[key].sum(dim=1).tolist()]
+        layers[key] = {**lay, "live": live_n, "kept": [cd.BLOCK * cd.kept_blocks(n, lay["full"]) for n in live_n]}
+    out = {k: v for k, v in json_part(plan).items() if k not in ("masks_file", "empirical", PRICED)}
+    out.update(mode="zero", layers=layers)
+    out[MASKS] = {k: base[k] for k in layers}
+    if plan.get(NORMS):
+        out[NORMS] = plan[NORMS]
+    return out
+
+
+def _say(msg: str) -> None:
+    import sys
+
+    print(f"[fitq] --clean-dead: {msg}", file=sys.stderr, flush=True)
+
+
+def for_allocation(plan: dict | str | Path, *, mode: str | None = None, sensitivity_dir: Path | str | None = None,
+                   min_routed_tokens: int | None = None, size_target: bool = False, epsilon: float | None = None,
+                   weight_limit: float | None = None, log: Callable[[str], None] | None = _say) -> dict:
     """The plan the allocator prices, from a plan or its file."""
     src = None if isinstance(plan, dict) else Path(plan)
-    doc = plan if src is None else read(src)
-    validate(json_part(doc))
-    return doc
+    if mode is None:
+        return plan if src is None else read(src)
+    tighten = mode == "empirical" and sensitivity_dir is not None
+    doc = plan if src is None else read(src, masks=tighten)
+    if doc.get("mode") == "empirical":
+        doc = structural_of(doc if src is None or tighten else read(src, masks=True))
+        if log is not None:
+            log("the plan given was tightened with output shares of another run; starting again from its structural "
+                "widths")
+    if mode != "empirical":
+        return doc
+    bound = {**doc, "mode": "empirical", PRICED: BOUND}
+    if not tighten:
+        return bound
+    sens = Path(sensitivity_dir)
+    fired = (sens if sens.is_dir() else sens.parent) / SHARES_FILE
+    if not fired.is_file():
+        raise CleanDeadPlanError(
+            f"--clean-dead empirical: the sensitivity stage did not write {fired}, so the output shares of the "
+            "neurons are not known (run the sensitivity stage with --clean-dead empirical, or use --clean-dead zero)")
+    out = apply_shares(doc, fired, epsilon=epsilon, min_routed_tokens=min_routed_tokens, weight_limit=weight_limit)
+    out[PRICED] = ESTIMATE
+    if log is not None:
+        log("empirical: sized from the sensitivity stage's output shares. This is an estimate in both directions: "
+            "the conversion judges by the larger share of that stage and its own pass, and it applies the token floor "
+            "to the tokens of its own pass, so the package can be larger or smaller than planned (never larger than "
+            "with --clean-dead zero)"
+            + (". A --size target is filled from this estimate, so the package can end slightly above or below it"
+               if size_target else ""))
+    if src is not None and src.is_file() and str(src) not in _PENDING:      # not in a dry run
+        write(out, src.with_name(EMPIRICAL_PLAN_NAME))
+    return out
+
+
+def _shares_digest(path: Path | str | None) -> str | None:
+    """Digest of the sensitivity stage's share file at ``path`` (the file or its directory), ``None`` when not
+    there."""
+    from fitq.convert.clean_dead_shares import CleanDeadSharesError, file_digest
+
+    try:
+        return file_digest(path)
+    except (CleanDeadSharesError, OSError):
+        return None
 
 
 def plan_map_record(cfg: dict, summary: dict) -> dict:
-    """Extra metadata written to ``plan_map_result.json`` (empty for ``zero``)."""
+    """What the allocation after the sensitivity stage leaves in its result file for cleaning: for ``empirical``,
+    the digest of the share file it read (:func:`check_resume` compares it). Empty otherwise."""
+    if cfg.get("clean_dead_plan") is not None and cfg.get("clean_dead_mode") == "empirical":
+        return {"shares_sha256": _shares_digest(cfg.get("sensitivity_dir"))}
     return {}
 
 
+def check_resume(plan: dict, state: dict, *, error_cls: type[Exception] = ValueError) -> None:
+    """Before ``fitq quantize`` skips finished stages of an ``empirical`` run: is the sensitivity stage's share file
+    still the one those stages read? The plan names the file by its path only."""
+    import sys
+
+    from fitq.format.container import MANIFEST_NAME
+
+    stages = {s["name"]: s for s in plan.get("stages") or ()}
+    argv = [str(x) for x in (stages.get("convert") or {}).get("argv") or ()]
+    if "--clean-dead-shares" not in argv:
+        return
+    src = argv[argv.index("--clean-dead-shares") + 1]
+    now = _shares_digest(src)
+
+    def recorded(path: Path, *keys: str):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        for k in keys:
+            doc = doc.get(k) if isinstance(doc, dict) else None
+        return doc
+
+    def done(name: str) -> bool:
+        return ((state.get("stages") or {}).get(name) or {}).get("state") == "done"
+
+    manifest = Path(plan["out"]) / MANIFEST_NAME
+    used = recorded(manifest, "meta", "recipe", "clean_dead", "shares_sha256")
+    if (done("convert") or manifest.is_file()) and not isinstance(used, str):
+        raise error_cls(
+            f"--clean-dead empirical: the package in {plan['out']} does not say which output shares it was converted "
+            f"with (no readable digest in {manifest.name}), so it cannot be taken as this run's result; start again "
+            "with a new --out and --work")
+    if used is not None and used != now:
+        raise error_cls(
+            f"--clean-dead empirical: the package in {plan['out']} was converted with other output shares than {src} "
+            f"holds now ({str(used)[:12]}, now {str(now)[:12]}); put the file back, or start again with a new --out "
+            "and --work")
+    if done("plan_map") and "plan_map" in stages:
+        planned = recorded(Path(stages["plan_map"]["config"]["out_result"]), "shares_sha256")
+        if planned != now:
+            state["stages"]["plan_map"] = {"state": "pending", "rc": None}
+            print(f"[fitq quantize] --clean-dead empirical: the output shares in {src} are not the ones the allocation "
+                  f"was made from ({str(planned)[:12]}, now {str(now)[:12]}); stage plan_map runs again",
+                  file=sys.stderr, flush=True)
+
+
+def convert_argv(argv: list[str], opts: dict, stages: list[dict], model_dir: Path | str | None = None, *,
+                 capture_shards: int = 1, error_cls: type[Exception] = ValueError) -> list[str]:
+    """The converter's arguments of :func:`prepare_quantize`, completed once the stages of the run are known."""
+    empirical = str(opts.get("clean_dead") or "none") == "empirical"
+    sens = given_shares_dir(opts, model_dir, capture_shards=capture_shards, error_cls=error_cls)
+    if opts.get("record_shares") and not any(s.get("name") == "sensitivity" for s in stages):
+        raise error_cls("--record-shares: this run has no sensitivity stage to record in")
+    if not empirical:
+        return argv
+    if sens is None:
+        sens = next((s["config"]["sensitivity_dir"] for s in stages
+                     if s.get("name") == "plan_map" and (s.get("config") or {}).get("sensitivity_dir")), None)
+        if sens is None:
+            raise error_cls(
+                "--clean-dead empirical needs the output shares of a sensitivity stage, and this run has none (its "
+                f"widths are fixed); pass --sensitivity DIR with {SHARES_FILE}, or use --clean-dead zero")
+    floor, eps, limit = (opts.get(f"clean_dead_{k}") for k in ("min_tokens", "epsilon", "weight_limit"))
+    return [*argv, "--clean-dead-shares", str(sens),
+            *(["--clean-dead-epsilon", repr(float(eps))] if eps is not None else []),
+            *(["--clean-dead-weight-limit", str(limit)] if limit is not None else []),
+            *(["--clean-dead-min-tokens", str(int(floor))] if floor is not None else [])]
+
+
+def given_shares_dir(opts: dict, model_dir: Path | str | None, *, capture_shards: int = 1,
+                     error_cls: type[Exception] = ValueError) -> Path | None:
+    """What ``--clean-dead empirical`` can be refused for without reading a weight: a conversion in several capture
+    shards, and a ``--sensitivity DIR`` without a readable share file. Returns that directory (``None`` when the
+    run measures the shares itself, or for another mode)."""
+    if str(opts.get("clean_dead") or "none") != "empirical":
+        return None
+    if int(capture_shards) > 1:
+        raise error_cls(f"--clean-dead empirical: the conversion runs with {int(capture_shards)} capture shards, and "
+                        "the expert statistics merged from capture slices do not carry the output shares; give one "
+                        "GPU (--gpus)")
+    sens = opts.get("sensitivity")
+    if sens is None:
+        return None
+    from fitq.convert.clean_dead_shares import CleanDeadSharesError, check_file
+    from fitq.stats_repo import StatsRepoError, resolve_stats_repo_sensitivity
+
+    try:
+        sens = resolve_stats_repo_sensitivity(sens, model_dir=model_dir)
+    except StatsRepoError as e:
+        raise error_cls(str(e)) from None
+    sens = sens if sens.is_dir() else sens.parent
+    if not (sens / SHARES_FILE).is_file():
+        raise error_cls(f"--clean-dead empirical: --sensitivity {sens} holds no {SHARES_FILE} (run its sensitivity "
+                        "stage with --record-shares, or use --clean-dead zero)")
+    try:
+        check_file(sens)
+    except CleanDeadSharesError as e:
+        raise error_cls(f"--clean-dead empirical: --sensitivity: {e}") from None
+    return sens
+
+
 def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: bool, needs_plan: bool,
-                     drafter: bool, error_cls: type[Exception] = ValueError) -> list[str]:
+                     all_roles_pinned: bool, drafter: bool, capture_shards: int = 1,
+                     error_cls: type[Exception] = ValueError) -> list[str]:
     """``--clean-dead`` in ``fitq quantize``: return the converter's arguments and, when the run allocates widths
     (``needs_plan``), put the plan's file into ``opts["clean_dead_plan"]`` for every allocation of the run.
 
-    The plan in the work directory is reused when it was scanned from the same weights;
-    otherwise the weights are scanned and the plan is written (a dry run keeps it in memory). Cleaning off: no
-    arguments, nothing read, nothing written.
+    Whatever can be refused without reading weights is refused first (:func:`given_shares_dir`).
     """
     import sys
 
@@ -300,9 +592,14 @@ def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: 
         return []
     if not is_moe:
         raise error_cls("--clean-dead removes neurons of routed experts; this model has none")
+    given_shares_dir(opts, model_dir, capture_shards=capture_shards, error_cls=error_cls)
     argv = ["--clean-dead", mode]
     if not needs_plan:
         return argv
+    if mode == "empirical" and opts.get("sensitivity") is None and all_roles_pinned:
+        raise error_cls(
+            "--clean-dead empirical needs the sensitivity stage of this run (or --sensitivity DIR with "
+            f"{SHARES_FILE}); a run with every role pinned has none, use --clean-dead zero")
     path = Path(work_dir) / PLAN_NAME
 
     def say(msg: str) -> None:
@@ -320,7 +617,7 @@ def prepare_quantize(a, opts: dict, model_dir: Path, work_dir: Path, *, is_moe: 
                 say(f"--clean-dead: ignoring {path} ({e})")
         if stored is not None and reusable(stored, fingerprint=fingerprint) and (
             bool(stored.get("drafter")) or not drafter
-        ):
+        ) and stored.get(NORMS):      # a plan of a version without the down-column norms is scanned again
             say(f"--clean-dead: reusing {path}")
             plan = stored
         else:

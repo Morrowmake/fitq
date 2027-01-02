@@ -841,7 +841,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         or (all_roles_pinned and opts["bits"] is None)
     )
 
-    clean_dead_argv = clean_dead_plan.prepare_quantize(a, opts, model_dir, work_dir, is_moe=is_moe, needs_plan=needs_automap, drafter=driver_drafter_val not in ("omit", "exact"), error_cls=QuantizeError)
+    clean_dead_argv = clean_dead_plan.prepare_quantize(a, opts, model_dir, work_dir, is_moe=is_moe, needs_plan=needs_automap, all_roles_pinned=all_roles_pinned, capture_shards=1 if (is_looped and not is_moe) else len(gpus), drafter=driver_drafter_val not in ("omit", "exact"), error_cls=QuantizeError)
     if needs_automap:
         eff_bpw = None if (all_roles_pinned and not has_sizing_target) else opts["bpw"]
         am_kw = build_automap_kwargs(
@@ -1265,7 +1265,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(f"--ad-cap {ad_cap}: must be >= 0 (0 = off / unlimited)")
     if ad_cap > 0:
         conv_argv += ["--ad-cap", str(ad_cap)]
-    conv_argv += clean_dead_argv
+    conv_argv += clean_dead_plan.convert_argv(clean_dead_argv, opts, stages, model_dir, capture_shards=1 if (is_looped and not is_moe) else len(gpus), error_cls=QuantizeError)   # --clean-dead*
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_produced_here:
@@ -1496,6 +1496,10 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
                         help="Output FITQ 2.0 model folder (weights + tokenizer/configs)")
     g_adv = p.add_argument_group("Advanced")
     add_targeting_arguments(p, hw_group=g_core, opt_group=g_core, adv_group=g_adv, show_all=show_all)
+    g_adv.add_argument("--record-shares", action="store_true",
+                       help=H("the sensitivity stage also records each routed-expert neuron's share of its expert's "
+                              "output (clean_dead_contrib.safetensors, what --clean-dead empirical reads; on by "
+                              "itself with that mode); nothing else that is written changes"))
 
     g_core.add_argument("--heal", action="store_true",
                         help="Run optional +0 B accuracy healing after conversion (off by default)")
@@ -1855,6 +1859,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _preflight_checks(plan, a)
         state_path, state = _init_or_resume_state(plan)
+        clean_dead_plan.check_resume(plan, state, error_cls=QuantizeError)   # empirical: the share file the done stages read
     except QuantizeError as e:
         print(f"fitq quantize: {e}", file=sys.stderr)
         return 2

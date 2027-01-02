@@ -462,6 +462,13 @@ def plan_map_result(cfg: dict[str, Any], summary: dict[str, Any], fmt: str) -> d
     }
 
 
+def record_shares_argv(opts: dict[str, Any]) -> list[str]:
+    """``["--record-shares"]`` when the sensitivity stage is to record output shares: asked for on its own
+    (``opts["record_shares"]``) or needed by ``opts["clean_dead"] == "empirical"``."""
+    on = bool(opts.get("record_shares")) or str(opts.get("clean_dead") or "none") == "empirical"
+    return ["--record-shares"] if on else []
+
+
 def build_fisher_sensitivity_stages(
     *,
     model_dir: Path,
@@ -519,7 +526,7 @@ def build_fisher_sensitivity_stages(
             cmd += ["--scratch-dir", str(opts["scratch_dir"])]
         if extra:
             cmd += list(extra)
-        return cmd + list(offload_argv)
+        return cmd + record_shares_argv(opts) + list(offload_argv)
 
     single_extra = ["--emit-hout", str(emit_hout_dir), "--hout-sums", str(hout_sums)] if emit_hout_dir is not None else None
     sens_stage: dict[str, Any] = {
@@ -542,7 +549,7 @@ def build_fisher_sensitivity_stages(
                 "shard": f"{idx_g}/{n_g}",
                 "argv": _fisher_cmd(sdir, "cuda:0", sh_extra),
             })
-        merge_argv = ["--merge", *shard_dirs, "--out", str(sens_dir)]
+        merge_argv = ["--merge", *shard_dirs, "--out", str(sens_dir), *record_shares_argv(opts)]
         if emit_hout_dir is not None:
             merge_argv += ["--emit-hout", str(emit_hout_dir)]
         sens_stage["multi_gpu"] = {
@@ -633,7 +640,7 @@ def build_looped_hybrid_sensitivity_stages(
             cmd += ["--model-settings", str(opts["model_settings"])]
         if extra:
             cmd += list(extra)
-        return cmd + list(offload_argv)
+        return cmd + record_shares_argv(opts) + list(offload_argv)
 
     sens_stage: dict[str, Any] = {
         "name": "sensitivity",
@@ -656,7 +663,7 @@ def build_looped_hybrid_sensitivity_stages(
             "mode": "shard_merge",
             "gpus": list(gpus),
             "shards": shard_specs,
-            "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir)],
+            "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir), *record_shares_argv(opts)],
         }
 
     plan_map_out = Path(effective_width_map) if effective_width_map else (work_dir / "auto_width_map.json")

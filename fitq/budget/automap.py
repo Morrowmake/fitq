@@ -1005,13 +1005,20 @@ def generate(
     itemsize: int = 2,
     clean_dead_plan: dict | str | Path | None = None,
     clean_dead_mode: str | None = None,
+    clean_dead_min_tokens: int | None = None,
+    clean_dead_epsilon: float | None = None,
+    clean_dead_weight_limit: float | None = None,
 ) -> dict:
     """Generate a deterministic FITQ 2.0 mixed-width (or uniform-bits) map + size plan from headers only.
 
     ``clean_dead_plan`` (a ``fitq.budget.clean_dead_plan`` plan or its file) gives the kept width of every routed
     expert under ``--clean-dead``. The request then applies to the weights that are stored: ``bpw`` is bits per
     remaining weight (the output gets smaller by the removed weights), ``target_gb`` is the size on disk (the freed
-    bytes go to the remaining weights).
+    bytes go to the remaining weights). ``clean_dead_mode`` is the run's ``--clean-dead`` mode (``None``: the plan
+    is priced as given); ``fitq.budget.clean_dead_plan.for_allocation`` says which widths are priced for it.
+    ``"empirical"`` with a sensitivity directory tightens the plan with the output shares the sensitivity stage
+    wrote there (``clean_dead_epsilon``, ``clean_dead_weight_limit`` and ``clean_dead_min_tokens``: the rule's
+    epsilon, weight limit and token floor); the summary names the widths priced in ``priced_from``.
     """
     if (
         personal_reserve_tol_pct is not None and personal_sensitivity_dir is not None
@@ -1095,7 +1102,11 @@ def generate(
         from fitq.budget import clean_dead_plan as cd_plan
 
         try:
-            clean_dead_plan = cd_plan.for_allocation(clean_dead_plan, mode=clean_dead_mode)
+            clean_dead_plan = cd_plan.for_allocation(
+                clean_dead_plan, mode=clean_dead_mode, sensitivity_dir=sensitivity_dir,
+                min_routed_tokens=clean_dead_min_tokens, epsilon=clean_dead_epsilon,
+                weight_limit=clean_dead_weight_limit, size_target=target_gb is not None,
+            )
         except cd_plan.CleanDeadPlanError as e:
             raise AutoMapError(str(e)) from None
     info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt, clean_dead_plan=clean_dead_plan)
@@ -1847,6 +1858,12 @@ def generate(
             "protect_exact_bytes": int(round(protect_exact_bytes)),
         } if protect_exact_tensors > 0 else {}),
     }
+    if clean_info is None and clean_dead_plan is not None and clean_dead_plan.get("priced_from"):
+        # An empirical run whose priced widths narrow nothing still says what was priced (the conversion can remove
+        # neurons all the same).
+        clean_info = {"mode": clean_dead_plan["mode"], "layers": 0,
+                      "experts_narrowed": 0, "expert_params_full": expert_stored_params,
+                      "expert_params_kept": expert_stored_params, "drafter_params_removed": 0}
     if clean_info is not None:
         # Two averages, so the number is not misread: over the weights the file stores, and over the weights the
         # model has (removed neurons count with zero bits).
@@ -1857,6 +1874,7 @@ def generate(
         expert_original = int(expert_stored_params) + removed
         summary["clean_dead"] = {
             "mode": clean_info["mode"],
+            **({"priced_from": clean_dead_plan["priced_from"]} if clean_dead_plan.get("priced_from") else {}),
             "layers": clean_info["layers"], "experts_narrowed": clean_info["experts_narrowed"],
             "expert_params_original": expert_original,
             "expert_params_stored": int(expert_stored_params),
