@@ -207,7 +207,15 @@ def _check_fingerprint_describes_what_the_reader_decodes(tmp_path: Path, monkeyp
                 assert len(copies) == len(outs)
                 Q, R = copies[oi], ex["down_proj" if kind == "down" else "gate_up_proj"][e].cpu()
                 assert float((Q - R).abs().max()) < 1e-12, (oi, kind, e)
-                if e != 1:
+                if e == 2:
+                    # Live rows (~1e-1) and ZERO_ROW_SCALE cancelled rows (2^-126) share one 128-row Hadamard block,
+                    # so FP64 dgemm accumulation order can differ by ~1e-40 (subnormal vs 0.0) on cancelled slots.
+                    live_el = (Q.abs() >= 1e-35) | (R.abs() >= 1e-35)
+                    assert torch.equal(
+                        Q[live_el].to(torch.bfloat16).view(torch.int16),
+                        R[live_el].to(torch.bfloat16).view(torch.int16),
+                    ), (oi, kind, e)
+                elif e != 1:
                     assert torch.equal(Q.to(torch.bfloat16).view(torch.int16), R.to(torch.bfloat16).view(torch.int16)), (oi, kind, e)
                 if e == 3:
                     assert float(Q.abs().max()) < 1e-35
