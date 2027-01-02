@@ -15,6 +15,68 @@ import torch
 from tests.test_eval import _ByteChatTok, _write_fitq_from_sd, _write_tiny_qwen3_ckpt
 
 
+def test_sharded_eval_honors_host_ram_limit(tmp_path: Path, monkeypatch):
+    """Split the host limit across workers and spill only the larger slice."""
+    from functools import wraps
+    from types import SimpleNamespace
+    from fitq import eval as fq_eval, eval_multisuite, eval_shards
+
+    orig, quant = tmp_path / "orig", tmp_path / "quant"
+    sd, _ = _write_tiny_qwen3_ckpt(orig)
+    _write_fitq_from_sd(quant, orig, sd, quantize_linears=True)
+    tokens = tmp_path / "tokens.pt"
+    torch.save(torch.arange(80).reshape(5, 16), tokens)
+    opts = dict(dtype="fp32", score_tokens="all", quiet=True, ref_cache="off")
+    ref = fq_eval.evaluate_checkpoint(orig, quant, [str(tokens)], device="cpu", **opts)
+
+    # Run the worker CLI inline to observe real spill I/O through spill_stats_out.
+    stats = []
+    run_passes = fq_eval._run_eval_passes
+
+    @wraps(run_passes)
+    def record_stats(*args, **kwargs):
+        stats.append({})
+        return run_passes(*args, **kwargs, spill_stats_out=stats[-1])
+
+    def spawn_cpu(module, argv, *, extra_env):
+        assert fq_eval.main(argv) == 0
+        return SimpleNamespace(poll=lambda: 0)
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("FITQ_EVAL_HIDDEN_RAM_BYTES", raising=False)
+    # Isolate the test from fluctuating cgroup headroom.
+    monkeypatch.setattr(eval_multisuite, "available_host_ram_bytes", lambda **kw: kw["max_host_ram_bytes"] or 1 << 30)
+    monkeypatch.setattr(fq_eval, "_run_eval_passes", record_stats)
+    monkeypatch.setattr(eval_shards, "_default_worker_device_and_env", lambda gid: ("cpu", {}))
+    monkeypatch.setattr(eval_shards, "spawn_stage", spawn_cpu)
+
+    def sharded(limit):
+        return fq_eval.evaluate_checkpoint(
+            orig, quant, [str(tokens)], gpus="0,1", max_host_ram_bytes=limit, shard_tmp_dir=tmp_path, **opts,
+        )
+
+    # Original + quantized hidden states occupy 16,384 and 24,576 bytes.
+    result = sharded(100_000)
+    assert [s["hidden_ram_budget"] for s in stats] == [17_500, 17_500]
+    assert [s["spilled_passes"] for s in stats] == [0, 1]
+    assert stats[1]["spill_writes"] > 0 and stats[1]["spill_reads"] > 0
+    assert result["metrics"] == ref["metrics"]
+    assert result["per_row"] == ref["per_row"]
+    assert not list(tmp_path.glob("fitq_eval_*"))
+
+    save = eval_multisuite.HiddenStateSpillStore.save
+
+    def interrupted_save(store, key, *args, **kwargs):
+        save(store, key, *args, **kwargs)
+        assert tmp_path in store._meta[key][0].parents
+        raise OSError("interrupted spill")
+
+    monkeypatch.setattr(eval_multisuite.HiddenStateSpillStore, "save", interrupted_save)
+    with pytest.raises(OSError, match="interrupted spill"):
+        sharded(1)
+    assert not list(tmp_path.glob("fitq_eval_*"))
+
+
 def test_eval_multi_gpu_sharding_bit_exact_parity_single_and_dual_pass(tmp_path: Path, monkeypatch):
     """Bit-exact 2-shard == 1-shard parity across BOTH single-pass AND 2-pass (4K + 16K) evals,
     including overall metrics, quantiles, by_domain, domain_macro, by_sub_domain, by_position,
