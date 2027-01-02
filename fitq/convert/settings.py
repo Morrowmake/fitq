@@ -393,6 +393,11 @@ class ModelSettings:
             if role is not None:
                 return role
         if name not in self.linear_roles:
+            # Numbered draft stages can use their checkpoint names directly.
+            if layer == -1 and (self.drafting or {}).get("linears_from_roles"):
+                key = self.drafting["prefix"] + name + ".weight"
+                if self.classify(key) == ("mtp", "packed"):
+                    return "mtp_fc"
             raise UnknownRole(f"linear {name!r} of a decoder layer has no role in the model settings {self.name} "
                               f"({self.path}: linear_roles)")
         return self.linear_roles[name]
@@ -419,6 +424,13 @@ class ModelSettings:
         """Bind these settings to one model config dict so layer-type-dependent roles resolve."""
         if not self.matches_config(cfg):
             raise ConfigMismatch(f"{self.name}: expected config fields {self.config_equals}")
+        # A model_type can span generations with different bundled drafters. Bind both
+        # the conversion pass and its storage rules together, leaving older variants exact.
+        required = (self.drafting or {}).get("config_equals", {})
+        if any(cfg.get(k) != v for k, v in required.items()):
+            roles = [r for r in self.doc["roles"] if not (r["role"].startswith("mtp") and r["kind"] == "packed")]
+            doc = dict(self.doc, architecture=dict(self.arch, drafting=None), roles=roles)
+            return ModelSettings(doc, self.path).bind(cfg)
         if not self.by_type:
             return self
         tc = self.text_config(cfg)
@@ -617,7 +629,7 @@ def for_model(model_dir, file=None) -> ModelSettings:
         if d in _MODELS and _MODELS[d].path != s.path:
             raise SettingsError(f"{d}: settings {_MODELS[d].path} already in use, {s.path} given")
         if d not in _MODELS:
-            if s.by_type or s.config_equals:
+            if s.by_type or s.config_equals or (s.drafting or {}).get("config_equals"):
                 s = s.bind(json.loads((d / "config.json").read_text()))
             _MODELS[d] = s
     if d not in _MODELS:
