@@ -163,7 +163,7 @@ For full walkthroughs, hardware sizing tables, multi-machine sensitivity shardin
 | [`SKILL.md`](SKILL.md) | Quantizer | Official AI coding-agent skill for end-to-end guided quantization & active monitoring |
 | [`docs/CONVERTING.md`](docs/CONVERTING.md) | Quantizer | Complete user guide: walkthroughs, personalization, custom calibration, `fitq eval`, flags & troubleshooting |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Both | Plugin guide (`@register_family` / `@register_router`), PR evidence tracks & Already Tested & Disproved guide |
-| [`CHANGELOG.md`](CHANGELOG.md) | Both | Release history from `v1.0.0` through `v2.0.8` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Both | Release history from `v1.0.0` through `v2.1.0` |
 | [`LICENSE`](LICENSE) / [`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0) | Both | Apache-2.0 (code/scripts/skill) & CC BY 4.0 (spec & test vectors), `Copyright 2026 Morrowmake` |
 
 ---

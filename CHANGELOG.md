@@ -2,6 +2,25 @@
 
 All notable changes to the `fitq` format, converter, and tooling are documented here.
 
+## [2.1.0] — 2027-01-03
+
+> **Binary format backward-compatible (`FITQ 2.0`):** `meta.snapshot` stays `"2.0"`. Every standard (`--clean-dead none`) checkpoint created by `2.1.0` is **0-bit identical** to `2.0.8` (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines). Opt-in `--clean-dead zero` checkpoints declare `meta.required_features = ["ragged_expert_intermediate"]` (`FORMAT.md` §1.4) only when at least one routed expert narrows; older readers fail closed by feature name.
+
+### Lossless Dead-Neuron Pruning & End-to-End Ragged Experts (`#128`)
+- **Lossless `--clean-dead zero` converter & exact ragged budget pricing (PR `#232`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Removes mathematically inert routed-expert intermediate neurons (all-zero `down` columns, plus all-zero `up`/`gate` rows where the family adapter's gate function yields exact zero) while preserving exact outputs for every input.
+  - Compacts kept neurons in original order into whole 128-neuron blocks (`>= 1` block per expert), emits `meta.ragged_expert_intermediate` only when an expert narrows, and stores `2^-126` for all-zero rotated rows.
+  - Scans routed experts once on CPU in `fitq plan` / `fitq convert` (`clean_dead_plan.json` + host-tagged `fsync` `.live.safetensors` sidecar) so `--bpw` targets bits per remaining weight and `--size` redistributes freed bytes to remaining weights.
+  - Aligns FP64 `RHT._had()` / `fwht_fp64_batched()` fallback with the CUDA butterfly kernel (exact `±1` Sylvester Hadamard multiply before `1/sqrt(b)` scaling) so FMA BLAS preserves exact row cancellations.
+- **Full `fitq eval` & `fitq heal` support for ragged checkpoints (PR `#233`, thanks [`@tpurtell`](https://github.com/tpurtell)):**
+  - Removes ragged refusal guards in `fitq eval` and `fitq heal`; zero-pads narrower experts cleanly at load (`full_shape()`, `pad_expert()`, `pad_neurons()` with strict multi-rank `--sim-tp` 128-block alignment validation).
+  - Masks unstored intermediate neuron slots to exact `0` before `down_proj` inside `GroupedFitq2PackedExperts` (preserving exact forward/backward parity even for Z2-only activations with `act(0) != 0`) and exports stored `s_row` lengths cleanly on heal patch.
+
+### Multi-Host Eval Safety & CI Reliability
+- **Automatic active original-weight check in multi-host `fitq eval --shard` (PR `#227`, fixes `#226`, thanks [`@linson007`](https://github.com/linson007)):**
+  - Records active shard filenames, byte sizes, and raw safetensors header SHA-256 hashes (`< 1 ms`, zero payload reads) in the multi-host eval plan and verifies them on every worker and during merge, failing closed on stale-index or mismatched-shard copies while warning when `model.safetensors.index.json` ignores a neighboring `model.safetensors`.
+- **Test hygiene:** Isolated `test_prepopulator_and_negative_guards` from tight 16 GiB CI runner headroom (`shm_free_override`/`avail_ram_override`) and fixed missing `I: int = 32` parameter on `_make_tiny_qwen4x_dir` in `tests/test_all_adapters_fitq2.py`.
+
 ## [2.0.8] — 2027-01-02
 
 > **Binary format backward-compatible (`FITQ 2.0`):** `meta.snapshot` stays `"2.0"`. Every standard checkpoint created by `2.0.8` is 0-bit identical to `2.0.7` (`+0 B` storage overhead, `+0` inference/runtime overhead, 100% compatible with existing FITQ 2.0 readers and serving engines). `FORMAT.md` §1.4 adds the opt-in `meta.required_features` capability `ragged_expert_intermediate` (reader, verifier, independent reference reader, and golden/refusal conformance vectors).
