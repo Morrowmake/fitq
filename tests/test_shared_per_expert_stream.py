@@ -227,7 +227,13 @@ def test_prepopulator_and_negative_guards(tmp_path: Path):
     # 1. Background prepopulator populates L001.bin via inherited FamilyAdapter.prepopulate_shared_experts()
     arch_pf = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
     arch_pf.configure_shared_experts(store)
-    pf = SharedExpertPrepopulator(arch_pf, store, est_layer_bytes=1 << 20)
+    pf = SharedExpertPrepopulator(
+        arch_pf,
+        store,
+        est_layer_bytes=1 << 20,
+        shm_free_override=64 << 30,
+        avail_ram_override=64 << 30,
+    )
     assert pf.enabled is True
     assert pf.submit(1) is True
     pf.wait(1)
