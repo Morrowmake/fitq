@@ -1268,7 +1268,7 @@ def assemble_and_write(
     file_names = Names.of(st.record_names())
     meta["names"] = file_names.as_dict()
     if getattr(a, "clean_dead", "none") != "none":
-        from fitq.convert.clean_dead import FEATURE, bpw_line, stored_bpw, summary_from_stats, written_summary
+        from fitq.convert.clean_dead import FEATURE, bpw_line, rule_lines, stored_bpw, summary_from_stats, written_summary
         ragged = summary_from_stats(stats, file_names)
         cd_written = dict(mode=a.clean_dead, **written_summary(stats, file_names))
         if ragged is not None:   # only a file with a narrower expert needs a reader that knows the feature
@@ -1628,7 +1628,8 @@ def assemble_and_write(
         log(f"clean-dead {a.clean_dead}: {cd_written['expert_weights_written']} of {cd_written['expert_weights']} "
             f"routed-expert weights written ({cd_written['experts_narrowed']} of {cd_written['experts']} experts "
             f"narrower); weight files {tot_out_b} bytes")
-        log(bpw_line(a.clean_dead, cd_written))
+        for line in [bpw_line(a.clean_dead, cd_written), *rule_lines(a.clean_dead, cd_written.get("rule"))]:
+            log(line)
     log(clock.summary())
     from fitq.convert.runtime.preflight import collect_toolchain_metadata
     if not skip_work_cleanup:

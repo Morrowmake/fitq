@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dead-neuron cleaning of routed experts (``--clean-dead {none,zero}``).
+"""Dead-neuron cleaning of routed experts (``--clean-dead {none,zero,empirical}``).
 
 An expert computes ``y = sum_j down[:, j] * h_j`` with ``h_j = act(up[j] . x)`` (ungated) or
 ``h_j = act(gate[j] . x) * up[j] . x`` (gated). A neuron whose term is zero for every input can be
@@ -16,19 +16,35 @@ Rules (decoded source weights, ``-0.0 == 0``):
 Z1 rules are used only for gate functions for which they were derived by hand (:func:`gate_rules_for`: the experts
 class of a model adapter declares them); everything else uses Z2 alone.
 Non-finite weights are refused, because ``0 * inf`` is NaN and the argument needs finite values.
+
+``empirical`` also removes neurons by what they did on calibration tokens. Each live neuron has an output share
+(``fitq.convert.clean_dead_shares``: its largest share of its expert's output over the tokens of two measurements);
+:func:`marked` holds the whole decision for one expert: with enough routed tokens (the token floor) it marks the
+neurons with the smallest shares whose shares sum to at most epsilon. With epsilon 0 those are the neurons that
+contributed exactly 0 in FP32 on every calibration token. Epsilon bounds the change of the expert's output on the
+calibration tokens only: nothing is known about a marked neuron on any other input. For that reason a second
+condition looks at the weights alone (``--clean-dead-weight-limit T``): only a neuron whose ``down`` column has a
+Euclidean norm below ``T`` times the expert's reference norm (:func:`norm_reference`) can be marked at all; the
+others do not take part in the sum. The reference is taken over all neurons of the expert, so many zero or tiny
+columns lower it and the rule then only cuts less; neurons dead by their weights go as in ``zero`` whatever the
+reference is. A marked neuron is dropped only when that frees a whole block: the free slots of the last kept block
+take marked neurons back, largest share first (equal shares: largest ``down`` column first, then in neuron order).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import torch
 
-MODES = ("none", "zero")
+MODES = ("none", "zero", "empirical")
 BLOCK = 128
 # The summary's ``align_blocks``: kept widths are whole blocks, never a coarser step. The block is what the format's
 # rotations and activation blocks need; no reader was found that needs more, so this is not an option.
 ALIGN_BLOCKS = 1
+DEFAULT_EPSILON = 1e-3      # --clean-dead-epsilon
+DEFAULT_WEIGHT_LIMIT = 0.1  # --clean-dead-weight-limit
+DEFAULT_MIN_TOKENS = 1      # --clean-dead-min-tokens: an expert no calibration token reached is never judged
 FEATURE = "ragged_expert_intermediate"
 
 
@@ -117,6 +133,126 @@ def kept_blocks(n_live: int, width: int) -> int:
     return max(1, -(-n_live // BLOCK))
 
 
+NO_SHARES = "no shares"     # entry of ``LayerCtx.clean_dead_shares``: the share file does not hold the expert's layer
+
+
+class Measured(NamedTuple):
+    """What calibration measured of one expert (an entry of ``LayerCtx.clean_dead_shares``)."""
+
+    share: torch.Tensor     # float [I]: largest output share of each neuron
+    tokens: int             # tokens the router sent to the expert
+    min_tokens: int         # the token floor of its layer
+
+
+def weight_limit(value) -> float:
+    """``--clean-dead-weight-limit`` as the rule takes it: ``None`` (not given) is :data:`DEFAULT_WEIGHT_LIMIT`,
+    anything else a finite number above 0. The condition cannot be switched off: see :func:`marked`."""
+    if value is None:
+        return DEFAULT_WEIGHT_LIMIT
+    try:
+        t = float(value)
+    except (TypeError, ValueError):
+        t = float("nan")
+    if isinstance(value, bool) or not 0.0 < t < float("inf"):
+        raise CleanDeadError(f"weight limit {value!r}: a finite number above 0")
+    return t
+
+
+def min_tokens(value) -> int:
+    """``--clean-dead-min-tokens`` as the rule takes it: ``None`` (not given) is :data:`DEFAULT_MIN_TOKENS`, anything
+    else an integer of at least 1. With a floor of 0 an expert that no calibration token reached would be judged:
+    all its shares are 0, so the weight limit alone would decide which of its neurons go."""
+    if value is None:
+        return DEFAULT_MIN_TOKENS
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = 0
+    if isinstance(value, (bool, float)) or n < 1:
+        raise CleanDeadError(f"token floor {value!r}: an integer of at least 1")
+    return n
+
+
+@torch.no_grad()
+def column_norms(down: torch.Tensor) -> torch.Tensor:
+    """Euclidean norms ``[I]`` (float32) of the columns of one expert's source ``down`` matrix ``[D, I]``."""
+    return torch.linalg.vector_norm(down.float(), dim=0)
+
+
+@torch.no_grad()
+def norm_reference(down_norm: torch.Tensor) -> float:
+    """The reference of one expert's column norms: their 90th percentile over all ``I`` neurons (the ones dead by
+    their weights included), taken without interpolation as element ``ceil(0.9 * I) - 1`` of the sorted norms.
+
+    Over all neurons, so that the reference does not depend on how the source weights are stored: useless neurons
+    have tiny columns in a wide float format and exact zeros in a coarse block format. Counted in both cases they
+    give nearly the same reference; over the live neurons alone the coarse version would get a higher reference and
+    cut more. Where the two differ, this definition cuts less."""
+    n = int(down_norm.numel())
+    return float(torch.sort(down_norm.flatten().float()).values[(9 * n + 9) // 10 - 1]) if n else 0.0
+
+
+@torch.no_grad()
+def small_columns(down_norm: torch.Tensor, limit: float) -> torch.Tensor:
+    """Bool ``[I]``: the neurons whose column norm is below ``limit`` times :func:`norm_reference`. None when the
+    reference is 0 (every column zero: the expert is dead by its weights anyway)."""
+    return down_norm.double() < float(limit) * norm_reference(down_norm)
+
+
+@torch.no_grad()
+def marked(share: torch.Tensor, live: torch.Tensor, *, epsilon: float, tokens: int, min_tokens: int,
+           down_norm: torch.Tensor | None = None, weight_limit: float | None = None) -> torch.Tensor:
+    """The empirical decision for one expert: indices of the ``live`` neurons marked for removal.
+
+    ``share`` ``[I]``: the neurons' output shares. ``tokens``: calibration tokens routed to the expert; below
+    ``min_tokens`` (the token floor) nothing is marked, and nothing ever for an expert without a token, whatever
+    the floor. ``weight_limit`` with ``down_norm`` ``[I]``, the Euclidean norms of the columns of the expert's
+    source ``down`` matrix: only neurons with a small column (:func:`small_columns`) can be marked. (``None`` leaves
+    the condition out; only :func:`mark_report` does that, to count what the shares alone would allow. No command
+    offers it: by the shares alone, neurons that never fired on the calibration tokens go, and such a neuron can
+    carry a whole expert output on other text.) The neurons that can are taken smallest share first (equal shares: lowest
+    index first) and the longest run whose shares sum to at most ``epsilon`` is marked, in that order: a neuron with
+    a larger column neither is marked nor uses up epsilon. A neuron with an infinite or NaN share is never marked.
+    """
+    if int(tokens) < max(1, int(min_tokens)):
+        return live.new_zeros(0, dtype=torch.long)
+    if weight_limit is not None:
+        if down_norm is None:
+            raise CleanDeadError("the weight limit needs the norms of the expert's down columns")
+        live = live & small_columns(down_norm, weight_limit).to(live.device)
+    idx = live.nonzero(as_tuple=False).flatten()
+    s = share.to(live.device)[idx].double()
+    s[torch.isnan(s)] = float("inf")
+    order = torch.argsort(s, stable=True)
+    n = int((torch.cumsum(s[order], dim=0) <= float(epsilon)).sum())      # shares are >= 0: the sums never decrease
+    return idx[order[:n]]
+
+
+@torch.no_grad()
+def mark_report(share: torch.Tensor, live: torch.Tensor, *, epsilon: float, tokens: int, min_tokens: int,
+                down_norm: torch.Tensor, weight_limit: float, marked_n: int) -> dict:
+    """What the two conditions allow for one expert, for the conversion's report: ``reference`` (:func:`norm_reference`),
+    ``share`` (neurons the shares alone would mark), ``weight`` (live neurons with a small column) and ``both``
+    (``marked_n``, what :func:`marked` returned). An expert under the token floor, or without a token, is not
+    ``judged`` and has 0 in all three."""
+    judged = int(tokens) >= max(1, int(min_tokens))
+    alone = marked(share, live, epsilon=epsilon, tokens=tokens, min_tokens=min_tokens)
+    small = int((live & small_columns(down_norm, weight_limit).to(live.device)).sum())
+    return {"reference": norm_reference(down_norm), "judged": judged, "share": int(alone.numel()),
+            "weight": small if judged else 0, "both": int(marked_n)}
+
+
+@torch.no_grad()
+def refill_order(share: torch.Tensor, marked: torch.Tensor, down_norm: torch.Tensor | None = None) -> torch.Tensor:
+    """The ``marked`` neurons (:func:`marked`) in the order free slots of the last kept block take them back:
+    largest share first; equal shares (often 0): largest ``down_norm`` first where the column norms are given;
+    then in neuron order."""
+    idx = torch.sort(marked).values
+    if down_norm is not None:
+        idx = idx[torch.argsort(down_norm.to(idx.device)[idx].double(), descending=True, stable=True)]
+    return idx[torch.argsort(share.to(idx.device)[idx].double(), descending=True, stable=True)]
+
+
 @torch.no_grad()
 def kept_order(live: torch.Tensor, width_keep: int, fill: torch.Tensor | None = None) -> torch.Tensor:
     """Original indices of the neurons stored in the first ``width_keep`` slots, in original order.
@@ -198,7 +334,7 @@ def summary(full_blocks: dict[str, int], blocks: dict[str, Sequence[int]]) -> di
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Rounding-time selection: the model keeps its neuron order while it is captured; each expert is rearranged only when
-# its matrices and input statistics are handed to the quantizer.
+# its matrices and input statistics are handed to the quantiser.
 # ----------------------------------------------------------------------------------------------------------------------
 @torch.no_grad()
 def expert_selection(ctx, ex, key: str, e: int):
@@ -226,8 +362,25 @@ def expert_selection(ctx, ex, key: str, e: int):
                 check_gate_rules(lambda z: _apply_expert_gate(ex, z, gated=gated), rules, gated=gated)
             cache[rk] = rules
         live = structural_live(gu, dn, gated=gated, rules=cache[rk], what=k)
+        fill = None
+        got = (getattr(ctx, "clean_dead_shares", None) or {}).get(k)
+        if got == NO_SHARES:       # judged by its weights alone, and the report says so
+            got = None
+            if getattr(ctx, "clean_dead_report", None) is not None:
+                ctx.clean_dead_report[k] = {"no_shares": True}
+        if got is not None:
+            rule = dict(epsilon=float(getattr(ctx, "clean_dead_epsilon", DEFAULT_EPSILON)), tokens=got.tokens,
+                        min_tokens=got.min_tokens, down_norm=column_norms(dn),
+                        weight_limit=float(getattr(ctx, "clean_dead_weight_limit", DEFAULT_WEIGHT_LIMIT)))
+            gone = marked(got.share, live, **rule)
+            report = mark_report(got.share, live, **rule, marked_n=int(gone.numel()))
+            live = live.clone()
+            live[gone] = False
+            fill = refill_order(got.share, gone, rule["down_norm"])
         n = kept_blocks(int(live.sum()), I)
-        order = kept_order(live, n * BLOCK).cpu()
+        order = kept_order(live, n * BLOCK, fill).cpu()
+        if fill is not None and getattr(ctx, "clean_dead_report", None) is not None:    # dropped: marked and not refilled
+            ctx.clean_dead_report[k] = {**report, "dropped": int(gone.numel()) - (int(order.numel()) - int(live.sum()))}
         if int(order.numel()) < I:
             sel = (order, n * BLOCK)
     cache[k] = sel
@@ -346,7 +499,52 @@ def written_summary(stats: dict, names) -> dict:
         if down:
             out["experts"] += 1
             out["experts_narrowed"] += int(full is not None and width < int(full))
+            rule = st.get("clean_dead_rule")
+            if rule is not None:        # empirical: what the two conditions allowed, per layer and expert
+                out.setdefault("rule", {}).setdefault(ident[0], {})[ident[1]] = rule
+    if "rule" in out:
+        out["rule"] = rule_summary(out["rule"])
     return out
+
+
+RULE_COUNTS = ("share", "weight", "both", "dropped")
+
+
+def rule_summary(by_layer: dict[str, dict[int, dict]]) -> dict:
+    """Totals and per-layer numbers of the experts' :func:`mark_report` entries: the counts summed,
+    ``experts_nothing_marked`` (judged experts in which the rule marked no
+    neuron, so that only the neurons dead by their weights could go), ``experts_below_floor`` (not judged, and not
+    in the count before) and every expert's reference norm. ``layers_without_shares``: the layers the share file
+    does not hold; their experts lose the neurons dead by their weights only and are in none of the counts."""
+    bare = sorted(k for k, ex in by_layer.items() if any(r.get("no_shares") for r in ex.values()))
+    by_layer = {k: ex for k, ex in by_layer.items() if k not in bare}
+
+    def total(rows: list[dict]) -> dict:
+        return {**{c: sum(int(r[c]) for r in rows) for c in RULE_COUNTS},
+                "experts_nothing_marked": sum(1 for r in rows if r["judged"] and not r["both"]),
+                "experts_below_floor": sum(1 for r in rows if not r["judged"])}
+
+    layers = {key: {**total(list(ex.values())), "reference": {str(e): ex[e]["reference"] for e in sorted(ex)}}
+              for key, ex in sorted(by_layer.items())}
+    return {**total([r for ex in by_layer.values() for r in ex.values()]), "layers": layers,
+            "layers_without_shares": bare}
+
+
+def rule_lines(mode: str, rule: dict | None) -> list[str]:
+    """Log lines for :func:`rule_summary`: one per layer in which a condition allowed a neuron, then the totals."""
+    def counts(r: dict) -> str:
+        return (f"the shares alone allow {r['share']} neurons, the weight limit alone {r['weight']}, both {r['both']}; "
+                f"{r['dropped']} dropped after rounding to blocks; nothing marked in {r['experts_nothing_marked']} "
+                f"judged experts ({r['experts_below_floor']} below the token floor)")
+
+    if not rule:
+        return []
+    out = [f"clean-dead {mode}: layer {key}: {counts(r)}" for key, r in rule["layers"].items()
+           if r["share"] or r["weight"] or r["both"]]
+    if rule["layers_without_shares"]:
+        out.append(f"clean-dead {mode}: no output shares for layer(s) {', '.join(rule['layers_without_shares'])}: "
+                   "only neurons dead by their weights were removed there")
+    return [*out, f"clean-dead {mode}: on the calibration tokens, {counts(rule)}"]
 
 
 # The row scale stored for a row that is exactly zero in the rotated basis when cleaning is on: the smallest positive

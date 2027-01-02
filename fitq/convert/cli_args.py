@@ -351,13 +351,39 @@ def parser():
                    help="MoE coverage minimum N: coverage pool rows are read while an expert has fewer tokens; also the "
                         "shrink-blend constant (default: 2 x expert input dimension)")
     p.add_argument("--moe-eps", type=float, default=DEFAULTS["moe_eps"])
-    p.add_argument("--clean-dead", default="none", choices=["none", "zero"],
+    p.add_argument("--clean-dead", default="none", choices=["none", "zero", "empirical"],
                    help="remove dead intermediate neurons of routed experts: none (default; the output is what it is "
-                        "without this option) | zero (neurons whose source weights make them exactly inert). An "
-                        "expert keeps a whole number of 128-neuron blocks, at least one, and the kept neurons stay in "
-                        "order. A checkpoint with a narrower expert requires the reader feature "
-                        "ragged_expert_intermediate (FORMAT.md section 1.4). Needs one-sided routed experts "
-                        "(--moe-experts onesided)")
+                        "without this option) | zero (neurons whose source weights make them exactly inert) | "
+                        "empirical (also neurons with a small down column and the smallest shares of their expert's "
+                        "output on the calibration tokens, see --clean-dead-epsilon and --clean-dead-weight-limit; "
+                        "nothing is known about them on other text). An expert keeps a whole number of 128-neuron "
+                        "blocks, at least one, and the kept neurons stay in order. A checkpoint with a narrower "
+                        "expert requires the reader feature ragged_expert_intermediate (FORMAT.md section 1.4). Needs "
+                        "one-sided routed experts (--moe-experts onesided)")
+    p.add_argument("--clean-dead-shares", default=None, metavar="PATH",
+                   help="--clean-dead empirical (required): output shares recorded by the sensitivity stage run with "
+                        "--record-shares (its clean_dead_contrib.safetensors or the directory holding it); a neuron "
+                        "is judged by the larger of its share there and in this conversion's own pass. The file must "
+                        "not change while a conversion runs; its SHA-256 is in the resume identity, so a resume with "
+                        "another file is refused")
+    p.add_argument("--clean-dead-epsilon", type=float, default=None, metavar="EPS",
+                   help="--clean-dead empirical: per expert, the neurons with the smallest output shares "
+                        "(|h_j| * ||down_j|| / ||y||, largest over the calibration tokens) are removed as long as "
+                        "their shares sum to at most EPS and whole 128-neuron blocks are freed; 0 removes only "
+                        "neurons that contributed exactly 0 in FP32 on every calibration token. EPS bounds "
+                        "the change of the expert's output on the calibration tokens only. A finite number >= 0 "
+                        "(default 1e-3)")
+    p.add_argument("--clean-dead-weight-limit", type=float, default=None, metavar="T",
+                   help="--clean-dead empirical: a neuron can be removed by its share only when the norm of its down "
+                        "column is below T times the 90th percentile of its expert's down-column norms (source "
+                        "weights, all neurons of the expert); the others neither go nor count towards EPS. A finite "
+                        "number above 0 (default 0.1). It cannot be switched off: by the shares alone, neurons that "
+                        "never fired on the calibration tokens go, and on other text such a neuron can carry a whole "
+                        "expert output")
+    p.add_argument("--clean-dead-min-tokens", type=int, default=None, metavar="N",
+                   help="--clean-dead empirical: routed tokens an expert needs in this conversion before neurons "
+                        "are removed by their shares; below it the expert is cleaned as with zero. An integer >= 1 "
+                        "(default 1): an expert that no token reached has no shares to judge it by")
     p.add_argument("--ad-cap", type=_nonneg_int_arg, default=0, metavar="N",
                    help="routed-expert Ad (down-input prior) cap-once-warm threshold in routed tokens per expert "
                         "(0 = off / unlimited, default; e.g. 4096 skips Ad updates once an expert reaches N routed "
@@ -654,6 +680,8 @@ def role_checks(a, moe: bool) -> None:
     ad_cap = int(getattr(a, "ad_cap", 0) or 0)
     if ad_cap < 0:
         raise SystemExit(f"--ad-cap {ad_cap}: must be >= 0 (0 = off / unlimited)")
+    from fitq.convert.clean_dead_shares import check_options as clean_dead_shares_checks
+    clean_dead_shares_checks(a)
     if getattr(a, "clean_dead", "none") != "none" and effective_moe_experts(a) == "twosided":
         raise SystemExit("--clean-dead needs --moe-experts onesided (per-expert output statistics are kept per "
                          "128-neuron block of the original neuron order)")
@@ -794,7 +822,8 @@ def recipe_of(a, choice, st=None) -> dict:
     if ad_cap > 0:
         r["ad_cap"] = dev["ad_cap"] = ad_cap
     if getattr(a, "clean_dead", "none") != "none":   # recorded only when on: files without cleaning keep their keys
-        r["clean_dead"] = dev["clean_dead"] = {"mode": a.clean_dead}
+        from fitq.convert.clean_dead_shares import recipe_entry   # empirical: its rule, digest of the share file
+        r["clean_dead"] = dev["clean_dead"] = dict(mode=a.clean_dead, **recipe_entry(a))
     r["deviations"] = dev
     return r
 

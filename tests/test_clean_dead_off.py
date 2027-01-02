@@ -2,9 +2,11 @@
 """Without ``--clean-dead`` a conversion is what it was before the option existed.
 
 Two things are pinned here. First, no cleaning code takes part: nothing of ``fitq.convert.clean_dead`` that decides
-or rearranges is called, and the package says nothing about cleaning. Second, the only fields of a package that
-depend on the converter's source at all are the ones in :data:`CODE_DIGEST_FIELDS`: the converter's digest of its own
-files and the signatures derived from it.
+or rearranges is called, no share accumulator is built, and the package says nothing about cleaning. Second, the
+only fields of a package that depend on the converter's source at all are the ones in :data:`CODE_DIGEST_FIELDS`:
+the converter's digest of its own files and the signatures derived from it. A comparison of this revision with
+another one therefore has to find every file equal except these manifest fields; the same list is used for the
+comparison against the base revision that the pull request reports.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from fitq.convert import clean_dead as cd
+from fitq.convert import clean_dead_shares as cds
 from fitq.convert import driver as fq_driver
 from fitq.convert import expert_post_fast
 from fitq.format.container import MANIFEST_NAME
@@ -89,10 +92,12 @@ def test_off_runs_no_cleaning_code_and_records_nothing(tmp_path: Path, model, cp
         real = getattr(owner, name)
         monkeypatch.setattr(owner, name, lambda *a, **k: (called.append(name), real(*a, **k))[1])
 
-    for name in ("structural_live", "kept_blocks", "summary_from_stats", "written_summary", "gate_rules_for"):
+    for name in ("structural_live", "kept_blocks", "marked", "summary_from_stats", "written_summary", "gate_rules_for"):
         spy(cd, name)
     for name in ("select_weight", "select_stats"):      # where rounding calls them
         spy(expert_post_fast, name)
+    for name in ("ShareAccum", "ShareSink", "load_shares", "file_digest"):
+        spy(cds, name)
     default = _convert(tmp_path, model, "default", [])
     named = _convert(tmp_path, model, "none", ["--clean-dead", "none"])
     assert called == []
@@ -103,7 +108,7 @@ def test_off_runs_no_cleaning_code_and_records_nothing(tmp_path: Path, model, cp
     for tag in ("default", "none"):
         run = json.loads((tmp_path / f"work_{tag}" / "run.json").read_text())
         assert "clean_dead" not in run
-        assert not any("clean_dead" in st for st in run["stats"].values())
+        assert not any("clean_dead" in st or "clean_dead_rule" in st for st in run["stats"].values())
 
 
 def test_another_code_digest_changes_exactly_the_listed_manifest_fields(tmp_path: Path, model, cpu_trellis, monkeypatch):

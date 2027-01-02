@@ -70,10 +70,14 @@ def _load_expert_proj_weights(ex, e: int, down: bool, gated: bool, I: int, projs
 
 
 def _note_selection(st: dict, ctx, ex, key: str, e: int, I: int, down: bool = False) -> None:
-    """Record in a rearranged expert's statistics how many of its ``I`` neurons it kept (nothing otherwise)."""
+    """Record in a rearranged expert's statistics how many of its ``I`` neurons it kept (nothing otherwise), and in
+    those of a judged expert's ``down`` what the empirical rule allowed."""
     sel = expert_selection(ctx, ex, key, e)
     if sel is not None:
         st["clean_dead"] = {"full": int(I), "kept": int(sel[0].numel())}
+    rule = getattr(ctx, "clean_dead_report", {}).get(f"{key}.{e}") if down else None
+    if rule is not None:
+        st["clean_dead_rule"] = rule
 
 
 def _stats_in_kept_order(S, pos_n: int, sels: list, down: bool):

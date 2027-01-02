@@ -19,6 +19,7 @@ from typing import Callable
 
 import torch
 
+from fitq.convert import clean_dead_shares as _cds
 from fitq.convert.capture import ExpertRecorder, HessianHooks, UpstreamTap, load_calls, spill_dir
 from fitq.convert.capture_accel import (
     AffinityThreadPlan,
@@ -1578,10 +1579,11 @@ class WorkerCoordinator:
                     hall_p = (self.capd / f"{name}.hall.pt") if (l >= 0 and not self.a.record_to) else None
                     with self.clock.phase("rounding"):
                         mp = getattr(self, "multi_plan", None)
+                        _cds_conv = _cds.Converter(args[4], self.a, self.log)
                         if mp is not None and l >= 0:
                             from fitq.convert.multi_round import round_experts_multi
                             worker_ctxs = [dataclasses.replace(c_i, signs_done=set()) for c_i in mp.all_ctxs(self.ctx)]
-                            round_experts_multi(
+                            _cds_conv.measured(round_experts_multi)(
                                 exb, *args[:4], calls, hx, worker_ctxs, self.log, tap_chunk=self.a.tap_chunk,
                                 chunks=store, shared_down_hout=shared_dn_hout,
                                 prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
@@ -1589,11 +1591,12 @@ class WorkerCoordinator:
                                 hall_path=hall_p, n_workers_hint=self._active_n_workers_hint(),
                             )
                         else:
-                            round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
-                                          chunks=store, shared_down_hout=shared_dn_hout,
-                                          prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
-                                          prior_etap_apps=prior_etap_apps, should_yield=should_yield,
-                                          hall_path=hall_p, n_workers_hint=self._active_n_workers_hint())
+                            _cds_conv.measured(round_experts)(
+                                exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
+                                chunks=store, shared_down_hout=shared_dn_hout,
+                                prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
+                                prior_etap_apps=prior_etap_apps, should_yield=should_yield,
+                                hall_path=hall_p, n_workers_hint=self._active_n_workers_hint())
                     del exb, calls, shared_dn_hout
                     did = True
         finally:
