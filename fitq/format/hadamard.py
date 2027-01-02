@@ -22,6 +22,20 @@ if TYPE_CHECKING:
     import torch
 
 _HCACHE: dict = {}
+_HPM1_CACHE: dict = {}
+
+
+def _hadamard_pm1(b: int, device, dtype) -> torch.Tensor:
+    """Unnormalized +/-1 Sylvester Hadamard matrix of size b (power of two)."""
+    import torch
+    assert b > 0 and b & (b - 1) == 0, f"Hadamard block must be a power of two, got {b}"
+    key = (b, str(device), dtype)
+    if key not in _HPM1_CACHE:
+        h = torch.ones(1, 1, dtype=torch.float64)
+        while h.shape[0] < b:
+            h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+        _HPM1_CACHE[key] = h.to(device=device, dtype=dtype)
+    return _HPM1_CACHE[key]
 
 
 def hadamard_matrix(b: int, device, dtype=None) -> torch.Tensor:
@@ -306,9 +320,16 @@ class RHT:
         return s
 
     def _had(self, x: torch.Tensor) -> torch.Tensor:
+        import torch
         if self.b == 1:
             return x
         shp = x.shape
+        if x.dtype == torch.float64:
+            # Multiply by exact +/-1 entries first and scale by 1/sqrt(b) afterwards so FMA BLAS dgemm
+            # preserves exact row cancellations (matching butterfly FWHT) instead of leaving ~1e-18
+            # TwoProd residuals when sqrt(b) is irrational (e.g. b=128).
+            h = _hadamard_pm1(self.b, x.device, x.dtype)
+            return ((x.reshape(*shp[:-1], self.n // self.b, self.b) @ h) * (1.0 / math.sqrt(self.b))).reshape(shp)
         h = hadamard_matrix(self.b, x.device, x.dtype)
         return (x.reshape(*shp[:-1], self.n // self.b, self.b) @ h).reshape(shp)
 
@@ -424,8 +445,8 @@ def fwht_fp64_batched(x: torch.Tensor, signs: torch.Tensor, block: int, is_inv: 
     else:
         y = x64 * s_b if not is_inv else x64
     B_out = y.shape[0]
-    h = hadamard_matrix(block, x64.device, torch.float64)
-    out = (y.reshape(B_out, R, nb, block) @ h).reshape(B_out, R, N)
+    h = _hadamard_pm1(block, x64.device, torch.float64)
+    out = ((y.reshape(B_out, R, nb, block) @ h) * (1.0 / math.sqrt(float(block)))).reshape(B_out, R, N)
     if is_inv:
         out = out * s_b
     return out

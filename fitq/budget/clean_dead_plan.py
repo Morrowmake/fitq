@@ -193,7 +193,7 @@ def write(plan: dict, path: Path | str) -> Path:
     """Write the plan as canonical JSON (sorted keys, no spaces) and its masks beside it; both atomically."""
     import os
 
-    from fitq.convert.runtime.atomic import atomic_write_text
+    from fitq.convert.runtime.atomic import atomic_write_text, fsync_file, host_tag
     from fitq.format.header import file_sha256
 
     p = Path(path)
@@ -206,9 +206,10 @@ def write(plan: dict, path: Path | str) -> Path:
 
         mp = masks_path(p)
         mp.parent.mkdir(parents=True, exist_ok=True)
-        tmp = mp.with_name(f".{mp.name}.{os.getpid()}.tmp")
+        tmp = mp.with_name(f".{mp.name}.{host_tag()}.{os.getpid()}.tmp")
         try:
             save_file({k: v.to(torch.uint8).contiguous() for k, v in tensors.items()}, str(tmp))
+            fsync_file(tmp)
             os.replace(tmp, mp)
         except BaseException:
             tmp.unlink(missing_ok=True)

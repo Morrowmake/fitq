@@ -95,6 +95,34 @@ def test_plan_file_is_canonical_and_round_trips(tmp_path: Path, scanned):
         cdp.validate({**cdp.json_part(plan), "layers": {"1": {"full": I, "live": [1], "kept": [100]}}})
 
 
+def test_plan_write_uses_host_tagged_temp_and_fsync(tmp_path: Path, scanned, monkeypatch):
+    import os
+    from fitq.convert.runtime import atomic as atomic_mod
+
+    _, _, _, plan = scanned
+    seen_fsync: list[Path] = []
+    seen_replace: list[tuple[Path, Path]] = []
+    real_fsync = atomic_mod.fsync_file
+    real_replace = os.replace
+
+    def spy_fsync(p):
+        seen_fsync.append(Path(p))
+        return real_fsync(p)
+
+    def spy_replace(src, dst):
+        seen_replace.append((Path(src), Path(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(atomic_mod, "fsync_file", spy_fsync)
+    monkeypatch.setattr(os, "replace", spy_replace)
+    dst = tmp_path / "clean_dead_plan.json"
+    cdp.write(plan, dst)
+    mp = cdp.masks_path(dst)
+    tag = f"{atomic_mod.host_tag()}.{os.getpid()}"
+    assert any(p.name == f".{mp.name}.{tag}.tmp" for p in seen_fsync), seen_fsync
+    assert any(src.name == f".{mp.name}.{tag}.tmp" and target == mp for src, target in seen_replace), seen_replace
+
+
 def test_budget_without_a_plan_is_unchanged(tiny):
     model_dir, _, _ = tiny
     doc = cdp.json_part(cdp.scan(model_dir))

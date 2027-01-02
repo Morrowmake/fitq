@@ -379,7 +379,10 @@ def apply_zero_rows(ctx, name: str, r, *, forget: bool = True) -> None:
     old = r.s[zero]
     r.s[zero] = ZERO_ROW_SCALE
     if r.Q is not None:
-        r.Q[zero.to(r.Q.device)] *= (ZERO_ROW_SCALE / old.double()).to(r.Q.dtype).to(r.Q.device).unsqueeze(1)
+        z = zero.to(r.Q.device)
+        old64 = old.reshape(-1).double().to(r.Q.device)
+        scale = torch.where(old64 > 0, ZERO_ROW_SCALE / old64, torch.zeros_like(old64))
+        r.Q[z] = (r.Q[z].double() * scale.unsqueeze(1)).to(r.Q.dtype)
 
 
 def forget_zero_rows(ctx, prefix: str) -> None:

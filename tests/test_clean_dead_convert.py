@@ -56,9 +56,9 @@ def _plant(model_dir: Path, *, cancel: bool = False) -> dict[int, torch.Tensor]:
     return live
 
 
-def _convert(tmp_path: Path, model_dir: Path, calib_dir: Path, tag: str, extra: list[str]) -> Path:
+def _convert(tmp_path: Path, model_dir: Path, calib_dir: Path, tag: str, extra: list[str], *, device: str = "cpu") -> Path:
     out = tmp_path / f"out_{tag}"
-    argv = _base_driver_argv(model_dir, calib_dir, out, tmp_path / f"work_{tag}", extra=extra)
+    argv = _base_driver_argv(model_dir, calib_dir, out, tmp_path / f"work_{tag}", device=device, extra=extra)
     _run_driver([x for x in argv if x != "--allow-split-groups"])
     return out
 
@@ -168,6 +168,17 @@ def test_zero_keeps_live_neurons_in_order_and_zero_rows_get_the_smallest_normal_
 def test_fingerprint_describes_what_the_reader_decodes(tmp_path: Path, cpu_trellis, monkeypatch, also_out: bool):
     """Rows that are exactly zero in the rotated basis (a dead expert, and cancelled rows inside a live block) are
     written with the smallest normal scale; the original-basis copy behind --fingerprint is taken after that change."""
+    _check_fingerprint_describes_what_the_reader_decodes(tmp_path, monkeypatch, also_out=also_out, device="cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("also_out", [False, True])
+def test_fingerprint_describes_what_the_reader_decodes_cuda(tmp_path: Path, monkeypatch, also_out: bool):
+    """Same fingerprint and ZERO_ROW_SCALE check on a real CUDA GPU."""
+    _check_fingerprint_describes_what_the_reader_decodes(tmp_path, monkeypatch, also_out=also_out, device="cuda")
+
+
+def _check_fingerprint_describes_what_the_reader_decodes(tmp_path: Path, monkeypatch, *, also_out: bool, device: str):
     seen: dict[tuple[str, int], list[torch.Tensor]] = {}   # one copy per output, the primary first
     store = cd.store_orig_expert
 
@@ -182,11 +193,11 @@ def test_fingerprint_describes_what_the_reader_decodes(tmp_path: Path, cpu_trell
     extra = ["--clean-dead", "zero", "--fingerprint"]
     if also_out:
         extra += ["--also-out", f"{tmp_path / 'out_second'}=fq3"]
-    out = _convert(tmp_path, model_dir, calib_dir, "fp", extra)
+    out = _convert(tmp_path, model_dir, calib_dir, "fp", extra, device=device)
     assert (tmp_path / "work_fp" / "fp").is_dir() and len(seen) == 8
     outs = [out] + ([tmp_path / "out_second"] if also_out else [])
     for oi, out_i in enumerate(outs):
-        with fitq_read(out_i) as r:
+        with fitq_read(out_i, device=device) as r:
             s2 = r.packed(f"{P}2.gate_up")["s_row"]
             n_zero = int((s2 == cd.ZERO_ROW_SCALE).sum())
             assert 0 < n_zero < s2.numel(), "expected cancelled rows next to live rows in one block"
@@ -194,7 +205,7 @@ def test_fingerprint_describes_what_the_reader_decodes(tmp_path: Path, cpu_trell
             ex = r.experts(1)
             for (kind, e), copies in seen.items():
                 assert len(copies) == len(outs)
-                Q, R = copies[oi], ex["down_proj" if kind == "down" else "gate_up_proj"][e]
+                Q, R = copies[oi], ex["down_proj" if kind == "down" else "gate_up_proj"][e].cpu()
                 assert float((Q - R).abs().max()) < 1e-12, (oi, kind, e)
                 if e != 1:
                     assert torch.equal(Q.to(torch.bfloat16).view(torch.int16), R.to(torch.bfloat16).view(torch.int16)), (oi, kind, e)

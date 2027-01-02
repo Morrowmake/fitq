@@ -49,13 +49,18 @@ def _expert(gated: bool, dead: str, seed: int = 0, dtype=torch.float32):
     return gu.to(dtype), dn.to(dtype), idx
 
 
+def _linear_fixed_tree(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``x @ w.T`` with a fixed left-to-right inner summation independent of output width and BLAS tiling."""
+    out = torch.zeros((x.shape[0], w.shape[0]), dtype=x.dtype, device=x.device)
+    for k in range(x.shape[1]):
+        out = out + x[:, k:k + 1] * w[:, k]
+    return out
+
+
 def _forward_fixed_tree(gu, dn, act, x):
-    """y = sum_j down[:, j] * h_j added left to right, one neuron at a time."""
-    h = act(F.linear(x, gu))
-    y = torch.zeros((x.shape[0], dn.shape[0]), dtype=h.dtype)
-    for j in range(dn.shape[1]):
-        y = y + h[:, j:j + 1] * dn[:, j]
-    return y
+    """y = sum_j down[:, j] * h_j added left to right, one neuron at a time, with fixed-order gate/up dots."""
+    h = act(_linear_fixed_tree(x, gu))
+    return _linear_fixed_tree(h, dn)
 
 
 def test_modes_and_feature_name():
@@ -261,3 +266,54 @@ def test_written_summary_counts_an_ungated_expert_once():
     assert got["expert_weights"] == 2 * (3 * 384 * d) + 2 * 256 * d
     # the record's kind alone would take the ungated record for a fused one and count its expert's up weights twice
     assert got["expert_weights"] != 2 * (3 * 384 * d) + 3 * 256 * d
+
+
+def test_apply_zero_rows_rescales_in_fp64_without_subnormal_loss():
+    """Rescaling r.Q to ZERO_ROW_SCALE in FP64 matches direct decoding even when old s_row > 1.0."""
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(clean_dead="zero", clean_dead_sel={})
+    Wr = torch.zeros((4, 8), dtype=torch.float32)
+    Wr[1] = 1.0
+    cd.note_zero_rows(ctx, "exp.gate_up", Wr)
+    # Use old scales > 1.0 (where float32(ZERO_ROW_SCALE / old) would enter fp32 subnormals and lose bits).
+    old_s = torch.tensor([12.5, 0.25, 1024.0, 7.3], dtype=torch.float32)
+    q_unit = torch.tensor(
+        [
+            [1.25, -2.5, 3.75, -0.5, 1.5, -3.25, 0.75, -1.75],
+            [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+            [2.0, -1.0, 4.0, -3.0, 1.0, -2.0, 3.0, -4.0],
+            [-1.125, 2.375, -0.625, 3.125, -2.875, 1.625, -0.375, 0.875],
+        ],
+        dtype=torch.float32,
+    )
+    r = SimpleNamespace(s=old_s.clone(), Q=(q_unit * old_s[:, None]).clone())
+    cd.apply_zero_rows(ctx, "exp.gate_up", r)
+    zero_rows = torch.tensor([True, False, True, True])
+    assert torch.equal(r.s[zero_rows], torch.full((3,), cd.ZERO_ROW_SCALE, dtype=torch.float32))
+    assert r.s[1].item() == old_s[1].item()
+    want_zero = (q_unit[zero_rows].double() * cd.ZERO_ROW_SCALE).float()
+    assert torch.equal(r.Q[zero_rows], want_zero)
+    assert torch.equal(r.Q[1], q_unit[1] * old_s[1])
+
+
+def test_rotate_weight_preserves_exact_cancelled_rows_for_block_128(monkeypatch):
+    """Equal rows in a 128-wide Hadamard block cancel to exact 0.0 on CPU and CUDA (both FWHT and dgemm paths)."""
+    from fitq.format.hadamard import RHT, rotate_weight
+
+    g = torch.Generator().manual_seed(13)
+    W = torch.zeros((128, 64), dtype=torch.float32)
+    row = (torch.randn(64, generator=g) / 10.0).to(torch.bfloat16).float()
+    W[0] = row
+    W[1] = row
+
+    cases = [("cpu", "1")]
+    if torch.cuda.is_available():
+        cases += [("cuda", "1"), ("cuda", "0")]
+    for dev, fwht_env in cases:
+        monkeypatch.setenv("FITQ_FWHT_FP64", fwht_env)
+        U = RHT(64, 12345, 128, dev)
+        V = RHT(128, 67890, 128, dev)
+        Wr = rotate_weight(W.to(dev), U, V)
+        n_zero = int((~(Wr != 0).any(dim=1)).sum())
+        assert n_zero == 64, (dev, fwht_env, n_zero)
