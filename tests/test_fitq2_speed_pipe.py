@@ -786,3 +786,243 @@ def test_multistream_by_code_round_items_and_shared_down_0bit_parity(monkeypatch
             assert a.name == b.name and torch.equal(a.states, b.states) and torch.equal(a.s_row, b.s_row)
         elif hasattr(a, "neg"):
             assert a.key == b.key and torch.equal(a.neg, b.neg)
+
+
+def _strip_cpp_comments(src: str) -> str:
+    """Remove C/C++ line and block comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif c == quote:
+                    break
+        elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _pybind_defs_missing_gil_release(src: str) -> tuple[int, list[str]]:
+    """Return ``(total_defs, missing_fn_names)`` for all ``m.def(...)`` inside ``PYBIND11_MODULE``."""
+    clean = _strip_cpp_comments(src)
+    mod_m = re.search(r"\bPYBIND11_MODULE\s*\([^)]*\)\s*\{", clean)
+    if mod_m is None:
+        return 0, []
+    brace_depth = 1
+    pos = mod_m.end()
+    n = len(clean)
+    in_str: str | None = None
+    while pos < n and brace_depth > 0:
+        c = clean[pos]
+        if in_str is not None:
+            if c == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if c == in_str:
+                in_str = None
+        else:
+            if c in ('"', "'"):
+                in_str = c
+            elif c == "{":
+                brace_depth += 1
+            elif c == "}":
+                brace_depth -= 1
+        pos += 1
+    body = clean[mod_m.end() : pos - 1]
+
+    total = 0
+    missing: list[str] = []
+    for dm in re.finditer(r"\bm\.def\s*\(", body):
+        p = dm.end()
+        depth = 1
+        in_s: str | None = None
+        while p < len(body) and depth > 0:
+            c = body[p]
+            if in_s is not None:
+                if c == "\\" and p + 1 < len(body):
+                    p += 2
+                    continue
+                if c == in_s:
+                    in_s = None
+            else:
+                if c in ('"', "'"):
+                    in_s = c
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+            p += 1
+        call_args = body[dm.end() : p - 1]
+        total += 1
+        nm = re.search(r'"([^"]+)"', call_args)
+        fn_name = nm.group(1) if nm is not None else f"<unnamed@{dm.start()}>"
+        compact = re.sub(r"\s+", "", call_args)
+        if "py::call_guard<py::gil_scoped_release>()" not in compact:
+            missing.append(fn_name)
+    return total, missing
+
+
+def test_cuda_extensions_declare_gil_scoped_release_call_guard():
+    """Every m.def(...) in the CUDA pybind11 extensions releases the GIL via py::call_guard."""
+    enc_dir = Path(__file__).resolve().parents[1] / "fitq" / "convert" / "enc"
+    cu_files = sorted(p for p in enc_dir.glob("*.cu") if "PYBIND11_MODULE" in p.read_text(encoding="utf-8"))
+    expected = {
+        "fitq2_viterbi.cu",
+        "fitq2_v4_fused.cu",
+        "fitq2_v8_fused.cu",
+        "fitq2_v16_fused.cu",
+        "fitq2_fast_cuda.cu",
+    }
+    assert {p.name for p in cu_files} == expected
+
+    total_defs = 0
+    for cu_path in cu_files:
+        n_defs, missing = _pybind_defs_missing_gil_release(cu_path.read_text(encoding="utf-8"))
+        assert n_defs > 0, f"{cu_path.name}: expected at least one m.def(...) inside PYBIND11_MODULE"
+        assert not missing, f"{cu_path.name}: m.def(...) missing py::call_guard<py::gil_scoped_release>(): {missing}"
+        total_defs += n_defs
+    assert total_defs >= 30, f"expected >= 30 audited CUDA pybind11 bindings, got {total_defs}"
+
+    # Planted-fault RED controls: missing call_guard and commented-out call_guard must be caught.
+    planted_missing = (
+        'PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n'
+        '  m.def("ok_fn", &ok_fn, py::call_guard<py::gil_scoped_release>());\n'
+        '  m.def("leaked_gil_fn", &leaked_gil_fn);\n'
+        '}\n'
+    )
+    assert _pybind_defs_missing_gil_release(planted_missing) == (2, ["leaked_gil_fn"])
+
+    planted_commented = (
+        'PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {\n'
+        '  m.def("commented_fn", &commented_fn /* , py::call_guard<py::gil_scoped_release>() */);\n'
+        '}\n'
+    )
+    assert _pybind_defs_missing_gil_release(planted_commented) == (1, ["commented_fn"])
+
+
+def _probe_sibling_gil_handoff(loop_fn, *, switch_interval: float = 0.6, sleep_s: float = 0.03, max_loop_s: float = 0.35) -> tuple[bool, float]:
+    """Run ``loop_fn()`` in a tight loop under a long GIL switch interval while a sibling thread
+    sleeps ``sleep_s`` and then attempts to re-acquire the GIL.
+
+    Returns ``(acquired_during_loop, elapsed_s)``. When ``loop_fn`` releases the GIL in C++,
+    the sibling thread immediately wakes after ``sleep_s`` while this thread is still looping;
+    when ``loop_fn`` holds the GIL, the sibling thread is blocked until ``max_loop_s`` expires.
+    """
+    import gc
+    import sys
+    import threading
+
+    orig_interval = sys.getswitchinterval()
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    sys.setswitchinterval(switch_interval)
+    sibling_ready = threading.Event()
+    in_loop = [False]
+    stop = [False]
+    result = [False, float("inf")]
+
+    def _sibling() -> None:
+        t0 = time.monotonic()
+        sibling_ready.set()
+        time.sleep(sleep_s)
+        elapsed = time.monotonic() - t0
+        result[0] = bool(in_loop[0])
+        result[1] = elapsed
+        stop[0] = True
+
+    t = threading.Thread(target=_sibling, name="fitq-gil-probe", daemon=True)
+    try:
+        t.start()
+        assert sibling_ready.wait(timeout=5.0)
+        in_loop[0] = True
+        t_loop0 = time.monotonic()
+        while not stop[0] and (time.monotonic() - t_loop0) < max_loop_s:
+            loop_fn()
+        in_loop[0] = False
+        t.join(timeout=5.0)
+        assert not t.is_alive(), "GIL probe sibling thread did not finish"
+    finally:
+        sys.setswitchinterval(orig_interval)
+        if gc_was_enabled:
+            gc.enable()
+    return bool(result[0]), float(result[1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for extension runtime GIL-release test")
+@needs_trellis_encoder
+def test_cuda_extensions_release_gil_at_runtime():
+    """Calling each compiled CUDA/HIP pybind11 extension releases the GIL so sibling Python threads run."""
+    import sys
+    from fitq.convert.runtime.build import is_hip, load as load_ext
+
+    if not getattr(sys, "_is_gil_enabled", lambda: True)():
+        pytest.skip("Python GIL is disabled on this interpreter build")
+
+    dev = torch.device("cuda:0")
+    x_v4 = torch.zeros((4, 64, 4), device=dev, dtype=torch.float32)
+    x_v8 = torch.zeros((4, 32, 8), device=dev, dtype=torch.float32)
+    x_v16 = torch.zeros((4, 16, 16), device=dev, dtype=torch.float32)
+
+    ext_ref = load_ext("fitq2_enc")
+    ext_v4 = load_ext("fitq2_v4_fused")
+    ext_v8 = load_ext("fitq2_v8_fused")
+    ext_v16 = load_ext("fitq2_v16_fused")
+
+    probes = [
+        ("fitq2_enc.encode_tiles", lambda: ext_ref.encode_tiles(x_v4, 64, 1, 1, 4, 32, 7, 0, 1, 0, 30, 15.0, 1.0 / 15.0)),
+        ("fitq2_v4_fused.encode_tiles", lambda: ext_v4.encode_tiles(x_v4, 64, 1, 1, 4, 32, 7, 0, 1, 0, 30, 15.0, 1.0 / 15.0)),
+        ("fitq2_v8_fused.encode_tiles", lambda: ext_v8.encode_tiles(x_v8, 64, 1, 16, 8, 32, 8, 0, 1, 0, 15, 7.5, 1.0 / 7.5)),
+        ("fitq2_v16_fused.encode_tiles", lambda: ext_v16.encode_tiles(x_v16, 64, 1, 19, 16, 32, 8, 0, 1, 0, 3, 1.5, 1.0 / 1.5)),
+    ]
+    if not is_hip():
+        t_steps, b_ts, c_ts, m_ts = 8, 8, 32, 256
+        n_ts = c_ts * 16
+        e_ts = torch.zeros((t_steps * b_ts, 16, 16), device=dev, dtype=torch.float32)
+        ui3_v = torch.zeros((t_steps * b_ts, n_ts, 16), device=dev, dtype=torch.float32).transpose(1, 2)
+        gm_col = torch.zeros((c_ts, b_ts, m_ts, 16), device=dev, dtype=torch.float32)
+        ext_fast = load_ext("fitq2_fast_cuda")
+        probes.append(
+            (
+                "fitq2_fast_cuda.twosided_step5_feedback",
+                lambda: ext_fast.twosided_step5_feedback(e_ts, ui3_v, gm_col, 0, c_ts - 1, t_steps),
+            )
+        )
+
+    # Warm up each extension before measuring GIL handoff.
+    for _name, fn in probes:
+        fn()
+    torch.cuda.synchronize(dev)
+
+    # Planted-fault control: a pure-Python no-op loop holds the GIL for the full max_loop_s.
+    ctrl_in_loop, ctrl_elapsed = _probe_sibling_gil_handoff(lambda: None)
+    assert not ctrl_in_loop and ctrl_elapsed >= 0.25, (
+        f"Planted-fault GIL-hold control did not block sibling thread: in_loop={ctrl_in_loop}, elapsed={ctrl_elapsed:.3f}s"
+    )
+
+    for name, fn in probes:
+        got_in_loop, elapsed = _probe_sibling_gil_handoff(fn)
+        torch.cuda.synchronize(dev)
+        assert got_in_loop and elapsed < 0.20, (
+            f"{name} failed to release the Python GIL: in_loop={got_in_loop}, elapsed={elapsed:.3f}s"
+        )

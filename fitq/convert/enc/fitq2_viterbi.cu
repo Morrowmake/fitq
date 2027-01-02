@@ -374,9 +374,13 @@ at::Tensor decode(
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("encode_tiles", &encode_tiles, "FITQ 2.0-dev tail-biting Viterbi encoder with cyclic multi-start");
-    m.def("decode", &decode, "FITQ 2.0-dev u8 decoder");
+    m.def("encode_tiles", &encode_tiles, "FITQ 2.0-dev tail-biting Viterbi encoder with cyclic multi-start",
+          py::call_guard<py::gil_scoped_release>());
+    m.def("decode", &decode, "FITQ 2.0-dev u8 decoder",
+          py::call_guard<py::gil_scoped_release>());
     m.def("smem_bytes", []() -> int64_t { return (int64_t)smem_bytes(); },
-          "Dynamic shared memory requirement (bytes) of fitq2_viterbi_pass_kernel");
-    m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
+          "Dynamic shared memory requirement (bytes) of fitq2_viterbi_pass_kernel",
+          py::call_guard<py::gil_scoped_release>());
+    m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers",
+          py::call_guard<py::gil_scoped_release>());
 }
